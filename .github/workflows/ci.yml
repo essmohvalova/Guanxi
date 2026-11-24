@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repository:
+    name: Repository checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      unit: ${{ steps.suites.outputs.unit }}
+      e2e: ${{ steps.suites.outputs.e2e }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check changed lines for whitespace errors
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            BASE_SHA=$(git hash-object -t tree -w /dev/null)
+          fi
+          git diff --check "$BASE_SHA" HEAD
+      - name: Discover test suites
+        id: suites
+        run: |
+          for suite in unit e2e; do
+            if [[ -f ".github/scripts/$suite.sh" ]]; then
+              echo "$suite=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "$suite=false" >> "$GITHUB_OUTPUT"
+              echo "- $suite: suite entry point is not configured." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+  unit:
+    name: Unit tests
+    needs: repository
+    if: needs.repository.outputs.unit == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: bash .github/scripts/unit.sh
+
+  e2e:
+    name: E2E tests
+    needs: repository
+    if: needs.repository.outputs.e2e == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: bash .github/scripts/e2e.sh
