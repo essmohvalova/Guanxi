@@ -1,0 +1,41 @@
+﻿Курсовой проект, ДРИП, 3-й курс, 2026/2027 — https://edu.hse.ru/course/view.php?id=302976
+Объявления (24 ноября объявлений не было) — https://edu.hse.ru/mod/forum/view.php?id=2209188
+Подготовка — https://edu.hse.ru/course/section.php?id=1514860
+Гайд «Каким может быть курсовой проект» — https://edu.hse.ru/mod/resource/view.php?id=2216846
+Организационная встреча, расписание и материалы — https://edu.hse.ru/course/section.php?id=1519019
+Запись встречи с тайм-кодами — https://edu.hse.ru/mod/url/view.php?id=2292402
+Презентация встречи — https://edu.hse.ru/mod/resource/view.php?id=2292405
+Правила выполнения проекта — https://edu.hse.ru/course/section.php?id=1519020
+Программа практики ДРИП — https://edu.hse.ru/mod/resource/view.php?id=2216854
+График этапов, приложение 1 — https://edu.hse.ru/mod/resource/view.php?id=2216855
+Курсовой проект, приложение 2 — https://edu.hse.ru/mod/resource/view.php?id=2216857
+Выбор темы — https://edu.hse.ru/course/section.php?id=1520512
+Гайд по выбору темы — https://edu.hse.ru/mod/resource/view.php?id=2221311
+Инициативная тема — https://edu.hse.ru/course/section.php?id=1520516
+Пять шагов к выбору инициативной темы — https://edu.hse.ru/mod/resource/view.php?id=2221318
+Форма согласования инициативной темы — https://edu.hse.ru/mod/url/view.php?id=2221320
+Таблица статусов инициативных тем — https://edu.hse.ru/mod/url/view.php?id=2294591
+Каталог тем — https://edu.hse.ru/mod/url/view.php?id=2288930
+Подача заявления — https://edu.hse.ru/course/section.php?id=1553632
+Шаблон заявления — https://disk.360.yandex.ru/i/4WxvSgZ8VxDBkw
+Форма выбора темы — https://edu.hse.ru/mod/url/view.php?id=2292684
+Загрузка подписанного заявления — https://edu.hse.ru/mod/assign/view.php?id=2292707
+Защита темы — https://edu.hse.ru/course/section.php?id=1571139
+Загрузка документов к защите темы и вложения DOCX — https://edu.hse.ru/mod/assign/view.php?id=2340142
+Титульный лист на русском — https://disk.360.yandex.ru/i/RmsgTAl5Q7HgCw
+Титульный лист на английском — https://disk.360.yandex.ru/i/xX9RzOZbZunzUA
+Методические рекомендации, оригинал также лежит рядом — https://disk.360.yandex.ru/d/i1MsIUahmRKK-g
+
+Публичный сайт проектной работы ФКН — https://cs.hse.ru/cppr/project_work
+Что сдавать, раздел ДРИП — https://cs.hse.ru/cppr/project_students
+Материалы для руководителей — https://cs.hse.ru/cppr/project_supervisors
+Практическая подготовка ДРИП — https://www.hse.ru/ba/drip/practicalpreparation
+Программа практики ДРИП 2026/2027 — https://cs.hse.ru/mirror/pubs/share/1198710897.pdf
+График этапов, приложение 1 — https://cs.hse.ru/mirror/pubs/share/1205308654.docx
+Курсовой проект, приложение 2 — https://cs.hse.ru/mirror/pubs/share/1205308658.docx
+Справочник ВШЭ по курсовым работам — https://www.hse.ru/studyspravka/kursovrab
+Положение о практической подготовке, включая приложение 8 — https://www.hse.ru/docs/490476951.html
+
+На 24.11.2026 в оглавлении курса видны подготовка, выбор темы и защита темы. Ближайший подтверждённый в Smart LMS дедлайн — 15.12.2026, 23:59. Для командного программного проекта к защите темы нужны титульный лист, общий паспорт проекта и индивидуальный паспорт каждого участника. При выборе английского языка в заявлении весь пакет готовится на английском.
+Методичка из задания также описывает документы к контрольной точке и итоговой защите. График ДРИП подтверждает срок загрузки к КТ1 — не позднее 15.02.2027. Задание к КТ1 и точное время закрытия в Smart LMS пока не видны.
+В PROJECT_CONTEXT.md не указан тип проекта, утверждённый в заявлении. Он определяет, какие требования методички применимы к Guanxi.
