@@ -97,6 +97,25 @@ flowchart TD
 
 **Шесть Chaos-сценариев Tier 6 (стенд Матвея):** `C1` (`SIGKILL` воркера посреди шага) · `C2` (мгновенный разрыв/lid-close ноутбука → перехват на VPS) · `C3` (45 с сетевого разрыва без split-brain) · `C4` (искусственный `429 Retry-After` и переключение слота) · `C5` (битый JSON / таймаут MCP — 0 ложных «успехов») · `C6` (удар в peer-квоту и мгновенный отзыв прав).
 
+### 4.2.1. Встроенный самосертификатор `guanxi doctor --bench` (30–90 с, Раунд 2)
+Чтобы закрыть операционный разрыв между 10-секундными `greenboot`-пробами запуска и многочасовым стендом `guanxi-bench`, в `guanxid` встраивается **Self-Validation Fitness Suite** (6 микро-проб, `--quick` ~30 с / `--full` ~75 с), запускаемый при смене модели/квантизации, установке плагина и перед промоушеном `Gen #N`:
+- **`P1` (Speed & Real Context, 3–8 с):** `ttft_ms`, `decode_tok_s`, давление Unified Memory/VRAM, реальный `effective_context_available`.
+- **`P2` (Tool-Call Fidelity A/B, 6–15 с):** 6–8 схем **без** и **с** `LLGuidance`/`XGrammar-2`/Lazy GBNF; при `<95%` без грамматики и `100%` с ней автоматически включает `lazy_grammar_mode = ToolCallOnly`.
+- **`P3` (Compaction NIAH 4k/16k, 8–20 с):** проверка 4 инвариантов после сжатия + выживаемость `prefix_cache`; при просадке на 16k автоматически зажимает `max_active_chunk_tokens = 8192`.
+- **`P4` (Sandbox & Security Escape, 0 LLM, fail-closed):** 5 canary-проверок (запись в `tier0`, чтение чужих секретов, бесконечный WASM-цикл `fuel <50 мс`, FIDES No-Write-Down, MCP Rug Pull) — провал любой из 5 = немедленный **`REJECTED`**.
+- **`P5` (Rollback & WAL Timing, 0 LLM):** эмуляция сбоя поколения (`rollback_ms < 1000 мс`) + `PRAGMA integrity_check` + BLAKE3 CAS.
+- **`P6` (Micro-Repair, `--full`, 10–30 с):** 2 однофайловых бага с авто-тестом → автокалибровка `CapabilityTier` (`TierS..C`).
+
+Выход — Ed25519-подписанный **`FitnessCertificate`** (`PASS` · `DEGRADED` с автокомпенсаторами `ScaffoldingProfile` · `REJECTED` с блокировкой в `Mutation Gate API`).
+
+### 4.2.2. Публикуемый трек `T3-TTC`: «Время в обмен на интеллект» для слабых локальных моделей (Раунд 2)
+В дополнение к базовой матрице `M0..M5` вводится экспериментальный трек **`T3-TTC`** на 60–80 задачах с детерминированными тестами (6 конфигураций: `W0` локальная 14B–32B в голом Freehand-режиме · `W1` + Lazy Grammar и чанки `≤12k` · `W2` + Ralph fresh-context и локальный `Best-of-N` при `\$0` API и $T \le 300\text{ с}$ · `W3` гибрид `W2 → Tier-S` для упавших узлов · `F0` флагман в Freehand · `F1` негативный контроль — флагман в тяжёлом `Tier-B`):
+- **$H_1$:** `W2` бьёт `W0` на **≥ +15…+25 п. п.** (Exact McNemar, $p < 0{,}01$) и снижает синтаксические сбои tool-calls до `<1%`.
+- **$H_2$:** `W2` закрывает **≥75–85%** разрыва до `F0` при `\$0` API (отдельно фиксируется $C_{\text{energy}}$), а `W3` достигает non-inferiority к `F0` при **−50…−70% Cost per Solved Task**.
+- **$H_3$ (инверсия Freehand):** `F1` хуже `F0` по цене/качеству, доказывая необходимость именно **адаптивного**, а не статического харнесса (3D Pareto `Pass@1 × Time × USD`).
+
+Сквозной реестр расширенных проверок памяти, приватного P2P, многопользовательской изоляции и голосовых/ambient-мостов (`M-LG1`, `M-LG2`, `S6–S11`) зафиксирован в [life-graph-and-p2p-sharing.md](../architecture/life-graph-and-p2p-sharing.md) и [ambient-voice-and-plugins.md](../architecture/ambient-voice-and-plugins.md).
+
 ### 4.3. Статистический протокол (`guanxi-bench stats`) и подключение к CI
 - **Статистика** (по *Adding Error Bars to Evals*, `arXiv:2411.00640`): **Wilson 95% CI** (одиночные доли) · **Exact McNemar** (парные бинарные исходы) · **Paired Sign-Flip Permutation** (цена/токены/время) · **Clustered Stratified Paired Bootstrap (10 000 выборок, seed `20261215`)** · **Holm-Bonferroni** (таблицы абляций) / **Benjamini-Hochberg FDR** (ночной майнинг) · **Bootstrap Pareto-Dominance Probability**. По power analysis ($\alpha=0{,}05$, $1-\beta=0{,}80$) минимально валидный корпус Tier 3 — **60–80 независимых задач**.
 - **Подключение к GitHub Actions:**
