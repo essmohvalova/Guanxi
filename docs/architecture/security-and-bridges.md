@@ -1,7 +1,7 @@
 # Архитектура безопасности, границ доверия и мостов реального мира
 
-> **Статус:** **проектная спецификация (запланировано)**. Явно разделены обязательные гарантии **Курсового MVP (до 31 марта 2027)** и расширенные мосты **Post-Course North Star**.  
-> **Подсистемы:** `area:runtime` (Tier-0 TCB, песочницы, `iroh` mesh, квоты) + `area:orchestration` (разделение ролей, UI одобрений, red-team evals) + `area:contract` (`SecurityContext`, `ActionEnvelope`, `FirewallVerdict`).  
+> **Статус:** **проектная спецификация (запланировано)**. Явно разделены обязательные гарантии **Курсового MVP (до 31 марта 2027)** и расширенные мосты **Post-Course North Star**.
+> **Подсистемы:** `area:runtime` (Tier-0 TCB, песочницы, `iroh` mesh, квоты) + `area:orchestration` (разделение ролей, UI одобрений, red-team evals) + `area:contract` (`SecurityContext`, `ActionEnvelope`, `FirewallVerdict`).
 > **Связанные документы:** [Микроядро и Rust-стек](microkernel-and-rust-stack.md) · [Видение и каталог функций](guanxi-vision-and-features.md) · [Телеметрия и `guanxi-bench`](../experiments/telemetry-evolution-and-benchmarks.md)
 
 ---

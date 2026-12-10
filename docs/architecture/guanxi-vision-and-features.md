@@ -1,6 +1,6 @@
 # Видение продукта Guanxi, каталог функций и границы курсового скоупа
 
-> **Статус:** **проектная концепция (запланировано)**. Явно разделены **Курсовой проект ДРИП 2026/2027 (КТ1 → MVP → Защита 30 апреля 2027)** и **Post-Course North Star Vision (v2+)**.  
+> **Статус:** **проектная концепция (запланировано)**. Явно разделены **Курсовой проект ДРИП 2026/2027 (КТ1 → MVP → Защита 30 апреля 2027)** и **Post-Course North Star Vision (v2+)**.
 > **Связанные документы:** [PROJECT_CONTEXT.md](../../PROJECT_CONTEXT.md) · [Аудит 92 болей](../research/user-pains-validation.md) · [Микроядро и Rust-стек](microkernel-and-rust-stack.md) · [Безопасность и мосты](security-and-bridges.md) · [Телеметрия и `guanxi-bench`](../experiments/telemetry-evolution-and-benchmarks.md)
 
 ---

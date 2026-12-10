@@ -1,7 +1,7 @@
 # Архитектура микроядра Tier-0, Rust-стек и межмодульный контракт Guanxi v1
 
-> **Статус:** **проектный RFC (запланировано)**. Точные структуры контракта подлежат совместному ревью (`area:contract`, `needs:joint-review`) и заморозке к **КТ1 (21 января 2027)**.  
-> **Подсистемы:** `area:runtime` (Матвей) ↔ `area:contract` (совместно) ↔ `area:orchestration` (Екатерина).  
+> **Статус:** **проектный RFC (запланировано)**. Точные структуры контракта подлежат совместному ревью (`area:contract`, `needs:joint-review`) и заморозке к **КТ1 (21 января 2027)**.
+> **Подсистемы:** `area:runtime` (Матвей) ↔ `area:contract` (совместно) ↔ `area:orchestration` (Екатерина).
 > **Связанные документы:** [Выбор микроядра (Issue #5)](../research/microkernel-candidates.md) · [Обзор и Reuse vs Build](overview-and-reuse.md) · [Безопасность и мосты](security-and-bridges.md) · [Телеметрия и `guanxi-bench`](../experiments/telemetry-evolution-and-benchmarks.md)
 
 ---

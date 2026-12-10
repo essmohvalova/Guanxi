@@ -1,7 +1,7 @@
 # Научный движок Guanxi: Local-First телеметрия, «Ночная мастерская» (Dreaming), `guanxi-bench` и дорожная карта ДРИП
 
-> **Статус:** **проектная методология и спецификация стенда (запланировано)**.  
-> **Подсистемы:** совместный научный контур `area:runtime` (Матвей: Telemetry Lake, Tier 1 & Tier 6 Chaos) + `area:orchestration` (Екатерина: Eval Corpus, Tiers 2–5, Workshop V1) + `area:contract`.  
+> **Статус:** **проектная методология и спецификация стенда (запланировано)**.
+> **Подсистемы:** совместный научный контур `area:runtime` (Матвей: Telemetry Lake, Tier 1 & Tier 6 Chaos) + `area:orchestration` (Екатерина: Eval Corpus, Tiers 2–5, Workshop V1) + `area:contract`.
 > **Связанные документы:** [Боли и принципы](../principles.md) · [Топ-10 харнессов](../research/coding-agent-harnesses/README.md) · [Источники](../research/coding-agent-harnesses/sources.md) · [Микроядро и Rust-стек](../architecture/microkernel-and-rust-stack.md)
 
 ---

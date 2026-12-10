@@ -1,7 +1,7 @@
 # Эволюция индустрии AI-агентов (2024 — декабрь 2026): от Prompting и Skill-Maxxing к Dark Factories и Agent Runtime OS
 
-> **Статус:** аналитическое исследование (срез на **10 декабря 2026 года**).  
-> **Связанные документы:** [Боли и принципы](../principles.md) · [Топ-10 харнессов](coding-agent-harnesses/README.md) · [Обзор рынка](coding-agent-harnesses/market-landscape.md) · [Микроядро и Rust-стек](../architecture/microkernel-and-rust-stack.md)  
+> **Статус:** аналитическое исследование (срез на **10 декабря 2026 года**).
+> **Связанные документы:** [Боли и принципы](../principles.md) · [Топ-10 харнессов](coding-agent-harnesses/README.md) · [Обзор рынка](coding-agent-harnesses/market-landscape.md) · [Микроядро и Rust-стек](../architecture/microkernel-and-rust-stack.md)
 > **Эпистемическая разметка:** в документе явно разведены **`[Факт]`** (проверенные даты, публикации, релизы и бенчмарки) и **`[Гипотеза Guanxi]`** (архитектурный синтез и позиционирование проекта).
 
 ---

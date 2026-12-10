@@ -1,7 +1,7 @@
 # Валидация и аудит 92 пользовательских болей харнессов (Issue #4)
 
-> **Статус:** завершённый аудит на **10 декабря 2026 года** (артефакт закрытия GitHub Issue `#4`, синхронизирован с фреймом `Боли пользователей · Катя и Матвей` на [доске UniDraw](https://unidraw.io/app/board/c2b8930bc817e236b52a)).  
-> **Подсистема:** `area:runtime` (Матвей) с точками стыка `area:orchestration` (Екатерина) и `area:contract`.  
+> **Статус:** завершённый аудит на **10 декабря 2026 года** (артефакт закрытия GitHub Issue `#4`, синхронизирован с фреймом `Боли пользователей · Катя и Матвей` на [доске UniDraw](https://unidraw.io/app/board/c2b8930bc817e236b52a)).
+> **Подсистема:** `area:runtime` (Матвей) с точками стыка `area:orchestration` (Екатерина) и `area:contract`.
 > **Связанные документы:** [Боли и принципы](../principles.md) · [Видение и каталог функций Guanxi](../architecture/guanxi-vision-and-features.md) · [Декомпозиция (Anti-Framing)](../process/task-decomposition.md)
 
 ---
