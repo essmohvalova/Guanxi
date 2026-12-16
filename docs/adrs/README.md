@@ -1,0 +1,16 @@
+# ADR (Architecture Decision Records) — Guanxi
+
+В этой папке фиксируются **все** значимые архитектурные и инженерные решения проекта — включая отклонённые (`Rejected`) и заменённые (`Superseded`), чтобы история ошибок и компромиссов сохранялась для команды и ИИ-агентов.
+
+Создать новый ADR:
+```bash
+python3 scripts/new_adr.py <slug> "<Название решения>" --author "<Имя>"
+```
+
+## Индекс ADR
+
+| ID | Дата | Статус | Area | Название |
+|---|---|---|---|---|
+| [ADR-0001](ADR-0001-monorepo-stack-and-agent-harness.md) | 2026-12-16 | Accepted | `area:repo` | Единый стек монорепозитория (Rust + TS + Python), 6 общих скиллов, `docs/external/` и CI/PR guardrails |
+| [ADR-0002](ADR-0002-tier0-tcb-cedar-and-drop-ebpf-ml.md) | 2026-12-16 | Accepted | `area:runtime` | Tier-0 TCB на AWS Cedar + 3-Mode Vault + песочницы ОС и отказ от ML-классификатора `05-ebpf-jev` |
+| [ADR-0003](ADR-0003-guanxi-v3.1-frozen-contract-and-scope.md) | 2026-12-16 | Accepted | `area:contract` | Заморозка портов `guanxi-contract` v1, `1.0×` ДРИП скоуп и карантин `v1.1/v2+` |

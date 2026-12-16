@@ -1,0 +1,8 @@
+[package]
+name = "guanxi-dendrem"
+version = "0.1.0"
+edition = "2021"
+description = "Guanxi local-first encrypted memory store (<=50K sqlite-vec over SQLCipher)"
+
+[dependencies]
+guanxi-contract = { path = "../guanxi-contract" }

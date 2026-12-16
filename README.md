@@ -2,17 +2,30 @@
 
 **Distributed AI Agent Orchestration on User-Controlled Devices**
 
-Открытая платформа для выполнения длительных задач ИИ-агентами на пользовательской инфраструктуре: объединяет локальные модели, внешние API и разнородные устройства с контролем качества, стоимости и прав доступа.
+Открытая модульная платформа распределённого выполнения длительных задач ИИ-агентами на пользовательских устройствах (курсовой проект ОП ДРИП ФКН ВШЭ, 2026/2027).
 
-Проект находится на этапе постановки требований, анализа аналогов и проектирования контрактов.
+- **Контекст и цели курсовой:** [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md)
+- **Инструкции для агентов и правила репо:** [AGENTS.md](AGENTS.md)
+- **Навигация по документации (`Guanxi v3.1`):** [docs/README.md](docs/README.md)
+- **Архитектурная доска и Спринт-Гант (UniDraw):** https://unidraw.io/app/board/c2b8930bc817e236b52a
+- **Канбан и дорожная карта (GitHub Project):** https://github.com/users/essmohvalova/projects/3
 
-## Навигация
+## Стек и структура монорепозитория
 
-- [Контекст проекта и распределение зон ответственности](PROJECT_CONTEXT.md)
-- [Индекс документации (`docs/`)](docs/README.md)
-  - [Боли, принципы и научная база](docs/principles.md)
-  - [Архитектура подсистем и матрица Reuse vs Build](docs/architecture/overview-and-reuse.md)
-  - [Декомпозиция задач (Anti-Framing)](docs/process/task-decomposition.md)
-  - [Исследование харнессов: топ‑10, рынок, Harnessly, источники](docs/research/coding-agent-harnesses/README.md)
-- [Инструкции для агентов в репозитории](AGENTS.md)
-- [Рабочая доска в UniDraw](https://unidraw.io/app/board/c2b8930bc817e236b52a)
+| Слой | Стек | Путь | Владелец |
+|---|---|---|---|
+| Межмодульный контракт | Rust → JSON Schema / TS | `crates/guanxi-contract/`, `packages/contract-ts/` | Совместно (`area:contract`) |
+| Tier-0 микроядро, TCB, Mesh | Rust | `crates/guanxid/` | Матвей (`area:runtime`) |
+| Локальная память (`<=50K`) | Rust (`SQLCipher` + `sqlite-vec`) | `crates/guanxi-dendrem/` | Матвей (`area:runtime`) |
+| Агентная оркестрация | Rust | `crates/guanxi-orchestrator/` | Екатерина (`area:orchestration`) |
+| Интерфейс управления и AG-UI | TypeScript + React 19 + Tauri 2 | `apps/guanxi-ui/` | Екатерина (`area:orchestration`) |
+| Бенчмарки, стат-ядро, Chaos | Python (`inspect_harbor`, `DuckDB`) | `bench/` | Совместно |
+| Командные скиллы и проверки | Markdown + Python + Bash | `.agents/skills/`, `scripts/`, `.github/` | Совместно (`area:repo`) |
+
+## Быстрая проверка локально
+
+```bash
+bash .github/scripts/unit.sh
+```
+
+Скрипт запускает архитектурный фитнес-тест (`scripts/arch_fitness.py`), smoke-тесты `bench/`, проверки `packages/contract-ts` и (при наличии `cargo` / всегда в CI) `cargo test --workspace`.

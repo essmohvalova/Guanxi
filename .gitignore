@@ -1,0 +1,19 @@
+# Rust
+/target/
+
+# Node / TypeScript
+node_modules/
+dist/
+.pnpm-store/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# OS / Editor
+.DS_Store
+*.swp
+.env
+.env.*

@@ -1,0 +1,18 @@
+{
+  "contract_version": "0.1.0-alpha",
+  "schema_namespace": "guanxi.v1",
+  "ports": [
+    "task_handoff",
+    "policy",
+    "vault_ipc",
+    "governor",
+    "capability",
+    "intake",
+    "mesh_ops",
+    "memory_otel",
+    "agui"
+  ],
+  "trust_levels": ["L0", "L1", "L2", "L3", "L4"],
+  "lease_scopes": ["LocalSingleNode", "FleetLinearizable"],
+  "memory_tiers": ["T0", "T1", "T2_PROPOSED", "T2_CONFIRMED"]
+}

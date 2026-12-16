@@ -1,0 +1,17 @@
+# Реестр внешней документации (`docs/external/`)
+
+Живой каталог всех внешних библиотек, сервисов, SDK и протоколов, на которые опирается код Guanxi. При подключении нового инструмента обязательно добавляйте его карточку по скиллу [guanxi-external-docs-ci](../../.agents/skills/guanxi-external-docs-ci/SKILL.md).
+
+`scripts/arch_fitness.py` автоматически проверяет, что каждый `.md` файл в этой папке зарегистрирован в таблице ниже.
+
+| Инструмент | Статус | Версия / Ориентир | Карточка | Официальная документация |
+|---|---|---|---|---|
+| AWS Cedar | MVP (`P0`) | `cedar-policy` (Rust) | [aws-cedar.md](aws-cedar.md) | https://www.cedarpolicy.com |
+| `iroh` P2P Mesh | MVP (`P0`) | `v1.7.x` (Rust) | [iroh.md](iroh.md) | https://www.iroh.computer |
+| SQLCipher + `sqlite-vec` | MVP (`P0`) | `sqlite-vec v0.1.9` | [sqlcipher-sqlite-vec.md](sqlcipher-sqlite-vec.md) | https://github.com/asg017/sqlite-vec |
+| DuckDB + Parquet | MVP (`P0`) | `DuckDB 2.0 LTS` | [duckdb-parquet.md](duckdb-parquet.md) | https://duckdb.org |
+| Tauri 2 + AG-UI | MVP (`P0/P1`) | `Tauri v2` + React 19 | [tauri-ag-ui.md](tauri-ag-ui.md) | https://v2.tauri.app · https://docs.ag-ui.com |
+| Inspect AI + Terminal-Bench | MVP (`P0`) | `TB 4.1` + `SWE-bench Live` | [inspect-ai-terminal-bench.md](inspect-ai-terminal-bench.md) | https://inspect.aisi.org.uk · https://www.tbench.ai |
+| DeepSeek + Anthropic Caching | MVP (`P0`) | `/anthropic/messages` | [deepseek-anthropic-caching.md](deepseek-anthropic-caching.md) | https://api-docs.deepseek.com |
+| Apple LocalAuthentication | MVP (`P1`) | macOS `LAContext` + `NSPanel` | [apple-local-authentication.md](apple-local-authentication.md) | https://developer.apple.com/documentation/localauthentication |
+| Wasmtime / Loro / Kopia | Отложено (`v1.1/v2+`) | `Loro 1.21` / `Kopia` / `WIT` | [wasmtime-loro-kopia-deferred.md](wasmtime-loro-kopia-deferred.md) | https://loro.dev · https://kopia.io · https://wasmtime.dev |
