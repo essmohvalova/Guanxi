@@ -32,8 +32,8 @@
 
 ## Risks and Rollback
 
-- **Риск:** порог `400` чистых строк может показаться шумным на крупных рефакторингах документации. **Смягчение/откат:** порог задан одной константой `PR_SIZE_THRESHOLD = 400` в `.github/workflows/pr-policy.yml` и легко корректируется за 1 коммит; сама проверка не блокирует Draft PR, а лишь добавляет `needs:joint-review` и запрашивает ревью партнёра.
-- **Риск:** отсутствие `cargo` на части локальных машин. **Смягчение:** `unit.sh` локально предупреждает об отсутствии `cargo`, но в `CI=true` жёстко требует `cargo test --workspace`.
+- **Риск:** порог `400` чистых строк может показаться шумным на крупных рефакторингах документации. **Смягчение/откат:** порог задан одной константой `PR_SIZE_THRESHOLD = 400` в `.github/scripts/pr_policy.py` и легко корректируется за 1 коммит; сама проверка не блокирует Draft PR, а лишь добавляет `needs:joint-review` и запрашивает ревью партнёра.
+- **Риск:** отсутствие `cargo` в `PATH` на части локальных машин. **Смягчение:** `scripts/arch_fitness.py` (проверка границ крейтов через `cargo metadata --format-version 1 --no-deps`) и `unit.sh` автоматически проверяют `$HOME/.cargo/bin/cargo`, а при отсутствии `cargo` завершаются fail-closed с явной ошибкой.
 
 ## Acceptance Criteria
 
@@ -47,3 +47,4 @@
 
 - **Date:** `2026-12-16` · **Reviewer Role:** `Independent Architecture & PR Critic (fresh context)` · **Verdict:** `PASS (after closing 1 P0 + 3 P1 + 3 P2 findings)`
 - **Findings Addressed:** Replaced brittle pagination string-split in `.github/workflows/pr-policy.yml` with `json.JSONDecoder().raw_decode()`; added `export PYTHONDONTWRITEBYTECODE=1` to `.github/scripts/unit.sh`; staged `.gitignore`; repaired 5 broken relative links in `docs/research/*.md`; removed literal `$` inside code backticks; added `guanxi-dendrem` to `isolated["guanxid"]` in `scripts/arch_fitness.py`. Confirmed clean Rust 2021 workspace, valid `include_str!` golden fixture path, 0 stale v1/v2 drift, and 100% coverage of `PROJECT_CONTEXT.md`.
+- **Follow-up Critic Pass (`PR #54` review fixes):** `PASS (0 P0, 0 P1; closed P2 polish)` — extracted fail-closed `.github/scripts/pr_policy.py` with `previous_filename` critical-path detection and Ready-PR write re-checks, upgraded `scripts/arch_fitness.py` to `cargo metadata --format-version 1 --no-deps` (including renamed/transitive/local-path shim deps), added 29 unit tests in `scripts/tests/`, and aligned `packages/contract-ts` + `guanxi-contract-sync` wording with S0 reality.

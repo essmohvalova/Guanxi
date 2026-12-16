@@ -28,4 +28,4 @@
 bash .github/scripts/unit.sh
 ```
 
-Скрипт запускает архитектурный фитнес-тест (`scripts/arch_fitness.py`), smoke-тесты `bench/`, проверки `packages/contract-ts` и (при наличии `cargo` / всегда в CI) `cargo test --workspace`.
+Скрипт запускает архитектурный фитнес-тест (`scripts/arch_fitness.py`), unit-тесты политик и границ (`scripts/tests/`), smoke-тесты `bench/` и `packages/contract-ts`, а также `cargo test --workspace`.

@@ -15,9 +15,9 @@ description: Safely evolve crates/guanxi-contract, regenerate JSON Schema and pa
 
 ## Последовательность действий
 1. Обнови типы в `crates/guanxi-contract/` (предварительно оформив ADR, если меняется публичный порт).
-2. Обнови автогенерируемые схемы/типы в `packages/contract-ts/` и эталоны в `fixtures/golden/`.
+2. Обнови схемы/типы в `packages/contract-ts/` и эталоны в `fixtures/golden/` (в `S0` `packages/contract-ts/src/index.ts` — временная ручная заготовка; автогенерация и проверка `0 drift` подключаются в Gate 1, `#30`).
 3. Прогони проверки обеих сторон:
    ```bash
    bash .github/scripts/unit.sh
    ```
-4. Убедись, что `scripts/arch_fitness.py` подтверждает `0 drift` и чистоту границ крейтов.
+4. Убедись, что `scripts/arch_fitness.py` подтверждает чистоту границ крейтов (`cargo metadata`) и валидный JSON-синтаксис в `fixtures/golden/` (сравнение сгенерированных типов с репозиторием и отрицательный тест на дрейф подключаются в `#30`).

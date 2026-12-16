@@ -1,5 +1,5 @@
-// Auto-generated contract types placeholder (S0 foundation).
-// In Gate 1 (Contract v0.9), this file is generated from crates/guanxi-contract via schemars.
+// Temporary manual contract types stub for S0 foundation (not auto-generated yet).
+// Full Rust -> JSON Schema/TS generation and automated 0-drift checks are added in Gate 1 (#30).
 
 export const CONTRACT_VERSION = "0.1.0-alpha" as const;
 export const SCHEMA_NAMESPACE = "guanxi.v1" as const;

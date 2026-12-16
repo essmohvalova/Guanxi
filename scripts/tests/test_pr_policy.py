@@ -1,0 +1,463 @@
+import importlib.util
+import json
+import pathlib
+import sys
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+MODULE_PATH = ROOT / ".github" / "scripts" / "pr_policy.py"
+SPEC = importlib.util.spec_from_file_location("pr_policy", MODULE_PATH)
+assert SPEC is not None and SPEC.loader is not None
+pr_policy = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = pr_policy
+SPEC.loader.exec_module(pr_policy)
+
+CommandResult = pr_policy.CommandResult
+
+
+def make_pr(
+    *,
+    author: str = "MattoYuzuru",
+    draft: bool = False,
+    head_sha: str = "23c8472cc1033e12379afc7e85bea054c6235292",
+    labels: list[str] | None = None,
+    requested_reviewers: list[str] | None = None,
+    changed_files: int = 1,
+    body: str = "Closes #29",
+) -> dict:
+    return {
+        "node_id": "PR_node_54",
+        "user": {"login": author},
+        "draft": draft,
+        "head": {"sha": head_sha},
+        "body": body,
+        "assignees": [{"login": author}],
+        "labels": [{"name": name} for name in (labels if labels is not None else ["type:chore", "area:repo"])],
+        "requested_reviewers": [{"login": r} for r in (requested_reviewers or [])],
+        "milestone": {"title": "S0"},
+        "changed_files": changed_files,
+    }
+
+
+class MockGhApi:
+    """Deterministic fake for `gh api` calls used by `pr_policy.evaluate_pr`."""
+
+    def __init__(
+        self,
+        *,
+        pr_responses: list[dict],
+        files_response: CommandResult,
+        label_post_response: CommandResult | None = None,
+        review_post_response: CommandResult | None = None,
+        reviews_responses: list[CommandResult] | None = None,
+        check_runs_response: CommandResult | None = None,
+    ) -> None:
+        self.pr_responses = list(pr_responses)
+        self.files_response = files_response
+        self.label_post_response = label_post_response or CommandResult(0, "[]")
+        self.review_post_response = review_post_response or CommandResult(0, "{}")
+        self.reviews_responses = list(reviews_responses or [CommandResult(0, "[]")])
+        self.check_runs_response = check_runs_response or CommandResult(0, json.dumps({"check_runs": []}))
+        self.calls: list[list[str]] = []
+
+    def __call__(self, args: list[str], check: bool = True) -> CommandResult:
+        self.calls.append(list(args))
+        joined = " ".join(args)
+
+        if "-X POST" in joined and "/labels" in joined:
+            res = self.label_post_response
+        elif "-X POST" in joined and "/requested_reviewers" in joined:
+            res = self.review_post_response
+        elif "/files" in joined:
+            res = self.files_response
+        elif "/reviews" in joined:
+            res = self.reviews_responses.pop(0) if len(self.reviews_responses) > 1 else self.reviews_responses[0]
+        elif "/check-runs" in joined:
+            res = self.check_runs_response
+        elif args[-1].startswith("repos/") and "/pulls/" in args[-1] and "-X" not in args:
+            pr = self.pr_responses.pop(0) if len(self.pr_responses) > 1 else self.pr_responses[0]
+            res = CommandResult(0, json.dumps(pr))
+        else:
+            res = CommandResult(0, "{}")
+
+        if check and res.returncode != 0:
+            raise RuntimeError(f"mock gh api failed: {res.stderr}")
+        return res
+
+
+class TestPrPolicyFailClosed(unittest.TestCase):
+    def test_files_api_error_fails_closed(self) -> None:
+        mock = MockGhApi(
+            pr_responses=[make_pr(changed_files=1)],
+            files_response=CommandResult(1, "", "HTTP 502 Bad Gateway"),
+        )
+        result = pr_policy.evaluate_pr("o/r", "54", "ready_for_review", False, gh_api=mock)
+        self.assertEqual(result.exit_code, 1)
+        self.assertFalse(result.files_complete)
+        self.assertTrue(any("Не удалось получить список файлов PR" in e for e in result.errors))
+        self.assertNotIn("✅ В норме", "\n".join(result.summary_lines))
+
+    def test_incomplete_files_list_fails_closed(self) -> None:
+        mock = MockGhApi(
+            pr_responses=[make_pr(changed_files=3)],
+            files_response=CommandResult(
+                0,
+                json.dumps([{"filename": "README.md", "additions": 2, "deletions": 1}]),
+            ),
+        )
+        result = pr_policy.evaluate_pr("o/r", "54", "ready_for_review", False, gh_api=mock)
+        self.assertEqual(result.exit_code, 1)
+        self.assertFalse(result.files_complete)
+        self.assertTrue(any("неполон" in e and "changed_files=3" in e for e in result.errors))
+        self.assertNotIn("✅ В норме", "\n".join(result.summary_lines))
+
+    def test_label_write_failure_on_ready_pr_fails_when_still_missing(self) -> None:
+        pr = make_pr(changed_files=1)
+        mock = MockGhApi(
+            pr_responses=[pr, pr],
+            files_response=CommandResult(
+                0,
+                json.dumps([{"filename": "docs/adrs/ADR-0001.md", "additions": 3, "deletions": 1}]),
+            ),
+            label_post_response=CommandResult(1, "", "HTTP 403 Forbidden"),
+        )
+        result = pr_policy.evaluate_pr("o/r", "54", "ready_for_review", False, gh_api=mock)
+        self.assertEqual(result.exit_code, 1)
+        self.assertTrue(any("needs:joint-review" in e for e in result.errors))
+
+    def test_label_write_failure_passes_when_recheck_finds_label(self) -> None:
+        pr_before = make_pr(changed_files=1, labels=["type:chore", "area:repo"])
+        pr_after = make_pr(changed_files=1, labels=["type:chore", "area:repo", "needs:joint-review"])
+        mock = MockGhApi(
+            pr_responses=[pr_before, pr_after],
+            files_response=CommandResult(
+                0,
+                json.dumps([{"filename": "docs/adrs/ADR-0001.md", "additions": 3, "deletions": 1}]),
+            ),
+            label_post_response=CommandResult(1, "", "HTTP 500 Internal Server Error"),
+        )
+        result = pr_policy.evaluate_pr("o/r", "54", "ready_for_review", False, gh_api=mock)
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.errors, [])
+
+    def test_review_request_failure_on_ready_pr_fails_without_request_or_current_approval(self) -> None:
+        pr = make_pr(changed_files=1, labels=["type:chore", "area:repo", "needs:joint-review"])
+        stale_approval = [{"user": {"login": "essmohvalova"}, "state": "APPROVED", "commit_id": "old_commit_sha"}]
+        mock = MockGhApi(
+            pr_responses=[pr, pr],
+            files_response=CommandResult(
+                0,
+                json.dumps([{"filename": ".github/workflows/ci.yml", "additions": 4, "deletions": 1}]),
+            ),
+            review_post_response=CommandResult(1, "", "HTTP 403 Forbidden"),
+            reviews_responses=[
+                CommandResult(0, json.dumps(stale_approval)),
+                CommandResult(0, json.dumps(stale_approval)),
+            ],
+        )
+        result = pr_policy.evaluate_pr("o/r", "54", "ready_for_review", False, gh_api=mock)
+        self.assertEqual(result.exit_code, 1)
+        self.assertTrue(any("@essmohvalova" in e for e in result.errors))
+
+    def test_review_request_failure_passes_when_recheck_finds_current_approval(self) -> None:
+        sha = "23c8472cc1033e12379afc7e85bea054c6235292"
+        pr = make_pr(head_sha=sha, changed_files=1, labels=["type:chore", "area:repo", "needs:joint-review"])
+        current_approval = [
+            {"user": {"login": "essmohvalova"}, "state": "APPROVED", "commit_id": sha},
+            {"user": {"login": "essmohvalova"}, "state": "COMMENTED", "commit_id": sha},
+        ]
+        mock = MockGhApi(
+            pr_responses=[pr, pr],
+            files_response=CommandResult(
+                0,
+                json.dumps([{"filename": ".github/workflows/ci.yml", "additions": 4, "deletions": 1}]),
+            ),
+            review_post_response=CommandResult(1, "", "HTTP 422 Unprocessable Entity"),
+            reviews_responses=[
+                CommandResult(0, "[]"),
+                CommandResult(0, json.dumps(current_approval)),
+            ],
+        )
+        result = pr_policy.evaluate_pr("o/r", "54", "ready_for_review", False, gh_api=mock)
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.errors, [])
+
+    def test_review_request_failure_fails_when_approval_was_overridden_by_changes_requested(self) -> None:
+        sha = "23c8472cc1033e12379afc7e85bea054c6235292"
+        pr = make_pr(head_sha=sha, changed_files=1, labels=["type:chore", "area:repo", "needs:joint-review"])
+        reviews = [
+            {"user": {"login": "essmohvalova"}, "state": "APPROVED", "commit_id": sha},
+            {"user": {"login": "essmohvalova"}, "state": "CHANGES_REQUESTED", "commit_id": sha},
+        ]
+        mock = MockGhApi(
+            pr_responses=[pr, pr],
+            files_response=CommandResult(
+                0,
+                json.dumps([{"filename": "crates/guanxi-contract/src/lib.rs", "additions": 2, "deletions": 1}]),
+            ),
+            review_post_response=CommandResult(1, "", "HTTP 403 Forbidden"),
+            reviews_responses=[
+                CommandResult(0, json.dumps(reviews)),
+                CommandResult(0, json.dumps(reviews)),
+            ],
+        )
+        result = pr_policy.evaluate_pr("o/r", "54", "ready_for_review", False, gh_api=mock)
+        self.assertEqual(result.exit_code, 1)
+        self.assertTrue(any("@essmohvalova" in e for e in result.errors))
+
+    def test_review_request_failure_passes_when_recheck_finds_requested_reviewer(self) -> None:
+        pr_before = make_pr(changed_files=1, labels=["type:chore", "area:repo", "needs:joint-review"])
+        pr_after = make_pr(
+            changed_files=1,
+            labels=["type:chore", "area:repo", "needs:joint-review"],
+            requested_reviewers=["essmohvalova"],
+        )
+        mock = MockGhApi(
+            pr_responses=[pr_before, pr_after],
+            files_response=CommandResult(
+                0,
+                json.dumps([{"filename": "docs/adrs/ADR-0001.md", "additions": 1, "deletions": 0}]),
+            ),
+            review_post_response=CommandResult(1, "", "HTTP 500 Internal Server Error"),
+        )
+        result = pr_policy.evaluate_pr("o/r", "54", "ready_for_review", False, gh_api=mock)
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.errors, [])
+
+    def test_already_approved_current_head_skips_duplicate_review_request(self) -> None:
+        sha = "23c8472cc1033e12379afc7e85bea054c6235292"
+        pr = make_pr(head_sha=sha, changed_files=1, labels=["type:chore", "area:repo", "needs:joint-review"])
+        mock = MockGhApi(
+            pr_responses=[pr],
+            files_response=CommandResult(
+                0,
+                json.dumps([{"filename": "docs/adrs/ADR-0001.md", "additions": 1, "deletions": 0}]),
+            ),
+            reviews_responses=[
+                CommandResult(0, json.dumps([{"user": {"login": "essmohvalova"}, "state": "APPROVED", "commit_id": sha}]))
+            ],
+        )
+        result = pr_policy.evaluate_pr("o/r", "54", "labeled", False, gh_api=mock)
+        self.assertEqual(result.exit_code, 0)
+        self.assertFalse(any("/requested_reviewers" in " ".join(call) for call in mock.calls))
+
+    def test_draft_pr_label_write_failure_logs_note_without_failing_draft(self) -> None:
+        pr = make_pr(draft=True, changed_files=1)
+        mock = MockGhApi(
+            pr_responses=[pr],
+            files_response=CommandResult(
+                0,
+                json.dumps([{"filename": "docs/adrs/ADR-0001.md", "additions": 3, "deletions": 1}]),
+            ),
+            label_post_response=CommandResult(1, "", "HTTP 403 Forbidden"),
+        )
+        result = pr_policy.evaluate_pr("o/r", "54", "synchronize", False, gh_api=mock)
+        self.assertEqual(result.exit_code, 0)
+        self.assertTrue(any("needs:joint-review" in n for n in result.notes))
+
+    def test_fork_pr_skips_writes_but_fails_closed_on_files_error(self) -> None:
+        pr = make_pr(changed_files=1)
+        mock = MockGhApi(
+            pr_responses=[pr],
+            files_response=CommandResult(1, "", "API unavailable"),
+        )
+        result = pr_policy.evaluate_pr("o/r", "54", "ready_for_review", True, gh_api=mock)
+        self.assertEqual(result.exit_code, 1)
+        self.assertFalse(any("-X POST" in " ".join(call) for call in mock.calls))
+
+    def test_empty_files_stdout_fails_closed(self) -> None:
+        mock = MockGhApi(
+            pr_responses=[make_pr(changed_files=0)],
+            files_response=CommandResult(0, "   "),
+        )
+        result = pr_policy.evaluate_pr("o/r", "54", "ready_for_review", False, gh_api=mock)
+        self.assertEqual(result.exit_code, 1)
+        self.assertFalse(result.files_complete)
+
+    def test_dismissed_partner_approval_does_not_satisfy_recheck(self) -> None:
+        sha = "23c8472cc1033e12379afc7e85bea054c6235292"
+        pr = make_pr(head_sha=sha, changed_files=1, labels=["type:chore", "area:repo", "needs:joint-review"])
+        reviews = [{"user": {"login": "essmohvalova"}, "state": "DISMISSED", "commit_id": sha}]
+        mock = MockGhApi(
+            pr_responses=[pr, pr],
+            files_response=CommandResult(
+                0,
+                json.dumps([{"filename": "docs/adrs/ADR-0001.md", "additions": 1, "deletions": 0}]),
+            ),
+            review_post_response=CommandResult(1, "", "HTTP 403 Forbidden"),
+            reviews_responses=[
+                CommandResult(0, json.dumps(reviews)),
+                CommandResult(0, json.dumps(reviews)),
+            ],
+        )
+        result = pr_policy.evaluate_pr("o/r", "54", "ready_for_review", False, gh_api=mock)
+        self.assertEqual(result.exit_code, 1)
+        self.assertTrue(any("@essmohvalova" in e for e in result.errors))
+
+    def test_refetch_failure_after_write_error_still_fails_closed(self) -> None:
+        pr = make_pr(changed_files=1, labels=["type:chore", "area:repo"])
+
+        class FailingRefetchApi(MockGhApi):
+            def __init__(self) -> None:
+                super().__init__(
+                    pr_responses=[pr],
+                    files_response=CommandResult(
+                        0,
+                        json.dumps([{"filename": "docs/adrs/ADR-0001.md", "additions": 1, "deletions": 0}]),
+                    ),
+                    label_post_response=CommandResult(1, "", "HTTP 500"),
+                )
+                self.pr_reads = 0
+
+            def __call__(self, args: list[str], check: bool = True) -> CommandResult:
+                if args[-1] == "repos/o/r/pulls/54" and "-X" not in args:
+                    self.pr_reads += 1
+                    if self.pr_reads > 1:
+                        return CommandResult(1, "", "HTTP 503 Service Unavailable")
+                return super().__call__(args, check)
+
+        result = pr_policy.evaluate_pr("o/r", "54", "ready_for_review", False, gh_api=FailingRefetchApi())
+        self.assertEqual(result.exit_code, 1)
+        self.assertTrue(any("needs:joint-review" in e for e in result.errors))
+
+
+class TestPrPolicyRenamesAndSize(unittest.TestCase):
+    def test_rename_out_of_critical_dir_triggers_joint_review_and_counts_loc_once(self) -> None:
+        mock = MockGhApi(
+            pr_responses=[make_pr(changed_files=1)],
+            files_response=CommandResult(
+                0,
+                json.dumps(
+                    [
+                        {
+                            "filename": "docs/archive.md",
+                            "previous_filename": "docs/adrs/ADR-0001-example.md",
+                            "status": "renamed",
+                            "additions": 2,
+                            "deletions": 1,
+                        }
+                    ]
+                ),
+            ),
+        )
+        result = pr_policy.evaluate_pr("o/r", "54", "ready_for_review", False, gh_api=mock)
+        self.assertEqual(result.exit_code, 0)
+        self.assertTrue(result.needs_partner_review)
+        self.assertEqual(result.net_loc, 3)
+        self.assertEqual(len(result.critical_hits), 1)
+        self.assertTrue(any("/labels" in " ".join(call) for call in mock.calls))
+        self.assertTrue(any("/requested_reviewers" in " ".join(call) for call in mock.calls))
+
+    def test_rename_into_critical_dir_triggers_joint_review(self) -> None:
+        mock = MockGhApi(
+            pr_responses=[make_pr(changed_files=1)],
+            files_response=CommandResult(
+                0,
+                json.dumps(
+                    [
+                        {
+                            "filename": "crates/guanxi-contract/src/new_port.rs",
+                            "previous_filename": "docs/scratch_port.rs",
+                            "status": "renamed",
+                            "additions": 10,
+                            "deletions": 0,
+                        }
+                    ]
+                ),
+            ),
+        )
+        result = pr_policy.evaluate_pr("o/r", "54", "ready_for_review", False, gh_api=mock)
+        self.assertEqual(result.exit_code, 0)
+        self.assertTrue(result.needs_partner_review)
+        self.assertEqual(result.net_loc, 10)
+        self.assertEqual(len(result.critical_hits), 1)
+
+    def test_ordinary_rename_outside_critical_dirs_does_not_trigger_and_counts_loc_once(self) -> None:
+        mock = MockGhApi(
+            pr_responses=[make_pr(changed_files=1)],
+            files_response=CommandResult(
+                0,
+                json.dumps(
+                    [
+                        {
+                            "filename": "docs/new-name.md",
+                            "previous_filename": "docs/old-name.md",
+                            "status": "renamed",
+                            "additions": 205,
+                            "deletions": 195,
+                        }
+                    ]
+                ),
+            ),
+        )
+        result = pr_policy.evaluate_pr("o/r", "54", "ready_for_review", False, gh_api=mock)
+        self.assertEqual(result.exit_code, 0)
+        self.assertFalse(result.needs_partner_review)
+        self.assertEqual(result.net_loc, 400)
+        self.assertEqual(result.critical_hits, [])
+        self.assertFalse(any("/labels" in " ".join(call) for call in mock.calls))
+        self.assertFalse(any("/requested_reviewers" in " ".join(call) for call in mock.calls))
+
+    def test_paginated_files_response_parsed_across_multiple_arrays(self) -> None:
+        page1 = json.dumps([{"filename": "docs/a.md", "additions": 10, "deletions": 0}])
+        page2 = json.dumps([{"filename": "docs/b.md", "additions": 5, "deletions": 2}])
+        mock = MockGhApi(
+            pr_responses=[make_pr(changed_files=2)],
+            files_response=CommandResult(0, page1 + "\n" + page2),
+        )
+        result = pr_policy.evaluate_pr("o/r", "54", "ready_for_review", False, gh_api=mock)
+        self.assertEqual(result.exit_code, 0)
+        self.assertTrue(result.files_complete)
+        self.assertEqual(result.net_loc, 17)
+        self.assertFalse(result.needs_partner_review)
+
+    def test_rename_out_of_github_dir_triggers_joint_review(self) -> None:
+        mock = MockGhApi(
+            pr_responses=[make_pr(changed_files=1)],
+            files_response=CommandResult(
+                0,
+                json.dumps(
+                    [
+                        {
+                            "filename": "scripts/old_ci.yml",
+                            "previous_filename": ".github/workflows/old_ci.yml",
+                            "status": "renamed",
+                            "additions": 1,
+                            "deletions": 1,
+                        }
+                    ]
+                ),
+            ),
+        )
+        result = pr_policy.evaluate_pr("o/r", "54", "ready_for_review", False, gh_api=mock)
+        self.assertEqual(result.exit_code, 0)
+        self.assertTrue(result.needs_partner_review)
+        self.assertEqual(result.net_loc, 2)
+        self.assertEqual(len(result.critical_hits), 1)
+
+    def test_rename_regular_file_into_excluded_dir_still_counts_loc(self) -> None:
+        mock = MockGhApi(
+            pr_responses=[make_pr(changed_files=1)],
+            files_response=CommandResult(
+                0,
+                json.dumps(
+                    [
+                        {
+                            "filename": "packages/contract-ts/src/moved.ts",
+                            "previous_filename": "apps/guanxi-ui/src/moved.ts",
+                            "status": "renamed",
+                            "additions": 401,
+                            "deletions": 0,
+                        }
+                    ]
+                ),
+            ),
+        )
+        result = pr_policy.evaluate_pr("o/r", "54", "ready_for_review", False, gh_api=mock)
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.net_loc, 401)
+        self.assertTrue(result.needs_partner_review)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -14,7 +14,7 @@ const tsSource = fs.readFileSync(tsSourcePath, "utf8");
 assert.equal(fixture.contract_version, "0.1.0-alpha");
 assert.equal(fixture.schema_namespace, "guanxi.v1");
 assert.equal(fixture.ports.length, 9);
-assert.ok(tsSource.includes(fixture.contract_version), "TS contract version drift");
-assert.ok(tsSource.includes(fixture.schema_namespace), "TS schema namespace drift");
+assert.ok(tsSource.includes(fixture.contract_version), "TS stub missing fixture contract_version");
+assert.ok(tsSource.includes(fixture.schema_namespace), "TS stub missing fixture schema_namespace");
 
-console.log("contract-ts smoke test OK (9 ports, 0 drift)");
+console.log("contract smoke OK · fixture count, version, namespace");
