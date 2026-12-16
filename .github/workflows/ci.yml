@@ -19,7 +19,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      unit: ${{ steps.suites.outputs.unit }}
       e2e: ${{ steps.suites.outputs.e2e }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -34,29 +33,32 @@ jobs:
             BASE_SHA=$(git hash-object -t tree -w /dev/null)
           fi
           git diff --check "$BASE_SHA" HEAD
-      - name: Discover test suites
+      - name: Discover optional test suites
         id: suites
         run: |
-          for suite in unit e2e; do
-            if [[ -f ".github/scripts/$suite.sh" ]]; then
-              echo "$suite=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "$suite=false" >> "$GITHUB_OUTPUT"
-              echo "- $suite: suite entry point is not configured." >> "$GITHUB_STEP_SUMMARY"
-            fi
-          done
+          if [[ -f ".github/scripts/e2e.sh" ]]; then
+            echo "e2e=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "e2e=false" >> "$GITHUB_OUTPUT"
+            echo "- e2e: suite entry point is not configured yet (planned for S3)." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   unit:
     name: Unit tests
     needs: repository
-    if: needs.repository.outputs.unit == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - run: bash .github/scripts/unit.sh
+      - name: Verify toolchains
+        run: |
+          python3 --version
+          node --version
+          cargo --version
+      - name: Run unit suite
+        run: bash .github/scripts/unit.sh
 
   e2e:
     name: E2E tests

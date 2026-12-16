@@ -1,0 +1,8 @@
+[package]
+name = "guanxid"
+version = "0.1.0"
+edition = "2021"
+description = "Guanxi Tier-0 TCB microkernel daemon (Cedar, Vault, Governor, Mesh)"
+
+[dependencies]
+guanxi-contract = { path = "../guanxi-contract" }

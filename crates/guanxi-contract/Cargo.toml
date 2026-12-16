@@ -1,0 +1,7 @@
+[package]
+name = "guanxi-contract"
+version = "0.1.0"
+edition = "2021"
+description = "Shared cross-module contract types and invariants for Guanxi v3.1"
+
+[dependencies]

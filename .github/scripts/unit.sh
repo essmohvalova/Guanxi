@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
+
+if ! command -v cargo >/dev/null 2>&1 && [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
+  export PATH="${HOME}/.cargo/bin:${PATH}"
+fi
+
+echo "=== 1. Architecture fitness checks ==="
+python3 scripts/arch_fitness.py
+
+echo "=== 2. Policy & architecture unit tests ==="
+python3 -m unittest discover -s scripts/tests -v
+
+echo "=== 3. RFC/ADR scaffold dry-run checks ==="
+python3 scripts/new_adr.py smoke-check "Smoke Check" --dry-run
+python3 scripts/new_rfc.py smoke-check "Smoke Check" --dry-run
+
+echo "=== 4. Bench Python unit & golden fixture tests ==="
+python3 -m unittest discover -s bench/tests -v
+
+echo "=== 5. TypeScript contract-ts smoke test ==="
+node packages/contract-ts/test/smoke.mjs
+
+echo "=== 6. Rust workspace unit tests ==="
+cargo test --workspace
+
+echo "=== ALL UNIT CHECKS PASSED ==="

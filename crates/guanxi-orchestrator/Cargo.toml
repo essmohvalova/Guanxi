@@ -1,0 +1,8 @@
+[package]
+name = "guanxi-orchestrator"
+version = "0.1.0"
+edition = "2021"
+description = "Guanxi unified Gen-1 agent orchestrator, KV-Cache manager, and A-MAC-Lite engine"
+
+[dependencies]
+guanxi-contract = { path = "../guanxi-contract" }

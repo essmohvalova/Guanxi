@@ -1,24 +1,35 @@
-# Документация Guanxi
+# Документация Guanxi (`v3.1 Freeze-Ready`)
 
-Цели курсового проекта, ожидаемые результаты и распределение ответственности зафиксированы в [PROJECT_CONTEXT.md](../PROJECT_CONTEXT.md). Визуальная карта разделов синхронизирована с [доской в UniDraw](https://unidraw.io/app/board/c2b8930bc817e236b52a).
+Навигация по всей документации проекта. В каждом разделе явно различаются **Реализовано**, **Запланировано (`v3.1` MVP)**, **Отложено (`v1.1 / v2+`)** и **Результаты экспериментов**.
 
-## Структура
+> **Текущий статус (декабрь 2026):**
+> - **Реализовано:** каркас монорепозитория (`Cargo.toml` + 4 крейта, TS workspace, `bench/`), 6 общих скиллов (`.agents/skills/`), механический фитнес-тест (`scripts/arch_fitness.py`), генераторы RFC/ADR, CI (`unit.sh`) и расширенная `pr-policy.yml`.
+> - **Запланировано (`v3.1` MVP, до `15.03.2027`):** `guanxi-contract` v1, `guanxid` (SQLCipher + Cedar + 3-Mode Vault + Governor + 2 LLM), `guanxi-dendrem` (`<=50K`), `guanxi-orchestrator` (Gen-1 + KV-Cache + Compaction/A-MAC-Lite), `apps/guanxi-ui` (Tauri 2 + Monitoring + `StructuredPanel`), `iroh 1.7` Mesh + Placement + Групповые квоты `<500 мс` + Sleep Handoff + Chaos `C1–C6`.
+> - **Отложено (`v1.1` май 2027 / `v2+`):** `Loro v1.21`, `Kopia`, `DuckLake 1.1`, MV3, `GigaAM-v3`, `M-LG2 (N>=404)`, `Wasmtime N-2 WIT`, `petgraph`/PPR/Leiden, нативные мобильные клиенты.
 
-```mermaid
-flowchart LR
-    P["1. Боли и принципы\nprinciples.md"] --> R["2. Анализ харнессов\nresearch/coding-agent-harnesses/"]
-    P --> A["3. Архитектура и Reuse vs Build\narchitecture/overview-and-reuse.md"]
-    R --> A
-    A --> D["4. Декомпозиция задач\nprocess/task-decomposition.md"]
-```
+## Карта разделов
 
-### База проекта
-- [Боли, принципы и научные выводы](principles.md) — какие проблемы решаем, два базовых принципа (*научный подход* и *Reuse > Build*), веса критериев отбора и инженерные выводы из исследований.
-- [Архитектура подсистем и матрица Reuse vs Build](architecture/overview-and-reuse.md) — планируемый стык между агентной оркестрацией и распределённым выполнением, перечень переиспользуемых модулей и ядро собственной разработки.
-- [Декомпозиция задач (Anti-Framing)](process/task-decomposition.md) — как дробить работу на независимые проверяемые подзадачи без переноса глобального фрейма в контекст модели.
+### 1. Контекст и процессы
+- [PROJECT_CONTEXT.md](../PROJECT_CONTEXT.md) — официальные цели курсовой, задачи и зоны ответственности Екатерины и Матвея.
+- [Принципы и боли](principles.md) — базовые инженерные принципы проекта.
+- [Декомпозиция задач (Anti-Framing)](process/task-decomposition.md) — правила атомарной постановки задач.
+- [Командные скиллы, RFC/ADR и правила GitHub](process/skills-and-workflow.md) — как писать/использовать скиллы, цикл RFC → ADR → Ralph → Критик → PR и чеклист Public GitHub Rulesets.
+- [График ДРИП, Спринт-Гант и Cut-Line](process/drip-schedule-and-roadmap.md) — официальные вехи ФКН ВШЭ (Smart LMS), 10 спринтов (`S0..S5`), 5 Sync Gates и антикризисный `P0/P1/P2` Cut-Line.
 
-### Исследования и аналоги
-- [Топ‑10 открытых харнессов для AI-агентов](research/coding-agent-harnesses/README.md) — критерии отбора, сводная таблица (срез на 5 декабря 2026 года) и протокол проверки функций.
-- [Обзор рынка (топ‑20 и Herdr)](research/coding-agent-harnesses/market-landscape.md) — коммерческие и открытые baseline-агенты, мультиплексоры и рантаймы поверх CLI.
-- [Разбор Harnessly](research/coding-agent-harnesses/harnessly.md) — архитектура, подтверждённые механизмы, измеренные результаты и план контрольного эксперимента.
-- [Источники и методика сравнения](research/coding-agent-harnesses/sources.md) — пересчёт Harness Leaderboard v0.1.14, 95%-е интервалы, лицензии и ссылки на научные работы.
+### 2. Архитектура `Guanxi v3.1` (Запланировано · Freeze-Ready)
+- [Обзор архитектуры v3.1 (7 блоков, 4 флоу, 7 швов)](architecture/guanxi-v3.1-overview.md) — единая карта системы + ссылка на доску UniDraw.
+- [Спецификация `crates/guanxi-contract` v1](architecture/contract-v1-spec.md) — 8 портов + `TaskSpec`/`HandoffEnvelope`/`VerifierVerdict`, JSON Schema/TS и `N-1`.
+- [OS, Tier-0 TCB, Cedar, 3-Mode Vault и Governor](architecture/os-security-vault-governor.md) — безопасность, нативный SecUI, SLA `<50ms/<200ms/<=2s`, отказ от `05-ebpf-jev`.
+- [Оркестрация Gen-1, KV-Cache, Память Dendrem и UI](architecture/harness-memory-and-ui.md) — `BP1=1h+BP2=5m`, `guanxi cap run`, `Dendrem <=50K`, `A-MAC-Lite`/ACT-R, Tauri 2 + `StructuredPanel`.
+- [Сеть `iroh`, Placement, Групповые квоты, Sleep Handoff и Апгрейд](architecture/mesh-sync-and-upgrades.md) — `WSS 443`/`X25519`, квоты и отзыв `<500 мс`, `LocalSingleNode`/`FleetLinearizable`, `Staged Swap`.
+- [Обзор и переиспользование (ранний baseline)](architecture/overview-and-reuse.md) — исходный документ принципов переиспользования.
+
+### 3. RFC, ADR и реестр внешней документации
+- [RFC (исследования и предложения)](rfcs/README.md) — включая [RFC-0001: Архитектура Guanxi v3.1](rfcs/RFC-0001-guanxi-v3.1-architecture.md).
+- [ADR (архитектурные решения и отклонённые гипотезы)](adrs/README.md) — [ADR-0001](adrs/ADR-0001-monorepo-stack-and-agent-harness.md), [ADR-0002](adrs/ADR-0002-tier0-tcb-cedar-and-drop-ebpf-ml.md), [ADR-0003](adrs/ADR-0003-guanxi-v3.1-frozen-contract-and-scope.md).
+- [Реестр внешней документации](external/README.md) — официальные ссылки, версии и грабли всех используемых технологий.
+
+### 4. Эксперименты и предпроектные исследования
+- [Методология evals, статистика и честный бюджет](experiments/evals-methodology-and-budget.md) — Вариант A (`$155–220`) vs B (`$450–650`), `N=80`, `T3-TTC`, `LongMemEval`, `Chaos C1–C6`, DuckDB Replication Package.
+- [Лог 3-раундового ревью v2 → v3 → v3.1](research/v3.1-architecture-review-log.md) — сводка 9 исправленных расчётов, 7 разблокированных швов и 6 закрытых P0/P1 багов.
+- [Валидация пользовательских болей](research/user-pains-validation.md) · [Тренды 2024–2026](research/industry-trends-2024-2026.md) · [Кандидаты микроядра](research/microkernel-candidates.md) · [Анализ харнессов](research/coding-agent-harnesses/README.md).

@@ -1,0 +1,7 @@
+{
+  "name": "guanxi-ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Guanxi Tauri 2 + React 19 Control & Monitoring UI + AG-UI StructuredPanel (S2)"
+}
