@@ -477,6 +477,45 @@ fn orchestrator_to_mock_daemon_full_smoke() {
     called.insert(RpcMethod::PolicyEvaluate.as_str());
     assert_eq!(dec_l2.effect, PolicyEffect::Allow);
 
+    // Verify grant_id propagation is actually enforced by guanxid (not silently dropped):
+    // (a) unknown grant on an otherwise valid tainted L2 worktree action -> Deny(UNKNOWN_GRANT)
+    let mut ctx_unknown_grant = sample_policy_ctx();
+    ctx_unknown_grant.grant_id = Some("grant-unknown-smoke".to_owned());
+    ctx_unknown_grant.web_tainted = true;
+    ctx_unknown_grant.worktree_path = Some("/workspace/app".to_owned());
+    ctx_unknown_grant.canonical_target_path = Some("/workspace/app/src/lib.rs".to_owned());
+    let dec_unknown_grant = client
+        .evaluate_policy(&make_action(
+            "act-unknown-grant-l2",
+            &task_id,
+            ActionClass::ReversibleWorktree,
+            TrustLevel::L2,
+            "/workspace/app/src/lib.rs",
+            ctx_unknown_grant,
+        ))
+        .expect("policy.evaluate unknown grant L2");
+    assert_eq!(dec_unknown_grant.effect, PolicyEffect::Deny);
+    assert_eq!(dec_unknown_grant.reason_code, "UNKNOWN_GRANT");
+
+    // (b) valid grant_id with target outside grant allowed_paths -> Deny(PATH_OUTSIDE_GRANT)
+    let mut ctx_outside_grant = sample_policy_ctx();
+    ctx_outside_grant.grant_id = Some("grant-smoke-l2".to_owned());
+    ctx_outside_grant.web_tainted = true;
+    ctx_outside_grant.worktree_path = Some("/workspace/outside".to_owned());
+    ctx_outside_grant.canonical_target_path = Some("/workspace/outside/file.rs".to_owned());
+    let dec_outside_grant = client
+        .evaluate_policy(&make_action(
+            "act-outside-grant-l2",
+            &task_id,
+            ActionClass::ReversibleWorktree,
+            TrustLevel::L2,
+            "/workspace/outside/file.rs",
+            ctx_outside_grant,
+        ))
+        .expect("policy.evaluate outside grant L2");
+    assert_eq!(dec_outside_grant.effect, PolicyEffect::Deny);
+    assert_eq!(dec_outside_grant.reason_code, "PATH_OUTSIDE_GRANT");
+
     let mut ctx_l3 = sample_policy_ctx();
     ctx_l3.web_tainted = true;
     ctx_l3.egress_zone = EgressZone::PublicWeb;

@@ -1,4 +1,5 @@
 import importlib.util
+import os
 import pathlib
 import shutil
 import sys
@@ -393,6 +394,26 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             self.assertIn("README.md/", joined)
             self.assertIn("README.md/.", joined)
 
+            # Symlinks whose raw targets end with `/` or `/.` pointing at a regular file must fail
+            # both as link targets and as markdown sources.
+            try:
+                os.symlink("README.md/", ws / "docs" / "sym_dir_slash")
+                os.symlink("README.md/.", ws / "docs" / "sym_dir_dot")
+                os.symlink(f"{(ws / 'docs' / 'README.md').resolve()}/", ws / "docs" / "sym_abs_slash.md")
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"symlink creation unavailable in this environment: {exc}")
+
+            (ws / "docs" / "symcheck.md").write_text(
+                "[s1](sym_dir_slash)\n[s2](sym_dir_dot)\n",
+                encoding="utf-8",
+            )
+            sym_errors: list[str] = []
+            arch_fitness.check_docs_relative_links(ws, sym_errors)
+            sym_joined = "\n".join(sym_errors)
+            self.assertIn("sym_dir_slash", sym_joined)
+            self.assertIn("sym_dir_dot", sym_joined)
+            self.assertIn("sym_abs_slash.md", sym_joined)
+
     def test_multiline_links_and_block_code_containers_handled_accurately(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = pathlib.Path(tmp)
@@ -468,6 +489,17 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
                         '"',
                         "",
                         "- [ref-in-list]: ../../outside-ref-in-list.md",
+                        "",
+                        "[bad](<unfinished [go](<../../outside-after-bad-angle.md>)",
+                        "",
+                        '[ok](multi.md "`") [go](../../outside-after-backtick-title.md) `',
+                        "",
+                        "intro `",
+                        "===",
+                        "[go](../../outside-after-setext.md) `",
+                        "",
+                        "intro",
+                        '[foo]: multi.md "[go](../../outside-ref-interrupt-para.md)"',
                     ]
                 )
                 + "\n",
@@ -476,7 +508,7 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             errors: list[str] = []
             arch_fitness.check_docs_relative_links(ws, errors)
             joined = "\n".join(errors)
-            self.assertEqual(len(errors), 14, f"Expected exactly 14 errors, got: {errors}")
+            self.assertEqual(len(errors), 18, f"Expected exactly 18 errors, got: {errors}")
             self.assertIn("outside-list.md", joined)
             self.assertIn("outside-after-list-fence.md", joined)
             self.assertIn("outside-heading-backtick.md", joined)
@@ -491,6 +523,10 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             self.assertIn("outside-after-real-close.md", joined)
             self.assertIn("outside-ref-blank-title.md", joined)
             self.assertIn("outside-ref-in-list.md", joined)
+            self.assertIn("outside-after-bad-angle.md", joined)
+            self.assertIn("outside-after-backtick-title.md", joined)
+            self.assertIn("outside-after-setext.md", joined)
+            self.assertIn("outside-ref-interrupt-para.md", joined)
             self.assertNotIn("missing-heading-code.md", joined)
             self.assertNotIn("missing-indented.md", joined)
             self.assertNotIn("missing-bq.md", joined)
@@ -502,8 +538,12 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             "foo](" * 5000,
             "[foo]((" * 5000,
             "` `` ``` ```` " * 2000,
+            " ".join("`" * k for k in range(1, 200)),
             '[foo](x "' * 5000,
             "[foo](<bar " * 5000,
+            "- " * 8000 + "x",
+            "> " * 8000 + "x",
+            "- > " * 4000 + "x",
         ]
         start = time.monotonic()
         for sample in adversarial_inputs:
@@ -528,6 +568,7 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
                         r"Use \` ticks [broken-after-escaped](missing2.md) \` end",
                         r"Double slash \\`code` [broken-after-bs-code](missing3.md) `code2`",
                         r"Double slash code span \\`[not-a-link](ignored-in-code.md)` tail",
+                        "",
                         '[ref]: real.md "title with [x](ignored-in-title.md)"',
                         "[nul-byte](bad%00path.md)",
                         "[P0]: critical blocker note with multiple words",

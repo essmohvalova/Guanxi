@@ -29,21 +29,28 @@ const MAX_CONCURRENT_UNIX_CONNECTS_PER_PATH: usize = 2;
 const MAX_CONCURRENT_UNIX_CONNECTS_TOTAL: usize = 32;
 
 #[cfg(unix)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum UnixConnectKey {
     Inode { dev: u64, ino: u64 },
-    RawPath(PathBuf),
 }
 
 #[cfg(unix)]
-fn resolve_unix_connect_key(path: &Path) -> UnixConnectKey {
-    match std::fs::metadata(path) {
-        Ok(meta) => UnixConnectKey::Inode {
+fn resolve_canonical_unix_target(path: &Path) -> io::Result<(PathBuf, UnixConnectKey)> {
+    let canonical = std::fs::canonicalize(path)?;
+    let meta = std::fs::symlink_metadata(&canonical)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Unix socket target changed to a symlink during connect",
+        ));
+    }
+    Ok((
+        canonical,
+        UnixConnectKey::Inode {
             dev: meta.dev(),
             ino: meta.ino(),
         },
-        Err(_) => UnixConnectKey::RawPath(path.to_path_buf()),
-    }
+    ))
 }
 
 #[cfg(unix)]
@@ -97,7 +104,7 @@ impl UnixConnectPermit {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let entry = guard.per_target.entry(key.clone()).or_insert(0);
+        let entry = guard.per_target.entry(key).or_insert(0);
         if *entry >= MAX_CONCURRENT_UNIX_CONNECTS_PER_PATH {
             if *entry == 0 {
                 guard.per_target.remove(&key);
@@ -309,14 +316,155 @@ impl fmt::Debug for GuanxidRpcClient {
     }
 }
 
+fn require_object_field<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    ctx: &str,
+) -> Result<Option<&'a serde_json::Map<String, serde_json::Value>>, ClientError> {
+    let Some(val) = obj.get(key) else {
+        return Ok(None);
+    };
+    val.as_object().map(Some).ok_or_else(|| {
+        ClientError::Serialization(format!("expected JSON object for {ctx}.{key}"))
+    })
+}
+
+fn require_opt_object_field<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    ctx: &str,
+) -> Result<Option<&'a serde_json::Map<String, serde_json::Value>>, ClientError> {
+    let Some(val) = obj.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    val.as_object().map(Some).ok_or_else(|| {
+        ClientError::Serialization(format!("expected JSON object or null for {ctx}.{key}"))
+    })
+}
+
+fn require_array_of_objects_field<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    ctx: &str,
+) -> Result<Option<&'a [serde_json::Value]>, ClientError> {
+    let Some(val) = obj.get(key) else {
+        return Ok(None);
+    };
+    let Some(items) = val.as_array() else {
+        return Ok(None);
+    };
+    for item in items {
+        if !item.is_object() {
+            return Err(ClientError::Serialization(format!(
+                "expected JSON object elements in {ctx}.{key}"
+            )));
+        }
+    }
+    Ok(Some(items.as_slice()))
+}
+
+/// Validates that the top-level JSON value and every schema-defined nested struct field for
+/// `method` are JSON objects (rejecting positional arrays that derived `serde` structs would
+/// otherwise accept), while preserving unknown fields for `N-1` forward compatibility.
+fn validate_typed_dto_shape(
+    method: RpcMethod,
+    raw: &serde_json::Value,
+) -> Result<(), ClientError> {
+    let Some(obj) = raw.as_object() else {
+        return Err(ClientError::Serialization(format!(
+            "expected JSON object for {}",
+            method.as_str()
+        )));
+    };
+    match method {
+        RpcMethod::PolicyMintSubgrant => {
+            require_object_field(obj, "budget", "GrantToken")?;
+        }
+        RpcMethod::TaskCreate => {
+            if let Some(spec) = require_object_field(obj, "spec", "TaskRecord")? {
+                require_object_field(spec, "budget", "TaskSpec")?;
+            }
+        }
+        RpcMethod::TaskGetHandoff => {
+            require_opt_object_field(obj, "compaction", "HandoffEnvelope")?;
+        }
+        RpcMethod::MemoryQueryPrompt => {
+            require_array_of_objects_field(obj, "entries", "MemoryQueryResponse")?;
+        }
+        RpcMethod::CapabilityList => {
+            require_array_of_objects_field(obj, "capabilities", "CapabilityListResponse")?;
+        }
+        RpcMethod::AgUiPollEvents => {
+            if let Some(events) =
+                require_array_of_objects_field(obj, "events", "PollEventsResponse")?
+            {
+                for env_val in events {
+                    let Some(env) = env_val.as_object() else {
+                        continue;
+                    };
+                    if let Some(event) = require_object_field(env, "event", "AgUiEnvelope")? {
+                        if let Some(entry) =
+                            require_opt_object_field(event, "entry", "AgUiEvent")?
+                        {
+                            require_opt_object_field(entry, "verdict", "TaskJournalEntry")?;
+                        }
+                        require_opt_object_field(event, "verdict", "AgUiEvent")?;
+                        require_opt_object_field(event, "snapshot", "AgUiEvent")?;
+                        if let Some(panel) =
+                            require_opt_object_field(event, "panel", "AgUiEvent")?
+                        {
+                            if let Some(nodes) = require_array_of_objects_field(
+                                panel,
+                                "nodes",
+                                "StructuredPanel",
+                            )? {
+                                for node_val in nodes {
+                                    let Some(node) = node_val.as_object() else {
+                                        continue;
+                                    };
+                                    require_array_of_objects_field(
+                                        node,
+                                        "items",
+                                        "StructuredPanelNode",
+                                    )?;
+                                    require_array_of_objects_field(
+                                        node,
+                                        "fields",
+                                        "StructuredPanelNode",
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        RpcMethod::SystemHealth
+        | RpcMethod::SystemVersion
+        | RpcMethod::SystemShutdown
+        | RpcMethod::PolicyEvaluate
+        | RpcMethod::VaultResolveRef
+        | RpcMethod::TaskAppendJournal
+        | RpcMethod::TaskAcquireLease
+        | RpcMethod::MemoryPut
+        | RpcMethod::MemoryConfirmT2
+        | RpcMethod::GovernorPauseAll
+        | RpcMethod::GovernorResume
+        | RpcMethod::GovernorSnapshot
+        | RpcMethod::CapabilityInvoke
+        | RpcMethod::MeshRevokePeer
+        | RpcMethod::AgUiSubmitPanelAction => {}
+    }
+    Ok(())
+}
+
 macro_rules! call_typed_no_params {
     ($self:expr, $method:expr, $resp_ty:ty) => {{
         let raw = $self.call_method($method, None)?;
-        if !raw.is_object() {
-            return Err(ClientError::Serialization(
-                concat!("expected JSON object for ", stringify!($resp_ty)).into(),
-            ));
-        }
+        validate_typed_dto_shape($method, &raw)?;
         serde_json::from_value::<$resp_ty>(raw)
             .map_err(|_| ClientError::Serialization(concat!("failed to decode ", stringify!($resp_ty)).into()))
     }};
@@ -327,11 +475,7 @@ macro_rules! call_typed_with_params {
         let params_val = serde_json::to_value($params)
             .map_err(|_| ClientError::Serialization(concat!("failed to encode params for ", stringify!($method)).into()))?;
         let raw = $self.call_method($method, Some(params_val))?;
-        if !raw.is_object() {
-            return Err(ClientError::Serialization(
-                concat!("expected JSON object for ", stringify!($resp_ty)).into(),
-            ));
-        }
+        validate_typed_dto_shape($method, &raw)?;
         serde_json::from_value::<$resp_ty>(raw)
             .map_err(|_| ClientError::Serialization(concat!("failed to decode ", stringify!($resp_ty)).into()))
     }};
@@ -341,9 +485,11 @@ impl GuanxidRpcClient {
     /// Connects to a local `guanxid` Unix domain socket (`#[cfg(unix)]`).
     ///
     /// Rejects `timeout.is_zero()` and overflowing durations strictly before opening any socket,
-    /// and bounds `UnixStream::connect` (including socket inode identity resolution) to `timeout`
-    /// so a saturated accept backlog or symlink alias cannot block the caller or starve unrelated
-    /// sockets.
+    /// canonicalizes symlink aliases once inside the deadline-bounded helper, checks `(st_dev, st_ino)`
+    /// via `symlink_metadata`, and connects strictly to the canonicalized path so symlink-retargeting
+    /// aliases cannot bypass per-target concurrency isolation. Note: without OS fd-pinned `connect`,
+    /// concurrent replacement/rename of the canonical socket path or its parent directories remains a
+    /// best-effort POSIX kernel boundary rather than kernel-atomic isolation.
     #[cfg(unix)]
     pub fn connect_unix(path: impl AsRef<Path>, timeout: Duration) -> Result<Self, ClientError> {
         validate_timeout(timeout)?;
@@ -354,7 +500,13 @@ impl GuanxidRpcClient {
         thread::Builder::new()
             .name("guanxid-unix-connect".into())
             .spawn(move || {
-                let target_key = resolve_unix_connect_key(&path_owned);
+                let (connect_path, target_key) = match resolve_canonical_unix_target(&path_owned) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        return;
+                    }
+                };
                 if !permit.try_claim_target(target_key) {
                     let _ = tx.send(Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -362,7 +514,7 @@ impl GuanxidRpcClient {
                     )));
                     return;
                 }
-                let res = UnixStream::connect(&path_owned);
+                let res = UnixStream::connect(&connect_path);
                 // If the caller already timed out, dropping the SendError closes the socket.
                 let _ = tx.send(res);
                 drop(permit);
@@ -1335,9 +1487,11 @@ mod tests {
 
         // Hold per-target permits via alias1 and alias2 (distinct raw paths, same socket inode).
         let mut p1 = UnixConnectPermit::try_acquire_raw(&alias1).expect("raw p1");
-        assert!(p1.try_claim_target(resolve_unix_connect_key(&alias1)));
+        let (_, key1) = resolve_canonical_unix_target(&alias1).expect("resolve alias1");
+        assert!(p1.try_claim_target(key1));
         let mut p2 = UnixConnectPermit::try_acquire_raw(&alias2).expect("raw p2");
-        assert!(p2.try_claim_target(resolve_unix_connect_key(&alias2)));
+        let (_, key2) = resolve_canonical_unix_target(&alias2).expect("resolve alias2");
+        assert!(p2.try_claim_target(key2));
 
         // A brand-new symlink alias to the same socket inode MUST be rejected immediately.
         let err = GuanxidRpcClient::connect_unix(&alias3, Duration::from_millis(200))
@@ -1369,6 +1523,82 @@ mod tests {
         drop(recovered_client);
         let _ = stalled_done_tx.send(());
         stalled_accept.join().expect("stalled accept join");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_connect_canonical_target_resists_symlink_retargeting() {
+        use std::os::unix::fs::{symlink, DirBuilderExt};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct TempSockDir(PathBuf);
+        impl Drop for TempSockDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir_path = loop {
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = PathBuf::from(format!("/tmp/gx-rt-{}-{n}", std::process::id()));
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&candidate) {
+                Ok(()) => break candidate,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("failed to create temp socket dir: {err}"),
+            }
+        };
+        let _tmp = TempSockDir(dir_path.clone());
+
+        let sock_a = dir_path.join("a.sock");
+        let sock_b = dir_path.join("b.sock");
+        let alias = dir_path.join("alias.sock");
+
+        let listener_a = UnixListener::bind(&sock_a).expect("bind sock_a");
+        let listener_b = UnixListener::bind(&sock_b).expect("bind sock_b");
+        symlink(&sock_a, &alias).expect("symlink alias -> sock_a");
+
+        // Resolve canonical target while alias points to sock_a.
+        let (connect_path, key_a) =
+            resolve_canonical_unix_target(&alias).expect("resolve canonical sock_a");
+
+        // Deterministically retarget alias -> sock_b before connecting.
+        std::fs::remove_file(&alias).expect("remove old alias");
+        symlink(&sock_b, &alias).expect("retarget alias -> sock_b");
+
+        // Connecting to the resolved canonical path STILL reaches sock_a (not sock_b).
+        let (a_done_tx, a_done_rx) = mpsc::channel();
+        let accept_a = thread::spawn(move || {
+            let _accepted = listener_a.accept().expect("sock_a must receive connect");
+            let _ = a_done_rx.recv();
+        });
+        let stream_a = UnixStream::connect(&connect_path).expect("connect to canonical sock_a");
+        drop(stream_a);
+        let _ = a_done_tx.send(());
+        accept_a.join().expect("accept_a join");
+
+        // Meanwhile, saturating sock_a's inode does not block a fresh connect_unix(&alias)
+        // now that alias resolves to sock_b's distinct inode.
+        let mut p1 = UnixConnectPermit::try_acquire_raw(&sock_a).expect("p1");
+        assert!(p1.try_claim_target(key_a));
+        let mut p2 = UnixConnectPermit::try_acquire_raw(&sock_a).expect("p2");
+        assert!(p2.try_claim_target(key_a));
+
+        let (b_done_tx, b_done_rx) = mpsc::channel();
+        let accept_b = thread::spawn(move || {
+            let _accepted = listener_b.accept().expect("sock_b must receive connect");
+            let _ = b_done_rx.recv();
+        });
+        let client_b = GuanxidRpcClient::connect_unix(&alias, Duration::from_secs(1))
+            .expect("retargeted alias must resolve to sock_b and connect cleanly");
+        drop(client_b);
+        let _ = b_done_tx.send(());
+        accept_b.join().expect("accept_b join");
+        drop(p1);
+        drop(p2);
     }
 
     #[test]
@@ -1746,6 +1976,101 @@ mod tests {
             .call_raw("custom.array", None)
             .expect("call_raw must remain unrestricted for non-object results");
         assert_eq!(raw, serde_json::json!([1, 2, 3]));
+
+        handle.join().expect("server thread join");
+    }
+
+    #[test]
+    fn rejects_nested_array_shaped_dto_fields_while_preserving_unknown_fields() {
+        use guanxi_contract::mesh_ops::{LeaseScope, TaskLocality};
+        use guanxi_contract::policy::{BudgetEnvelope, SubgrantRequest, TrustLevel};
+
+        let (addr, handle) = spawn_scripted_tcp_server(|stream| {
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut writer = stream;
+            let responses = [
+                // 1. GrantToken with positional-array `budget` -> MUST reject.
+                r#"{"jsonrpc":"2.0","id":1,"result":{"grant_id":"g","parent_grant_id":null,"max_trust":"L2","allowed_paths":[],"budget":[1,2,3,4],"expires_at_ms":null}}"#,
+                // 2. TaskRecord with positional-array `spec.budget` -> MUST reject.
+                r#"{"jsonrpc":"2.0","id":2,"result":{"spec":{"task_id":"task-1","parent_task_id":null,"goal":"g","acceptance_criteria":[],"constraints":[],"locality":"local","lease_scope":"task_local","budget":[1,2,3,4]},"state":"queued","fencing_epoch":1}}"#,
+                // 3. PollEventsResponse with positional-array `event.snapshot` -> MUST reject.
+                r#"{"jsonrpc":"2.0","id":3,"result":{"events":[{"seq":1,"timestamp_ms":1,"event":{"type":"resource_snapshot","snapshot":[1,2,3,4,false]}}],"next_cursor":2}}"#,
+                // 4. PollEventsResponse with positional-array `panel.nodes[0].items[0]` -> MUST reject.
+                r#"{"jsonrpc":"2.0","id":4,"result":{"events":[{"seq":2,"timestamp_ms":2,"event":{"type":"structured_panel","panel":{"panel_id":"p1","title":"T","nodes":[{"kind":"key_value","items":[["k","v"]]}]}}}],"next_cursor":3}}"#,
+                // 5. GrantToken with valid object `budget` AND unknown extra N-1 fields -> MUST succeed.
+                r#"{"jsonrpc":"2.0","id":5,"result":{"grant_id":"g-ok","parent_grant_id":"root","max_trust":"L2","allowed_paths":["/workspace"],"budget":{"max_usd_micros":100,"max_tokens":10,"max_wall_time_ms":50,"max_steps":2,"future_budget_flag":true},"expires_at_ms":null,"future_grant_field":"ignored"}}"#,
+            ];
+            for resp in responses {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read req");
+                writer.write_all(resp.as_bytes()).expect("write resp");
+                writer.write_all(b"\n").expect("write nl");
+                writer.flush().expect("flush");
+            }
+        });
+
+        let mut client =
+            GuanxidRpcClient::connect_tcp(addr, Duration::from_secs(2)).expect("connect");
+
+        let mint_params = MintSubgrantParams {
+            parent_grant_id: "root".into(),
+            request: SubgrantRequest {
+                requested_grant_id: "g".into(),
+                max_trust: TrustLevel::L2,
+                allowed_paths: vec![],
+                budget: BudgetEnvelope {
+                    max_usd_micros: 100,
+                    max_tokens: 10,
+                    max_wall_time_ms: 50,
+                    max_steps: 2,
+                },
+                expires_at_ms: None,
+            },
+        };
+        let err1 = client
+            .mint_subgrant(&mint_params)
+            .expect_err("array-shaped GrantToken.budget must be rejected");
+        assert!(matches!(err1, ClientError::Serialization(_)));
+
+        let spec = TaskSpec {
+            task_id: TaskId::new("task-1").expect("task id"),
+            parent_task_id: None,
+            goal: "g".into(),
+            acceptance_criteria: vec![],
+            constraints: vec![],
+            locality: TaskLocality::LocalBound,
+            lease_scope: LeaseScope::LocalSingleNode,
+            budget: BudgetEnvelope {
+                max_usd_micros: 100,
+                max_tokens: 10,
+                max_wall_time_ms: 50,
+                max_steps: 2,
+            },
+        };
+        let err2 = client
+            .create_task(&spec)
+            .expect_err("array-shaped TaskRecord.spec.budget must be rejected");
+        assert!(matches!(err2, ClientError::Serialization(_)));
+
+        let poll_req = PollEventsRequest {
+            since_seq: 0,
+            limit: Some(10),
+        };
+        let err3 = client
+            .poll_agui_events(&poll_req)
+            .expect_err("array-shaped AgUiEvent.snapshot must be rejected");
+        assert!(matches!(err3, ClientError::Serialization(_)));
+
+        let err4 = client
+            .poll_agui_events(&poll_req)
+            .expect_err("array-shaped StructuredPanelNode.items[0] must be rejected");
+        assert!(matches!(err4, ClientError::Serialization(_)));
+
+        let ok_grant = client
+            .mint_subgrant(&mint_params)
+            .expect("valid object DTO with unknown extra fields must succeed");
+        assert_eq!(ok_grant.grant_id, "g-ok");
+        assert_eq!(ok_grant.budget.max_steps, 2);
 
         handle.join().expect("server thread join");
     }
