@@ -296,6 +296,23 @@ impl Drop for SpawnedDaemon {
                 let _ = child.wait();
             }
         }
+        if std::thread::panicking() {
+            let log = read_log(&self.log_path);
+            let max_bytes = 4096usize;
+            let excerpt = if log.len() > max_bytes {
+                let mut start = log.len() - max_bytes;
+                while start < log.len() && !log.is_char_boundary(start) {
+                    start += 1;
+                }
+                &log[start..]
+            } else {
+                log.as_str()
+            };
+            eprintln!(
+                "--- guanxid.log (panic diagnostics: {}) ---\n{excerpt}\n--- end guanxid.log ---",
+                self.log_path.display()
+            );
+        }
     }
 }
 

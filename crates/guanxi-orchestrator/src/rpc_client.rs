@@ -142,7 +142,7 @@ impl Drop for UnixConnectPermit {
     }
 }
 
-use guanxi_contract::agui::{PanelActionAck, PanelActionCallback};
+use guanxi_contract::agui::{AgUiEvent, PanelActionAck, PanelActionCallback};
 use guanxi_contract::capability::{CapabilityInvocation, CapabilityInvocationResult};
 use guanxi_contract::governor::{PauseAck, PauseCommand, ResourceSnapshot, ResumeAck};
 use guanxi_contract::memory_otel::MemoryEntry;
@@ -1208,12 +1208,24 @@ impl GuanxidRpcClient {
     // AG-UI port (2 methods)
     // -------------------------------------------------------------------------
 
-    /// Calls `agui.poll_events`.
+    /// Calls `agui.poll_events` and enforces [`guanxi_contract::agui::StructuredPanel::validate`]
+    /// on all decoded `StructuredPanelRendered` events (ADR-0004 node-count/depth safety bounds).
     pub fn poll_agui_events(
         &mut self,
         req: &PollEventsRequest,
     ) -> Result<PollEventsResponse, ClientError> {
-        call_typed_with_params!(self, RpcMethod::AgUiPollEvents, req, PollEventsResponse)
+        let resp: PollEventsResponse =
+            call_typed_with_params!(self, RpcMethod::AgUiPollEvents, req, PollEventsResponse)?;
+        for env in &resp.events {
+            if let AgUiEvent::StructuredPanelRendered { panel } = &env.event {
+                panel.validate().map_err(|_| {
+                    ClientError::Serialization(
+                        "StructuredPanel failed contract safety validation".into(),
+                    )
+                })?;
+            }
+        }
+        Ok(resp)
     }
 
     /// Calls `agui.submit_panel_action`.
@@ -2502,6 +2514,111 @@ mod tests {
             .expect("valid object DTO with unknown extra fields must succeed");
         assert_eq!(ok_grant.grant_id, "g-ok");
         assert_eq!(ok_grant.budget.max_steps, 2);
+
+        handle.join().expect("server thread join");
+    }
+
+    #[test]
+    fn rejects_oversized_or_deeply_nested_structured_panel_while_keeping_call_raw_open() {
+        // 513 Markdown nodes exceeds ADR-0004 MAX_PANEL_NODES (512), though serde alone accepts it.
+        let nodes_513: Vec<serde_json::Value> = (0..513)
+            .map(|i| serde_json::json!({"node_type": "markdown", "text": format!("n{i}")}))
+            .collect();
+        let oversized_poll = serde_json::json!({
+            "events": [{
+                "seq": 1,
+                "timestamp_ms": 10,
+                "event": {
+                    "event_type": "structured_panel_rendered",
+                    "panel": {
+                        "panel_id": "p-513",
+                        "title": "TooManyNodes",
+                        "nodes": nodes_513
+                    }
+                }
+            }],
+            "next_seq": 2
+        });
+        assert!(
+            serde_json::from_value::<PollEventsResponse>(oversized_poll.clone()).is_ok(),
+            "serde_json alone deserializes 513-node panel before StructuredPanel::validate"
+        );
+
+        // Depth 33 nested Card exceeds ADR-0004 MAX_PANEL_DEPTH (32).
+        let mut deep_node = serde_json::json!({"node_type": "markdown", "text": "leaf"});
+        for d in 0..33 {
+            deep_node = serde_json::json!({
+                "node_type": "card",
+                "title": format!("c{d}"),
+                "children": [deep_node]
+            });
+        }
+        let deep_poll = serde_json::json!({
+            "events": [{
+                "seq": 2,
+                "timestamp_ms": 20,
+                "event": {
+                    "event_type": "structured_panel_rendered",
+                    "panel": {
+                        "panel_id": "p-deep",
+                        "title": "TooDeep",
+                        "nodes": [deep_node]
+                    }
+                }
+            }],
+            "next_seq": 3
+        });
+        assert!(
+            serde_json::from_value::<PollEventsResponse>(deep_poll.clone()).is_ok(),
+            "serde_json alone deserializes depth-33 panel before StructuredPanel::validate"
+        );
+
+        let wire_payloads = vec![oversized_poll.clone(), deep_poll, oversized_poll];
+        let (addr, handle) = spawn_scripted_tcp_server(move |stream| {
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut writer = stream;
+            for (idx, result_val) in wire_payloads.into_iter().enumerate() {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read req");
+                let env = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": (idx as u64) + 1,
+                    "result": result_val,
+                });
+                let encoded = serde_json::to_string(&env).expect("encode resp");
+                writer.write_all(encoded.as_bytes()).expect("write resp");
+                writer.write_all(b"\n").expect("write nl");
+                writer.flush().expect("flush");
+            }
+        });
+
+        let mut client =
+            GuanxidRpcClient::connect_tcp(addr, Duration::from_secs(2)).expect("connect");
+        let req = PollEventsRequest {
+            since_seq: 0,
+            limit: Some(10),
+        };
+        assert!(matches!(
+            client.poll_agui_events(&req),
+            Err(ClientError::Serialization(_))
+        ));
+        assert!(client.is_open());
+        assert!(matches!(
+            client.poll_agui_events(&req),
+            Err(ClientError::Serialization(_))
+        ));
+        assert!(client.is_open());
+
+        // Raw API stays unrestricted.
+        let raw = client
+            .call_raw("agui.poll_events", Some(serde_json::json!({"since_seq": 0})))
+            .expect("call_raw must remain unrestricted");
+        assert_eq!(
+            raw["events"][0]["event"]["panel"]["nodes"]
+                .as_array()
+                .map(Vec::len),
+            Some(513)
+        );
 
         handle.join().expect("server thread join");
     }

@@ -515,6 +515,29 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
                         "[r2]: multi.md",
                         "===",
                         '[t]: multi.md "[go](../../outside-ref-setext.md)"',
+                        "",
+                        "Text <span [x](../../outside-bad-html.md)>",
+                        'Text <span title="> [x](ignored-quoted-html.md)">',
+                        "",
+                        '[outer [inner]()](https://e.test/ "[x](../../outside-empty-nested.md)")',
+                        "",
+                        "[rref]: multi.md",
+                        "",
+                        '[outer [inner][rref]](https://e.test/ "[x](../../outside-ref-nested.md)")',
+                        "",
+                        r"[a](https://a\ [go](../../outside-bs-space.md))",
+                        "",
+                        "intro",
+                        "². text [u](../../outside-unicode-super.md)",
+                        "",
+                        "intro",
+                        "١. ~~~",
+                        "   [go](../../outside-arabic-digit.md)",
+                        "",
+                        "[mid]:",
+                        "  multi.md",
+                        "===",
+                        '[t2]: multi.md "[go](../../outside-multiline-ref-setext.md)"',
                     ]
                 )
                 + "\n",
@@ -523,7 +546,7 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             errors: list[str] = []
             arch_fitness.check_docs_relative_links(ws, errors)
             joined = "\n".join(errors)
-            self.assertEqual(len(errors), 23, f"Expected exactly 23 errors, got: {errors}")
+            self.assertEqual(len(errors), 30, f"Expected exactly 30 errors, got: {errors}")
             self.assertIn("outside-list.md", joined)
             self.assertIn("outside-after-list-fence.md", joined)
             self.assertIn("outside-heading-backtick.md", joined)
@@ -547,11 +570,19 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             self.assertIn("outside-autolink-tick.md", joined)
             self.assertIn("outside-empty-ref-dest.md", joined)
             self.assertIn("outside-ref-setext.md", joined)
+            self.assertIn("outside-bad-html.md", joined)
+            self.assertIn("outside-empty-nested.md", joined)
+            self.assertIn("outside-ref-nested.md", joined)
+            self.assertIn("outside-bs-space.md", joined)
+            self.assertIn("outside-unicode-super.md", joined)
+            self.assertIn("outside-arabic-digit.md", joined)
+            self.assertIn("outside-multiline-ref-setext.md", joined)
             self.assertNotIn("missing-heading-code.md", joined)
             self.assertNotIn("missing-indented.md", joined)
             self.assertNotIn("missing-bq.md", joined)
             self.assertNotIn("missing-span.md", joined)
             self.assertNotIn("missing-still-in-fence.md", joined)
+            self.assertNotIn("ignored-quoted-html.md", joined)
 
     def test_markdown_link_extraction_runs_in_linear_time(self) -> None:
         adversarial_inputs = [
@@ -565,6 +596,10 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             "> " * 8000 + "x",
             "- > " * 4000 + "x",
             "- " * 4000 + "x\n" + "\n" * 4000,
+            "> " + "- " * 4000 + "x\n" + ">\n" * 4000,
+            "![" * 4000 + "[x](a)" * 4000,
+            "x <a" + " " * 8000 + "<>",
+            "<!--x" * 4000 + ">",
             "<" * 8000,
         ]
         start = time.monotonic()
