@@ -607,6 +607,24 @@ fn compile_literal(val: &Value) -> Result<TsExpr, String> {
     }
 }
 
+const MAX_TUPLE_UNION_VARIANTS: usize = 16;
+const MAX_TUPLE_TAIL_EXPANSION: usize = 8;
+
+fn parse_non_neg_usize(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<usize>, String> {
+    let Some(val) = obj.get(key) else {
+        return Ok(None);
+    };
+    let n = val
+        .as_u64()
+        .ok_or_else(|| format!("`{key}` must be a non-negative integer, got: {val}"))?;
+    let u = usize::try_from(n)
+        .map_err(|_| format!("`{key}` value `{n}` exceeds platform usize range"))?;
+    Ok(Some(u))
+}
+
 fn compile_array_schema(
     obj: &serde_json::Map<String, Value>,
     defs: &BTreeMap<&str, &Value>,
@@ -621,6 +639,16 @@ fn compile_array_schema(
         }
     }
 
+    let min_items = parse_non_neg_usize(obj, "minItems")?;
+    let max_items = parse_non_neg_usize(obj, "maxItems")?;
+    if let (Some(lo), Some(hi)) = (min_items, max_items) {
+        if lo > hi {
+            return Err(format!(
+                "contradictory array bounds: minItems ({lo}) > maxItems ({hi})"
+            ));
+        }
+    }
+
     if let Some(prefix_val) = obj.get("prefixItems") {
         let arr = prefix_val
             .as_array()
@@ -631,20 +659,199 @@ fn compile_array_schema(
         }
         let rest = match items {
             Some(Value::Bool(false)) => None,
-            Some(Value::Bool(true)) | None => Some(Box::new(TsExpr::json_value())),
-            Some(sub) => Some(Box::new(compile_schema(sub, defs)?)),
+            Some(Value::Bool(true)) | None => Some(TsExpr::json_value()),
+            Some(sub) => Some(compile_schema(sub, defs)?),
         };
-        return Ok(TsExpr::Tuple { prefix, rest });
+
+        let k = prefix.len();
+        let min_len = min_items.unwrap_or(0);
+        let effective_max = match (&rest, max_items) {
+            (None, None) => Some(k),
+            (None, Some(hi)) => Some(hi.min(k)),
+            (Some(_), hi) => hi,
+        };
+
+        if let Some(hi) = effective_max {
+            if min_len > hi {
+                return Err(format!(
+                    "unsatisfiable `prefixItems` bounds: minItems ({min_len}) exceeds maximum allowed length ({hi})"
+                ));
+            }
+            let variant_count = (hi - min_len).saturating_add(1);
+            if variant_count > MAX_TUPLE_UNION_VARIANTS
+                || hi.saturating_sub(k) > MAX_TUPLE_TAIL_EXPANSION
+            {
+                return Err(format!(
+                    "unsupported `prefixItems` bounded length range {min_len}..={hi} (exceeds tuple expansion limit)"
+                ));
+            }
+            let mut variants = Vec::with_capacity(variant_count);
+            for len in min_len..=hi {
+                let mut elems = Vec::with_capacity(len);
+                for item in prefix.iter().take(len.min(k)) {
+                    elems.push(item.clone());
+                }
+                if len > k {
+                    let rest_ty = rest
+                        .as_ref()
+                        .expect("len > k only reachable when rest is Some");
+                    for _ in k..len {
+                        elems.push(rest_ty.clone());
+                    }
+                }
+                variants.push(TsExpr::Tuple {
+                    prefix: elems,
+                    rest: None,
+                });
+            }
+            return Ok(TsExpr::union(variants));
+        }
+
+        // Unbounded open tuple (`rest` is Some, `maxItems` is None).
+        let rest_ty = rest.expect("effective_max is None only when rest is Some");
+        if min_len <= k {
+            let variant_count = (k - min_len).saturating_add(1);
+            if variant_count > MAX_TUPLE_UNION_VARIANTS {
+                return Err(format!(
+                    "unsupported `prefixItems` open tuple range {min_len}..={k}+ (exceeds tuple expansion limit)"
+                ));
+            }
+            let mut variants = Vec::with_capacity(variant_count);
+            for len in min_len..k {
+                variants.push(TsExpr::Tuple {
+                    prefix: prefix[..len].to_vec(),
+                    rest: None,
+                });
+            }
+            if k == 0 {
+                variants.push(TsExpr::Array(Box::new(rest_ty)));
+            } else {
+                variants.push(TsExpr::Tuple {
+                    prefix,
+                    rest: Some(Box::new(rest_ty)),
+                });
+            }
+            return Ok(TsExpr::union(variants));
+        }
+
+        let extra_required = min_len - k;
+        if extra_required > MAX_TUPLE_TAIL_EXPANSION {
+            return Err(format!(
+                "unsupported `prefixItems` with minItems ({min_len}) > prefixItems.len() ({k}) exceeding tail expansion limit"
+            ));
+        }
+        for _ in 0..extra_required {
+            prefix.push(rest_ty.clone());
+        }
+        return Ok(TsExpr::Tuple {
+            prefix,
+            rest: Some(Box::new(rest_ty)),
+        });
     }
 
     match items {
         None | Some(Value::Bool(true)) => Ok(TsExpr::Array(Box::new(TsExpr::json_value()))),
-        Some(Value::Bool(false)) => Ok(TsExpr::Tuple {
-            prefix: Vec::new(),
-            rest: None,
-        }),
+        Some(Value::Bool(false)) => {
+            if min_items.unwrap_or(0) > 0 {
+                return Err(format!(
+                    "unsatisfiable array bounds: items=false with minItems ({})",
+                    min_items.unwrap_or(0)
+                ));
+            }
+            Ok(TsExpr::Tuple {
+                prefix: Vec::new(),
+                rest: None,
+            })
+        }
         Some(sub) => Ok(TsExpr::Array(Box::new(compile_schema(sub, defs)?))),
     }
+}
+
+/// Conservatively verifies whether a declared property type is assignable to an
+/// `additionalProperties` index-signature value type in TypeScript (`strict: true`).
+fn is_ts_expr_provably_assignable(source: &TsExpr, target: &TsExpr) -> bool {
+    if source == target {
+        return true;
+    }
+    if matches!(source, TsExpr::Primitive("never")) {
+        return true;
+    }
+    if let TsExpr::Union(src_branches) = source {
+        return !src_branches.is_empty()
+            && src_branches
+                .iter()
+                .all(|branch| is_ts_expr_provably_assignable(branch, target));
+    }
+    if let TsExpr::Union(dst_branches) = target {
+        return dst_branches
+            .iter()
+            .any(|branch| is_ts_expr_provably_assignable(source, branch));
+    }
+    if matches!(target, TsExpr::Ref(name) if name == "JsonValue") {
+        return is_provably_json_value(source);
+    }
+    match (source, target) {
+        (TsExpr::Literal(lit), TsExpr::Primitive("string")) => lit.starts_with('"'),
+        (TsExpr::Literal(lit), TsExpr::Primitive("boolean")) => lit == "true" || lit == "false",
+        (TsExpr::Literal(lit), TsExpr::Primitive("number")) => lit.parse::<f64>().is_ok(),
+        (TsExpr::Array(a), TsExpr::Array(b)) => is_ts_expr_provably_assignable(a, b),
+        (TsExpr::Record(a), TsExpr::Record(b)) => is_ts_expr_provably_assignable(a, b),
+        (TsExpr::Tuple { prefix, rest }, TsExpr::Array(elem)) => {
+            prefix
+                .iter()
+                .all(|p| is_ts_expr_provably_assignable(p, elem))
+                && rest
+                    .as_deref()
+                    .is_none_or(|r| is_ts_expr_provably_assignable(r, elem))
+        }
+        _ => false,
+    }
+}
+
+fn is_provably_json_value(expr: &TsExpr) -> bool {
+    match expr {
+        TsExpr::Primitive("null" | "boolean" | "number" | "string" | "never") => true,
+        TsExpr::Primitive(_) => false,
+        TsExpr::Literal(_) => true,
+        TsExpr::Ref(name) => name == "JsonValue",
+        TsExpr::Array(inner) | TsExpr::Record(inner) => is_provably_json_value(inner),
+        TsExpr::Tuple { prefix, rest } => {
+            prefix.iter().all(is_provably_json_value)
+                && rest.as_deref().is_none_or(is_provably_json_value)
+        }
+        TsExpr::Object(props) => props
+            .iter()
+            .all(|p| !matches!(p.ty, TsExpr::Primitive("never")) && is_provably_json_value(&p.ty)),
+        TsExpr::Union(branches) => branches.iter().all(is_provably_json_value),
+        TsExpr::Intersection(_) => false,
+    }
+}
+
+fn validate_props_compatible_with_additional(
+    props: &[TsProp],
+    addl_ty: &TsExpr,
+) -> Result<(), String> {
+    for prop in props {
+        if prop.optional {
+            return Err(format!(
+                "cannot emit object with `additionalProperties` ({}) alongside optional property `{}` ({}): TypeScript index signature conflicts with optional property `{}` (fail-closed)",
+                addl_ty.render(0),
+                prop.key,
+                prop.ty.render(0),
+                prop.key,
+            ));
+        }
+        if !is_ts_expr_provably_assignable(&prop.ty, addl_ty) {
+            return Err(format!(
+                "cannot emit object with `additionalProperties` ({}) alongside incompatible property `{}` ({}): TypeScript index signature would constrain declared property `{}` (fail-closed)",
+                addl_ty.render(0),
+                prop.key,
+                prop.ty.render(0),
+                prop.key,
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn compile_object_schema(
@@ -717,14 +924,22 @@ fn compile_object_schema(
         }
         (true, Some(sub)) => Ok(TsExpr::Record(Box::new(compile_schema(sub, defs)?))),
         (false, None) | (false, Some(Value::Bool(false))) => Ok(TsExpr::Object(props)),
-        (false, Some(Value::Bool(true))) => Ok(TsExpr::intersection(vec![
-            TsExpr::Object(props),
-            TsExpr::Record(Box::new(TsExpr::json_value())),
-        ])),
-        (false, Some(sub)) => Ok(TsExpr::intersection(vec![
-            TsExpr::Object(props),
-            TsExpr::Record(Box::new(compile_schema(sub, defs)?)),
-        ])),
+        (false, Some(Value::Bool(true))) => {
+            let addl_ty = TsExpr::json_value();
+            validate_props_compatible_with_additional(&props, &addl_ty)?;
+            Ok(TsExpr::intersection(vec![
+                TsExpr::Object(props),
+                TsExpr::Record(Box::new(addl_ty)),
+            ]))
+        }
+        (false, Some(sub)) => {
+            let addl_ty = compile_schema(sub, defs)?;
+            validate_props_compatible_with_additional(&props, &addl_ty)?;
+            Ok(TsExpr::intersection(vec![
+                TsExpr::Object(props),
+                TsExpr::Record(Box::new(addl_ty)),
+            ]))
+        }
     }
 }
 
@@ -1458,18 +1673,41 @@ mod tests {
                 "FixedTuple": {
                     "type": "array",
                     "prefixItems": [{ "type": "string" }, { "type": "integer" }],
+                    "items": false,
+                    "minItems": 2
+                },
+                "OptionalPrefixTuple": {
+                    "type": "array",
+                    "prefixItems": [{ "type": "string" }, { "type": "integer" }],
                     "items": false
                 },
                 "OpenTuple": {
                     "type": "array",
                     "prefixItems": [{ "type": "string" }],
+                    "items": { "type": "boolean" },
+                    "minItems": 1
+                },
+                "OpenTupleOptionalPrefix": {
+                    "type": "array",
+                    "prefixItems": [{ "type": "string" }],
                     "items": { "type": "boolean" }
                 },
-                "PropsPlusMap": {
+                "BoundedOpenTuple": {
+                    "type": "array",
+                    "prefixItems": [{ "type": "string" }],
+                    "items": { "type": "boolean" },
+                    "minItems": 1,
+                    "maxItems": 2
+                },
+                "CompatiblePropsPlusMap": {
                     "type": "object",
-                    "properties": { "id": { "type": "string" } },
+                    "properties": { "id": { "type": "integer" } },
                     "required": ["id"],
                     "additionalProperties": { "type": "number" }
+                },
+                "PlainStringMap": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" }
                 }
             }
         });
@@ -1497,13 +1735,184 @@ mod tests {
         );
         assert!(ts.contains("export type FixedTuple = [string, number];"), "{ts}");
         assert!(
+            ts.contains("export type OptionalPrefixTuple = [] | [string] | [string, number];"),
+            "{ts}"
+        );
+        assert!(
             ts.contains("export type OpenTuple = [string, ...Array<boolean>];"),
             "{ts}"
         );
         assert!(
-            ts.contains("export type PropsPlusMap = {\n  id: string;\n} & Record<string, number>;"),
+            ts.contains("export type OpenTupleOptionalPrefix = [] | [string, ...Array<boolean>];"),
             "{ts}"
         );
+        assert!(
+            ts.contains("export type BoundedOpenTuple = [string] | [string, boolean];"),
+            "{ts}"
+        );
+        assert!(
+            ts.contains(
+                "export type CompatiblePropsPlusMap = {\n  id: number;\n} & Record<string, number>;"
+            ),
+            "{ts}"
+        );
+        assert!(
+            ts.contains("export type PlainStringMap = Record<string, string>;"),
+            "{ts}"
+        );
+    }
+
+    #[test]
+    fn emitter_rejects_incompatible_additional_properties_and_unsatisfiable_prefix_items() {
+        // Incompatible declared property (`id: string`) vs `additionalProperties: number` MUST fail closed
+        // with the conflicting field name in the error message.
+        let incompatible_map = json!({
+            "$defs": {
+                "PropsPlusMap": {
+                    "type": "object",
+                    "properties": { "id": { "type": "string" } },
+                    "required": ["id"],
+                    "additionalProperties": { "type": "number" }
+                }
+            }
+        });
+        let err = emit_typescript(&incompatible_map)
+            .expect_err("incompatible properties + additionalProperties must fail closed");
+        assert!(
+            err.contains("`id`"),
+            "error must name incompatible property `id`, got: {err}"
+        );
+
+        // Optional property alongside `additionalProperties` also fails closed because TS index
+        // signatures collapse optionality and reject `T | undefined`.
+        let optional_prop_map = json!({
+            "$defs": {
+                "OptionalPropsPlusMap": {
+                    "type": "object",
+                    "properties": { "id": { "type": "integer" } },
+                    "additionalProperties": { "type": "number" }
+                }
+            }
+        });
+        let opt_err = emit_typescript(&optional_prop_map)
+            .expect_err("optional property + additionalProperties must fail closed");
+        assert!(
+            opt_err.contains("`id`"),
+            "error must name optional property `id`, got: {opt_err}"
+        );
+
+        // Unsatisfiable or unsupported `prefixItems` length bounds MUST fail closed.
+        let bad_tuples = [
+            (
+                "minItems > prefixItems.len() with items=false",
+                json!({
+                    "$defs": {
+                        "Bad": {
+                            "type": "array",
+                            "prefixItems": [{ "type": "string" }, { "type": "integer" }],
+                            "items": false,
+                            "minItems": 3
+                        }
+                    }
+                }),
+            ),
+            (
+                "minItems > maxItems",
+                json!({
+                    "$defs": {
+                        "Bad": {
+                            "type": "array",
+                            "prefixItems": [{ "type": "string" }],
+                            "items": { "type": "boolean" },
+                            "minItems": 3,
+                            "maxItems": 2
+                        }
+                    }
+                }),
+            ),
+            (
+                "bounded maxItems exceeding expansion limit",
+                json!({
+                    "$defs": {
+                        "Bad": {
+                            "type": "array",
+                            "prefixItems": [{ "type": "string" }],
+                            "items": { "type": "boolean" },
+                            "maxItems": 100
+                        }
+                    }
+                }),
+            ),
+            (
+                "open tuple minItems far above prefixItems.len()",
+                json!({
+                    "$defs": {
+                        "Bad": {
+                            "type": "array",
+                            "prefixItems": [{ "type": "string" }],
+                            "items": { "type": "boolean" },
+                            "minItems": 20
+                        }
+                    }
+                }),
+            ),
+            (
+                "maxItems equal to u64::MAX must return Err without overflow panic",
+                json!({
+                    "$defs": {
+                        "Bad": {
+                            "type": "array",
+                            "prefixItems": [{ "type": "string" }],
+                            "items": { "type": "boolean" },
+                            "maxItems": u64::MAX
+                        }
+                    }
+                }),
+            ),
+            (
+                "negative minItems",
+                json!({
+                    "$defs": {
+                        "Bad": {
+                            "type": "array",
+                            "prefixItems": [{ "type": "string" }],
+                            "minItems": -1
+                        }
+                    }
+                }),
+            ),
+            (
+                "non-integer float maxItems",
+                json!({
+                    "$defs": {
+                        "Bad": {
+                            "type": "array",
+                            "prefixItems": [{ "type": "string" }],
+                            "maxItems": 1.5
+                        }
+                    }
+                }),
+            ),
+            (
+                "items=false without prefixItems but minItems > 0",
+                json!({
+                    "$defs": {
+                        "Bad": {
+                            "type": "array",
+                            "items": false,
+                            "minItems": 1
+                        }
+                    }
+                }),
+            ),
+        ];
+        for (label, schema) in bad_tuples {
+            let res = emit_typescript(&schema);
+            assert!(
+                res.is_err(),
+                "expected fail-closed error for `{label}`, got: {res:?}"
+            );
+        }
     }
 
     #[test]

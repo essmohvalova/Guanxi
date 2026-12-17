@@ -209,4 +209,58 @@ test("Draft 2020-12 validator negative self-tests catch mutated enum, missing re
     () => validateAgainstSchema(schema, { $ref: "#/$defs/DoesNotExist" }, {}),
     /dangling \$ref/,
   );
+
+  // 8. Draft 2020-12 prefixItems semantics across lengths 0, 1, 2, 3 (matching emitter TS unions/tuples)
+  const fixedTuple = {
+    type: "array",
+    prefixItems: [{ type: "string" }, { type: "integer" }],
+    items: false,
+    minItems: 2,
+  };
+  assert.equal(validateAgainstSchema(schema, fixedTuple, []).ok, false);
+  assert.equal(validateAgainstSchema(schema, fixedTuple, ["x"]).ok, false);
+  assert.equal(validateAgainstSchema(schema, fixedTuple, ["x", 1]).ok, true);
+  assert.equal(validateAgainstSchema(schema, fixedTuple, ["x", 1, true]).ok, false);
+
+  const optionalPrefixTuple = {
+    type: "array",
+    prefixItems: [{ type: "string" }, { type: "integer" }],
+    items: false,
+  };
+  assert.equal(validateAgainstSchema(schema, optionalPrefixTuple, []).ok, true);
+  assert.equal(validateAgainstSchema(schema, optionalPrefixTuple, ["x"]).ok, true);
+  assert.equal(validateAgainstSchema(schema, optionalPrefixTuple, ["x", 1]).ok, true);
+  assert.equal(validateAgainstSchema(schema, optionalPrefixTuple, ["x", 1, true]).ok, false);
+
+  const openTupleWithMin = {
+    type: "array",
+    prefixItems: [{ type: "string" }],
+    items: { type: "boolean" },
+    minItems: 1,
+  };
+  assert.equal(validateAgainstSchema(schema, openTupleWithMin, []).ok, false);
+  assert.equal(validateAgainstSchema(schema, openTupleWithMin, ["x"]).ok, true);
+  assert.equal(validateAgainstSchema(schema, openTupleWithMin, ["x", true]).ok, true);
+  assert.equal(validateAgainstSchema(schema, openTupleWithMin, ["x", true, false]).ok, true);
+  assert.equal(validateAgainstSchema(schema, openTupleWithMin, ["x", 1]).ok, false);
+
+  const openTupleWithoutMin = {
+    type: "array",
+    prefixItems: [{ type: "string" }],
+    items: { type: "boolean" },
+  };
+  assert.equal(validateAgainstSchema(schema, openTupleWithoutMin, []).ok, true);
+  assert.equal(validateAgainstSchema(schema, openTupleWithoutMin, ["x"]).ok, true);
+  assert.equal(validateAgainstSchema(schema, openTupleWithoutMin, ["x", true]).ok, true);
+  assert.equal(validateAgainstSchema(schema, openTupleWithoutMin, ["x", true, false]).ok, true);
+
+  // 9. Compatible properties + additionalProperties
+  const compatPropsMap = {
+    type: "object",
+    properties: { id: { type: "integer" } },
+    required: ["id"],
+    additionalProperties: { type: "number" },
+  };
+  assert.equal(validateAgainstSchema(schema, compatPropsMap, { id: 1, count: 2.5 }).ok, true);
+  assert.equal(validateAgainstSchema(schema, compatPropsMap, { id: 1, count: "bad" }).ok, false);
 });

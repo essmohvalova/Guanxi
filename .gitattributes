@@ -1,0 +1,2 @@
+fixtures/schema/*.json text eol=lf
+packages/contract-ts/src/index.ts text eol=lf

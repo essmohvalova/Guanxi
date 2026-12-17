@@ -71,10 +71,11 @@ def check_skills(root: Path, errors: list[str]) -> None:
         sm = d / "SKILL.md"
         record_check(errors, sm.is_file(), f"Skill directory {d.name} missing SKILL.md")
         if sm.is_file():
+            rel = sm.relative_to(root).as_posix()
             txt = sm.read_text(encoding="utf-8")
-            record_check(errors, txt.startswith("---\n"), f"{sm.relative_to(root)} missing YAML frontmatter")
-            record_check(errors, f"name: {d.name}" in txt, f"{sm.relative_to(root)} frontmatter name mismatch")
-            record_check(errors, "description:" in txt, f"{sm.relative_to(root)} missing description in frontmatter")
+            record_check(errors, txt.startswith("---\n"), f"{rel} missing YAML frontmatter")
+            record_check(errors, f"name: {d.name}" in txt, f"{rel} frontmatter name mismatch")
+            record_check(errors, "description:" in txt, f"{rel} missing description in frontmatter")
 
 
 def check_adrs_and_rfcs(root: Path, errors: list[str]) -> None:
@@ -247,10 +248,11 @@ def check_golden_fixtures(root: Path, errors: list[str]) -> None:
     files = list(gdir.glob("*.json"))
     record_check(errors, len(files) >= 1, "Expected >= 1 golden JSON fixture in fixtures/golden/")
     for fp in files:
+        rel = fp.relative_to(root).as_posix()
         try:
             json.loads(fp.read_text(encoding="utf-8"))
         except Exception as exc:
-            record_check(errors, False, f"Invalid JSON in {fp.relative_to(root)}: {exc}")
+            record_check(errors, False, f"Invalid JSON in {rel}: {exc}")
 
 
 def check_schema_fixtures(root: Path, errors: list[str]) -> None:
@@ -261,15 +263,16 @@ def check_schema_fixtures(root: Path, errors: list[str]) -> None:
     files = sorted(sdir.glob("*.json"))
     record_check(errors, len(files) >= 1, "Expected >= 1 JSON Schema file in fixtures/schema/")
     for fp in files:
+        rel = fp.relative_to(root).as_posix()
         try:
             data = json.loads(fp.read_text(encoding="utf-8"))
         except Exception as exc:
-            record_check(errors, False, f"Invalid JSON in {fp.relative_to(root)}: {exc}")
+            record_check(errors, False, f"Invalid JSON in {rel}: {exc}")
             continue
         record_check(
             errors,
             isinstance(data, dict),
-            f"Expected JSON object in schema file {fp.relative_to(root)}",
+            f"Expected JSON object in schema file {rel}",
         )
 
 
