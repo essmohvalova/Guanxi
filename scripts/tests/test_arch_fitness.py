@@ -289,6 +289,12 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             self.assertIn("docs/broken.md:2", errors[0])
             self.assertIn("no-such-file.md#top", errors[0])
 
+    def _create_symlink_or_skip(self, link_path: pathlib.Path, target_path: pathlib.Path) -> None:
+        try:
+            link_path.symlink_to(target_path)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlink creation unavailable in this environment: {exc}")
+
     def test_link_escaping_repo_root_fails_even_if_target_exists(self) -> None:
         with tempfile.TemporaryDirectory() as outer:
             outer_path = pathlib.Path(outer)
@@ -297,15 +303,12 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             ws = outer_path / "repo"
             (ws / "docs").mkdir(parents=True)
             (ws / "README.md").write_text("# Root\n", encoding="utf-8")
-            symlink_escape = ws / "docs" / "sym.txt"
-            symlink_escape.symlink_to(outside_file)
             (ws / "docs" / "escape.md").write_text(
                 "\n".join(
                     [
                         "[escape](../../secret.txt)",
                         "[reenter](../../repo/README.md)",
                         "[phantom](does-not-exist/../../README.md)",
-                        "[sym](sym.txt)",
                         "[abs](/etc/hosts)",
                         "[win-drive](C:/repo/README.md)",
                         r"[win-slash](sub\target.md)",
@@ -317,30 +320,40 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             errors: list[str] = []
             arch_fitness.check_docs_relative_links(ws, errors)
             joined = "\n".join(errors)
-            self.assertEqual(len(errors), 7, f"Unexpected errors: {errors}")
+            self.assertEqual(len(errors), 6, f"Unexpected errors: {errors}")
             self.assertIn("../../secret.txt", joined)
             self.assertIn("../../repo/README.md", joined)
             self.assertIn("does-not-exist/../../README.md", joined)
-            self.assertIn("sym.txt", joined)
             self.assertIn("/etc/hosts", joined)
             self.assertIn("C:/repo/README.md", joined)
             self.assertIn(r"sub\target.md", joined)
 
-    def test_markdown_source_symlinks_escaping_or_dangling_fail_closed(self) -> None:
+    def test_symlink_target_and_source_escaping_or_dangling_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as outer:
             outer_path = pathlib.Path(outer)
+            outside_file = outer_path / "outside.txt"
+            outside_file.write_text("Outside\n", encoding="utf-8")
             outside_md = outer_path / "outside.md"
             outside_md.write_text("# Outside\n", encoding="utf-8")
             ws = outer_path / "repo"
-            (ws / "docs").mkdir(parents=True)
-            (ws / "docs" / "escape_src.md").symlink_to(outside_md)
-            (ws / "docs" / "dangling_src.md").symlink_to(ws / "docs" / "does-not-exist.md")
-            errors: list[str] = []
-            arch_fitness.check_docs_relative_links(ws, errors)
-            joined = "\n".join(errors)
-            self.assertEqual(len(errors), 2, f"Unexpected errors: {errors}")
-            self.assertIn("escape_src.md", joined)
-            self.assertIn("dangling_src.md", joined)
+            (ws / "docs" / "adrs").mkdir(parents=True)
+            (ws / "docs" / "adrs" / "README.md").write_text("# ADRs\nADR-0001-escape.md\n", encoding="utf-8")
+            self._create_symlink_or_skip(ws / "docs" / "sym.txt", outside_file)
+            self._create_symlink_or_skip(ws / "docs" / "escape_src.md", outside_md)
+            self._create_symlink_or_skip(ws / "docs" / "dangling_src.md", ws / "docs" / "does-not-exist.md")
+            self._create_symlink_or_skip(ws / "docs" / "adrs" / "ADR-0001-escape.md", outside_md)
+            (ws / "docs" / "link_to_sym.md").write_text("[sym](sym.txt)\n", encoding="utf-8")
+
+            link_errors: list[str] = []
+            arch_fitness.check_docs_relative_links(ws, link_errors)
+            link_joined = "\n".join(link_errors)
+            self.assertIn("sym.txt", link_joined)
+            self.assertIn("escape_src.md", link_joined)
+            self.assertIn("dangling_src.md", link_joined)
+
+            adr_errors: list[str] = []
+            arch_fitness.check_adrs_and_rfcs(ws, adr_errors)
+            self.assertIn("Markdown source escapes repository root: docs/adrs/ADR-0001-escape.md", "\n".join(adr_errors))
 
     def test_multiline_links_and_block_code_containers_handled_accurately(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -349,16 +362,29 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             (ws / "docs" / "multi.md").write_text(
                 "\n".join(
                     [
-                        "# Multiline & Containers",
+                        "# Heading",
+                        "    [indented-after-heading-ignored](missing-heading-code.md)",
                         "",
                         "    [indented-code-ignored](missing-indented.md)",
+                        "",
+                        "- list item",
+                        "",
+                        "    [list-continuation-escape](../../outside-list.md)",
                         "",
                         "> ```markdown",
                         "> [blockquoted-fence-ignored](missing-bq.md)",
                         "> ```",
                         "",
+                        "> ~~~",
+                        "> unclosed fence inside blockquote",
+                        "",
+                        "[after-bq-escape](../../outside-after-bq.md)",
+                        "",
                         "Start `multiline code span",
                         "[span-ignored](missing-span.md)` end.",
+                        "",
+                        "[unfinished](https://example.com",
+                        "[valid-after-unfinished](../../outside-after-unfinished.md)",
                         "",
                         "[multiline-inline](",
                         "../../outside-inline.md",
@@ -374,9 +400,13 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             errors: list[str] = []
             arch_fitness.check_docs_relative_links(ws, errors)
             joined = "\n".join(errors)
-            self.assertEqual(len(errors), 2, f"Expected exactly 2 errors, got: {errors}")
+            self.assertEqual(len(errors), 5, f"Expected exactly 5 errors, got: {errors}")
+            self.assertIn("outside-list.md", joined)
+            self.assertIn("outside-after-bq.md", joined)
+            self.assertIn("outside-after-unfinished.md", joined)
             self.assertIn("outside-inline.md", joined)
             self.assertIn("outside-ref.md", joined)
+            self.assertNotIn("missing-heading-code.md", joined)
             self.assertNotIn("missing-indented.md", joined)
             self.assertNotIn("missing-bq.md", joined)
             self.assertNotIn("missing-span.md", joined)

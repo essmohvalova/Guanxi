@@ -14,10 +14,49 @@ use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::path::Path;
 #[cfg(unix)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
 use std::sync::mpsc;
 #[cfg(unix)]
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+const MAX_CONCURRENT_UNIX_CONNECTS: usize = 8;
+
+#[cfg(unix)]
+static ACTIVE_UNIX_CONNECTS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(unix)]
+struct UnixConnectPermit;
+
+#[cfg(unix)]
+impl UnixConnectPermit {
+    fn try_acquire() -> Option<Self> {
+        let mut current = ACTIVE_UNIX_CONNECTS.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_CONCURRENT_UNIX_CONNECTS {
+                return None;
+            }
+            match ACTIVE_UNIX_CONNECTS.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixConnectPermit {
+    fn drop(&mut self) {
+        ACTIVE_UNIX_CONNECTS.fetch_sub(1, Ordering::Release);
+    }
+}
 
 use guanxi_contract::agui::{PanelActionAck, PanelActionCallback};
 use guanxi_contract::capability::{CapabilityInvocation, CapabilityInvocationResult};
@@ -220,11 +259,13 @@ impl GuanxidRpcClient {
     #[cfg(unix)]
     pub fn connect_unix(path: impl AsRef<Path>, timeout: Duration) -> Result<Self, ClientError> {
         validate_timeout(timeout)?;
+        let permit = UnixConnectPermit::try_acquire().ok_or(ClientError::Timeout)?;
         let path_owned = path.as_ref().to_path_buf();
         let (tx, rx) = mpsc::channel();
         thread::Builder::new()
             .name("guanxid-unix-connect".into())
             .spawn(move || {
+                let _permit = permit;
                 let res = UnixStream::connect(&path_owned);
                 // If the caller already timed out, dropping the SendError closes the socket.
                 let _ = tx.send(res);
@@ -1105,12 +1146,14 @@ mod tests {
 
         let mut client =
             GuanxidRpcClient::connect_tcp(addr, Duration::from_secs(2)).expect("connect");
-        // First read populates BufReader with the second frame as well.
+        // First read consumes frame 1; then explicitly populate BufReader with frame 2 so this
+        // test does not rely on TCP segment coalescing.
         let first = client
             .read_bounded_frame(Instant::now() + Duration::from_secs(2))
             .expect("first frame");
         assert!(!first.is_empty());
-        assert!(!client.reader.buffer().is_empty());
+        let prebuffered = client.reader.fill_buf().expect("prebuffer second frame");
+        assert!(!prebuffered.is_empty());
 
         // Second read with an already-expired deadline MUST fail with Timeout and poison.
         let expired = Instant::now()
@@ -1123,6 +1166,29 @@ mod tests {
         assert!(!client.is_open());
 
         handle.join().expect("server thread join");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_connect_permit_enforces_bounded_admission_and_releases_on_drop() {
+        let mut held = Vec::new();
+        while let Some(p) = UnixConnectPermit::try_acquire() {
+            held.push(p);
+        }
+        assert!(
+            held.len() <= MAX_CONCURRENT_UNIX_CONNECTS,
+            "acquired permits must not exceed MAX_CONCURRENT_UNIX_CONNECTS"
+        );
+        // While saturated, connect_unix must fail closed immediately with Timeout.
+        let err = GuanxidRpcClient::connect_unix(
+            "/tmp/nonexistent-gx-saturated.sock",
+            Duration::from_millis(50),
+        )
+        .expect_err("saturated unix connect admission must fail closed");
+        assert!(matches!(err, ClientError::Timeout));
+
+        drop(held);
+        assert!(UnixConnectPermit::try_acquire().is_some());
     }
 
     #[test]

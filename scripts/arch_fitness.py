@@ -79,9 +79,41 @@ def check_skills(root: Path, errors: list[str]) -> None:
             record_check(errors, "description:" in txt, f"{rel} missing description in frontmatter")
 
 
+def _read_safe_repo_markdown(
+    root_resolved: Path,
+    root: Path,
+    md_path: Path,
+    errors: list[str],
+) -> str | None:
+    """Resolve `md_path` strictly inside `root_resolved`, verify regular file, and read UTF-8."""
+    rel_md = md_path.relative_to(root).as_posix()
+    try:
+        md_resolved = md_path.resolve(strict=True)
+    except (FileNotFoundError, NotADirectoryError, RuntimeError, OSError) as exc:
+        errors.append(f"Unreadable or broken markdown source {rel_md}: {exc}")
+        return None
+    if not md_resolved.is_relative_to(root_resolved):
+        errors.append(f"Markdown source escapes repository root: {rel_md}")
+        return None
+    if not md_resolved.is_file():
+        errors.append(f"Markdown source is not a regular file: {rel_md}")
+        return None
+    try:
+        return md_resolved.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        errors.append(f"Failed to read markdown source {rel_md}: {exc}")
+        return None
+
+
 def check_adrs_and_rfcs(root: Path, errors: list[str]) -> None:
+    root_resolved = root.resolve()
     adr_dir = root / "docs" / "adrs"
-    adr_readme = (adr_dir / "README.md").read_text(encoding="utf-8") if (adr_dir / "README.md").is_file() else ""
+    adr_readme_p = adr_dir / "README.md"
+    adr_readme = (
+        (_read_safe_repo_markdown(root_resolved, root, adr_readme_p, errors) or "")
+        if adr_readme_p.exists() or adr_readme_p.is_symlink()
+        else ""
+    )
     record_check(errors, bool(adr_readme), "Missing docs/adrs/README.md")
     adr_files = sorted(p for p in adr_dir.glob("ADR-*.md"))
     record_check(errors, len(adr_files) >= 3, f"Expected >= 3 ADRs, found {len(adr_files)}")
@@ -96,31 +128,43 @@ def check_adrs_and_rfcs(root: Path, errors: list[str]) -> None:
     for p in adr_files:
         record_check(errors, re.match(r"^ADR-\d{4}-[a-z0-9.-]+\.md$", p.name) is not None, f"Bad ADR filename: {p.name}")
         record_check(errors, p.name in adr_readme, f"{p.name} is not indexed in docs/adrs/README.md")
-        txt = p.read_text(encoding="utf-8")
+        txt = _read_safe_repo_markdown(root_resolved, root, p, errors)
+        if txt is None:
+            continue
         for sec in required_adr_sections:
             record_check(errors, sec in txt, f"{p.name} missing required section '{sec}'")
 
     rfc_dir = root / "docs" / "rfcs"
-    rfc_readme = (rfc_dir / "README.md").read_text(encoding="utf-8") if (rfc_dir / "README.md").is_file() else ""
+    rfc_readme_p = rfc_dir / "README.md"
+    rfc_readme = (
+        (_read_safe_repo_markdown(root_resolved, root, rfc_readme_p, errors) or "")
+        if rfc_readme_p.exists() or rfc_readme_p.is_symlink()
+        else ""
+    )
     record_check(errors, bool(rfc_readme), "Missing docs/rfcs/README.md")
     rfc_files = sorted(p for p in rfc_dir.glob("RFC-*.md"))
     record_check(errors, len(rfc_files) >= 1, "Expected >= 1 RFC in docs/rfcs/")
     for p in rfc_files:
         record_check(errors, re.match(r"^RFC-\d{4}-[a-z0-9.-]+\.md$", p.name) is not None, f"Bad RFC filename: {p.name}")
         record_check(errors, p.name in rfc_readme, f"{p.name} is not indexed in docs/rfcs/README.md")
+        _read_safe_repo_markdown(root_resolved, root, p, errors)
 
 
 def check_external_docs_index(root: Path, errors: list[str]) -> None:
+    root_resolved = root.resolve()
     ext_dir = root / "docs" / "external"
     readme_p = ext_dir / "README.md"
-    record_check(errors, readme_p.is_file(), "Missing docs/external/README.md")
-    if not readme_p.is_file():
+    if not (readme_p.exists() or readme_p.is_symlink()):
+        record_check(errors, False, "Missing docs/external/README.md")
         return
-    readme = readme_p.read_text(encoding="utf-8")
-    cards = sorted(p.name for p in ext_dir.glob("*.md") if p.name != "README.md")
+    readme = _read_safe_repo_markdown(root_resolved, root, readme_p, errors)
+    if readme is None:
+        return
+    cards = sorted(p for p in ext_dir.glob("*.md") if p.name != "README.md")
     record_check(errors, len(cards) >= 1, "docs/external/ must contain external tool cards")
     for card in cards:
-        record_check(errors, card in readme, f"External doc card docs/external/{card} is not listed in docs/external/README.md")
+        record_check(errors, card.name in readme, f"External doc card docs/external/{card.name} is not listed in docs/external/README.md")
+        _read_safe_repo_markdown(root_resolved, root, card, errors)
 
 
 def check_crate_boundaries(root: Path, errors: list[str], cargo_bin: str | None = None) -> None:
@@ -277,21 +321,27 @@ def check_schema_fixtures(root: Path, errors: list[str]) -> None:
         )
 
 
-def _strip_blockquote_prefix(line: str) -> str:
-    """Strip leading CommonMark blockquote markers (`>`) while preserving inner indentation."""
+def _strip_blockquote_prefix(line: str) -> tuple[int, str]:
+    """Strip leading CommonMark blockquote markers (`>`), returning `(bq_depth, inner_line)`."""
     pos = 0
+    depth = 0
     n = len(line)
     while True:
         spaces = 0
         while pos + spaces < n and spaces < 3 and line[pos + spaces] == " ":
             spaces += 1
         if pos + spaces < n and line[pos + spaces] == ">":
+            depth += 1
             pos += spaces + 1
             if pos < n and line[pos] == " ":
                 pos += 1
         else:
             break
-    return line[pos:]
+    return depth, line[pos:]
+
+
+_LIST_MARKER_RE = re.compile(r"^([ ]{0,3})([-+*]|\d{1,9}[.)])([ \t]+|$)")
+_ATX_HEADING_RE = re.compile(r"^[ ]{0,3}#{1,6}(?:[ \t]|$)")
 
 
 def _mask_markdown_code_and_blocks(text: str) -> str:
@@ -301,16 +351,23 @@ def _mask_markdown_code_and_blocks(text: str) -> str:
     masked_lines: list[str] = []
     fence_char: str | None = None
     fence_len = 0
-    prev_blank_or_indented = True
+    fence_bq_depth = 0
+    can_start_indented_code = True
+    list_content_indent: int | None = None
 
     for raw_line in lines:
-        inner = _strip_blockquote_prefix(raw_line)
+        bq_depth, inner = _strip_blockquote_prefix(raw_line)
+
+        # CommonMark §5.1: leaving a blockquote implicitly closes any fenced code block opened inside it.
+        if fence_char is not None and bq_depth < fence_bq_depth:
+            fence_char = None
+            fence_len = 0
+            fence_bq_depth = 0
+
         if not inner.strip():
-            if fence_char is not None:
-                masked_lines.append("")
-            else:
-                masked_lines.append("")
-                prev_blank_or_indented = True
+            masked_lines.append("")
+            if fence_char is None:
+                can_start_indented_code = True
             continue
 
         stripped = inner.lstrip(" ")
@@ -322,7 +379,22 @@ def _mask_markdown_code_and_blocks(text: str) -> str:
                 if not rest.strip():
                     fence_char = None
                     fence_len = 0
+                    fence_bq_depth = 0
+                    can_start_indented_code = True
             masked_lines.append("")
+            continue
+
+        # Update list container tracking: indented continuation stays inside the list item;
+        # a non-indented non-list line exits the list container.
+        if list_content_indent is not None and indent < list_content_indent:
+            list_content_indent = None
+
+        list_match = _LIST_MARKER_RE.match(inner)
+        if list_match:
+            marker_end = list_match.end()
+            list_content_indent = marker_end if marker_end > len(list_match.group(1)) + len(list_match.group(2)) else len(list_match.group(1)) + len(list_match.group(2)) + 1
+            masked_lines.append(inner)
+            can_start_indented_code = False
             continue
 
         if indent <= 3 and (stripped.startswith("```") or stripped.startswith("~~~")):
@@ -334,18 +406,21 @@ def _mask_markdown_code_and_blocks(text: str) -> str:
             if run >= 3 and (ch != "`" or "`" not in stripped[run:]):
                 fence_char = ch
                 fence_len = run
+                fence_bq_depth = bq_depth
                 masked_lines.append("")
-                prev_blank_or_indented = False
+                can_start_indented_code = False
                 continue
 
-        # CommonMark §4.4: 4-space or tab-indented code block (cannot interrupt a paragraph).
-        if prev_blank_or_indented and (indent >= 4 or inner.startswith("\t")):
+        # CommonMark §4.4: indented code block (4+ spaces relative to active container; cannot interrupt a paragraph).
+        code_indent_threshold = (list_content_indent + 4) if list_content_indent is not None else 4
+        if can_start_indented_code and (indent >= code_indent_threshold or (list_content_indent is None and inner.startswith("\t"))):
             masked_lines.append("")
-            prev_blank_or_indented = True
+            can_start_indented_code = True
             continue
 
         masked_lines.append(inner)
-        prev_blank_or_indented = False
+        # ATX headings do not form paragraphs, so an indented code block may immediately follow one.
+        can_start_indented_code = _ATX_HEADING_RE.match(inner) is not None
 
     # Mask single-line and multiline inline code spans (CommonMark §6.1) within each paragraph
     # (separated by blank lines), preserving '\n' characters.
@@ -500,17 +575,50 @@ def _extract_markdown_link_targets_with_lines(masked: str) -> list[tuple[int, st
             dest = masked[dest_start:pos].strip()
             close_pos = pos
 
-        # Scan optional whitespace/title until closing `)` (stopping on blank line).
-        blank_hit = False
-        while close_pos < n and masked[close_pos] != ")":
-            if masked[close_pos] == "\n" and close_pos + 1 < n and masked[close_pos + 1] == "\n":
-                blank_hit = True
-                break
-            if masked[close_pos] == "\\" and close_pos + 1 < n:
-                close_pos += 2
+        # Strictly validate optional CommonMark link title + whitespace before closing `)`.
+        # Never swallow arbitrary malformed text across lines into a fake title.
+        def _skip_opt_ws_and_one_nl(cursor: int) -> int | None:
+            nl = 0
+            while cursor < n and masked[cursor] in (" ", "\t", "\n"):
+                if masked[cursor] == "\n":
+                    nl += 1
+                    if nl > 1:
+                        return None
+                cursor += 1
+            return cursor
+
+        after_dest = _skip_opt_ws_and_one_nl(close_pos)
+        if after_dest is None or after_dest >= n:
+            i = idx + 2
+            continue
+
+        if masked[after_dest] == ")":
+            close_pos = after_dest
+        elif after_dest > close_pos and masked[after_dest] in ('"', "'", "("):
+            open_delim = masked[after_dest]
+            close_delim = ")" if open_delim == "(" else open_delim
+            tpos = after_dest + 1
+            title_ok = False
+            while tpos < n:
+                if masked[tpos] == "\n" and tpos + 1 < n and masked[tpos + 1] == "\n":
+                    break
+                if masked[tpos] == "\\" and tpos + 1 < n:
+                    tpos += 2
+                    continue
+                if masked[tpos] == close_delim:
+                    tpos += 1
+                    title_ok = True
+                    break
+                tpos += 1
+            if not title_ok:
+                i = idx + 2
                 continue
-            close_pos += 1
-        if blank_hit or close_pos >= n:
+            after_title = _skip_opt_ws_and_one_nl(tpos)
+            if after_title is None or after_title >= n or masked[after_title] != ")":
+                i = idx + 2
+                continue
+            close_pos = after_title
+        else:
             i = idx + 2
             continue
 
@@ -550,21 +658,8 @@ def check_docs_relative_links(root: Path, errors: list[str]) -> None:
 
     for md_path in md_files:
         rel_md = md_path.relative_to(root).as_posix()
-        try:
-            md_resolved = md_path.resolve(strict=True)
-        except (FileNotFoundError, NotADirectoryError, RuntimeError, OSError) as exc:
-            errors.append(f"Unreadable or broken markdown source {rel_md}: {exc}")
-            continue
-        if not md_resolved.is_relative_to(root_resolved):
-            errors.append(f"Markdown source escapes repository root: {rel_md}")
-            continue
-        if not md_resolved.is_file():
-            errors.append(f"Markdown source is not a regular file: {rel_md}")
-            continue
-        try:
-            content = md_resolved.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            errors.append(f"Failed to read markdown source {rel_md}: {exc}")
+        content = _read_safe_repo_markdown(root_resolved, root, md_path, errors)
+        if content is None:
             continue
 
         rel_parent = md_path.relative_to(root).parent
