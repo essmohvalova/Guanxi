@@ -907,6 +907,86 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             self.assertIsNone(resolved)
             self.assertEqual(err_kind, "symlink_budget")
 
+    def test_symlinked_source_aliases_share_cache_and_budget_across_docs_and_fixtures(self) -> None:
+        real_readlink = arch_fitness.os.readlink
+
+        # 1. Shared 10-hop chain referenced by 32 source aliases across docs/, fixtures/golden/, fixtures/schema/.
+        cases = [
+            ("docs", "md", "README.md", "# Real\n", arch_fitness.check_docs_relative_links),
+            ("fixtures/golden", "json", "real.json", '{"ok": true}\n', arch_fitness.check_golden_fixtures),
+            ("fixtures/schema", "json", "real.json", '{"$defs": {}}\n', arch_fitness.check_schema_fixtures),
+        ]
+        for rel_dir, ext, target_name, target_body, checker_fn in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                ws = pathlib.Path(tmp)
+                base = ws / rel_dir
+                (base / "sub").mkdir(parents=True)
+                (base / target_name).write_text(target_body, encoding="utf-8")
+
+                for idx in range(10):
+                    nxt = target_name if idx == 9 else f"z{idx + 1}"
+                    self._create_symlink_or_skip(base / f"z{idx}", pathlib.Path("sub/../" * 20 + nxt))
+                for idx in range(32):
+                    self._create_symlink_or_skip(base / f"alias{idx}.{ext}", pathlib.Path("z0"))
+
+                ws_resolved_str = str(ws.resolve())
+                chain_readlinks = 0
+                total_readlinks = 0
+
+                def counting_readlink(path):
+                    nonlocal chain_readlinks, total_readlinks
+                    p_str = str(path)
+                    if p_str.startswith(ws_resolved_str):
+                        total_readlinks += 1
+                        if pathlib.Path(p_str).name.startswith("z"):
+                            chain_readlinks += 1
+                    return real_readlink(path)
+
+                errors: list[str] = []
+                with mock.patch.object(arch_fitness.os, "readlink", side_effect=counting_readlink):
+                    checker_fn(ws, errors)
+
+                self.assertEqual(len(errors), 32, f"{rel_dir}: expected 32 symlink-source errors, got {errors[:5]}")
+                for err in errors:
+                    self.assertTrue(
+                        err.startswith("Forbidden symlinked "),
+                        f"{rel_dir}: unexpected diagnostic: {err}",
+                    )
+                self.assertEqual(
+                    chain_readlinks,
+                    10,
+                    f"{rel_dir}: expected shared 10-hop chain read once (10), got {chain_readlinks}",
+                )
+                self.assertLessEqual(
+                    total_readlinks,
+                    42,
+                    f"{rel_dir}: expected <= 42 total in-repo readlinks, got {total_readlinks}",
+                )
+
+        # 2. Disjoint bloated source aliases must hit the cumulative symlink budget and stop early.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            docs = ws / "docs"
+            (docs / "sub").mkdir(parents=True)
+            (docs / "README.md").write_text("# Real\n", encoding="utf-8")
+            for idx in range(10):
+                self._create_symlink_or_skip(
+                    docs / f"d{idx}.md",
+                    pathlib.Path("sub/../" * 10 + "README.md"),
+                )
+
+            budget_errors: list[str] = []
+            with mock.patch.object(arch_fitness, "_DEFAULT_SYMLINK_BUDGET", 50):
+                arch_fitness.check_docs_relative_links(ws, budget_errors)
+
+            joined = "\n".join(budget_errors)
+            self.assertIn("Symlink expansion budget exceeded", joined)
+            self.assertLess(
+                len(budget_errors),
+                10,
+                f"Expected early abort on symlink budget exhaustion, got {len(budget_errors)} errors: {budget_errors}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

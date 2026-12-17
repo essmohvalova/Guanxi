@@ -52,6 +52,9 @@ def _has_trailing_dir_syntax(raw_path: str) -> bool:
     )
 
 
+_DEFAULT_SYMLINK_BUDGET = 20_000
+
+
 def _resolve_repo_path_strict_counted(
     root_resolved: Path,
     root: Path,
@@ -76,9 +79,9 @@ def _resolve_repo_path_strict_counted(
 
     while queue:
         if inside_symlink and symlink_budget is not None:
-            if symlink_budget[0] <= 0:
-                return None, "symlink_budget", max_symlinks + 1, None, True
             symlink_budget[0] -= 1
+            if symlink_budget[0] < 0:
+                return None, "symlink_budget", max_symlinks + 1, None, True
 
         seg = queue.popleft()
         if seg == ".":
@@ -242,6 +245,8 @@ def _read_safe_repo_text(
     errors: list[str],
     *,
     kind_label: str,
+    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] | None = None,
+    symlink_budget: list[int] | None = None,
 ) -> str | None:
     """Resolve `file_path` strictly inside `root_resolved` (component-by-component), verify regular
     non-symlink file, and read UTF-8."""
@@ -252,7 +257,12 @@ def _read_safe_repo_text(
         root_resolved,
         rel_path,
         require_dir=False,
+        symlink_cache=symlink_cache,
+        symlink_budget=symlink_budget,
     )
+    if err_kind == "symlink_budget":
+        errors.append(f"Symlink expansion budget exceeded while reading {kind_label.lower()}: {rel_path}")
+        return None
     if err_kind == "escape":
         errors.append(f"{kind_label} escapes repository root: {rel_path}")
         return None
@@ -280,6 +290,9 @@ def _read_safe_repo_markdown(
     root: Path,
     md_path: Path,
     errors: list[str],
+    *,
+    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] | None = None,
+    symlink_budget: list[int] | None = None,
 ) -> str | None:
     """Resolve `md_path` strictly inside `root_resolved` (component-by-component), verify regular
     non-symlink file, and read UTF-8."""
@@ -289,6 +302,8 @@ def _read_safe_repo_markdown(
         md_path,
         errors,
         kind_label="Markdown source",
+        symlink_cache=symlink_cache,
+        symlink_budget=symlink_budget,
     )
 
 
@@ -298,6 +313,9 @@ def _resolve_safe_repo_dir(
     rel_dir: str,
     errors: list[str],
     missing_msg: str,
+    *,
+    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] | None = None,
+    symlink_budget: list[int] | None = None,
 ) -> Path | None:
     """Validate that `rel_dir` exists and resolves strictly inside `root_resolved` as a directory
     BEFORE any filesystem enumeration (`iterdir`/`glob`/`rglob`) is attempted."""
@@ -311,7 +329,12 @@ def _resolve_safe_repo_dir(
         root_resolved,
         rel_dir,
         require_dir=True,
+        symlink_cache=symlink_cache,
+        symlink_budget=symlink_budget,
     )
+    if err_kind == "symlink_budget":
+        errors.append(f"Symlink expansion budget exceeded while resolving directory: {rel_dir}")
+        return None
     if err_kind == "escape":
         errors.append(f"Directory escapes repository root: {rel_dir}")
         return None
@@ -323,13 +346,24 @@ def _resolve_safe_repo_dir(
 
 def check_root_maps(root: Path, errors: list[str]) -> None:
     root_resolved = root.resolve()
+    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] = {}
+    symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
     limits = {"AGENTS.md": 110, "CLAUDE.md": 40, "GEMINI.md": 40}
     for rel, max_lines in limits.items():
         p = root / rel
         if not (p.exists() or p.is_symlink()):
             record_check(errors, False, f"Missing root navigation map: {rel}")
             continue
-        txt = _read_safe_repo_markdown(root_resolved, root, p, errors)
+        txt = _read_safe_repo_markdown(
+            root_resolved,
+            root,
+            p,
+            errors,
+            symlink_cache=symlink_cache,
+            symlink_budget=symlink_budget,
+        )
+        if symlink_budget[0] < 0:
+            return
         if txt is None:
             continue
         lines = txt.splitlines()
@@ -340,6 +374,8 @@ def check_root_maps(root: Path, errors: list[str]) -> None:
 
 def check_skills(root: Path, errors: list[str]) -> None:
     root_resolved = root.resolve()
+    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] = {}
+    symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
     expected = {
         "guanxi-research-rfc",
         "guanxi-adr",
@@ -349,16 +385,31 @@ def check_skills(root: Path, errors: list[str]) -> None:
         "guanxi-verify-ship",
     }
     skills_dir = _resolve_safe_repo_dir(
-        root_resolved, root, ".agents/skills", errors, "Missing .agents/skills/ directory"
+        root_resolved,
+        root,
+        ".agents/skills",
+        errors,
+        "Missing .agents/skills/ directory",
+        symlink_cache=symlink_cache,
+        symlink_budget=symlink_budget,
     )
-    if skills_dir is None:
+    if skills_dir is None or symlink_budget[0] < 0:
         return
     valid_skill_dirs: list[Path] = []
     for d in sorted(skills_dir.iterdir()):
         rel_d = d.relative_to(root).as_posix()
         resolved_d, err_kind = _resolve_repo_path_strict(
-            root_resolved, root, root_resolved, rel_d, require_dir=True
+            root_resolved,
+            root,
+            root_resolved,
+            rel_d,
+            require_dir=True,
+            symlink_cache=symlink_cache,
+            symlink_budget=symlink_budget,
         )
+        if err_kind == "symlink_budget":
+            errors.append(f"Symlink expansion budget exceeded while resolving directory: {rel_d}")
+            return
         if err_kind == "escape":
             errors.append(f"Directory escapes repository root: {rel_d}")
             continue
@@ -375,7 +426,16 @@ def check_skills(root: Path, errors: list[str]) -> None:
             record_check(errors, False, f"Skill directory {d.name} missing SKILL.md")
             continue
         rel = sm.relative_to(root).as_posix()
-        txt = _read_safe_repo_markdown(root_resolved, root, sm, errors)
+        txt = _read_safe_repo_markdown(
+            root_resolved,
+            root,
+            sm,
+            errors,
+            symlink_cache=symlink_cache,
+            symlink_budget=symlink_budget,
+        )
+        if symlink_budget[0] < 0:
+            return
         if txt is None:
             continue
         record_check(errors, txt.startswith("---\n"), f"{rel} missing YAML frontmatter")
@@ -385,16 +445,38 @@ def check_skills(root: Path, errors: list[str]) -> None:
 
 def check_adrs_and_rfcs(root: Path, errors: list[str]) -> None:
     root_resolved = root.resolve()
+    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] = {}
+    symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
     adr_dir = _resolve_safe_repo_dir(
-        root_resolved, root, "docs/adrs", errors, "Missing docs/adrs/ directory"
+        root_resolved,
+        root,
+        "docs/adrs",
+        errors,
+        "Missing docs/adrs/ directory",
+        symlink_cache=symlink_cache,
+        symlink_budget=symlink_budget,
     )
+    if symlink_budget[0] < 0:
+        return
     if adr_dir is not None:
         adr_readme_p = adr_dir / "README.md"
         adr_readme = (
-            (_read_safe_repo_markdown(root_resolved, root, adr_readme_p, errors) or "")
+            (
+                _read_safe_repo_markdown(
+                    root_resolved,
+                    root,
+                    adr_readme_p,
+                    errors,
+                    symlink_cache=symlink_cache,
+                    symlink_budget=symlink_budget,
+                )
+                or ""
+            )
             if adr_readme_p.exists() or adr_readme_p.is_symlink()
             else ""
         )
+        if symlink_budget[0] < 0:
+            return
         record_check(errors, bool(adr_readme), "Missing docs/adrs/README.md")
         adr_files = sorted(p for p in adr_dir.glob("ADR-*.md"))
         record_check(errors, len(adr_files) >= 3, f"Expected >= 3 ADRs, found {len(adr_files)}")
@@ -409,50 +491,112 @@ def check_adrs_and_rfcs(root: Path, errors: list[str]) -> None:
         for p in adr_files:
             record_check(errors, re.match(r"^ADR-\d{4}-[a-z0-9.-]+\.md$", p.name) is not None, f"Bad ADR filename: {p.name}")
             record_check(errors, p.name in adr_readme, f"{p.name} is not indexed in docs/adrs/README.md")
-            txt = _read_safe_repo_markdown(root_resolved, root, p, errors)
+            txt = _read_safe_repo_markdown(
+                root_resolved,
+                root,
+                p,
+                errors,
+                symlink_cache=symlink_cache,
+                symlink_budget=symlink_budget,
+            )
+            if symlink_budget[0] < 0:
+                return
             if txt is None:
                 continue
             for sec in required_adr_sections:
                 record_check(errors, sec in txt, f"{p.name} missing required section '{sec}'")
 
     rfc_dir = _resolve_safe_repo_dir(
-        root_resolved, root, "docs/rfcs", errors, "Missing docs/rfcs/ directory"
+        root_resolved,
+        root,
+        "docs/rfcs",
+        errors,
+        "Missing docs/rfcs/ directory",
+        symlink_cache=symlink_cache,
+        symlink_budget=symlink_budget,
     )
+    if symlink_budget[0] < 0:
+        return
     if rfc_dir is not None:
         rfc_readme_p = rfc_dir / "README.md"
         rfc_readme = (
-            (_read_safe_repo_markdown(root_resolved, root, rfc_readme_p, errors) or "")
+            (
+                _read_safe_repo_markdown(
+                    root_resolved,
+                    root,
+                    rfc_readme_p,
+                    errors,
+                    symlink_cache=symlink_cache,
+                    symlink_budget=symlink_budget,
+                )
+                or ""
+            )
             if rfc_readme_p.exists() or rfc_readme_p.is_symlink()
             else ""
         )
+        if symlink_budget[0] < 0:
+            return
         record_check(errors, bool(rfc_readme), "Missing docs/rfcs/README.md")
         rfc_files = sorted(p for p in rfc_dir.glob("RFC-*.md"))
         record_check(errors, len(rfc_files) >= 1, "Expected >= 1 RFC in docs/rfcs/")
         for p in rfc_files:
             record_check(errors, re.match(r"^RFC-\d{4}-[a-z0-9.-]+\.md$", p.name) is not None, f"Bad RFC filename: {p.name}")
             record_check(errors, p.name in rfc_readme, f"{p.name} is not indexed in docs/rfcs/README.md")
-            _read_safe_repo_markdown(root_resolved, root, p, errors)
+            _read_safe_repo_markdown(
+                root_resolved,
+                root,
+                p,
+                errors,
+                symlink_cache=symlink_cache,
+                symlink_budget=symlink_budget,
+            )
+            if symlink_budget[0] < 0:
+                return
 
 
 def check_external_docs_index(root: Path, errors: list[str]) -> None:
     root_resolved = root.resolve()
+    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] = {}
+    symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
     ext_dir = _resolve_safe_repo_dir(
-        root_resolved, root, "docs/external", errors, "Missing docs/external/ directory"
+        root_resolved,
+        root,
+        "docs/external",
+        errors,
+        "Missing docs/external/ directory",
+        symlink_cache=symlink_cache,
+        symlink_budget=symlink_budget,
     )
-    if ext_dir is None:
+    if ext_dir is None or symlink_budget[0] < 0:
         return
     readme_p = ext_dir / "README.md"
     if not (readme_p.exists() or readme_p.is_symlink()):
         record_check(errors, False, "Missing docs/external/README.md")
         return
-    readme = _read_safe_repo_markdown(root_resolved, root, readme_p, errors)
-    if readme is None:
+    readme = _read_safe_repo_markdown(
+        root_resolved,
+        root,
+        readme_p,
+        errors,
+        symlink_cache=symlink_cache,
+        symlink_budget=symlink_budget,
+    )
+    if readme is None or symlink_budget[0] < 0:
         return
     cards = sorted(p for p in ext_dir.glob("*.md") if p.name != "README.md")
     record_check(errors, len(cards) >= 1, "docs/external/ must contain external tool cards")
     for card in cards:
         record_check(errors, card.name in readme, f"External doc card docs/external/{card.name} is not listed in docs/external/README.md")
-        _read_safe_repo_markdown(root_resolved, root, card, errors)
+        _read_safe_repo_markdown(
+            root_resolved,
+            root,
+            card,
+            errors,
+            symlink_cache=symlink_cache,
+            symlink_budget=symlink_budget,
+        )
+        if symlink_budget[0] < 0:
+            return
 
 
 def check_crate_boundaries(root: Path, errors: list[str], cargo_bin: str | None = None) -> None:
@@ -575,16 +719,34 @@ def check_crate_boundaries(root: Path, errors: list[str], cargo_bin: str | None 
 
 def check_golden_fixtures(root: Path, errors: list[str]) -> None:
     root_resolved = root.resolve()
+    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] = {}
+    symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
     gdir = _resolve_safe_repo_dir(
-        root_resolved, root, "fixtures/golden", errors, "Missing fixtures/golden/"
+        root_resolved,
+        root,
+        "fixtures/golden",
+        errors,
+        "Missing fixtures/golden/",
+        symlink_cache=symlink_cache,
+        symlink_budget=symlink_budget,
     )
-    if gdir is None:
+    if gdir is None or symlink_budget[0] < 0:
         return
     files = sorted(gdir.glob("*.json"))
     record_check(errors, len(files) >= 1, "Expected >= 1 golden JSON fixture in fixtures/golden/")
     for fp in files:
         rel = fp.relative_to(root).as_posix()
-        txt = _read_safe_repo_text(root_resolved, root, fp, errors, kind_label="JSON fixture")
+        txt = _read_safe_repo_text(
+            root_resolved,
+            root,
+            fp,
+            errors,
+            kind_label="JSON fixture",
+            symlink_cache=symlink_cache,
+            symlink_budget=symlink_budget,
+        )
+        if symlink_budget[0] < 0:
+            return
         if txt is None:
             continue
         try:
@@ -595,16 +757,34 @@ def check_golden_fixtures(root: Path, errors: list[str]) -> None:
 
 def check_schema_fixtures(root: Path, errors: list[str]) -> None:
     root_resolved = root.resolve()
+    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] = {}
+    symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
     sdir = _resolve_safe_repo_dir(
-        root_resolved, root, "fixtures/schema", errors, "Missing fixtures/schema/"
+        root_resolved,
+        root,
+        "fixtures/schema",
+        errors,
+        "Missing fixtures/schema/",
+        symlink_cache=symlink_cache,
+        symlink_budget=symlink_budget,
     )
-    if sdir is None:
+    if sdir is None or symlink_budget[0] < 0:
         return
     files = sorted(sdir.glob("*.json"))
     record_check(errors, len(files) >= 1, "Expected >= 1 JSON Schema file in fixtures/schema/")
     for fp in files:
         rel = fp.relative_to(root).as_posix()
-        txt = _read_safe_repo_text(root_resolved, root, fp, errors, kind_label="JSON fixture")
+        txt = _read_safe_repo_text(
+            root_resolved,
+            root,
+            fp,
+            errors,
+            kind_label="JSON fixture",
+            symlink_cache=symlink_cache,
+            symlink_budget=symlink_budget,
+        )
+        if symlink_budget[0] < 0:
+            return
         if txt is None:
             continue
         try:
@@ -1774,22 +1954,37 @@ def _lexically_escapes_repo_root(rel_parent: Path, rel_target: str) -> bool:
 def check_docs_relative_links(root: Path, errors: list[str]) -> None:
     """Verify all relative markdown links in docs/**/*.md resolve inside the repository root."""
     root_resolved = root.resolve()
+    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] = {}
+    symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
     docs_dir = _resolve_safe_repo_dir(
-        root_resolved, root, "docs", errors, "Missing docs/ directory"
+        root_resolved,
+        root,
+        "docs",
+        errors,
+        "Missing docs/ directory",
+        symlink_cache=symlink_cache,
+        symlink_budget=symlink_budget,
     )
-    if docs_dir is None:
+    if docs_dir is None or symlink_budget[0] < 0:
         return
 
     md_files = sorted(docs_dir.rglob("*.md"))
     record_check(errors, len(md_files) >= 1, "Expected >= 1 markdown file under docs/")
 
-    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] = {}
-    symlink_budget = [20_000]
     link_resolution_cache: dict[tuple[Path, str, bool], tuple[Path | None, str | None]] = {}
 
     for md_path in md_files:
         rel_md = md_path.relative_to(root).as_posix()
-        content = _read_safe_repo_markdown(root_resolved, root, md_path, errors)
+        content = _read_safe_repo_markdown(
+            root_resolved,
+            root,
+            md_path,
+            errors,
+            symlink_cache=symlink_cache,
+            symlink_budget=symlink_budget,
+        )
+        if symlink_budget[0] < 0:
+            return
         if content is None:
             continue
 
@@ -1803,7 +1998,14 @@ def check_docs_relative_links(root: Path, errors: list[str]) -> None:
                 root_resolved,
                 rel_parent.as_posix(),
                 require_dir=True,
+                symlink_cache=symlink_cache,
+                symlink_budget=symlink_budget,
             )
+            if parent_err == "symlink_budget":
+                errors.append(
+                    "Symlink expansion budget exceeded while validating docs relative links"
+                )
+                return
             if start_dir is None:
                 errors.append(
                     f"Markdown source parent invalid ({parent_err}) for {rel_md}"
