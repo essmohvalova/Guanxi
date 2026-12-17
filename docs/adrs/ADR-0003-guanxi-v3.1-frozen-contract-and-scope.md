@@ -5,7 +5,7 @@
 - **Status:** `Accepted`
 - **Author:** `@MattoYuzuru`, `@essmohvalova`
 - **Area:** `area:contract`
-- **Related RFC / Issue:** [RFC-0001](../rfcs/RFC-0001-guanxi-v3.1-architecture.md)
+- **Related RFC / Issue:** [RFC-0001](../rfcs/RFC-0001-guanxi-v3.1-architecture.md), [RFC-0002](../rfcs/RFC-0002-tier0-dlp-tofu-panel-bounds-and-ui-path.md), [ADR-0004](ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md)
 
 ## Context
 
@@ -13,12 +13,12 @@
 
 ## Decision
 
-1. **Замороженный состав `crates/guanxi-contract` v1 (9 модулей):** `task_handoff` (`TaskSpec`, `HandoffEnvelope`, `VerifierVerdict`), `policy`, `vault/ipc`, `governor`, `capability`, `intake`, `mesh/ops` (включая `PeerQuotaLedgerEntry` и `PeerRevokeCommand`), `memory/otel`, `agui` (`StructuredPanel`). Wire-freeze `v0.9` + `guanxid --mock` выполняется до Нового года (`29.12.2026`), ратификация `v1.0` — на `КТ1 (21.01.2027)`.
+1. **Замороженный состав `crates/guanxi-contract` v1 (9 модулей):** `task_handoff` (`TaskSpec`, `HandoffEnvelope`, `VerifierVerdict`), `policy` (вкл. 3 общих POSIX-хелпера с запретом `"/"` и `TaintLevel`), `vault/ipc` (вкл. аддитивный DLP/TOFU-шов `DataSensitivityClass`, `DlpAction`, `DlpVerdict`, `PeerTrustScope`, `DomainTrustBinding` по [ADR-0004](ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md)), `governor`, `capability`, `intake`, `mesh/ops` (включая `PeerQuotaLedgerEntry` и `PeerRevokeCommand`), `memory/otel`, `agui` (усиленный `StructuredPanel` `depth<=32/nodes<=512/dom_units<=4_096`). Wire-freeze `v0.9` + `guanxid --mock` выполняется до Нового года (`29.12.2026`), ратификация `v1.0` (с CRUD RPC `vault.*_domain_binding`) — на `КТ1 (21.01.2027)`.
 2. **Жёсткий карантин вне Course MVP (0 строк кода до `30.04.2027`):**
-   - **`v1.1` (май 2027):** `Loro v1.21.0` CRDT, `Kopia`, `DuckLake 1.1`, MV3-расширение, `GigaAM-v3` Voice PTT, полный `SMAppService` swap, `M-LG2 / Router Eval (N >= 404)`, графовый MindMap.
-   - **`v2+`:** `Wasmtime N-2 WIT` (opaque-ID ABI + QuickJS/Starlark-in-WASM), нативные iOS/Android, полный A2UI/MCP Apps, `petgraph`/SurrealDB/PPR/Leiden, OSWorld VM-evals, LiveKit/SIP, HUD/HID.
+   - **`v1.1` (май 2027):** `Loro v1.21.0` CRDT, `Kopia`, `DuckLake 1.1`, MV3-расширение, `GigaAM-v3` Voice PTT, полный `SMAppService` swap, `M-LG2 / Router Eval (N >= 404)`, графовый MindMap, а также расширение DLP/платежей из [ADR-0004](ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md): Vault Mode D (браузерный blind-fill + `(top_origin, frame_origin)`), Google AP2 / Stripe SPT / W3C SPC, 2-шаговый Google Safe Browsing v5, Advisory Web-Search Dossier, Advisory RU NER (`WARN`), Gmail/SMS OTP.
+   - **`v2+`:** `Wasmtime N-2 WIT` (opaque-ID ABI + QuickJS/Starlark-in-WASM), нативный GPU-клиент **Zed GPUI** (миграция поверх UI-агностичного `guanxi-contract`), нативные iOS/Android, полный A2UI/MCP Apps, `petgraph`/SurrealDB/PPR/Leiden, OSWorld VM-evals, LiveKit/SIP, HUD/HID.
 3. **Отказ от архивированного `MinIO OSS` (`Rejected`):** MinIO OSS архивирован 25.04.2026; для S3-совместимого CAS в будущем используются стандартные S3 API (`If-Match` / HTTP `Date` / `409 Conflict`).
-4. **Антикризисный `P2 Cut-Line`:** зафиксированы 5 шагов контролируемой обрезки (`Win Job/DACL`, `Self-hosted CI`, `Vault Mode B`, `VPS Web/PWA`, `Вариант B Frontier`) с датами проверок `21.01`, `15.02`, `08.03` ([drip-schedule-and-roadmap.md](../process/drip-schedule-and-roadmap.md)).
+4. **Антикризисный `P2 Cut-Line`:** зафиксированы шаги контролируемой обрезки (`Cut #1` Win Job/DACL, `Cut #2` Self-hosted CI, `Cut #3` Vault Mode B, `Cut #4` VPS Web/PWA, `Cut #5` Вариант B Frontier, а также экстренный `Cut #6`: Workshop `M4` / `M-LG1` / `Chaos C7` Трек 7B / Swift `SecUI`) с датами проверок `21.01`, `15.02`, `08.03` ([drip-schedule-and-roadmap.md](../process/drip-schedule-and-roadmap.md)).
 
 ## Rejected Alternatives
 

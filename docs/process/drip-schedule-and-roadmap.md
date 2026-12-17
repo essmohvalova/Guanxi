@@ -27,12 +27,12 @@
 |---|---|---|---|
 | **`S0` · `16–30.12`** | `[P0]` Монорепо, 6 скиллов, доки v3.1, CI | **`Gate 1 (29.12)`:** `Contract v0.9` + `--mock` + выбор бюджета | `[P0]` Стенд `M0`: `inspect_harbor` + пилот TB 4.1 |
 | **`НГ` · `31.12–08.01`** | *Каникулы (`0×`)* | *Запас перед зимней сессией* | *Каникулы (`0×`)* |
-| **`S1` · `09–21.01`** | `[P0]` `guanxid` TCB (SQLCipher + Cedar) · `[P0]` старт Vault A/Gov/DeepSeek | **`Gate 2 · КТ1 (21.01)`:** `Contract v1.0`, паспорта/ТЗ руководителю, **Cut Check #1** | `[P0]` Цикл `Gen-1` (Rust на `--mock`) + `BP1/BP2` + `cap run` |
-| **`S2а` · `22.01–04.02`** | `[P0]` финал 2 LLM (`mlx/llama`) + Governor `<2с` · `[P0]` старт `Dendrem <=50K` | — | `[P0]` Compaction + `A-MAC-Lite` + ACT-R · `[P0]` старт `Tauri UI` |
-| **`S2б` · `05–15.02`** | `[P0]` финал `Dendrem` + DuckDB Lake · `[P1]` macOS Swift `SecUI` + Worktree CAS | **`Gate 3 · КТ1 Пакет (15.02)`:** 4 дока в LMS, снятие `--mock`, 1-й E2E (2 LLM), `unit.sh`, **Cut Check #2** | `[P0]` финал `Tauri UI` (Мониторинг + `StructuredPanel`) · `[P1]` `Skill Loop` + `stats.py` |
-| **`S3а` · `16.02–01.03`** | `[P0]` `iroh 1.7` (`WSS 443`/`X25519`) + Placement · `[P0]` старт Групп. квот | — | `[P0]` старт корпуса `N=80` + `T3-TTC` · `[P1]` `Workshop V1` (`M4`) |
-| **`S3б` · `02–15.03`** | `[P0]` финал Групп. квот (`<500 мс`) · `[P0]` `Sleep Handoff` + `Chaos C1–C6` | **`Gate 4 · MVP Freeze (15.03)`:** `M5`, `e2e.sh`, 5-task dry-run, тег `mvp-freeze-2027-03-15`, **Cut Check #3 (`08.03`)** | `[P0]` финал `N=80` + `T3-TTC` · `[P1]` `M-LG1 LongMemEval` + стабилизация |
-| **`S4` · `16–31.03`** | `[P0]` Чистые прогоны Tier 1, Chaos `C1–C6`, VRAM | **`Gate 5 (31.03)`:** `M5`, таблицы CIs, DuckDB Replication Package | `[P0]` Прогоны `M0..M5` + `T3-TTC` + статанализ и Pareto-графики |
+| **`S1` · `09–21.01`** | `[P0]` `guanxid` TCB (SQLCipher + Cedar + `DestinationTrustStore`) · `[P0]` старт Vault A/Tier-0 DLP/Gov/DeepSeek | **`Gate 2 · КТ1 (21.01)`:** `Contract v1.0` (`vault.*_domain_binding`), паспорта/ТЗ руководителю, **Cut Check #1** | `[P0]` Цикл `Gen-1` (Rust на `--mock`) + `BP1/BP2` + `cap run` |
+| **`S2а` · `22.01–04.02`** | `[P0]` финал 2 LLM (`mlx/llama`) + Tier-0 Keyed-`BLAKE3` EDM (`C7 7A`) + Governor `<2с` · `[P0]` старт `Dendrem <=50K` | — | `[P0]` Compaction + `A-MAC-Lite` + ACT-R · `[P0]` старт `Tauri UI` |
+| **`S2б` · `05–15.02`** | `[P0]` финал `Dendrem` + DuckDB Lake · `[P1]` macOS Swift `SecUI` (вкл. TOFU) + Worktree CAS | **`Gate 3 · КТ1 Пакет (15.02)`:** 4 дока в LMS, снятие `--mock`, 1-й E2E (2 LLM), `unit.sh`, **Cut Check #2** | `[P0]` финал `Tauri UI` (Мониторинг + `StructuredPanel` `depth<=32/nodes<=512` + 120/144 Гц чеклист) · `[P1]` `Skill Loop` + `stats.py` |
+| **`S3а` · `16.02–01.03`** | `[P0]` `iroh 1.7` (`WSS 443`/`X25519`) + Placement · `[P0]` старт Групп. квот (`OwnerLocalOnly`) | — | `[P0]` старт корпуса `N=80` + `T3-TTC` · `[P1]` `Workshop V1` (`M4`) |
+| **`S3б` · `02–15.03`** | `[P0]` финал Групп. квот (`<500 мс`) · `[P0]` `Sleep Handoff` + `Chaos C1–C7` (7A `[P0]`, 7B `[P1]`) | **`Gate 4 · MVP Freeze (15.03)`:** `M5`, `e2e.sh`, 5-task dry-run, тег `mvp-freeze-2027-03-15`, **Cut Check #3 (`08.03`)** | `[P0]` финал `N=80` + `T3-TTC` · `[P1]` `M-LG1 LongMemEval` + стабилизация |
+| **`S4` · `16–31.03`** | `[P0]` Чистые прогоны Tier 1, Chaos `C1–C7`, VRAM | **`Gate 5 (31.03)`:** `M5`, таблицы CIs, DuckDB Replication Package | `[P0]` Прогоны `M0..M5` + `T3-TTC` + статанализ и Pareto-графики |
 | **`S5` · `01–30.04`** | `[P0]` Боевой стенд `Mac→VPS`, Deploy-гайд, видео-бэкап | **Отчёт (`T-21`/`T-14`, Антиплагиат `<=20%`, раздел ИИ), статья, Защита `30.04`** | `[P0]` Разделы статьи (оркестр./UI/evals) + презентация |
 
 ## 3. Антикризисный Cut-Line (`P2` режем первыми, `P0` неприкосновенен)
@@ -41,4 +41,4 @@
 2. **`Cut #2–3` (Чек `21.01` / `15.02`):** Self-hosted CI runner + Vault Mode B (`ssh-agent`) → хватает GitHub-hosted runner (`$0` Mock-LLM) и Vault Mode A/C.
 3. **`Cut #4` (Чек `15.02`):** VPS Web/PWA клиент → хватает десктопного Tauri 2 UI.
 4. **`Cut #5` (Чек `15.02`):** Бюджет Вариант B (`$450–650`, 2-й frontier spot-check) → фиксируем Вариант A (`$155–220`).
-5. **`Cut #6` (Экстренный чек `08.03`):** Workshop `M4` полировка / `M-LG1` / нативный Swift `SecUI` → фолбэк на Tauri approval modal и прочный набор `M0..M3 + M5 + T3-TTC + Chaos C1–C6`, чтобы **`15.03` Freeze не сдвигался**.
+5. **`Cut #6` (Экстренный чек `08.03`):** Workshop `M4` полировка / `M-LG1` / `Chaos C7` Трек 7B (`AgentDojo`) / нативный Swift `SecUI` → фолбэк на Tauri approval modal и прочный набор `M0..M3 + M5 + T3-TTC + Chaos C1–C7 (7A)`, чтобы **`15.03` Freeze не сдвигался**.

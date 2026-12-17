@@ -15,7 +15,7 @@
 
 1. **Единый стек без лишнего зоопарка:**
    - **Rust** — всё ядро и оркестрация (`crates/guanxi-contract`, `crates/guanxid`, `crates/guanxi-dendrem`, `crates/guanxi-orchestrator`).
-   - **TypeScript + React 19 + Tauri 2** — только фронтенд (`apps/guanxi-ui`, автогенерируемые типы `packages/contract-ts`).
+   - **TypeScript + React 19 + Tauri 2** — только фронтенд (`apps/guanxi-ui`, автогенерируемые типы `packages/contract-ts`); поддерживаемый путь миграции на нативный GPU-клиент **Zed GPUI (`v2+`)** и чеклист 120/144 Гц рендера зафиксированы в [ADR-0004](ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md).
    - **Python** — только бенчмарки и статистика (`bench/` под `inspect_harbor` и `stats.py`).
 2. **Короткие карты в корне:** `AGENTS.md` (`<= 100` строк) + тонкие `CLAUDE.md` и `GEMINI.md` (`<= 35` строк), ведущие в `docs/README.md` и `docs/external/README.md`.
 3. **6 общих командных скиллов в `.agents/skills/`** (единых для обоих участников): `guanxi-research-rfc`, `guanxi-adr`, `guanxi-implement-ralph` (Ralph Loop + жёсткая матрица делегирования субагентам + обязательный критик со свежим контекстом), `guanxi-external-docs-ci`, `guanxi-contract-sync`, `guanxi-verify-ship`.

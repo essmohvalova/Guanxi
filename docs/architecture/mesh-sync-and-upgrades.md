@@ -1,6 +1,6 @@
 # Сеть `iroh`, Placement, Групповые квоты, Sleep Handoff и Безопасный Апгрейд
 
-> **Статус:** `Запланировано (v3.1 Freeze-Ready)` · Владелец: **Матвей (`area:runtime`)** · См. [docs/external/iroh.md](../external/iroh.md).
+> **Статус:** `Запланировано (v3.1 Freeze-Ready + ADR-0004)` · Владелец: **Матвей (`area:runtime`)** · См. [docs/external/iroh.md](../external/iroh.md).
 
 ## 1. P2P-сеть `iroh v1.7`, ТСПУ и Режимы Fencing
 - **Транспорт:** `iroh v1.7.0` поверх QUIC + собственный `iroh-relay` на чистом ASN через **`WSS` (TCP `443`)**.
@@ -12,7 +12,7 @@
 ## 2. Placement Scheduler и Экспериментальный групповой доступ (`PROJECT_CONTEXT.md`)
 - **Placement Scheduler:** выбирает узел исполнения по `CapabilitySelector` (`labels`, `resources`, `egress_zone`) и актуальному `ResourceSnapshot` (нагрузка, VRAM, доступность моделей, политики владельца).
 - **Экспериментальный групповой доступ с квотами и отзывом (`P0`, проверен в `Chaos C6`):**
-  - Каждый участник доверенной группы имеет отдельный `EndpointId`; учётные записи, секреты и личные данные строго изолированы (stateless inference или zero-egress worktree).
+  - Каждый участник доверенной группы имеет отдельный `EndpointId`; учётные записи, секреты, личные данные и `DestinationTrustStore` владельца строго изолированы (`PeerTrustScope::OwnerLocalOnly` по [ADR-0004](../adrs/ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md) — гостевые пиры никогда не наследуют TOFU-привязки хоста; только stateless inference или zero-egress worktree).
   - Учёт ресурсов ведётся через SQLite **Quota Ledger** (`Reserve → Execute → Settle` в рамках `BudgetEnvelope`).
   - Отзыв прав командой `guanxi peer revoke <id>` (или кнопкой в Tauri UI) немедленно применяет `AWS Cedar deny` + `iroh CONNECTION_CLOSE` + `SIGKILL` активного воркера с SLA **`p95 < 500 мс`**.
 
