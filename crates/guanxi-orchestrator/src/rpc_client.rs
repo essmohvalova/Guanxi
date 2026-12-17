@@ -6,55 +6,82 @@
 //! and poisons the connection on unrecoverable transport or protocol desynchronization while
 //! keeping it reusable after application-level [`ClientError::Rpc`] responses.
 
+#[cfg(unix)]
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
-use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(unix)]
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, OnceLock};
 #[cfg(unix)]
 use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-const MAX_CONCURRENT_UNIX_CONNECTS: usize = 8;
+const MAX_CONCURRENT_UNIX_CONNECTS_PER_PATH: usize = 2;
+#[cfg(unix)]
+const MAX_CONCURRENT_UNIX_CONNECTS_TOTAL: usize = 32;
 
 #[cfg(unix)]
-static ACTIVE_UNIX_CONNECTS: AtomicUsize = AtomicUsize::new(0);
+#[derive(Default)]
+struct UnixConnectTracker {
+    total: usize,
+    per_path: BTreeMap<PathBuf, usize>,
+}
 
 #[cfg(unix)]
-struct UnixConnectPermit;
+fn unix_connect_tracker() -> &'static Mutex<UnixConnectTracker> {
+    static TRACKER: OnceLock<Mutex<UnixConnectTracker>> = OnceLock::new();
+    TRACKER.get_or_init(|| Mutex::new(UnixConnectTracker::default()))
+}
+
+#[cfg(unix)]
+struct UnixConnectPermit {
+    path: PathBuf,
+}
 
 #[cfg(unix)]
 impl UnixConnectPermit {
-    fn try_acquire() -> Option<Self> {
-        let mut current = ACTIVE_UNIX_CONNECTS.load(Ordering::Acquire);
-        loop {
-            if current >= MAX_CONCURRENT_UNIX_CONNECTS {
-                return None;
-            }
-            match ACTIVE_UNIX_CONNECTS.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(Self),
-                Err(observed) => current = observed,
-            }
+    fn try_acquire(path: &Path) -> Option<Self> {
+        let mut guard = match unix_connect_tracker().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.total >= MAX_CONCURRENT_UNIX_CONNECTS_TOTAL {
+            return None;
         }
+        let path_buf = path.to_path_buf();
+        let entry = guard.per_path.entry(path_buf.clone()).or_insert(0);
+        if *entry >= MAX_CONCURRENT_UNIX_CONNECTS_PER_PATH {
+            if *entry == 0 {
+                guard.per_path.remove(&path_buf);
+            }
+            return None;
+        }
+        *entry += 1;
+        guard.total += 1;
+        Some(Self { path: path_buf })
     }
 }
 
 #[cfg(unix)]
 impl Drop for UnixConnectPermit {
     fn drop(&mut self) {
-        ACTIVE_UNIX_CONNECTS.fetch_sub(1, Ordering::Release);
+        let mut guard = match unix_connect_tracker().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.total = guard.total.saturating_sub(1);
+        if let Some(count) = guard.per_path.get_mut(&self.path) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.per_path.remove(&self.path);
+            }
+        }
     }
 }
 
@@ -259,8 +286,8 @@ impl GuanxidRpcClient {
     #[cfg(unix)]
     pub fn connect_unix(path: impl AsRef<Path>, timeout: Duration) -> Result<Self, ClientError> {
         validate_timeout(timeout)?;
-        let permit = UnixConnectPermit::try_acquire().ok_or(ClientError::Timeout)?;
         let path_owned = path.as_ref().to_path_buf();
+        let permit = UnixConnectPermit::try_acquire(&path_owned).ok_or(ClientError::Timeout)?;
         let (tx, rx) = mpsc::channel();
         thread::Builder::new()
             .name("guanxid-unix-connect".into())
@@ -1170,25 +1197,27 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn unix_connect_permit_enforces_bounded_admission_and_releases_on_drop() {
+    fn unix_connect_permit_isolates_stalled_path_and_releases_on_drop() {
+        let stalled = Path::new("/tmp/nonexistent-gx-stalled-isolation.sock");
+        let healthy = Path::new("/tmp/nonexistent-gx-healthy-isolation.sock");
+
         let mut held = Vec::new();
-        while let Some(p) = UnixConnectPermit::try_acquire() {
-            held.push(p);
+        for _ in 0..MAX_CONCURRENT_UNIX_CONNECTS_PER_PATH {
+            held.push(UnixConnectPermit::try_acquire(stalled).expect("acquire per-path permit"));
         }
-        assert!(
-            held.len() <= MAX_CONCURRENT_UNIX_CONNECTS,
-            "acquired permits must not exceed MAX_CONCURRENT_UNIX_CONNECTS"
-        );
-        // While saturated, connect_unix must fail closed immediately with Timeout.
-        let err = GuanxidRpcClient::connect_unix(
-            "/tmp/nonexistent-gx-saturated.sock",
-            Duration::from_millis(50),
-        )
-        .expect_err("saturated unix connect admission must fail closed");
+
+        // Saturated stalled path fails closed immediately with Timeout...
+        let err = GuanxidRpcClient::connect_unix(stalled, Duration::from_millis(50))
+            .expect_err("saturated stalled path must fail closed");
         assert!(matches!(err, ClientError::Timeout));
 
+        // ...while an unrelated healthy path is NOT starved by the stalled path.
+        let other_permit =
+            UnixConnectPermit::try_acquire(healthy).expect("unrelated path must remain unblocked");
+        drop(other_permit);
+
         drop(held);
-        assert!(UnixConnectPermit::try_acquire().is_some());
+        assert!(UnixConnectPermit::try_acquire(stalled).is_some());
     }
 
     #[test]

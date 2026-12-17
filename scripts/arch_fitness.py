@@ -38,47 +38,6 @@ def find_cargo() -> str | None:
     return None
 
 
-def check_root_maps(root: Path, errors: list[str]) -> None:
-    limits = {"AGENTS.md": 110, "CLAUDE.md": 40, "GEMINI.md": 40}
-    for rel, max_lines in limits.items():
-        p = root / rel
-        record_check(errors, p.is_file(), f"Missing root navigation map: {rel}")
-        if p.is_file():
-            lines = p.read_text(encoding="utf-8").splitlines()
-            record_check(errors, len(lines) <= max_lines, f"{rel} has {len(lines)} lines (limit <= {max_lines})")
-            if rel != "AGENTS.md":
-                record_check(errors, "AGENTS.md" in "\n".join(lines), f"{rel} must point to AGENTS.md")
-
-
-def check_skills(root: Path, errors: list[str]) -> None:
-    expected = {
-        "guanxi-research-rfc",
-        "guanxi-adr",
-        "guanxi-implement-ralph",
-        "guanxi-external-docs-ci",
-        "guanxi-contract-sync",
-        "guanxi-verify-ship",
-    }
-    skills_dir = root / ".agents" / "skills"
-    record_check(errors, skills_dir.is_dir(), "Missing .agents/skills/ directory")
-    if not skills_dir.is_dir():
-        return
-    found = {d.name for d in skills_dir.iterdir() if d.is_dir()}
-    for name in sorted(expected):
-        record_check(errors, name in found, f"Missing required shared skill: .agents/skills/{name}/SKILL.md")
-    for d in sorted(skills_dir.iterdir()):
-        if not d.is_dir():
-            continue
-        sm = d / "SKILL.md"
-        record_check(errors, sm.is_file(), f"Skill directory {d.name} missing SKILL.md")
-        if sm.is_file():
-            rel = sm.relative_to(root).as_posix()
-            txt = sm.read_text(encoding="utf-8")
-            record_check(errors, txt.startswith("---\n"), f"{rel} missing YAML frontmatter")
-            record_check(errors, f"name: {d.name}" in txt, f"{rel} frontmatter name mismatch")
-            record_check(errors, "description:" in txt, f"{rel} missing description in frontmatter")
-
-
 def _read_safe_repo_markdown(
     root_resolved: Path,
     root: Path,
@@ -103,6 +62,56 @@ def _read_safe_repo_markdown(
     except (OSError, UnicodeDecodeError) as exc:
         errors.append(f"Failed to read markdown source {rel_md}: {exc}")
         return None
+
+
+def check_root_maps(root: Path, errors: list[str]) -> None:
+    root_resolved = root.resolve()
+    limits = {"AGENTS.md": 110, "CLAUDE.md": 40, "GEMINI.md": 40}
+    for rel, max_lines in limits.items():
+        p = root / rel
+        if not (p.exists() or p.is_symlink()):
+            record_check(errors, False, f"Missing root navigation map: {rel}")
+            continue
+        txt = _read_safe_repo_markdown(root_resolved, root, p, errors)
+        if txt is None:
+            continue
+        lines = txt.splitlines()
+        record_check(errors, len(lines) <= max_lines, f"{rel} has {len(lines)} lines (limit <= {max_lines})")
+        if rel != "AGENTS.md":
+            record_check(errors, "AGENTS.md" in "\n".join(lines), f"{rel} must point to AGENTS.md")
+
+
+def check_skills(root: Path, errors: list[str]) -> None:
+    root_resolved = root.resolve()
+    expected = {
+        "guanxi-research-rfc",
+        "guanxi-adr",
+        "guanxi-implement-ralph",
+        "guanxi-external-docs-ci",
+        "guanxi-contract-sync",
+        "guanxi-verify-ship",
+    }
+    skills_dir = root / ".agents" / "skills"
+    record_check(errors, skills_dir.is_dir(), "Missing .agents/skills/ directory")
+    if not skills_dir.is_dir():
+        return
+    found = {d.name for d in skills_dir.iterdir() if d.is_dir()}
+    for name in sorted(expected):
+        record_check(errors, name in found, f"Missing required shared skill: .agents/skills/{name}/SKILL.md")
+    for d in sorted(skills_dir.iterdir()):
+        if not d.is_dir():
+            continue
+        sm = d / "SKILL.md"
+        if not (sm.exists() or sm.is_symlink()):
+            record_check(errors, False, f"Skill directory {d.name} missing SKILL.md")
+            continue
+        rel = sm.relative_to(root).as_posix()
+        txt = _read_safe_repo_markdown(root_resolved, root, sm, errors)
+        if txt is None:
+            continue
+        record_check(errors, txt.startswith("---\n"), f"{rel} missing YAML frontmatter")
+        record_check(errors, f"name: {d.name}" in txt, f"{rel} frontmatter name mismatch")
+        record_check(errors, "description:" in txt, f"{rel} missing description in frontmatter")
 
 
 def check_adrs_and_rfcs(root: Path, errors: list[str]) -> None:
@@ -344,6 +353,9 @@ _LIST_MARKER_RE = re.compile(r"^([ ]{0,3})([-+*]|\d{1,9}[.)])([ \t]+|$)")
 _ATX_HEADING_RE = re.compile(r"^[ ]{0,3}#{1,6}(?:[ \t]|$)")
 
 
+_BLOCK_SEP = "\x1f"
+
+
 def _mask_markdown_code_and_blocks(text: str) -> str:
     """Replace fenced/indented code blocks and (single/multiline) inline code spans with spaces,
     preserving exact newlines so 1-based line numbers remain intact for link extraction."""
@@ -352,6 +364,7 @@ def _mask_markdown_code_and_blocks(text: str) -> str:
     fence_char: str | None = None
     fence_len = 0
     fence_bq_depth = 0
+    fence_min_indent = 0
     can_start_indented_code = True
     list_content_indent: int | None = None
 
@@ -363,6 +376,7 @@ def _mask_markdown_code_and_blocks(text: str) -> str:
             fence_char = None
             fence_len = 0
             fence_bq_depth = 0
+            fence_min_indent = 0
 
         if not inner.strip():
             masked_lines.append("")
@@ -373,13 +387,23 @@ def _mask_markdown_code_and_blocks(text: str) -> str:
         stripped = inner.lstrip(" ")
         indent = len(inner) - len(stripped)
 
+        # Leaving a list container implicitly closes any fenced code block opened inside it.
+        if fence_char is not None and fence_min_indent > 0 and indent < fence_min_indent:
+            fence_char = None
+            fence_len = 0
+            fence_bq_depth = 0
+            fence_min_indent = 0
+            list_content_indent = None
+
         if fence_char is not None:
-            if indent <= 3 and stripped.startswith(fence_char * fence_len):
+            rel_indent = indent - fence_min_indent
+            if rel_indent <= 3 and stripped.startswith(fence_char * fence_len):
                 rest = stripped.lstrip(fence_char)
                 if not rest.strip():
                     fence_char = None
                     fence_len = 0
                     fence_bq_depth = 0
+                    fence_min_indent = 0
                     can_start_indented_code = True
             masked_lines.append("")
             continue
@@ -392,12 +416,17 @@ def _mask_markdown_code_and_blocks(text: str) -> str:
         list_match = _LIST_MARKER_RE.match(inner)
         if list_match:
             marker_end = list_match.end()
-            list_content_indent = marker_end if marker_end > len(list_match.group(1)) + len(list_match.group(2)) else len(list_match.group(1)) + len(list_match.group(2)) + 1
-            masked_lines.append(inner)
+            list_content_indent = (
+                marker_end
+                if marker_end > len(list_match.group(1)) + len(list_match.group(2))
+                else len(list_match.group(1)) + len(list_match.group(2)) + 1
+            )
+            masked_lines.append(_BLOCK_SEP + inner)
             can_start_indented_code = False
             continue
 
-        if indent <= 3 and (stripped.startswith("```") or stripped.startswith("~~~")):
+        fence_base = list_content_indent if list_content_indent is not None else 0
+        if (indent - fence_base) <= 3 and (stripped.startswith("```") or stripped.startswith("~~~")):
             ch = stripped[0]
             run = 0
             while run < len(stripped) and stripped[run] == ch:
@@ -407,28 +436,39 @@ def _mask_markdown_code_and_blocks(text: str) -> str:
                 fence_char = ch
                 fence_len = run
                 fence_bq_depth = bq_depth
+                fence_min_indent = fence_base
                 masked_lines.append("")
                 can_start_indented_code = False
                 continue
 
         # CommonMark §4.4: indented code block (4+ spaces relative to active container; cannot interrupt a paragraph).
         code_indent_threshold = (list_content_indent + 4) if list_content_indent is not None else 4
-        if can_start_indented_code and (indent >= code_indent_threshold or (list_content_indent is None and inner.startswith("\t"))):
+        if can_start_indented_code and (
+            indent >= code_indent_threshold or (list_content_indent is None and inner.startswith("\t"))
+        ):
             masked_lines.append("")
             can_start_indented_code = True
             continue
 
-        masked_lines.append(inner)
+        is_heading = _ATX_HEADING_RE.match(inner) is not None
+        if is_heading:
+            masked_lines.append(_BLOCK_SEP + inner + _BLOCK_SEP)
+        else:
+            masked_lines.append(inner)
         # ATX headings do not form paragraphs, so an indented code block may immediately follow one.
-        can_start_indented_code = _ATX_HEADING_RE.match(inner) is not None
+        can_start_indented_code = is_heading
 
-    # Mask single-line and multiline inline code spans (CommonMark §6.1) within each paragraph
-    # (separated by blank lines), preserving '\n' characters.
+    # Mask single-line and multiline inline code spans (CommonMark §6.1) strictly within paragraph
+    # boundaries (bounded by blank lines `\n\n` or block-boundary sentinels `_BLOCK_SEP`),
+    # preserving '\n' characters.
     joined = "\n".join(masked_lines)
     out: list[str] = []
     i = 0
     n = len(joined)
     while i < n:
+        if joined[i] == _BLOCK_SEP:
+            i += 1
+            continue
         if joined[i] == "\\" and i + 1 < n and joined[i + 1] in ("\\", "`"):
             out.append(joined[i : i + 2])
             i += 2
@@ -442,9 +482,10 @@ def _mask_markdown_code_and_blocks(text: str) -> str:
             run_end += 1
         tick_len = run_end - i
 
-        # Search for matching closing backtick run before the next blank line (`\n\n`).
         para_end = joined.find("\n\n", run_end)
-        limit = para_end if para_end != -1 else n
+        sep_end = joined.find(_BLOCK_SEP, run_end)
+        candidates = [c for c in (para_end, sep_end) if c != -1]
+        limit = min(candidates) if candidates else n
         j = run_end
         closed_end = -1
         while j < limit:
@@ -504,7 +545,8 @@ def _has_matching_unescaped_open_bracket(text: str, close_idx: int) -> bool:
 
 
 _REF_DEF_MULTILINE_RE = re.compile(
-    r'(?m)^[ ]{0,3}\[[^\]]+\]:[ \t]*(?:\n[ \t]*)?(<[^>\n]+>|[^\s<>]+)(?:[ \t]*(?:\n[ \t]*)?(?:"[^"]*"|\'[^\']*\'|\([^)]*\)))?[ \t]*$'
+    r'(?m)^[ ]{0,3}\[[^\]]+\]:[ \t]*(?:\n[ \t]*)?(<[^>\n]+>|[^\s<>]+)'
+    r'(?:[ \t]*(?:\n[ \t]*)?(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|\((?:\\.|[^()\\])*\)))?[ \t]*$'
 )
 
 
@@ -563,15 +605,18 @@ def _extract_markdown_link_targets_with_lines(masked: str) -> list[tuple[int, st
                 if ch == "\\" and pos + 1 < n:
                     pos += 2
                     continue
+                if ch in (" ", "\t", "\n"):
+                    break
                 if ch == "(":
                     depth += 1
                 elif ch == ")":
                     if depth == 0:
                         break
                     depth -= 1
-                elif ch in (" ", "\t", "\n") and depth == 0:
-                    break
                 pos += 1
+            if depth != 0:
+                i = idx + 2
+                continue
             dest = masked[dest_start:pos].strip()
             close_pos = pos
 
@@ -693,6 +738,26 @@ def check_docs_relative_links(root: Path, errors: list[str]) -> None:
             if _lexically_escapes_repo_root(rel_parent, decoded):
                 errors.append(
                     f"Relative link escapes repository root in {rel_md}:{lineno}: '{raw_target}'"
+                )
+                continue
+
+            # Validate intermediate directories before `..` explicitly so Windows path
+            # normalization cannot silently collapse nonexistent segments like `no-dir/../../README.md`.
+            cur = md_path.parent
+            missing_intermediate = False
+            for seg in decoded.split("/"):
+                if seg in ("", "."):
+                    continue
+                if seg == "..":
+                    if not cur.is_dir():
+                        missing_intermediate = True
+                        break
+                    cur = cur.parent
+                else:
+                    cur = cur / seg
+            if missing_intermediate:
+                errors.append(
+                    f"Broken relative link in {rel_md}:{lineno}: '{raw_target}' -> target not found"
                 )
                 continue
 

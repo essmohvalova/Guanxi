@@ -355,6 +355,11 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             arch_fitness.check_adrs_and_rfcs(ws, adr_errors)
             self.assertIn("Markdown source escapes repository root: docs/adrs/ADR-0001-escape.md", "\n".join(adr_errors))
 
+            self._create_symlink_or_skip(ws / "AGENTS.md", outside_md)
+            map_errors: list[str] = []
+            arch_fitness.check_root_maps(ws, map_errors)
+            self.assertIn("Markdown source escapes repository root: AGENTS.md", "\n".join(map_errors))
+
     def test_multiline_links_and_block_code_containers_handled_accurately(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = pathlib.Path(tmp)
@@ -371,6 +376,16 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
                         "",
                         "    [list-continuation-escape](../../outside-list.md)",
                         "",
+                        "- list with unclosed fence",
+                        "  ~~~md",
+                        "  code inside list",
+                        "",
+                        "[after-list-fence-escape](../../outside-after-list-fence.md)",
+                        "",
+                        "# Heading with stray ` backtick",
+                        "[between-backticks-escape](../../outside-heading-backtick.md)",
+                        "- list with stray ` backtick",
+                        "",
                         "> ```markdown",
                         "> [blockquoted-fence-ignored](missing-bq.md)",
                         "> ```",
@@ -386,9 +401,14 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
                         "[unfinished](https://example.com",
                         "[valid-after-unfinished](../../outside-after-unfinished.md)",
                         "",
+                        "[unfinished-paren](foo(bar",
+                        "[valid-after-paren](../../outside-after-paren.md)",
+                        "",
                         "[multiline-inline](",
                         "../../outside-inline.md",
                         ")",
+                        "",
+                        r'[ref-quoted]: ../../outside-ref-quoted.md "a \"quoted\" title"',
                         "",
                         "[ref-multi]:",
                         "  ../../outside-ref.md",
@@ -400,11 +420,15 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             errors: list[str] = []
             arch_fitness.check_docs_relative_links(ws, errors)
             joined = "\n".join(errors)
-            self.assertEqual(len(errors), 5, f"Expected exactly 5 errors, got: {errors}")
+            self.assertEqual(len(errors), 9, f"Expected exactly 9 errors, got: {errors}")
             self.assertIn("outside-list.md", joined)
+            self.assertIn("outside-after-list-fence.md", joined)
+            self.assertIn("outside-heading-backtick.md", joined)
             self.assertIn("outside-after-bq.md", joined)
             self.assertIn("outside-after-unfinished.md", joined)
+            self.assertIn("outside-after-paren.md", joined)
             self.assertIn("outside-inline.md", joined)
+            self.assertIn("outside-ref-quoted.md", joined)
             self.assertIn("outside-ref.md", joined)
             self.assertNotIn("missing-heading-code.md", joined)
             self.assertNotIn("missing-indented.md", joined)
