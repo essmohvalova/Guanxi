@@ -6,7 +6,7 @@
 
 use std::str::FromStr;
 
-use guanxi_contract::agui::PanelActionCallback;
+use guanxi_contract::agui::{AgUiEnvelope, PanelActionCallback};
 use guanxi_contract::capability::CapabilityInvocation;
 use guanxi_contract::governor::PauseCommand;
 use guanxi_contract::memory_otel::MemoryEntry;
@@ -18,8 +18,9 @@ use guanxi_contract::ports::{
 };
 use guanxi_contract::rpc::{
     AcquireLeaseRequest, ConfirmT2Request, MemoryQueryRequest, MintSubgrantParams,
-    PollEventsRequest, RpcErrorCode, RpcErrorObject, RpcId, RpcMethod, RpcRequestId, RpcResponse,
-    ShutdownAck, ShutdownRequest, TaskIdParams, JSONRPC_VERSION,
+    PollEventsRequest, PollEventsResponse, RpcErrorCode, RpcErrorObject, RpcId, RpcMethod,
+    RpcRequestId, RpcResponse, ShutdownAck, ShutdownRequest, TaskIdParams, JSONRPC_VERSION,
+    MAX_FRAME_BYTES,
 };
 use guanxi_contract::task_handoff::{TaskJournalEntry, TaskSpec};
 use guanxi_contract::vault_ipc::{
@@ -39,15 +40,30 @@ pub struct DispatchOutcome {
 
 impl DispatchOutcome {
     fn error(id: Option<RpcId>, code: RpcErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            response: Some(RpcResponse::err(
-                id,
+        let resp = RpcResponse::err(
+            id,
+            RpcErrorObject {
+                code,
+                message: message.into(),
+                data: None,
+            },
+        );
+        let bounded = if serialized_wire_len(&resp).is_ok_and(|len| len <= MAX_FRAME_BYTES) {
+            resp
+        } else {
+            RpcResponse::err(
+                None,
                 RpcErrorObject {
                     code,
-                    message: message.into(),
+                    message: format!(
+                        "serialized RPC response exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES}) limit"
+                    ),
                     data: None,
                 },
-            )),
+            )
+        };
+        Self {
+            response: Some(bounded),
             shutdown_requested: false,
         }
     }
@@ -165,6 +181,39 @@ pub fn dispatch_value(engine: &MockEngine, value: serde_json::Value) -> Dispatch
         );
     };
 
+    let resp_id = req_id.as_response_id();
+
+    if method == RpcMethod::AgUiPollEvents {
+        let parsed = match params {
+            None | Some(serde_json::Value::Null) => Ok(PollEventsRequest::default()),
+            Some(val) => serde_json::from_value::<PollEventsRequest>(val).map_err(|e| {
+                PortError::new(
+                    RpcErrorCode::INVALID_PARAMS,
+                    format!("invalid params: {e}"),
+                )
+            }),
+        };
+        let poll_res = parsed.and_then(|req| engine.poll_events(&req));
+        if is_notification {
+            return DispatchOutcome {
+                response: None,
+                shutdown_requested: false,
+            };
+        }
+        let response = match poll_res {
+            Ok(poll_resp) => fit_poll_events_response(resp_id, poll_resp),
+            Err(port_err) => enforce_response_frame_limit(
+                resp_id.clone(),
+                method,
+                RpcResponse::err(resp_id, port_err.into()),
+            ),
+        };
+        return DispatchOutcome {
+            response: Some(response),
+            shutdown_requested: false,
+        };
+    }
+
     let (result, shutdown_requested) = invoke_method(engine, method, params);
 
     if is_notification {
@@ -175,12 +224,13 @@ pub fn dispatch_value(engine: &MockEngine, value: serde_json::Value) -> Dispatch
     }
 
     let response = match result {
-        Ok(val) => RpcResponse::ok(req_id.as_response_id(), val),
-        Err(port_err) => RpcResponse::err(req_id.as_response_id(), port_err.into()),
+        Ok(val) => RpcResponse::ok(resp_id.clone(), val),
+        Err(port_err) => RpcResponse::err(resp_id.clone(), port_err.into()),
     };
+    let bounded_response = enforce_response_frame_limit(resp_id, method, response);
 
     DispatchOutcome {
-        response: Some(response),
+        response: Some(bounded_response),
         shutdown_requested,
     }
 }
@@ -435,6 +485,184 @@ fn invoke_method(
                 false,
             )
         }
+    }
+}
+
+fn serialized_wire_len(resp: &RpcResponse) -> Result<usize, serde_json::Error> {
+    serde_json::to_vec(resp).map(|v| v.len().saturating_add(1))
+}
+
+fn decimal_digits(mut n: u64) -> usize {
+    if n == 0 {
+        return 1;
+    }
+    let mut digits = 0usize;
+    while n > 0 {
+        digits += 1;
+        n /= 10;
+    }
+    digits
+}
+
+fn build_oversized_response_error(
+    id: Option<RpcId>,
+    method: RpcMethod,
+    message: String,
+) -> RpcResponse {
+    let err_resp = RpcResponse::err(
+        id,
+        RpcErrorObject {
+            code: RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
+            message,
+            data: Some(serde_json::json!({
+                "max_frame_bytes": MAX_FRAME_BYTES,
+                "method": method.as_str(),
+            })),
+        },
+    );
+    if serialized_wire_len(&err_resp).is_ok_and(|len| len <= MAX_FRAME_BYTES) {
+        return err_resp;
+    }
+    RpcResponse::err(
+        None,
+        RpcErrorObject {
+            code: RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
+            message: format!(
+                "serialized RPC response exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES}) limit"
+            ),
+            data: None,
+        },
+    )
+}
+
+fn enforce_response_frame_limit(
+    id: Option<RpcId>,
+    method: RpcMethod,
+    resp: RpcResponse,
+) -> RpcResponse {
+    match serialized_wire_len(&resp) {
+        Ok(len) if len <= MAX_FRAME_BYTES => resp,
+        Ok(_) => build_oversized_response_error(
+            id,
+            method,
+            format!(
+                "serialized RPC response for '{}' exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES}) limit",
+                method.as_str()
+            ),
+        ),
+        Err(_) => build_oversized_response_error(
+            id,
+            method,
+            format!(
+                "failed to serialize RPC response for '{}'",
+                method.as_str()
+            ),
+        ),
+    }
+}
+
+/// Paginates `agui.poll_events` by exact serialized wire frame size (`<= MAX_FRAME_BYTES`,
+/// including JSON-RPC wrapper, `id`, and trailing `\n`), advancing `next_seq` only up to the
+/// last event that fits. Returns an explicit `CAPACITY_LIMIT_EXCEEDED` error if even a single
+/// event cannot fit inside `MAX_FRAME_BYTES`.
+fn fit_poll_events_response(id: Option<RpcId>, poll_resp: PollEventsResponse) -> RpcResponse {
+    if poll_resp.events.is_empty() {
+        let resp = match serde_json::to_value(&poll_resp) {
+            Ok(v) => RpcResponse::ok(id.clone(), v),
+            Err(_) => {
+                return build_oversized_response_error(
+                    id,
+                    RpcMethod::AgUiPollEvents,
+                    "failed to serialize agui.poll_events response".into(),
+                );
+            }
+        };
+        return enforce_response_frame_limit(id, RpcMethod::AgUiPollEvents, resp);
+    }
+
+    let shell = PollEventsResponse {
+        events: Vec::new(),
+        next_seq: 0,
+    };
+    let shell_val = match serde_json::to_value(&shell) {
+        Ok(v) => v,
+        Err(_) => {
+            return build_oversized_response_error(
+                id,
+                RpcMethod::AgUiPollEvents,
+                "failed to serialize agui.poll_events response shell".into(),
+            );
+        }
+    };
+    let base_len_zero = match serialized_wire_len(&RpcResponse::ok(id.clone(), shell_val)) {
+        Ok(len) => len,
+        Err(_) => {
+            return build_oversized_response_error(
+                id,
+                RpcMethod::AgUiPollEvents,
+                "failed to measure agui.poll_events response shell".into(),
+            );
+        }
+    };
+
+    let mut kept: Vec<AgUiEnvelope> = Vec::new();
+    let mut running_events_bytes = 0usize;
+    for ev in poll_resp.events {
+        let ev_len = match serde_json::to_vec(&ev) {
+            Ok(bytes) => bytes.len(),
+            Err(_) => {
+                return build_oversized_response_error(
+                    id,
+                    RpcMethod::AgUiPollEvents,
+                    "failed to serialize AG-UI event".into(),
+                );
+            }
+        };
+        let comma = usize::from(!kept.is_empty());
+        let seq_extra_digits = decimal_digits(ev.seq).saturating_sub(1);
+        let candidate_wire_len = base_len_zero
+            .saturating_add(seq_extra_digits)
+            .saturating_add(running_events_bytes)
+            .saturating_add(comma)
+            .saturating_add(ev_len);
+        if candidate_wire_len <= MAX_FRAME_BYTES {
+            running_events_bytes = running_events_bytes
+                .saturating_add(comma)
+                .saturating_add(ev_len);
+            kept.push(ev);
+        } else {
+            break;
+        }
+    }
+
+    loop {
+        let Some(last_seq) = kept.last().map(|e| e.seq) else {
+            return build_oversized_response_error(
+                id,
+                RpcMethod::AgUiPollEvents,
+                format!(
+                    "agui.poll_events single event exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES}) limit"
+                ),
+            );
+        };
+        let page = PollEventsResponse {
+            events: kept.clone(),
+            next_seq: last_seq,
+        };
+        let resp = match serde_json::to_value(&page) {
+            Ok(v) => RpcResponse::ok(id.clone(), v),
+            Err(_) => {
+                return build_oversized_response_error(
+                    id,
+                    RpcMethod::AgUiPollEvents,
+                    "failed to serialize agui.poll_events page".into(),
+                );
+            }
+        };
+        if serialized_wire_len(&resp).is_ok_and(|len| len <= MAX_FRAME_BYTES) {
+            return resp;
+        }
+        kept.pop();
     }
 }
 
@@ -706,6 +934,233 @@ mod tests {
         match out.response.unwrap() {
             RpcResponse::Err(e) => assert_eq!(e.error.code, RpcErrorCode::INVALID_PARAMS),
             other => panic!("expected Err(-32602), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn oversized_memory_query_and_handoff_return_compact_rpc_error_preserving_id() {
+        let engine = new_engine();
+        let big = "a".repeat(550_000);
+
+        for (idx, mem_id) in ["mem-big-1", "mem-big-2"].into_iter().enumerate() {
+            let entry = MemoryEntry {
+                memory_id: mem_id.to_owned(),
+                tier: guanxi_contract::memory_otel::MemoryTier::T1,
+                decay_class: guanxi_contract::memory_otel::MemoryDecayClass::Semantic,
+                content: big.clone(),
+                source_task_id: None,
+                confidence: 0.9,
+                created_at_ms: 100 + idx as u64,
+                confirmed_by: None,
+            };
+            engine.put(entry).expect("memory.put 550k");
+        }
+
+        // Aggregated query with limit=2 exceeds 1 MiB -> compact CAPACITY_LIMIT_EXCEEDED error preserving id.
+        let out_over = dispatch_frame(
+            &engine,
+            br#"{"jsonrpc":"2.0","id":"q-over","method":"memory.query_prompt","params":{"query":"","limit":2}}"#,
+        );
+        let resp_over = out_over.response.expect("must return error response");
+        let wire_len = serialized_wire_len(&resp_over).expect("serialize err");
+        assert!(wire_len <= MAX_FRAME_BYTES);
+        match resp_over {
+            RpcResponse::Err(e) => {
+                assert_eq!(e.id, Some(RpcId::String("q-over".to_owned())));
+                assert_eq!(e.error.code, RpcErrorCode::CAPACITY_LIMIT_EXCEEDED);
+            }
+            other => panic!("expected Err(CAPACITY_LIMIT_EXCEEDED), got {other:?}"),
+        }
+
+        // limit=1 still fits within MAX_FRAME_BYTES -> Ok with 1 entry.
+        let out_one = dispatch_frame(
+            &engine,
+            br#"{"jsonrpc":"2.0","id":"q-one","method":"memory.query_prompt","params":{"query":"","limit":1}}"#,
+        );
+        let resp_one = out_one.response.expect("must return ok response");
+        assert!(serialized_wire_len(&resp_one).expect("serialize ok") <= MAX_FRAME_BYTES);
+        match resp_one {
+            RpcResponse::Ok(ok) => {
+                let parsed: guanxi_contract::rpc::MemoryQueryResponse =
+                    serde_json::from_value(ok.result).expect("decode query resp");
+                assert_eq!(parsed.entries.len(), 1);
+                assert_eq!(parsed.entries[0].content.len(), 550_000);
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+
+        // Oversized task.get_handoff returns compact RPC error without silent truncation.
+        let task_id = guanxi_contract::task_handoff::TaskId::new("task-big-handoff").unwrap();
+        engine
+            .create_task(TaskSpec {
+                task_id: task_id.clone(),
+                parent_task_id: None,
+                goal: "big handoff".into(),
+                acceptance_criteria: vec!["ok".into()],
+                budget: guanxi_contract::policy::BudgetEnvelope {
+                    max_usd_micros: 1_000_000,
+                    max_tokens: 100_000,
+                    max_wall_time_ms: 60_000,
+                    max_steps: 50,
+                },
+                locality: guanxi_contract::mesh_ops::TaskLocality::LocalBound,
+                lease_scope: guanxi_contract::mesh_ops::LeaseScope::LocalSingleNode,
+                constraints: vec![],
+            })
+            .expect("create_task");
+        for step in 1..=2u64 {
+            engine
+                .append_journal(TaskJournalEntry {
+                    entry_id: format!("entry-{step}"),
+                    task_id: task_id.clone(),
+                    step_index: step,
+                    fencing_epoch: guanxi_contract::mesh_ops::FencingEpoch::new(1),
+                    actor_role: guanxi_contract::task_handoff::ActorRole::Verifier,
+                    summary: big.clone(),
+                    artifacts: vec![],
+                    verdict: Some(guanxi_contract::task_handoff::VerifierVerdict {
+                        outcome: guanxi_contract::task_handoff::VerifierOutcome::Pass,
+                        reason: "passed".into(),
+                        checks_passed: vec!["c1".into()],
+                        checks_failed: vec![],
+                        evidence_refs: vec![],
+                    }),
+                    timestamp_ms: 1000 + step,
+                })
+                .expect("append_journal");
+        }
+        let out_handoff = dispatch_frame(
+            &engine,
+            br#"{"jsonrpc":"2.0","id":77,"method":"task.get_handoff","params":{"task_id":"task-big-handoff"}}"#,
+        );
+        let resp_handoff = out_handoff.response.expect("must return error response");
+        assert!(serialized_wire_len(&resp_handoff).expect("serialize") <= MAX_FRAME_BYTES);
+        match resp_handoff {
+            RpcResponse::Err(e) => {
+                assert_eq!(e.id, Some(RpcId::Number(77)));
+                assert_eq!(e.error.code, RpcErrorCode::CAPACITY_LIMIT_EXCEEDED);
+            }
+            other => panic!("expected Err(CAPACITY_LIMIT_EXCEEDED), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agui_poll_events_paginates_by_wire_bytes_and_errors_when_single_event_exceeds_limit() {
+        let engine = new_engine();
+        let baseline = engine
+            .poll_events(&PollEventsRequest {
+                since_seq: 0,
+                limit: Some(100),
+            })
+            .expect("baseline poll");
+        let big = "b".repeat(550_000);
+        for (idx, mem_id) in ["t2-big-1", "t2-big-2"].into_iter().enumerate() {
+            engine
+                .put(MemoryEntry {
+                    memory_id: mem_id.to_owned(),
+                    tier: guanxi_contract::memory_otel::MemoryTier::T2Proposed,
+                    decay_class: guanxi_contract::memory_otel::MemoryDecayClass::Episodic,
+                    content: big.clone(),
+                    source_task_id: None,
+                    confidence: 0.85,
+                    created_at_ms: 200 + idx as u64,
+                    confirmed_by: None,
+                })
+                .expect("memory.put T2Proposed 550k");
+        }
+
+        // Page 1 must fit <= MAX_FRAME_BYTES with 1 event and next_seq == events[0].seq.
+        let req1 = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"agui.poll_events","params":{{"since_seq":{},"limit":10}}}}"#,
+            baseline.next_seq
+        );
+        let out1 = dispatch_frame(&engine, req1.as_bytes());
+        let resp1 = out1.response.expect("page 1 response");
+        assert!(serialized_wire_len(&resp1).expect("len1") <= MAX_FRAME_BYTES);
+        let page1: PollEventsResponse = match resp1 {
+            RpcResponse::Ok(ok) => serde_json::from_value(ok.result).expect("decode page 1"),
+            other => panic!("expected Ok page 1, got {other:?}"),
+        };
+        assert_eq!(page1.events.len(), 1);
+        assert_eq!(page1.next_seq, page1.events[0].seq);
+
+        // Page 2 resumes from page1.next_seq and delivers event 2.
+        let req2 = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"agui.poll_events","params":{{"since_seq":{},"limit":10}}}}"#,
+            page1.next_seq
+        );
+        let out2 = dispatch_frame(&engine, req2.as_bytes());
+        let resp2 = out2.response.expect("page 2 response");
+        assert!(serialized_wire_len(&resp2).expect("len2") <= MAX_FRAME_BYTES);
+        let page2: PollEventsResponse = match resp2 {
+            RpcResponse::Ok(ok) => serde_json::from_value(ok.result).expect("decode page 2"),
+            other => panic!("expected Ok page 2, got {other:?}"),
+        };
+        assert_eq!(page2.events.len(), 1);
+        assert!(page2.next_seq > page1.next_seq);
+
+        // Page 3 has no remaining events.
+        let req3 = format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"agui.poll_events","params":{{"since_seq":{},"limit":10}}}}"#,
+            page2.next_seq
+        );
+        let out3 = dispatch_frame(&engine, req3.as_bytes());
+        let page3: PollEventsResponse = match out3.response.expect("page 3") {
+            RpcResponse::Ok(ok) => serde_json::from_value(ok.result).expect("decode page 3"),
+            other => panic!("expected Ok page 3, got {other:?}"),
+        };
+        assert!(page3.events.is_empty());
+        assert_eq!(page3.next_seq, page2.next_seq);
+
+        // Single event exceeding MAX_FRAME_BYTES -> explicit CAPACITY_LIMIT_EXCEEDED error.
+        let engine_single = new_engine();
+        let baseline_single = engine_single
+            .poll_events(&PollEventsRequest {
+                since_seq: 0,
+                limit: Some(100),
+            })
+            .expect("baseline single poll");
+        engine_single
+            .put(MemoryEntry {
+                memory_id: "t2-huge-single".to_owned(),
+                tier: guanxi_contract::memory_otel::MemoryTier::T2Proposed,
+                decay_class: guanxi_contract::memory_otel::MemoryDecayClass::Episodic,
+                content: "z".repeat(MAX_FRAME_BYTES - 100),
+                source_task_id: None,
+                confidence: 0.9,
+                created_at_ms: 500,
+                confirmed_by: None,
+            })
+            .expect("put huge single T2Proposed");
+        let req_single = format!(
+            r#"{{"jsonrpc":"2.0","id":"single-over","method":"agui.poll_events","params":{{"since_seq":{},"limit":10}}}}"#,
+            baseline_single.next_seq
+        );
+        let out_single = dispatch_frame(&engine_single, req_single.as_bytes());
+        let resp_single = out_single.response.expect("single oversize err");
+        assert!(serialized_wire_len(&resp_single).expect("len single") <= MAX_FRAME_BYTES);
+        match resp_single {
+            RpcResponse::Err(e) => {
+                assert_eq!(e.id, Some(RpcId::String("single-over".to_owned())));
+                assert_eq!(e.error.code, RpcErrorCode::CAPACITY_LIMIT_EXCEEDED);
+            }
+            other => panic!("expected Err(CAPACITY_LIMIT_EXCEEDED), got {other:?}"),
+        }
+
+        // Even a pathologically huge string id (~1 MiB) never emits an oversized wire frame.
+        let huge_id = "x".repeat(MAX_FRAME_BYTES - 60);
+        let huge_id_req = format!(
+            r#"{{"jsonrpc":"2.0","id":"{huge_id}","method":"system.health"}}"#
+        );
+        let out_huge_id = dispatch_frame(&engine, huge_id_req.as_bytes());
+        let resp_huge_id = out_huge_id.response.expect("huge id response");
+        assert!(serialized_wire_len(&resp_huge_id).expect("len huge id") <= MAX_FRAME_BYTES);
+        match resp_huge_id {
+            RpcResponse::Err(e) => {
+                assert_eq!(e.id, None);
+                assert_eq!(e.error.code, RpcErrorCode::CAPACITY_LIMIT_EXCEEDED);
+            }
+            other => panic!("expected fallback Err with id: null, got {other:?}"),
         }
     }
 }

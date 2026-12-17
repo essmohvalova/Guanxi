@@ -1018,6 +1018,126 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             self.assertIn("Symlink expansion budget exceeded", "\n".join(dot_errors))
             self.assertLessEqual(dot_readlinks, 2, f"Expected <= 2 readlinks under budget=2, got {dot_readlinks}")
 
+    def test_run_all_checks_shares_symlink_cache_and_budget_across_checkers(self) -> None:
+        real_readlink = arch_fitness.os.readlink
+
+        def build_minimal_repo(ws: pathlib.Path) -> None:
+            (ws / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            (ws / "CLAUDE.md").write_text("See AGENTS.md\n", encoding="utf-8")
+            (ws / "GEMINI.md").write_text("See AGENTS.md\n", encoding="utf-8")
+            for skill in (
+                "guanxi-research-rfc",
+                "guanxi-adr",
+                "guanxi-implement-ralph",
+                "guanxi-external-docs-ci",
+                "guanxi-contract-sync",
+                "guanxi-verify-ship",
+            ):
+                sdir = ws / ".agents" / "skills" / skill
+                sdir.mkdir(parents=True)
+                (sdir / "SKILL.md").write_text(
+                    f"---\nname: {skill}\ndescription: test\n---\n",
+                    encoding="utf-8",
+                )
+            adr_dir = ws / "docs" / "adrs"
+            adr_dir.mkdir(parents=True)
+            adr_body = (
+                "## Context\n## Decision\n## Rejected Alternatives\n"
+                "## Risks and Rollback\n## Acceptance Criteria\n## Independent Subagent Review\n"
+            )
+            for idx in (1, 2, 3):
+                (adr_dir / f"ADR-000{idx}-item.md").write_text(adr_body, encoding="utf-8")
+            (adr_dir / "README.md").write_text(
+                "ADR-0001-item.md ADR-0002-item.md ADR-0003-item.md\n",
+                encoding="utf-8",
+            )
+            rfc_dir = ws / "docs" / "rfcs"
+            rfc_dir.mkdir(parents=True)
+            (rfc_dir / "RFC-0001-core.md").write_text("# RFC\n", encoding="utf-8")
+            (rfc_dir / "README.md").write_text("RFC-0001-core.md\n", encoding="utf-8")
+            ext_dir = ws / "docs" / "external"
+            ext_dir.mkdir(parents=True)
+            (ext_dir / "tool.md").write_text("# Tool\n", encoding="utf-8")
+            (ext_dir / "README.md").write_text("tool.md\n", encoding="utf-8")
+            (ws / "fixtures" / "golden").mkdir(parents=True)
+            (ws / "fixtures" / "golden" / "g.json").write_text('{"ok": true}\n', encoding="utf-8")
+            (ws / "fixtures" / "schema").mkdir(parents=True)
+            (ws / "fixtures" / "schema" / "s.json").write_text('{"$defs": {}}\n', encoding="utf-8")
+
+        # Subcase A: Shared ADR alias is read via os.readlink only ONCE across check_adrs_and_rfcs + check_docs_relative_links.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            build_minimal_repo(ws)
+            self._create_symlink_or_skip(
+                ws / "docs" / "adrs" / "ADR-0999-alias.md",
+                pathlib.Path("ADR-0001-item.md"),
+            )
+            ws_resolved_str = str(ws.resolve())
+            adr_alias_readlinks = 0
+
+            def counting_adr_readlink(path):
+                nonlocal adr_alias_readlinks
+                p_str = str(path)
+                if p_str.startswith(ws_resolved_str) and pathlib.Path(p_str).name == "ADR-0999-alias.md":
+                    adr_alias_readlinks += 1
+                return real_readlink(path)
+
+            with (
+                mock.patch.object(arch_fitness, "check_crate_boundaries", return_value=None),
+                mock.patch.object(arch_fitness.os, "readlink", side_effect=counting_adr_readlink),
+            ):
+                errors = arch_fitness.run_all_checks(ws)
+
+            self.assertEqual(
+                adr_alias_readlinks,
+                1,
+                f"Expected ADR-0999-alias.md readlink once across run_all_checks, got {adr_alias_readlinks}",
+            )
+            self.assertIn("Forbidden symlinked markdown source: docs/adrs/ADR-0999-alias.md", "\n".join(errors))
+
+        # Subcase B: Cumulative budget exhaustion across golden -> schema -> docs checkers in run_all_checks.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            build_minimal_repo(ws)
+            (ws / "fixtures" / "golden" / "sub").mkdir()
+            (ws / "fixtures" / "schema" / "sub").mkdir()
+            self._create_symlink_or_skip(
+                ws / "fixtures" / "golden" / "alias.json",
+                pathlib.Path("sub/../g.json"),
+            )
+            self._create_symlink_or_skip(
+                ws / "fixtures" / "schema" / "alias.json",
+                pathlib.Path("sub/../s.json"),
+            )
+            self._create_symlink_or_skip(
+                ws / "docs" / "post_budget.md",
+                pathlib.Path("adrs/README.md"),
+            )
+
+            ws_resolved_str = str(ws.resolve())
+            docs_post_budget_readlinks = 0
+
+            def counting_budget_readlink(path):
+                nonlocal docs_post_budget_readlinks
+                p_str = str(path)
+                if p_str.startswith(ws_resolved_str) and pathlib.Path(p_str).name == "post_budget.md":
+                    docs_post_budget_readlinks += 1
+                return real_readlink(path)
+
+            with (
+                mock.patch.object(arch_fitness, "check_crate_boundaries", return_value=None),
+                mock.patch.object(arch_fitness, "_DEFAULT_SYMLINK_BUDGET", 4),
+                mock.patch.object(arch_fitness.os, "readlink", side_effect=counting_budget_readlink),
+            ):
+                errors = arch_fitness.run_all_checks(ws)
+
+            self.assertIn("Symlink expansion budget exceeded", "\n".join(errors))
+            self.assertEqual(
+                docs_post_budget_readlinks,
+                0,
+                f"Expected check_docs_relative_links to skip symlink expansion after budget exhaustion, got {docs_post_budget_readlinks}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

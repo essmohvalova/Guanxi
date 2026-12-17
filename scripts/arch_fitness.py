@@ -349,10 +349,20 @@ def _resolve_safe_repo_dir(
     return candidate
 
 
-def check_root_maps(root: Path, errors: list[str]) -> None:
+def check_root_maps(
+    root: Path,
+    errors: list[str],
+    *,
+    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] | None = None,
+    symlink_budget: list[int] | None = None,
+) -> None:
     root_resolved = root.resolve()
-    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] = {}
-    symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
+    if symlink_cache is None:
+        symlink_cache = {}
+    if symlink_budget is None:
+        symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
+    if symlink_budget[0] < 0:
+        return
     limits = {"AGENTS.md": 110, "CLAUDE.md": 40, "GEMINI.md": 40}
     for rel, max_lines in limits.items():
         p = root / rel
@@ -377,10 +387,20 @@ def check_root_maps(root: Path, errors: list[str]) -> None:
             record_check(errors, "AGENTS.md" in "\n".join(lines), f"{rel} must point to AGENTS.md")
 
 
-def check_skills(root: Path, errors: list[str]) -> None:
+def check_skills(
+    root: Path,
+    errors: list[str],
+    *,
+    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] | None = None,
+    symlink_budget: list[int] | None = None,
+) -> None:
     root_resolved = root.resolve()
-    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] = {}
-    symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
+    if symlink_cache is None:
+        symlink_cache = {}
+    if symlink_budget is None:
+        symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
+    if symlink_budget[0] < 0:
+        return
     expected = {
         "guanxi-research-rfc",
         "guanxi-adr",
@@ -448,10 +468,20 @@ def check_skills(root: Path, errors: list[str]) -> None:
         record_check(errors, "description:" in txt, f"{rel} missing description in frontmatter")
 
 
-def check_adrs_and_rfcs(root: Path, errors: list[str]) -> None:
+def check_adrs_and_rfcs(
+    root: Path,
+    errors: list[str],
+    *,
+    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] | None = None,
+    symlink_budget: list[int] | None = None,
+) -> None:
     root_resolved = root.resolve()
-    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] = {}
-    symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
+    if symlink_cache is None:
+        symlink_cache = {}
+    if symlink_budget is None:
+        symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
+    if symlink_budget[0] < 0:
+        return
     adr_dir = _resolve_safe_repo_dir(
         root_resolved,
         root,
@@ -559,10 +589,20 @@ def check_adrs_and_rfcs(root: Path, errors: list[str]) -> None:
                 return
 
 
-def check_external_docs_index(root: Path, errors: list[str]) -> None:
+def check_external_docs_index(
+    root: Path,
+    errors: list[str],
+    *,
+    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] | None = None,
+    symlink_budget: list[int] | None = None,
+) -> None:
     root_resolved = root.resolve()
-    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] = {}
-    symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
+    if symlink_cache is None:
+        symlink_cache = {}
+    if symlink_budget is None:
+        symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
+    if symlink_budget[0] < 0:
+        return
     ext_dir = _resolve_safe_repo_dir(
         root_resolved,
         root,
@@ -722,10 +762,20 @@ def check_crate_boundaries(root: Path, errors: list[str], cargo_bin: str | None 
                     queue.append(path + [nxt])
 
 
-def check_golden_fixtures(root: Path, errors: list[str]) -> None:
+def check_golden_fixtures(
+    root: Path,
+    errors: list[str],
+    *,
+    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] | None = None,
+    symlink_budget: list[int] | None = None,
+) -> None:
     root_resolved = root.resolve()
-    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] = {}
-    symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
+    if symlink_cache is None:
+        symlink_cache = {}
+    if symlink_budget is None:
+        symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
+    if symlink_budget[0] < 0:
+        return
     gdir = _resolve_safe_repo_dir(
         root_resolved,
         root,
@@ -760,10 +810,20 @@ def check_golden_fixtures(root: Path, errors: list[str]) -> None:
             record_check(errors, False, f"Invalid JSON in {rel}: {exc}")
 
 
-def check_schema_fixtures(root: Path, errors: list[str]) -> None:
+def check_schema_fixtures(
+    root: Path,
+    errors: list[str],
+    *,
+    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] | None = None,
+    symlink_budget: list[int] | None = None,
+) -> None:
     root_resolved = root.resolve()
-    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] = {}
-    symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
+    if symlink_cache is None:
+        symlink_cache = {}
+    if symlink_budget is None:
+        symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
+    if symlink_budget[0] < 0:
+        return
     sdir = _resolve_safe_repo_dir(
         root_resolved,
         root,
@@ -1956,11 +2016,21 @@ def _lexically_escapes_repo_root(rel_parent: Path, rel_target: str) -> bool:
     return False
 
 
-def check_docs_relative_links(root: Path, errors: list[str]) -> None:
+def check_docs_relative_links(
+    root: Path,
+    errors: list[str],
+    *,
+    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] | None = None,
+    symlink_budget: list[int] | None = None,
+) -> None:
     """Verify all relative markdown links in docs/**/*.md resolve inside the repository root."""
     root_resolved = root.resolve()
-    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] = {}
-    symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
+    if symlink_cache is None:
+        symlink_cache = {}
+    if symlink_budget is None:
+        symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
+    if symlink_budget[0] < 0:
+        return
     docs_dir = _resolve_safe_repo_dir(
         root_resolved,
         root,
@@ -2097,14 +2167,16 @@ def check_docs_relative_links(root: Path, errors: list[str]) -> None:
 
 def run_all_checks(root: Path = ROOT) -> list[str]:
     errors: list[str] = []
-    check_root_maps(root, errors)
-    check_skills(root, errors)
-    check_adrs_and_rfcs(root, errors)
-    check_external_docs_index(root, errors)
+    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] = {}
+    symlink_budget = [_DEFAULT_SYMLINK_BUDGET]
+    check_root_maps(root, errors, symlink_cache=symlink_cache, symlink_budget=symlink_budget)
+    check_skills(root, errors, symlink_cache=symlink_cache, symlink_budget=symlink_budget)
+    check_adrs_and_rfcs(root, errors, symlink_cache=symlink_cache, symlink_budget=symlink_budget)
+    check_external_docs_index(root, errors, symlink_cache=symlink_cache, symlink_budget=symlink_budget)
     check_crate_boundaries(root, errors)
-    check_golden_fixtures(root, errors)
-    check_schema_fixtures(root, errors)
-    check_docs_relative_links(root, errors)
+    check_golden_fixtures(root, errors, symlink_cache=symlink_cache, symlink_budget=symlink_budget)
+    check_schema_fixtures(root, errors, symlink_cache=symlink_cache, symlink_budget=symlink_budget)
+    check_docs_relative_links(root, errors, symlink_cache=symlink_cache, symlink_budget=symlink_budget)
     return errors
 
 

@@ -991,3 +991,135 @@ fn orchestrator_to_mock_daemon_tcp_smoke() {
         daemon.log_contents()
     );
 }
+
+#[test]
+fn orchestrator_to_mock_daemon_oversized_response_recovery_and_agui_byte_pagination() {
+    let tmp_dir = ShortTempDir::new();
+    let args = vec!["--tcp".to_owned(), "127.0.0.1:0".to_owned()];
+    let mut daemon = SpawnedDaemon::spawn(tmp_dir, &args);
+
+    let endpoint = daemon.ready["endpoint"]
+        .as_str()
+        .expect("ready.json must contain string endpoint");
+    let addr: SocketAddr = endpoint
+        .parse()
+        .unwrap_or_else(|e| panic!("invalid TCP endpoint {endpoint:?}: {e}"));
+
+    let mut client = GuanxidRpcClient::connect_tcp(addr, SMOKE_TIMEOUT).expect("connect_tcp");
+    let big_content = "a".repeat(550_000);
+
+    // 1. Two 550 KB T1 entries each fit under MAX_FRAME_BYTES individually.
+    for (idx, mem_id) in ["big-t1-a", "big-t1-b"].into_iter().enumerate() {
+        let ack = client
+            .put_memory(&MemoryEntry {
+                memory_id: mem_id.to_owned(),
+                tier: MemoryTier::T1,
+                decay_class: MemoryDecayClass::Semantic,
+                content: big_content.clone(),
+                source_task_id: None,
+                confidence: 0.9,
+                created_at_ms: 1_734_437_200_000 + idx as u64,
+                confirmed_by: None,
+            })
+            .expect("memory.put 550 KB T1 must succeed");
+        assert_eq!(ack.memory_id, mem_id);
+    }
+
+    // 2. Aggregated memory.query_prompt(limit: 2) exceeds 1 MiB -> controlled RPC error, NOT disconnect.
+    let err = client
+        .query_prompt_memory(&MemoryQueryRequest {
+            query: String::new(),
+            limit: Some(2),
+        })
+        .expect_err("2 x 550 KB memory.query_prompt must return controlled RPC error");
+    match err {
+        ClientError::Rpc(rpc_err) => {
+            assert_eq!(rpc_err.code, RpcErrorCode::CAPACITY_LIMIT_EXCEEDED);
+        }
+        other => panic!("expected controlled ClientError::Rpc(CAPACITY_LIMIT_EXCEEDED), got {other:?}"),
+    }
+    assert!(
+        client.is_open(),
+        "connection must remain open after controlled oversized-response RPC error"
+    );
+
+    // 3. system.health and memory.query_prompt(limit: 1) succeed on the SAME connection.
+    let health = client
+        .health()
+        .expect("system.health must succeed on same connection after controlled error");
+    assert!(health.ok);
+
+    let single = client
+        .query_prompt_memory(&MemoryQueryRequest {
+            query: String::new(),
+            limit: Some(1),
+        })
+        .expect("memory.query_prompt(limit: 1) must succeed on same connection");
+    assert_eq!(single.entries.len(), 1);
+    assert_eq!(single.entries[0].content.len(), 550_000);
+
+    // 4. Two 550 KB T2_PROPOSED entries enqueue two AG-UI events -> agui.poll_events paginates by bytes.
+    let baseline = client
+        .poll_agui_events(&PollEventsRequest {
+            since_seq: 0,
+            limit: Some(100),
+        })
+        .expect("baseline agui.poll_events");
+    for (idx, mem_id) in ["big-t2-a", "big-t2-b"].into_iter().enumerate() {
+        let ack = client
+            .put_memory(&MemoryEntry {
+                memory_id: mem_id.to_owned(),
+                tier: MemoryTier::T2Proposed,
+                decay_class: MemoryDecayClass::Episodic,
+                content: big_content.clone(),
+                source_task_id: None,
+                confidence: 0.85,
+                created_at_ms: 1_734_437_300_000 + idx as u64,
+                confirmed_by: None,
+            })
+            .expect("memory.put 550 KB T2_PROPOSED must succeed");
+        assert_eq!(ack.memory_id, mem_id);
+    }
+
+    let page1 = client
+        .poll_agui_events(&PollEventsRequest {
+            since_seq: baseline.next_seq,
+            limit: Some(10),
+        })
+        .expect("agui.poll_events page 1");
+    assert_eq!(page1.events.len(), 1);
+    assert_eq!(page1.next_seq, page1.events[0].seq);
+
+    let page2 = client
+        .poll_agui_events(&PollEventsRequest {
+            since_seq: page1.next_seq,
+            limit: Some(10),
+        })
+        .expect("agui.poll_events page 2");
+    assert_eq!(page2.events.len(), 1);
+    assert!(page2.next_seq > page1.next_seq);
+
+    let page3 = client
+        .poll_agui_events(&PollEventsRequest {
+            since_seq: page2.next_seq,
+            limit: Some(10),
+        })
+        .expect("agui.poll_events page 3");
+    assert!(page3.events.is_empty());
+    assert_eq!(page3.next_seq, page2.next_seq);
+
+    let ack = client
+        .shutdown(&ShutdownRequest {
+            reason: Some("oversize recovery smoke complete".to_owned()),
+        })
+        .expect("system.shutdown");
+    assert!(ack.shutting_down);
+    drop(client);
+
+    let status = daemon.wait_for_exit(SMOKE_TIMEOUT);
+    assert!(
+        status.success(),
+        "guanxid TCP daemon exited with non-zero status {status}\n--- guanxid.log ---\n{}",
+        daemon.log_contents()
+    );
+}

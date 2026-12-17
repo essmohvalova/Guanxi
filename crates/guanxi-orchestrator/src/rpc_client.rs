@@ -1157,25 +1157,43 @@ impl GuanxidRpcClient {
         call_typed_with_params!(self, RpcMethod::MemoryPut, entry, MemoryPutAck)
     }
 
-    /// Calls `memory.query_prompt`.
+    /// Calls `memory.query_prompt`, enforcing [`MemoryEntry::validate`] and prompt-context
+    /// quarantine (`T2_PROPOSED` entries are never returned to the orchestrator prompt loop).
     pub fn query_prompt_memory(
         &mut self,
         req: &MemoryQueryRequest,
     ) -> Result<MemoryQueryResponse, ClientError> {
-        call_typed_with_params!(
+        let resp: MemoryQueryResponse = call_typed_with_params!(
             self,
             RpcMethod::MemoryQueryPrompt,
             req,
             MemoryQueryResponse
-        )
+        )?;
+        for entry in &resp.entries {
+            entry.validate().map_err(|_| {
+                ClientError::Serialization("MemoryEntry failed contract validation".into())
+            })?;
+            if !crate::include_in_context(entry.tier) {
+                return Err(ClientError::Serialization(
+                    "MemoryQueryResponse contains quarantined memory entry not eligible for prompt context"
+                        .into(),
+                ));
+            }
+        }
+        Ok(resp)
     }
 
-    /// Calls `memory.confirm_t2`.
+    /// Calls `memory.confirm_t2` and enforces [`MemoryEntry::validate`] on the returned entry.
     pub fn confirm_t2_memory(
         &mut self,
         req: &ConfirmT2Request,
     ) -> Result<MemoryEntry, ClientError> {
-        call_typed_with_params!(self, RpcMethod::MemoryConfirmT2, req, MemoryEntry)
+        let entry: MemoryEntry =
+            call_typed_with_params!(self, RpcMethod::MemoryConfirmT2, req, MemoryEntry)?;
+        entry.validate().map_err(|_| {
+            ClientError::Serialization("MemoryEntry failed contract validation".into())
+        })?;
+        Ok(entry)
     }
 
     // -------------------------------------------------------------------------
@@ -1192,9 +1210,14 @@ impl GuanxidRpcClient {
         call_typed_no_params!(self, RpcMethod::GovernorResume, ResumeAck)
     }
 
-    /// Calls `governor.snapshot`.
+    /// Calls `governor.snapshot` and enforces [`ResourceSnapshot::validate`].
     pub fn resource_snapshot(&mut self) -> Result<ResourceSnapshot, ClientError> {
-        call_typed_no_params!(self, RpcMethod::GovernorSnapshot, ResourceSnapshot)
+        let snap: ResourceSnapshot =
+            call_typed_no_params!(self, RpcMethod::GovernorSnapshot, ResourceSnapshot)?;
+        snap.validate().map_err(|_| {
+            ClientError::Serialization("ResourceSnapshot failed contract validation".into())
+        })?;
+        Ok(snap)
     }
 
     // -------------------------------------------------------------------------
@@ -1243,13 +1266,30 @@ impl GuanxidRpcClient {
             call_typed_with_params!(self, RpcMethod::AgUiPollEvents, req, PollEventsResponse)?;
         let mut remaining_html_scan_steps = MAX_RESPONSE_HTML_SCAN_STEPS;
         for env in &resp.events {
-            if let AgUiEvent::StructuredPanelRendered { panel } = &env.event {
-                precheck_panel_html_scan_budget(panel, &mut remaining_html_scan_steps)?;
-                panel.validate().map_err(|_| {
-                    ClientError::Serialization(
-                        "StructuredPanel failed contract safety validation".into(),
-                    )
-                })?;
+            match &env.event {
+                AgUiEvent::StructuredPanelRendered { panel } => {
+                    precheck_panel_html_scan_budget(panel, &mut remaining_html_scan_steps)?;
+                    panel.validate().map_err(|_| {
+                        ClientError::Serialization(
+                            "StructuredPanel failed contract safety validation".into(),
+                        )
+                    })?;
+                }
+                AgUiEvent::T2ProposalQueued { entry } => {
+                    entry.validate().map_err(|_| {
+                        ClientError::Serialization(
+                            "T2ProposalQueued MemoryEntry failed contract validation".into(),
+                        )
+                    })?;
+                }
+                AgUiEvent::ResourceSnapshotUpdated { snapshot } => {
+                    snapshot.validate().map_err(|_| {
+                        ClientError::Serialization(
+                            "ResourceSnapshotUpdated snapshot failed contract validation".into(),
+                        )
+                    })?;
+                }
+                _ => {}
             }
         }
         Ok(resp)
@@ -3126,6 +3166,281 @@ mod tests {
             raw["events"][0]["event"]["panel"]["panel_id"].as_str(),
             Some("p-quad-eq")
         );
+
+        handle.join().expect("server thread join");
+    }
+
+    #[test]
+    fn query_prompt_memory_rejects_quarantined_t2_proposed_and_keeps_connection_open() {
+        let mixed_resp = serde_json::json!({
+            "entries": [
+                {
+                    "memory_id": "m-t1",
+                    "tier": "T1",
+                    "decay_class": "semantic",
+                    "content": "CANARY-T1-CONTENT",
+                    "confidence": 0.9,
+                    "created_at_ms": 100
+                },
+                {
+                    "memory_id": "m-t2-prop",
+                    "tier": "T2_PROPOSED",
+                    "decay_class": "episodic",
+                    "content": "CANARY-QUARANTINE-SECRET",
+                    "confidence": 0.9,
+                    "created_at_ms": 200
+                }
+            ]
+        });
+        let confirmed_resp = serde_json::json!({
+            "entries": [
+                {
+                    "memory_id": "m-t2-conf",
+                    "tier": "T2_CONFIRMED",
+                    "decay_class": "semantic",
+                    "content": "confirmed-fact",
+                    "confidence": 0.95,
+                    "created_at_ms": 300,
+                    "confirmed_by": "owner-local"
+                }
+            ]
+        });
+
+        let wire_payloads = vec![mixed_resp, confirmed_resp];
+        let (addr, handle) = spawn_scripted_tcp_server(move |stream| {
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut writer = stream;
+            for (idx, result_val) in wire_payloads.into_iter().enumerate() {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read req");
+                let env = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": (idx as u64) + 1,
+                    "result": result_val,
+                });
+                let encoded = serde_json::to_string(&env).expect("encode resp");
+                writer.write_all(encoded.as_bytes()).expect("write resp");
+                writer.write_all(b"\n").expect("write nl");
+                writer.flush().expect("flush");
+            }
+        });
+
+        let mut client =
+            GuanxidRpcClient::connect_tcp(addr, Duration::from_secs(2)).expect("connect");
+        let req = MemoryQueryRequest {
+            query: String::new(),
+            limit: Some(10),
+        };
+
+        let err = client
+            .query_prompt_memory(&req)
+            .expect_err("quarantined T2_PROPOSED must be rejected by query_prompt_memory");
+        assert!(matches!(err, ClientError::Serialization(_)));
+        let rendered = format!("{err} | {err:?}");
+        assert!(!rendered.contains("CANARY-QUARANTINE-SECRET"));
+        assert!(!rendered.contains("CANARY-T1-CONTENT"));
+        assert!(client.is_open(), "connection must stay reusable after DTO validation error");
+
+        let ok = client
+            .query_prompt_memory(&req)
+            .expect("subsequent T2_CONFIRMED query on same connection must succeed");
+        assert_eq!(ok.entries.len(), 1);
+        assert_eq!(ok.entries[0].memory_id, "m-t2-conf");
+        assert_eq!(ok.entries[0].tier, guanxi_contract::MemoryTier::T2Confirmed);
+
+        handle.join().expect("server thread join");
+    }
+
+    #[test]
+    fn typed_methods_enforce_contract_value_validators_without_leaking_or_poisoning() {
+        let bad_query = serde_json::json!({
+            "entries": [{
+                "memory_id": "m-bad-conf",
+                "tier": "T1",
+                "decay_class": "semantic",
+                "content": "CANARY-BAD-CONF-QUERY",
+                "confidence": 2.0,
+                "created_at_ms": 100
+            }]
+        });
+        let bad_confirm = serde_json::json!({
+            "memory_id": "m-bad-confirm",
+            "tier": "T2_CONFIRMED",
+            "decay_class": "semantic",
+            "content": "CANARY-BAD-CONF-CONFIRM",
+            "confidence": 2.0,
+            "created_at_ms": 100,
+            "confirmed_by": "owner"
+        });
+        let bad_snapshot = serde_json::json!({
+            "cpu_percent": -1.0,
+            "ram_used_mb": 1024,
+            "ram_total_mb": 16384,
+            "vram_used_mb": 512,
+            "vram_limit_mb": 8192,
+            "active_workers": 1,
+            "governor_paused": false,
+            "captured_at_ms": 100
+        });
+        let bad_agui_t2 = serde_json::json!({
+            "events": [{
+                "seq": 1,
+                "timestamp_ms": 10,
+                "event": {
+                    "event_type": "t2_proposal_queued",
+                    "entry": {
+                        "memory_id": "m-agui-bad",
+                        "tier": "T2_PROPOSED",
+                        "decay_class": "episodic",
+                        "content": "CANARY-AGUI-BAD-CONF",
+                        "confidence": 2.0,
+                        "created_at_ms": 100
+                    }
+                }
+            }],
+            "next_seq": 2
+        });
+        let bad_agui_snap = serde_json::json!({
+            "events": [{
+                "seq": 2,
+                "timestamp_ms": 20,
+                "event": {
+                    "event_type": "resource_snapshot_updated",
+                    "snapshot": {
+                        "cpu_percent": -1.0,
+                        "ram_used_mb": 1024,
+                        "ram_total_mb": 16384,
+                        "vram_used_mb": 512,
+                        "vram_limit_mb": 8192,
+                        "active_workers": 1,
+                        "governor_paused": false,
+                        "captured_at_ms": 100
+                    }
+                }
+            }],
+            "next_seq": 3
+        });
+        let valid_agui_t2 = serde_json::json!({
+            "events": [{
+                "seq": 3,
+                "timestamp_ms": 30,
+                "event": {
+                    "event_type": "t2_proposal_queued",
+                    "entry": {
+                        "memory_id": "m-agui-ok",
+                        "tier": "T2_PROPOSED",
+                        "decay_class": "episodic",
+                        "content": "awaiting human confirmation",
+                        "confidence": 0.9,
+                        "created_at_ms": 100
+                    }
+                }
+            }],
+            "next_seq": 4
+        });
+        let ok_health = serde_json::json!({
+            "ok": true,
+            "mock_mode": true,
+            "contract_version": "0.9.0",
+            "schema_namespace": "guanxi.v1",
+            "governor_paused": false,
+            "uptime_ms": 42
+        });
+
+        let wire_payloads = vec![
+            bad_query.clone(),
+            bad_confirm,
+            bad_snapshot,
+            bad_agui_t2,
+            bad_agui_snap,
+            valid_agui_t2,
+            ok_health,
+            bad_query,
+        ];
+        let (addr, handle) = spawn_scripted_tcp_server(move |stream| {
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut writer = stream;
+            for (idx, result_val) in wire_payloads.into_iter().enumerate() {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read req");
+                let env = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": (idx as u64) + 1,
+                    "result": result_val,
+                });
+                let encoded = serde_json::to_string(&env).expect("encode resp");
+                writer.write_all(encoded.as_bytes()).expect("write resp");
+                writer.write_all(b"\n").expect("write nl");
+                writer.flush().expect("flush");
+            }
+        });
+
+        let mut client =
+            GuanxidRpcClient::connect_tcp(addr, Duration::from_secs(2)).expect("connect");
+
+        let e1 = client
+            .query_prompt_memory(&MemoryQueryRequest {
+                query: String::new(),
+                limit: Some(5),
+            })
+            .expect_err("confidence 2.0 must fail validation");
+        assert!(matches!(e1, ClientError::Serialization(_)));
+        let r1 = format!("{e1} | {e1:?}");
+        assert!(!r1.contains("CANARY-BAD-CONF-QUERY"));
+        assert!(!r1.contains("2.0"));
+        assert!(client.is_open());
+
+        let e2 = client
+            .confirm_t2_memory(&ConfirmT2Request {
+                memory_id: "m-bad-confirm".into(),
+                confirmed_by: "owner".into(),
+            })
+            .expect_err("confirm_t2 confidence 2.0 must fail validation");
+        assert!(matches!(e2, ClientError::Serialization(_)));
+        assert!(!format!("{e2} | {e2:?}").contains("CANARY-BAD-CONF-CONFIRM"));
+        assert!(client.is_open());
+
+        let e3 = client
+            .resource_snapshot()
+            .expect_err("cpu_percent -1.0 must fail validation");
+        assert!(matches!(e3, ClientError::Serialization(_)));
+        assert!(!format!("{e3} | {e3:?}").contains("-1"));
+        assert!(client.is_open());
+
+        let poll_req = PollEventsRequest {
+            since_seq: 0,
+            limit: Some(10),
+        };
+        let e4 = client
+            .poll_agui_events(&poll_req)
+            .expect_err("T2ProposalQueued confidence 2.0 must fail validation");
+        assert!(matches!(e4, ClientError::Serialization(_)));
+        assert!(!format!("{e4} | {e4:?}").contains("CANARY-AGUI-BAD-CONF"));
+        assert!(client.is_open());
+
+        let e5 = client
+            .poll_agui_events(&poll_req)
+            .expect_err("ResourceSnapshotUpdated cpu_percent -1.0 must fail validation");
+        assert!(matches!(e5, ClientError::Serialization(_)));
+        assert!(!format!("{e5} | {e5:?}").contains("-1"));
+        assert!(client.is_open());
+
+        // Valid T2ProposalQueued MUST still be delivered to AG-UI for human approval.
+        let agui_ok = client
+            .poll_agui_events(&poll_req)
+            .expect("valid T2ProposalQueued must be accepted in AG-UI");
+        assert_eq!(agui_ok.events.len(), 1);
+        assert!(client.is_open());
+
+        // Subsequent call on the same connection succeeds cleanly.
+        let health = client.health().expect("connection must remain open");
+        assert!(health.ok);
+
+        // Raw API stays unrestricted.
+        let raw = client
+            .call_raw("memory.query_prompt", Some(serde_json::json!({"query": ""})))
+            .expect("call_raw must stay unrestricted");
+        assert_eq!(raw["entries"][0]["confidence"], serde_json::json!(2.0));
 
         handle.join().expect("server thread join");
     }
