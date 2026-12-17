@@ -6,3 +6,4 @@ description = "Guanxi unified Gen-1 agent orchestrator, KV-Cache manager, and A-
 
 [dependencies]
 guanxi-contract = { path = "../guanxi-contract" }
+serde_json = "1.0"

@@ -1,5 +1,9 @@
 //! Guanxi unified agent orchestrator (`guanxi-orchestrator`) — S0 workspace foundation.
 
+pub mod rpc_client;
+
+pub use rpc_client::{ClientError, GuanxidRpcClient};
+
 use guanxi_contract::{CONTRACT_VERSION, MemoryTier};
 
 /// Returns the contract version supported by this orchestrator build.

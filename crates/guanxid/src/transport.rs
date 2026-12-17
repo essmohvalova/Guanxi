@@ -903,11 +903,7 @@ async fn read_next_frame<R: AsyncRead + Unpin>(
     })
 }
 
-async fn write_async_response<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    resp: &RpcResponse,
-    shutdown_write: bool,
-) -> io::Result<()> {
+fn encode_bounded_response_frame(resp: &RpcResponse) -> io::Result<Vec<u8>> {
     let mut line = serde_json::to_vec(resp).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -915,6 +911,53 @@ async fn write_async_response<W: AsyncWrite + Unpin>(
         )
     })?;
     line.push(b'\n');
+    if line.len() <= MAX_FRAME_BYTES {
+        return Ok(line);
+    }
+
+    let orig_id = match resp {
+        RpcResponse::Ok(ok) => ok.id.clone(),
+        RpcResponse::Err(err) => err.id.clone(),
+    };
+    let with_id = RpcResponse::err(
+        orig_id,
+        RpcErrorObject {
+            code: RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
+            message: "response exceeds MAX_FRAME_BYTES".to_owned(),
+            data: None,
+        },
+    );
+    if let Ok(mut fallback) = serde_json::to_vec(&with_id) {
+        fallback.push(b'\n');
+        if fallback.len() <= MAX_FRAME_BYTES {
+            return Ok(fallback);
+        }
+    }
+
+    let without_id = RpcResponse::err(
+        None,
+        RpcErrorObject {
+            code: RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
+            message: "response exceeds MAX_FRAME_BYTES".to_owned(),
+            data: None,
+        },
+    );
+    let mut fallback = serde_json::to_vec(&without_id).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("failed to serialize fallback RPC error: {e}"),
+        )
+    })?;
+    fallback.push(b'\n');
+    Ok(fallback)
+}
+
+async fn write_async_response<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    resp: &RpcResponse,
+    shutdown_write: bool,
+) -> io::Result<()> {
+    let line = encode_bounded_response_frame(resp)?;
 
     tokio::time::timeout(RESPONSE_WRITE_TIMEOUT, async {
         writer.write_all(&line).await?;
@@ -1102,13 +1145,7 @@ async fn send_stdio_response(
     shutdown_rx: &mut watch::Receiver<bool>,
     timeout: Duration,
 ) -> io::Result<StdioWriteStatus> {
-    let mut line = serde_json::to_vec(resp).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("failed to serialize stdout RPC response: {e}"),
-        )
-    })?;
-    line.push(b'\n');
+    let line = encode_bounded_response_frame(resp)?;
 
     let (ack_tx, ack_rx) = oneshot::channel();
     let deadline = tokio::time::Instant::now() + timeout;

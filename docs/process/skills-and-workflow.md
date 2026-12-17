@@ -39,8 +39,9 @@
   1. добавляет лейбл `needs:joint-review`;
   2. запрашивает ревью второго участника (`@MattoYuzuru` ↔ `@essmohvalova`).
 
-### Чеклист включения GitHub Repository Rulesets (после перевода репо в Public)
-Как только владелец (`@essmohvalova`) переведёт `essmohvalova/Guanxi` в **Public**, в *Settings → Rules → Rulesets* включить один Ruleset для `main`:
-- [ ] **Restrict deletions** и **Block force pushes** (вкл.).
-- [ ] **Require a pull request before merging:** `Required approvals = 1`, `Dismiss stale pull request approvals when new commits are pushed = ON`, `Require conversation resolution = ON`.
-- [ ] **Require status checks to pass:** обязательные чеки `Repository checks`, `PR policy`, `Unit tests` (и `E2E tests` после подключения `.github/scripts/e2e.sh` в `S3`).
+### Статус GitHub Repository Rulesets (Public репо `essmohvalova/Guanxi`)
+Репозиторий `essmohvalova/Guanxi` переведён в **Public**, в *Settings → Rules → Rulesets* активен Ruleset **`main-protection`** (`id: 29724594`, `enforcement: active`) для ветки `main`:
+- [x] **Restrict deletions** и **Block force pushes** (активно).
+- [x] **Require a pull request before merging:** `required_approving_review_count = 1`, `dismiss_stale_reviews_on_push = true`, `required_review_thread_resolution = true` (активно).
+- [x] **Require status checks to pass:** обязательные чеки `Repository checks`, `PR policy`, `Unit tests` (активны).
+- [ ] **E2E tests:** запланировано на `S3` после подключения `.github/scripts/e2e.sh`.
