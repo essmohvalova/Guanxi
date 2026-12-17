@@ -692,7 +692,7 @@ impl TaskHandoffPort for MockEngine {
         for entry in &task.journal {
             total_bytes = total_bytes.saturating_add(entry.summary.len() as u64);
             let is_confirmed = match &entry.verdict {
-                None => true,
+                None => false,
                 Some(v) => {
                     for ev in &v.evidence_refs {
                         if seen_artifacts.insert(ev.clone()) {
@@ -731,6 +731,11 @@ impl TaskHandoffPort for MockEngine {
             .collect();
         let preserved_requirements_count =
             u32::try_from(open_requirements.len()).unwrap_or(u32::MAX);
+        let compacted_tokens = if confirmed_progress.is_empty() {
+            0
+        } else {
+            confirmed_bytes.max(1)
+        };
 
         Ok(HandoffEnvelope {
             task_id: task_id.clone(),
@@ -741,7 +746,7 @@ impl TaskHandoffPort for MockEngine {
             artifact_refs,
             compaction: CompactionSummary {
                 original_tokens: total_bytes.max(1).saturating_mul(4),
-                compacted_tokens: confirmed_bytes.max(1),
+                compacted_tokens,
                 preserved_requirements_count,
                 dropped_noise_notes: Vec::new(),
             },
@@ -1938,6 +1943,117 @@ mod tests {
         assert_eq!(h1.confirmed_progress, vec!["Completed step A"]);
         assert_eq!(h1.open_requirements, vec!["step-b"]);
         assert_eq!(h1.artifact_refs, vec!["ev://a", "art://a"]);
+    }
+
+    #[test]
+    fn get_handoff_includes_only_explicit_verifier_pass_in_confirmed_progress() {
+        let engine = MockEngine::new(MockServerConfig::default());
+        let tid = TaskId::new("task-verdicts").unwrap();
+        let mut spec = sample_task_spec("task-verdicts");
+        spec.acceptance_criteria = vec![
+            "crit-none".to_owned(),
+            "crit-retry".to_owned(),
+            "crit-escalate".to_owned(),
+            "crit-pass".to_owned(),
+            "crit-open".to_owned(),
+        ];
+        engine.create_task(spec).unwrap();
+
+        // Step 0: Executor entry without verdict (`None`) -> MUST NOT enter confirmed_progress.
+        engine
+            .append_journal(TaskJournalEntry {
+                entry_id: "e-none".to_owned(),
+                task_id: tid.clone(),
+                step_index: 0,
+                fencing_epoch: FencingEpoch::new(1),
+                actor_role: ActorRole::Executor,
+                summary: "unverified executor draft".to_owned(),
+                artifacts: vec![],
+                verdict: None,
+                timestamp_ms: 1_734_437_201_000,
+            })
+            .unwrap();
+
+        // Step 1: Verifier Retry -> MUST NOT enter confirmed_progress or clear open_requirements.
+        engine
+            .append_journal(TaskJournalEntry {
+                entry_id: "e-retry".to_owned(),
+                task_id: tid.clone(),
+                step_index: 1,
+                fencing_epoch: FencingEpoch::new(1),
+                actor_role: ActorRole::Verifier,
+                summary: "retry attempt summary".to_owned(),
+                artifacts: vec![],
+                verdict: Some(VerifierVerdict {
+                    outcome: VerifierOutcome::Retry,
+                    reason: "needs retry".to_owned(),
+                    checks_passed: vec!["crit-retry".to_owned()],
+                    checks_failed: vec!["crit-pass".to_owned()],
+                    evidence_refs: vec![],
+                }),
+                timestamp_ms: 1_734_437_202_000,
+            })
+            .unwrap();
+
+        // Step 2: Verifier Escalate -> MUST NOT enter confirmed_progress or clear open_requirements.
+        engine
+            .append_journal(TaskJournalEntry {
+                entry_id: "e-escalate".to_owned(),
+                task_id: tid.clone(),
+                step_index: 2,
+                fencing_epoch: FencingEpoch::new(1),
+                actor_role: ActorRole::Verifier,
+                summary: "escalated summary".to_owned(),
+                artifacts: vec![],
+                verdict: Some(VerifierVerdict {
+                    outcome: VerifierOutcome::Escalate,
+                    reason: "escalate to planner".to_owned(),
+                    checks_passed: vec!["crit-escalate".to_owned()],
+                    checks_failed: vec!["crit-pass".to_owned()],
+                    evidence_refs: vec![],
+                }),
+                timestamp_ms: 1_734_437_203_000,
+            })
+            .unwrap();
+
+        // Before any explicit Pass, confirmed_progress MUST be empty and compacted_tokens == 0.
+        let before_pass = engine.get_handoff(&tid).unwrap();
+        assert!(before_pass.confirmed_progress.is_empty());
+        assert_eq!(before_pass.compaction.compacted_tokens, 0);
+        assert_eq!(before_pass.open_requirements.len(), 5);
+
+        // Step 3: Explicit Verifier Pass -> ONLY this summary enters confirmed_progress,
+        // and ONLY its `checks_passed` are cleared from open_requirements.
+        let pass_summary = "verified pass summary";
+        engine
+            .append_journal(TaskJournalEntry {
+                entry_id: "e-pass".to_owned(),
+                task_id: tid.clone(),
+                step_index: 3,
+                fencing_epoch: FencingEpoch::new(1),
+                actor_role: ActorRole::Verifier,
+                summary: pass_summary.to_owned(),
+                artifacts: vec![],
+                verdict: Some(VerifierVerdict {
+                    outcome: VerifierOutcome::Pass,
+                    reason: "verified".to_owned(),
+                    checks_passed: vec!["crit-pass".to_owned()],
+                    checks_failed: vec![],
+                    evidence_refs: vec!["ev://pass".to_owned()],
+                }),
+                timestamp_ms: 1_734_437_204_000,
+            })
+            .unwrap();
+
+        let handoff = engine.get_handoff(&tid).unwrap();
+        assert_eq!(handoff.from_cycle, 4);
+        assert_eq!(handoff.to_cycle, 5);
+        assert_eq!(handoff.confirmed_progress, vec![pass_summary]);
+        assert_eq!(handoff.compaction.compacted_tokens, pass_summary.len() as u64);
+        assert_eq!(
+            handoff.open_requirements,
+            vec!["crit-none", "crit-retry", "crit-escalate", "crit-open"]
+        );
     }
 
     #[test]

@@ -27,7 +27,11 @@ use guanxi_contract::{CONTRACT_PORTS, SCHEMA_NAMESPACE};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
+use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use std::sync::{Arc, Barrier};
 
 const CI_TIMEOUT: Duration = Duration::from_secs(5);
 static TMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -842,6 +846,335 @@ fn stdio_default_transport_roundtrip_eof_and_sigint_with_open_stdin() {
         eprintln!(
             "[SLA metrics · stdio SIGINT open-stdin] shutdown={}ms",
             sigint_ms
+        );
+
+        // 4. Explicit --stdio + large unread mock.echo response filling stdout pipe + SIGINT
+        //    while parent keeps BOTH stdin and stdout open without reading -> MUST exit 0 promptly!
+        let mut daemon3 = RunningDaemon::spawn(&["--mock", "--stdio"], true);
+        let mut stdin3 = daemon3.take_stdin();
+        let stdout3 = daemon3.take_stdout();
+
+        // Two 256 KiB mock.echo requests exceed the 64 KiB OS pipe buffer:
+        // completing stdin3.write_all proves the daemon read request #1 past the stdin pipe,
+        // dispatched mock.echo, and is blocked writing its 256 KiB response to unread stdout3.
+        let large_blob = "X".repeat(256 * 1024);
+        let req1 = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "capability.invoke",
+            "params": {
+                "kind": "typed_invoke",
+                "capability_id": "mock.echo",
+                "payload": { "blob": large_blob }
+            }
+        });
+        let req2 = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "capability.invoke",
+            "params": {
+                "kind": "typed_invoke",
+                "capability_id": "mock.echo",
+                "payload": { "blob": large_blob }
+            }
+        });
+        let mut batch_wire = serde_json::to_vec(&req1).unwrap();
+        batch_wire.push(b'\n');
+        batch_wire.extend_from_slice(&serde_json::to_vec(&req2).unwrap());
+        batch_wire.push(b'\n');
+
+        stdin3.write_all(&batch_wire).unwrap();
+        stdin3.flush().unwrap();
+
+        // Wait via kernel poll(POLLIN) on stdout3 WITHOUT reading a single byte so we are
+        // kernel-guaranteed that guanxid dequeued req1, dispatched mock.echo, filled the 64 KiB
+        // unread stdout pipe buffer, and is actively blocked in write(fd, ~262 KiB).
+        let poll_deadline = Instant::now() + CI_TIMEOUT;
+        loop {
+            let remaining_ms = poll_deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(i32::MAX as u128) as libc::c_int;
+            assert!(
+                remaining_ms > 0,
+                "timed out waiting for POLLIN on unread stdout3 before sending SIGINT"
+            );
+            let mut pfd = libc::pollfd {
+                fd: stdout3.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: Valid pointer to a single `pollfd` with an owned live pipe fd.
+            let rc = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
+            if rc > 0 {
+                assert_ne!(
+                    pfd.revents & libc::POLLIN,
+                    0,
+                    "expected POLLIN on unread stdout3, got revents={:#x}",
+                    pfd.revents
+                );
+                break;
+            }
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                panic!("libc::poll on stdout3 failed: {err}");
+            }
+            panic!("libc::poll on stdout3 timed out without data");
+        }
+
+        // Keep BOTH `stdin3` and `stdout3` open and completely unread across SIGINT!
+        daemon3.send_signal(libc::SIGINT);
+        let (status3, full_stdout_ms) = daemon3.wait_exit(CI_TIMEOUT);
+        drop(stdin3);
+        drop(stdout3);
+        assert_eq!(
+            status3.code(),
+            Some(0),
+            "SIGINT with full unread stdout pipe must exit 0 promptly without hanging"
+        );
+        eprintln!(
+            "[SLA metrics · stdio SIGINT full-stdout] shutdown={}ms",
+            full_stdout_ms
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn uds_ready_file_rejects_same_path_aliases_and_existing_socket() {
+    let tmp = ShortTempDir::new("rf");
+    let sock_path = tmp.join("s.sock");
+    let sock_str = sock_path.to_str().unwrap();
+
+    // 1. Exact same path in --socket and --ready-file -> fail without printing `ready`.
+    let out_same = Command::new(guanxid_bin())
+        .args(["--mock", "--socket", sock_str, "--ready-file", sock_str])
+        .output()
+        .unwrap();
+    assert!(
+        !out_same.status.success(),
+        "identical --socket and --ready-file must fail"
+    );
+    let stderr_same = String::from_utf8_lossy(&out_same.stderr);
+    assert!(
+        !stderr_same.contains("\"status\":\"ready\""),
+        "must not emit ready JSON when --ready-file matches --socket: {stderr_same}"
+    );
+    assert!(
+        fs::symlink_metadata(&sock_path).is_err(),
+        "socket must not be created when --ready-file matches --socket"
+    );
+
+    // 2. Relative vs absolute spelling of the same path -> fail without printing `ready`.
+    let out_rel_abs = Command::new(guanxid_bin())
+        .current_dir(&tmp.path)
+        .args(["--mock", "--socket", "s.sock", "--ready-file", sock_str])
+        .output()
+        .unwrap();
+    assert!(
+        !out_rel_abs.status.success(),
+        "relative --socket and absolute --ready-file for the same path must fail"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out_rel_abs.stderr).contains("\"status\":\"ready\""),
+        "must not emit ready JSON on aliased --socket / --ready-file"
+    );
+
+    let dot_sock = format!("{}/./s.sock", tmp.path.display());
+    let out_dot = Command::new(guanxid_bin())
+        .args(["--mock", "--socket", &dot_sock, "--ready-file", sock_str])
+        .output()
+        .unwrap();
+    assert!(
+        !out_dot.status.success(),
+        "dot-normalized alias of --socket and --ready-file must fail"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out_dot.stderr).contains("\"status\":\"ready\""),
+        "must not emit ready JSON on dot-aliased --socket / --ready-file"
+    );
+
+    // 3. Existing live separate socket at --ready-file target -> fail without `ready`,
+    //    leaving the existing live socket untouched and reachable.
+    let live_sock = tmp.join("live.sock");
+    let live_str = live_sock.to_str().unwrap();
+    let live_daemon = RunningDaemon::spawn(&["--mock", "--socket", live_str], false);
+
+    let other_sock = tmp.join("other.sock");
+    let out_uds_clash = Command::new(guanxid_bin())
+        .args([
+            "--mock",
+            "--socket",
+            other_sock.to_str().unwrap(),
+            "--ready-file",
+            live_str,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_uds_clash.status.success(),
+        "must refuse to publish --ready-file over an existing live Unix socket"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out_uds_clash.stderr).contains("\"status\":\"ready\""),
+        "must not emit ready JSON when --ready-file targets an existing socket"
+    );
+
+    let out_tcp_clash = Command::new(guanxid_bin())
+        .args(["--mock", "--tcp", "127.0.0.1:0", "--ready-file", live_str])
+        .output()
+        .unwrap();
+    assert!(
+        !out_tcp_clash.status.success(),
+        "TCP daemon must refuse to publish --ready-file over an existing live Unix socket"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out_tcp_clash.stderr).contains("\"status\":\"ready\""),
+        "TCP daemon must not emit ready JSON when --ready-file targets an existing socket"
+    );
+
+    // Verify existing live socket is still healthy and shuts down cleanly.
+    let mut stream = UnixStream::connect(&live_sock).expect("existing live socket must stay reachable");
+    stream.set_read_timeout(Some(CI_TIMEOUT)).unwrap();
+    stream.set_write_timeout(Some(CI_TIMEOUT)).unwrap();
+    let health = rpc_call(&mut stream, 1, "system.health", None);
+    assert_eq!(health["result"]["ok"], true);
+    let sd = rpc_call(&mut stream, 2, "system.shutdown", None);
+    assert_eq!(sd["result"]["shutting_down"], true);
+    drop(stream);
+
+    let (status, _) = live_daemon.wait_exit(CI_TIMEOUT);
+    assert_eq!(status.code(), Some(0));
+    assert!(fs::symlink_metadata(&live_sock).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn uds_concurrent_stale_socket_startup_serializes_cleanly() {
+    struct ChildGuard(Option<Child>);
+    impl ChildGuard {
+        fn wait_exit(mut self) -> ExitStatus {
+            self.0.take().expect("child present").wait().expect("wait child")
+        }
+    }
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                if let Ok(None) = c.try_wait() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+    }
+
+    let tmp = ShortTempDir::new("race");
+
+    for round in 0..5u32 {
+        let sock_path = tmp.join(&format!("r{round}.sock"));
+        let sock_str = sock_path.to_str().unwrap().to_owned();
+
+        // Create a stale socket on disk.
+        {
+            let _stale = UnixListener::bind(&sock_path).expect("bind stale socket");
+        }
+        assert!(fs::symlink_metadata(&sock_path).is_ok());
+
+        let barrier = Arc::new(Barrier::new(2));
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let b = Arc::clone(&barrier);
+            let s = sock_str.clone();
+            workers.push(thread::spawn(move || {
+                b.wait();
+                let mut child = Command::new(guanxid_bin())
+                    .args(["--mock", "--socket", &s])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn racing guanxid");
+
+                let stderr = child.stderr.take().expect("stderr piped");
+                let guard = ChildGuard(Some(child));
+                let (tx, rx) = mpsc::channel();
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stderr);
+                    let mut line = String::new();
+                    let res = reader.read_line(&mut line).map(|n| (n, line));
+                    let _ = tx.send(res);
+                    let mut sink = Vec::new();
+                    let _ = reader.read_to_end(&mut sink);
+                });
+
+                let first_line = match rx.recv_timeout(CI_TIMEOUT) {
+                    Ok(Ok((_, l))) => l,
+                    other => {
+                        drop(guard);
+                        panic!("round {round}: unexpected stderr read {other:?}");
+                    }
+                };
+
+                let is_ready = serde_json::from_str::<serde_json::Value>(first_line.trim())
+                    .ok()
+                    .is_some_and(|v| v["status"] == "ready");
+
+                (guard, is_ready, first_line)
+            }));
+        }
+
+        let mut winners = Vec::new();
+        let mut losers = Vec::new();
+        for h in workers {
+            let (guard, is_ready, first_line) = h.join().expect("worker thread joined");
+            if is_ready {
+                winners.push(guard);
+            } else {
+                losers.push((guard, first_line));
+            }
+        }
+
+        assert_eq!(
+            winners.len(),
+            1,
+            "round {round}: expected exactly 1 winning daemon, got {} winners and {} losers",
+            winners.len(),
+            losers.len()
+        );
+        assert_eq!(losers.len(), 1);
+
+        // Wait for the losing process to exit completely and verify non-zero exit without `ready`.
+        let (loser, loser_line) = losers.pop().unwrap();
+        let loser_status = loser.wait_exit();
+        assert!(
+            !loser_status.success(),
+            "round {round}: losing daemon must exit with error, got {loser_status:?}"
+        );
+        assert!(
+            !loser_line.contains("\"status\":\"ready\""),
+            "round {round}: losing daemon must not emit ready JSON"
+        );
+
+        // After loser has completely exited, verify the winning daemon's socket is alive & healthy!
+        let winner = winners.pop().unwrap();
+        let mut stream = UnixStream::connect(&sock_path)
+            .unwrap_or_else(|e| panic!("round {round}: winning socket unreachable after loser exit: {e}"));
+        stream.set_read_timeout(Some(CI_TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(CI_TIMEOUT)).unwrap();
+        let health = rpc_call(&mut stream, 1, "system.health", None);
+        assert_eq!(health["result"]["ok"], true);
+        let sd = rpc_call(&mut stream, 2, "system.shutdown", None);
+        assert_eq!(sd["result"]["shutting_down"], true);
+        drop(stream);
+
+        let win_status = winner.wait_exit();
+        assert_eq!(win_status.code(), Some(0));
+        assert!(
+            fs::symlink_metadata(&sock_path).is_err(),
+            "round {round}: winning socket must be removed on clean shutdown"
         );
     }
 }

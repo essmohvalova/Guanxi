@@ -30,7 +30,8 @@ fn main() -> ExitCode {
     };
 
     // Phase 1 (single-threaded, strictly before Runtime::build()).
-    let (prepared, _cleanup_guard) = match prepare_transport(&config.transport) {
+    let (prepared, _cleanup_guard) =
+        match prepare_transport(&config.transport, config.ready_file.as_deref()) {
         Ok(ok) => ok,
         Err(err) => {
             eprintln!("guanxid: failed to initialize transport: {err}");

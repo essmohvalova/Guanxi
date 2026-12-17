@@ -25,7 +25,7 @@ use guanxi_contract::rpc::{RpcErrorCode, RpcErrorObject, RpcResponse, MAX_FRAME_
 use guanxi_contract::CONTRACT_VERSION;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::cli::TransportMode;
@@ -33,11 +33,17 @@ use crate::engine::MockEngine;
 use crate::rpc::dispatch_frame;
 
 #[cfg(unix)]
+use std::ffi::OsString;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 #[cfg(unix)]
+use std::os::unix::io::{AsRawFd, FromRawFd};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
+#[cfg(unix)]
+use std::path::Component;
 #[cfg(unix)]
 use tokio::net::UnixListener;
 
@@ -49,9 +55,13 @@ const MAX_SUN_PATH_BYTES: usize = 108;
 
 /// Bounded wait for draining active connection tasks after shutdown signal.
 const TASK_DRAIN_TIMEOUT: Duration = Duration::from_millis(400);
-/// Bounded write/flush timeout per response so a stalled peer cannot hang shutdown.
+/// Bounded write/flush timeout per network response so a stalled peer cannot hang shutdown.
 const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
-/// Bounded channel capacity for dedicated `stdin` reader thread in `--stdio` mode.
+/// Bounded write/flush timeout for normal `--stdio` responses (immediately cancelled on signal).
+const STDIO_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounded write/flush timeout for `--stdio` shutdown ACK / oversize error frames.
+const STDIO_SHUTDOWN_ACK_TIMEOUT: Duration = Duration::from_millis(500);
+/// Bounded channel capacity for dedicated `stdin`/`stdout` threads in `--stdio` mode.
 const STDIO_CHANNEL_CAPACITY: usize = 16;
 
 static READY_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -85,18 +95,21 @@ impl Drop for UmaskGuard {
 }
 
 /// RAII guard removing the Unix domain socket created by this process on exit,
-/// strictly after verifying `symlink_metadata` + `is_socket()` + matching `(dev, ino)`.
+/// strictly after verifying `symlink_metadata` + `is_socket()` + matching `(dev, ino)`,
+/// while holding the exclusive sibling `flock` lock until after socket cleanup completes.
 #[cfg(unix)]
 #[derive(Debug)]
 pub struct UnixSocketGuard {
     path: PathBuf,
     dev: u64,
     ino: u64,
+    _lock_file: fs::File,
 }
 
 #[cfg(unix)]
 impl Drop for UnixSocketGuard {
     fn drop(&mut self) {
+        // `_lock_file` remains open and locked until after `Drop::drop` finishes.
         if let Ok(meta) = fs::symlink_metadata(&self.path) {
             if meta.file_type().is_socket()
                 && meta.dev() == self.dev
@@ -130,11 +143,19 @@ pub enum PreparedListener {
     },
 }
 
-/// Phase 1 (single-threaded, before `Runtime::build()`): validates and pre-binds the transport.
-pub fn prepare_transport(mode: &TransportMode) -> io::Result<(PreparedListener, CleanupGuard)> {
+/// Phase 1 (single-threaded, before `Runtime::build()`): validates `--ready-file` target safety
+/// and pre-binds the selected transport.
+pub fn prepare_transport(
+    mode: &TransportMode,
+    ready_file: Option<&Path>,
+) -> io::Result<(PreparedListener, CleanupGuard)> {
+    if let Some(rf) = ready_file {
+        validate_ready_file_target(rf)?;
+    }
+
     match mode {
         TransportMode::Stdio => Ok((PreparedListener::Stdio, CleanupGuard::default())),
-        TransportMode::UnixSocket(path) => prepare_unix_socket(path),
+        TransportMode::UnixSocket(path) => prepare_unix_socket(path, ready_file),
         TransportMode::Tcp(addr) => {
             if !addr.ip().is_loopback() {
                 return Err(io::Error::new(
@@ -157,7 +178,10 @@ pub fn prepare_transport(mode: &TransportMode) -> io::Result<(PreparedListener, 
 }
 
 #[cfg(not(unix))]
-fn prepare_unix_socket(_path: &Path) -> io::Result<(PreparedListener, CleanupGuard)> {
+fn prepare_unix_socket(
+    _path: &Path,
+    _ready_file: Option<&Path>,
+) -> io::Result<(PreparedListener, CleanupGuard)> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Unix domain sockets (--socket) are only supported on Unix platforms",
@@ -165,7 +189,81 @@ fn prepare_unix_socket(_path: &Path) -> io::Result<(PreparedListener, CleanupGua
 }
 
 #[cfg(unix)]
-fn prepare_unix_socket(path: &Path) -> io::Result<(PreparedListener, CleanupGuard)> {
+fn socket_lock_path(socket_path: &Path) -> io::Result<PathBuf> {
+    let file_name = socket_path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Unix socket path {} must specify a file name",
+                socket_path.display()
+            ),
+        )
+    })?;
+    let mut lock_name = OsString::from(".");
+    lock_name.push(file_name);
+    lock_name.push(".lock");
+    Ok(normalized_parent(socket_path).join(lock_name))
+}
+
+#[cfg(unix)]
+fn acquire_socket_lock(lock_path: &Path, socket_path: &Path) -> io::Result<fs::File> {
+    match fs::symlink_metadata(lock_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(io::Error::new(
+                err.kind(),
+                format!("failed to inspect socket lock {}: {err}", lock_path.display()),
+            ));
+        }
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "refusing to use non-regular file {} as socket lock",
+                        lock_path.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(lock_path)?;
+
+    loop {
+        // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(file);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!(
+                    "another guanxid instance already holds the lock for Unix socket {}",
+                    socket_path.display()
+                ),
+            ));
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(unix)]
+fn prepare_unix_socket(
+    path: &Path,
+    ready_file: Option<&Path>,
+) -> io::Result<(PreparedListener, CleanupGuard)> {
     let raw_bytes = path.as_os_str().as_bytes();
     if raw_bytes.is_empty() || raw_bytes.contains(&0) {
         return Err(io::Error::new(
@@ -183,6 +281,44 @@ fn prepare_unix_socket(path: &Path) -> io::Result<(PreparedListener, CleanupGuar
             ),
         ));
     }
+
+    let lock_path = socket_lock_path(path)?;
+
+    // Reject identical or aliased (relative vs absolute, symlinked parent) `--socket` and
+    // `--ready-file` paths BEFORE creating directories, taking locks, or binding the socket.
+    if let Some(rf) = ready_file {
+        let norm_sock = resolve_normalized_target(path)?;
+        let norm_ready = resolve_normalized_target(rf)?;
+        if norm_sock == norm_ready {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "--ready-file ({}) must not point to the same path as --socket ({})",
+                    rf.display(),
+                    path.display()
+                ),
+            ));
+        }
+        let norm_lock = resolve_normalized_target(&lock_path)?;
+        if norm_lock == norm_ready {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "--ready-file ({}) must not point to the socket lock file ({})",
+                    rf.display(),
+                    lock_path.display()
+                ),
+            ));
+        }
+    }
+
+    // Ensure parent directory exists BEFORE acquiring the sibling lock and BEFORE umask(0o177)
+    // so newly created directories keep `+x`.
+    let parent = normalized_parent(path);
+    fs::create_dir_all(parent)?;
+
+    // Serialize startup and lifetime on this socket path via an exclusive non-blocking flock.
+    let lock_file = acquire_socket_lock(&lock_path, path)?;
 
     // Fail-closed pre-inspection via symlink_metadata (does NOT follow symlinks).
     match fs::symlink_metadata(path) {
@@ -203,6 +339,8 @@ fn prepare_unix_socket(path: &Path) -> io::Result<(PreparedListener, CleanupGuar
                     ),
                 ));
             }
+            let orig_dev = meta.dev();
+            let orig_ino = meta.ino();
             // Existing entry is a socket: connect to distinguish stale vs live daemon.
             match StdUnixStream::connect(path) {
                 Ok(_stream) => {
@@ -215,7 +353,20 @@ fn prepare_unix_socket(path: &Path) -> io::Result<(PreparedListener, CleanupGuar
                     ));
                 }
                 Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
-                    // Confirmed stale socket; unlink before rebinding.
+                    // Re-verify type and (dev, ino) right before unlink (defense-in-depth).
+                    let recheck = fs::symlink_metadata(path)?;
+                    if !recheck.file_type().is_socket()
+                        || recheck.dev() != orig_dev
+                        || recheck.ino() != orig_ino
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AddrInUse,
+                            format!(
+                                "Unix socket {} changed identity during stale check; aborting fail-closed",
+                                path.display()
+                            ),
+                        ));
+                    }
                     fs::remove_file(path)?;
                 }
                 Err(err) => {
@@ -231,17 +382,13 @@ fn prepare_unix_socket(path: &Path) -> io::Result<(PreparedListener, CleanupGuar
         }
     }
 
-    // Ensure parent directory exists BEFORE applying umask(0o177) so dirs retain +x.
-    let parent = normalized_parent(path);
-    fs::create_dir_all(parent)?;
-
     // Bind strictly under RAII umask(0o177) -> atomic 0600 permissions, zero bind->chmod TOCTOU.
     let listener = {
         let _umask = UmaskGuard::set(0o177);
         StdUnixListener::bind(path)?
     };
 
-    // Immediately record (dev, ino) inside RAII cleanup guard before set_nonblocking.
+    // Immediately record (dev, ino) and lock handle inside RAII cleanup guard before set_nonblocking.
     let bound_meta = fs::symlink_metadata(path)?;
     if !bound_meta.file_type().is_socket() {
         return Err(io::Error::other(format!(
@@ -253,6 +400,7 @@ fn prepare_unix_socket(path: &Path) -> io::Result<(PreparedListener, CleanupGuar
         path: path.to_path_buf(),
         dev: bound_meta.dev(),
         ino: bound_meta.ino(),
+        _lock_file: lock_file,
     };
 
     listener.set_nonblocking(true)?;
@@ -266,6 +414,99 @@ fn prepare_unix_socket(path: &Path) -> io::Result<(PreparedListener, CleanupGuar
             _unix_socket: Some(guard),
         },
     ))
+}
+
+/// Validates that `--ready-file` either does not exist yet or is strictly a regular file
+/// (refusing to overwrite sockets, symlinks, directories, FIFOs, or device nodes).
+fn validate_ready_file_target(target: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(target) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(io::Error::new(
+            err.kind(),
+            format!(
+                "failed to inspect --ready-file target {}: {err}",
+                target.display()
+            ),
+        )),
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "refusing to overwrite non-regular file at --ready-file {} (socket, symlink, directory, or special file)",
+                        target.display()
+                    ),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Resolves a target path into a canonicalized-parent + normalized-tail form so relative vs
+/// absolute spellings and symlinked parent directories (e.g. `/tmp` vs `/private/tmp`) compare
+/// equal without following a symlink at the final path component.
+#[cfg(unix)]
+fn resolve_normalized_target(path: &Path) -> io::Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+
+    // First try canonicalizing the parent directly when it exists (accurately resolves symlinks
+    // and `..` across real directory entries).
+    if let (Some(parent), Some(file_name)) = (abs.parent(), abs.file_name()) {
+        let parent_dir = if parent.as_os_str().is_empty() {
+            Path::new("/")
+        } else {
+            parent
+        };
+        if let Ok(canon_parent) = fs::canonicalize(parent_dir) {
+            return Ok(canon_parent.join(file_name));
+        }
+    }
+
+    // Fallback when intermediate directories do not exist yet: lexically normalize `.`/`..`,
+    // then canonicalize the deepest existing ancestor directory.
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(canon) = fs::canonicalize(&normalized) {
+                    normalized = canon;
+                }
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+
+    let Some(file_name) = normalized.file_name().map(OsString::from) else {
+        return Ok(normalized);
+    };
+    let mut ancestor = normalized
+        .parent()
+        .unwrap_or_else(|| Path::new("/"))
+        .to_path_buf();
+    let mut suffix: Vec<OsString> = Vec::new();
+    while !ancestor.exists() {
+        let Some(name) = ancestor.file_name().map(OsString::from) else {
+            break;
+        };
+        suffix.push(name);
+        if !ancestor.pop() {
+            break;
+        }
+    }
+
+    let mut resolved = fs::canonicalize(&ancestor).unwrap_or(ancestor);
+    for seg in suffix.into_iter().rev() {
+        resolved.push(seg);
+    }
+    resolved.push(file_name);
+    Ok(resolved)
 }
 
 fn normalized_parent(path: &Path) -> &Path {
@@ -300,6 +541,8 @@ impl Drop for TempFileGuard {
 }
 
 fn write_ready_file_atomic(target: &Path, ready_json: &str) -> io::Result<()> {
+    validate_ready_file_target(target)?;
+
     let parent = normalized_parent(target);
     fs::create_dir_all(parent)?;
 
@@ -343,6 +586,9 @@ fn write_ready_file_atomic(target: &Path, ready_json: &str) -> io::Result<()> {
     file.sync_all()?;
     drop(file);
 
+    // Re-check target immediately prior to rename so a socket/special file created after Phase 1
+    // cannot be silently replaced.
+    validate_ready_file_target(target)?;
     fs::rename(&tmp_path, target)?;
     guard.disarm();
     Ok(())
@@ -791,11 +1037,113 @@ enum StdinFrame {
     IoError,
 }
 
+struct StdoutWriteJob {
+    payload: Vec<u8>,
+    ack: oneshot::Sender<io::Result<()>>,
+}
+
+enum StdioWriteStatus {
+    Written,
+    Shutdown,
+    TimedOut,
+    BrokenPipe,
+}
+
+#[cfg(unix)]
+fn open_dedicated_stdout() -> io::Result<fs::File> {
+    // SAFETY: `F_DUPFD_CLOEXEC` with min_fd=3 duplicates stdout (fd 1) into an owned file
+    // descriptor that never collides with stdin/stdout/stderr (0/1/2) and avoids locking Rust's
+    // global `std::io::stdout()` mutex.
+    let fd = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_DUPFD_CLOEXEC, 3) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh, valid, owned file descriptor returned by `fcntl`.
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+fn spawn_stdout_writer() -> io::Result<mpsc::Sender<StdoutWriteJob>> {
+    let (out_tx, mut out_rx) = mpsc::channel::<StdoutWriteJob>(STDIO_CHANNEL_CAPACITY);
+
+    #[cfg(unix)]
+    let mut dedicated_out = open_dedicated_stdout()?;
+
+    // Dedicated OS writer thread (intentionally detached — never `.join()`ed on shutdown so a
+    // full unread stdout pipe cannot hang SIGINT/SIGTERM or lock global std::io::stdout()).
+    std::thread::Builder::new()
+        .name("guanxid-stdout".to_owned())
+        .spawn(move || {
+            while let Some(job) = out_rx.blocking_recv() {
+                #[cfg(unix)]
+                let res = dedicated_out
+                    .write_all(&job.payload)
+                    .and_then(|()| dedicated_out.flush());
+                #[cfg(not(unix))]
+                let res = {
+                    let mut stdout = io::stdout();
+                    stdout
+                        .write_all(&job.payload)
+                        .and_then(|()| stdout.flush())
+                };
+                let failed = res.is_err();
+                let _ = job.ack.send(res);
+                if failed {
+                    break;
+                }
+            }
+        })?;
+
+    Ok(out_tx)
+}
+
+async fn send_stdio_response(
+    out_tx: &mpsc::Sender<StdoutWriteJob>,
+    resp: &RpcResponse,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    timeout: Duration,
+) -> io::Result<StdioWriteStatus> {
+    let mut line = serde_json::to_vec(resp).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("failed to serialize stdout RPC response: {e}"),
+        )
+    })?;
+    line.push(b'\n');
+
+    let (ack_tx, ack_rx) = oneshot::channel();
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    let permit = tokio::select! {
+        biased;
+        _ = wait_shutdown(shutdown_rx) => return Ok(StdioWriteStatus::Shutdown),
+        _ = tokio::time::sleep_until(deadline) => return Ok(StdioWriteStatus::TimedOut),
+        res = out_tx.reserve() => match res {
+            Ok(p) => p,
+            Err(_) => return Ok(StdioWriteStatus::BrokenPipe),
+        }
+    };
+    permit.send(StdoutWriteJob {
+        payload: line,
+        ack: ack_tx,
+    });
+
+    tokio::select! {
+        biased;
+        _ = wait_shutdown(shutdown_rx) => Ok(StdioWriteStatus::Shutdown),
+        _ = tokio::time::sleep_until(deadline) => Ok(StdioWriteStatus::TimedOut),
+        res = ack_rx => match res {
+            Ok(Ok(())) => Ok(StdioWriteStatus::Written),
+            Ok(Err(_)) | Err(_) => Ok(StdioWriteStatus::BrokenPipe),
+        }
+    }
+}
+
 async fn run_stdio_loop(
     engine: Arc<MockEngine>,
     shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    let out_tx = spawn_stdout_writer()?;
     let (tx, mut rx) = mpsc::channel::<StdinFrame>(STDIO_CHANNEL_CAPACITY);
 
     // Spawn a dedicated OS thread for stdin (no tokio::io::stdin / io-std feature).
@@ -861,13 +1209,34 @@ async fn run_stdio_loop(
                         data: None,
                     },
                 );
-                let _ = write_stdout_response(&resp);
+                let _ = send_stdio_response(
+                    &out_tx,
+                    &resp,
+                    &mut shutdown_rx,
+                    STDIO_SHUTDOWN_ACK_TIMEOUT,
+                )
+                .await;
                 break;
             }
             StdinFrame::Bytes(raw) => {
                 let outcome = dispatch_frame(&engine, &raw);
                 if let Some(ref resp) = outcome.response {
-                    write_stdout_response(resp)?;
+                    let timeout = if outcome.shutdown_requested {
+                        STDIO_SHUTDOWN_ACK_TIMEOUT
+                    } else {
+                        STDIO_WRITE_TIMEOUT
+                    };
+                    match send_stdio_response(&out_tx, resp, &mut shutdown_rx, timeout).await? {
+                        StdioWriteStatus::Written => {}
+                        StdioWriteStatus::Shutdown
+                        | StdioWriteStatus::TimedOut
+                        | StdioWriteStatus::BrokenPipe => {
+                            if outcome.shutdown_requested {
+                                let _ = shutdown_tx.send(true);
+                            }
+                            break;
+                        }
+                    }
                 }
                 if outcome.shutdown_requested {
                     let _ = shutdown_tx.send(true);
@@ -877,21 +1246,7 @@ async fn run_stdio_loop(
         }
     }
 
-    Ok(())
-}
-
-fn write_stdout_response(resp: &RpcResponse) -> io::Result<()> {
-    let mut line = serde_json::to_vec(resp).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("failed to serialize stdout RPC response: {e}"),
-        )
-    })?;
-    line.push(b'\n');
-
-    let mut stdout = io::stdout().lock();
-    stdout.write_all(&line)?;
-    stdout.flush()?;
+    drop(out_tx);
     Ok(())
 }
 
@@ -1109,7 +1464,7 @@ mod tests {
     fn unix_sun_path_limit_and_guard_dev_ino_mismatch_safety() {
         // 1. sun_path >= MAX_SUN_PATH_BYTES MUST be rejected before bind().
         let too_long = format!("/tmp/{}", "a".repeat(MAX_SUN_PATH_BYTES));
-        let err = prepare_transport(&TransportMode::UnixSocket(PathBuf::from(too_long)))
+        let err = prepare_transport(&TransportMode::UnixSocket(PathBuf::from(too_long)), None)
             .err()
             .expect("path >= sun_path limit must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -1121,7 +1476,7 @@ mod tests {
         let sock_path = dir.join("g.sock");
 
         let (_prepared, guard) =
-            prepare_transport(&TransportMode::UnixSocket(sock_path.clone())).unwrap();
+            prepare_transport(&TransportMode::UnixSocket(sock_path.clone()), None).unwrap();
         // Simulate external replacement with a different inode at the same path.
         fs::remove_file(&sock_path).unwrap();
         fs::write(&sock_path, b"replaced-file").unwrap();
