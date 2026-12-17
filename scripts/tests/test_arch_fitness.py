@@ -370,6 +370,38 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             arch_fitness.check_docs_relative_links(ws, reentry_errors)
             self.assertIn("out/repo/README.md", "\n".join(reentry_errors))
 
+            # Escaping discovery directories (docs -> outside_dir, .agents/skills -> outside_dir,
+            # docs/external -> outside_dir) MUST be rejected before enumeration so external filenames
+            # are never scanned or leaked in diagnostics.
+            outside_dir = outer_path / "external_secret_tree"
+            outside_dir.mkdir()
+            (outside_dir / "secret_outside.md").write_text("# Secret\n", encoding="utf-8")
+            ws2 = outer_path / "repo_dir_escape"
+            (ws2 / ".agents").mkdir(parents=True)
+            self._create_symlink_or_skip(ws2 / "docs", outside_dir)
+            self._create_symlink_or_skip(ws2 / ".agents" / "skills", outside_dir)
+
+            dir_link_errors: list[str] = []
+            arch_fitness.check_docs_relative_links(ws2, dir_link_errors)
+            dir_link_joined = "\n".join(dir_link_errors)
+            self.assertIn("Directory escapes repository root: docs", dir_link_joined)
+            self.assertNotIn("secret_outside.md", dir_link_joined)
+
+            dir_skill_errors: list[str] = []
+            arch_fitness.check_skills(ws2, dir_skill_errors)
+            dir_skill_joined = "\n".join(dir_skill_errors)
+            self.assertIn("Directory escapes repository root: .agents/skills", dir_skill_joined)
+            self.assertNotIn("secret_outside.md", dir_skill_joined)
+
+            ws3 = outer_path / "repo_ext_escape"
+            (ws3 / "docs").mkdir(parents=True)
+            self._create_symlink_or_skip(ws3 / "docs" / "external", outside_dir)
+            dir_ext_errors: list[str] = []
+            arch_fitness.check_external_docs_index(ws3, dir_ext_errors)
+            dir_ext_joined = "\n".join(dir_ext_errors)
+            self.assertIn("Directory escapes repository root: docs/external", dir_ext_joined)
+            self.assertNotIn("secret_outside.md", dir_ext_joined)
+
     def test_directory_syntax_rejects_regular_files_and_accepts_directories(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = pathlib.Path(tmp)
@@ -600,6 +632,7 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             "![" * 4000 + "[x](a)" * 4000,
             "x <a" + " " * 8000 + "<>",
             "<!--x" * 4000 + ">",
+            "[r]: README.md\n\n" + "[" * 4000 + "x" + "][]" * 4000,
             "<" * 8000,
         ]
         start = time.monotonic()

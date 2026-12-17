@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File};
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
@@ -297,17 +297,7 @@ impl Drop for SpawnedDaemon {
             }
         }
         if std::thread::panicking() {
-            let log = read_log(&self.log_path);
-            let max_bytes = 4096usize;
-            let excerpt = if log.len() > max_bytes {
-                let mut start = log.len() - max_bytes;
-                while start < log.len() && !log.is_char_boundary(start) {
-                    start += 1;
-                }
-                &log[start..]
-            } else {
-                log.as_str()
-            };
+            let excerpt = read_log(&self.log_path);
             eprintln!(
                 "--- guanxid.log (panic diagnostics: {}) ---\n{excerpt}\n--- end guanxid.log ---",
                 self.log_path.display()
@@ -316,8 +306,32 @@ impl Drop for SpawnedDaemon {
     }
 }
 
+const MAX_LOG_TAIL_BYTES: u64 = 4096;
+
 fn read_log(path: &Path) -> String {
-    fs::read_to_string(path).unwrap_or_else(|e| format!("<failed to read log: {e}>"))
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) => return format!("<failed to read log: {e}>"),
+    };
+    let len = match file.seek(SeekFrom::End(0)) {
+        Ok(n) => n,
+        Err(e) => return format!("<failed to seek log: {e}>"),
+    };
+    let truncated = len > MAX_LOG_TAIL_BYTES;
+    let start = len.saturating_sub(MAX_LOG_TAIL_BYTES);
+    if let Err(e) = file.seek(SeekFrom::Start(start)) {
+        return format!("<failed to seek log: {e}>");
+    }
+    let mut buf = Vec::with_capacity(MAX_LOG_TAIL_BYTES as usize);
+    if let Err(e) = file.take(MAX_LOG_TAIL_BYTES).read_to_end(&mut buf) {
+        return format!("<failed to read log: {e}>");
+    }
+    let tail = String::from_utf8_lossy(&buf);
+    if truncated {
+        format!("...<truncated to last {MAX_LOG_TAIL_BYTES} bytes>\n{tail}")
+    } else {
+        tail.into_owned()
+    }
 }
 
 fn sample_budget(usd: u64, tokens: u64, wall_ms: u64, steps: u32) -> BudgetEnvelope {

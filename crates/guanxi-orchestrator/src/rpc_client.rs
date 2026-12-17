@@ -678,14 +678,31 @@ impl GuanxidRpcClient {
                     return;
                 }
                 let res = UnixStream::connect(&connect_path);
+                if Instant::now() >= deadline {
+                    drop(res);
+                    let _ = tx.send(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Unix connect completed after deadline",
+                    )));
+                    return;
+                }
                 // If the caller already timed out, dropping the SendError closes the socket.
                 let _ = tx.send(res);
                 drop(permit);
             })
             .map_err(ClientError::Io)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ClientError::Timeout);
+        }
         let stream = match rx.recv_timeout(remaining) {
-            Ok(res) => res.map_err(map_connect_io_error)?,
+            Ok(res) => {
+                if Instant::now() >= deadline {
+                    drop(res);
+                    return Err(ClientError::Timeout);
+                }
+                res.map_err(map_connect_io_error)?
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => return Err(ClientError::Timeout),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(ClientError::Io(io::Error::other(
@@ -700,6 +717,9 @@ impl GuanxidRpcClient {
             .set_write_timeout(Some(timeout))
             .map_err(ClientError::Io)?;
         let writer = stream.try_clone().map_err(ClientError::Io)?;
+        if Instant::now() >= deadline {
+            return Err(ClientError::Timeout);
+        }
         Ok(Self {
             reader: BufReader::new(TransportStream::Unix(stream)),
             writer: TransportStream::Unix(writer),

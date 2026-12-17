@@ -173,6 +173,35 @@ def _read_safe_repo_markdown(
         return None
 
 
+def _resolve_safe_repo_dir(
+    root_resolved: Path,
+    root: Path,
+    rel_dir: str,
+    errors: list[str],
+    missing_msg: str,
+) -> Path | None:
+    """Validate that `rel_dir` exists and resolves strictly inside `root_resolved` as a directory
+    BEFORE any filesystem enumeration (`iterdir`/`glob`/`rglob`) is attempted."""
+    candidate = root / rel_dir
+    if not (candidate.exists() or candidate.is_symlink()):
+        errors.append(missing_msg)
+        return None
+    resolved, err_kind = _resolve_repo_path_strict(
+        root_resolved,
+        root,
+        root_resolved,
+        rel_dir,
+        require_dir=True,
+    )
+    if err_kind == "escape":
+        errors.append(f"Directory escapes repository root: {rel_dir}")
+        return None
+    if resolved is None:
+        errors.append(missing_msg)
+        return None
+    return candidate
+
+
 def check_root_maps(root: Path, errors: list[str]) -> None:
     root_resolved = root.resolve()
     limits = {"AGENTS.md": 110, "CLAUDE.md": 40, "GEMINI.md": 40}
@@ -200,16 +229,28 @@ def check_skills(root: Path, errors: list[str]) -> None:
         "guanxi-contract-sync",
         "guanxi-verify-ship",
     }
-    skills_dir = root / ".agents" / "skills"
-    record_check(errors, skills_dir.is_dir(), "Missing .agents/skills/ directory")
-    if not skills_dir.is_dir():
+    skills_dir = _resolve_safe_repo_dir(
+        root_resolved, root, ".agents/skills", errors, "Missing .agents/skills/ directory"
+    )
+    if skills_dir is None:
         return
-    found = {d.name for d in skills_dir.iterdir() if d.is_dir()}
+    valid_skill_dirs: list[Path] = []
+    for d in sorted(skills_dir.iterdir()):
+        rel_d = d.relative_to(root).as_posix()
+        resolved_d, err_kind = _resolve_repo_path_strict(
+            root_resolved, root, root_resolved, rel_d, require_dir=True
+        )
+        if err_kind == "escape":
+            errors.append(f"Directory escapes repository root: {rel_d}")
+            continue
+        if resolved_d is None:
+            continue
+        valid_skill_dirs.append(d)
+
+    found = {d.name for d in valid_skill_dirs}
     for name in sorted(expected):
         record_check(errors, name in found, f"Missing required shared skill: .agents/skills/{name}/SKILL.md")
-    for d in sorted(skills_dir.iterdir()):
-        if not d.is_dir():
-            continue
+    for d in valid_skill_dirs:
         sm = d / "SKILL.md"
         if not (sm.exists() or sm.is_symlink()):
             record_check(errors, False, f"Skill directory {d.name} missing SKILL.md")
@@ -225,52 +266,62 @@ def check_skills(root: Path, errors: list[str]) -> None:
 
 def check_adrs_and_rfcs(root: Path, errors: list[str]) -> None:
     root_resolved = root.resolve()
-    adr_dir = root / "docs" / "adrs"
-    adr_readme_p = adr_dir / "README.md"
-    adr_readme = (
-        (_read_safe_repo_markdown(root_resolved, root, adr_readme_p, errors) or "")
-        if adr_readme_p.exists() or adr_readme_p.is_symlink()
-        else ""
+    adr_dir = _resolve_safe_repo_dir(
+        root_resolved, root, "docs/adrs", errors, "Missing docs/adrs/ directory"
     )
-    record_check(errors, bool(adr_readme), "Missing docs/adrs/README.md")
-    adr_files = sorted(p for p in adr_dir.glob("ADR-*.md"))
-    record_check(errors, len(adr_files) >= 3, f"Expected >= 3 ADRs, found {len(adr_files)}")
-    required_adr_sections = [
-        "## Context",
-        "## Decision",
-        "## Rejected Alternatives",
-        "## Risks and Rollback",
-        "## Acceptance Criteria",
-        "## Independent Subagent Review",
-    ]
-    for p in adr_files:
-        record_check(errors, re.match(r"^ADR-\d{4}-[a-z0-9.-]+\.md$", p.name) is not None, f"Bad ADR filename: {p.name}")
-        record_check(errors, p.name in adr_readme, f"{p.name} is not indexed in docs/adrs/README.md")
-        txt = _read_safe_repo_markdown(root_resolved, root, p, errors)
-        if txt is None:
-            continue
-        for sec in required_adr_sections:
-            record_check(errors, sec in txt, f"{p.name} missing required section '{sec}'")
+    if adr_dir is not None:
+        adr_readme_p = adr_dir / "README.md"
+        adr_readme = (
+            (_read_safe_repo_markdown(root_resolved, root, adr_readme_p, errors) or "")
+            if adr_readme_p.exists() or adr_readme_p.is_symlink()
+            else ""
+        )
+        record_check(errors, bool(adr_readme), "Missing docs/adrs/README.md")
+        adr_files = sorted(p for p in adr_dir.glob("ADR-*.md"))
+        record_check(errors, len(adr_files) >= 3, f"Expected >= 3 ADRs, found {len(adr_files)}")
+        required_adr_sections = [
+            "## Context",
+            "## Decision",
+            "## Rejected Alternatives",
+            "## Risks and Rollback",
+            "## Acceptance Criteria",
+            "## Independent Subagent Review",
+        ]
+        for p in adr_files:
+            record_check(errors, re.match(r"^ADR-\d{4}-[a-z0-9.-]+\.md$", p.name) is not None, f"Bad ADR filename: {p.name}")
+            record_check(errors, p.name in adr_readme, f"{p.name} is not indexed in docs/adrs/README.md")
+            txt = _read_safe_repo_markdown(root_resolved, root, p, errors)
+            if txt is None:
+                continue
+            for sec in required_adr_sections:
+                record_check(errors, sec in txt, f"{p.name} missing required section '{sec}'")
 
-    rfc_dir = root / "docs" / "rfcs"
-    rfc_readme_p = rfc_dir / "README.md"
-    rfc_readme = (
-        (_read_safe_repo_markdown(root_resolved, root, rfc_readme_p, errors) or "")
-        if rfc_readme_p.exists() or rfc_readme_p.is_symlink()
-        else ""
+    rfc_dir = _resolve_safe_repo_dir(
+        root_resolved, root, "docs/rfcs", errors, "Missing docs/rfcs/ directory"
     )
-    record_check(errors, bool(rfc_readme), "Missing docs/rfcs/README.md")
-    rfc_files = sorted(p for p in rfc_dir.glob("RFC-*.md"))
-    record_check(errors, len(rfc_files) >= 1, "Expected >= 1 RFC in docs/rfcs/")
-    for p in rfc_files:
-        record_check(errors, re.match(r"^RFC-\d{4}-[a-z0-9.-]+\.md$", p.name) is not None, f"Bad RFC filename: {p.name}")
-        record_check(errors, p.name in rfc_readme, f"{p.name} is not indexed in docs/rfcs/README.md")
-        _read_safe_repo_markdown(root_resolved, root, p, errors)
+    if rfc_dir is not None:
+        rfc_readme_p = rfc_dir / "README.md"
+        rfc_readme = (
+            (_read_safe_repo_markdown(root_resolved, root, rfc_readme_p, errors) or "")
+            if rfc_readme_p.exists() or rfc_readme_p.is_symlink()
+            else ""
+        )
+        record_check(errors, bool(rfc_readme), "Missing docs/rfcs/README.md")
+        rfc_files = sorted(p for p in rfc_dir.glob("RFC-*.md"))
+        record_check(errors, len(rfc_files) >= 1, "Expected >= 1 RFC in docs/rfcs/")
+        for p in rfc_files:
+            record_check(errors, re.match(r"^RFC-\d{4}-[a-z0-9.-]+\.md$", p.name) is not None, f"Bad RFC filename: {p.name}")
+            record_check(errors, p.name in rfc_readme, f"{p.name} is not indexed in docs/rfcs/README.md")
+            _read_safe_repo_markdown(root_resolved, root, p, errors)
 
 
 def check_external_docs_index(root: Path, errors: list[str]) -> None:
     root_resolved = root.resolve()
-    ext_dir = root / "docs" / "external"
+    ext_dir = _resolve_safe_repo_dir(
+        root_resolved, root, "docs/external", errors, "Missing docs/external/ directory"
+    )
+    if ext_dir is None:
+        return
     readme_p = ext_dir / "README.md"
     if not (readme_p.exists() or readme_p.is_symlink()):
         record_check(errors, False, "Missing docs/external/README.md")
@@ -1545,12 +1596,18 @@ def _extract_markdown_link_targets_with_lines(masked: str) -> list[tuple[int, st
                                 break
                             rq += 1
                         if ref_close != -1:
-                            raw_lbl = (
-                                masked[open_pos + 1 : i]
-                                if ref_close == rl_start
-                                else masked[rl_start:ref_close]
-                            )
-                            if _normalize_ref_label(raw_lbl) in defined_ref_labels:
+                            if ref_close == rl_start:
+                                raw_lbl = (
+                                    masked[open_pos + 1 : i]
+                                    if (i - open_pos - 1) <= 999
+                                    else None
+                                )
+                            else:
+                                raw_lbl = masked[rl_start:ref_close]
+                            if (
+                                raw_lbl is not None
+                                and _normalize_ref_label(raw_lbl) in defined_ref_labels
+                            ):
                                 if not is_image:
                                     _deactivate_enclosing_links()
                                 next_i = ref_close + 1
@@ -1587,12 +1644,13 @@ def _lexically_escapes_repo_root(rel_parent: Path, rel_target: str) -> bool:
 
 def check_docs_relative_links(root: Path, errors: list[str]) -> None:
     """Verify all relative markdown links in docs/**/*.md resolve inside the repository root."""
-    docs_dir = root / "docs"
-    record_check(errors, docs_dir.is_dir(), "Missing docs/ directory")
-    if not docs_dir.is_dir():
+    root_resolved = root.resolve()
+    docs_dir = _resolve_safe_repo_dir(
+        root_resolved, root, "docs", errors, "Missing docs/ directory"
+    )
+    if docs_dir is None:
         return
 
-    root_resolved = root.resolve()
     md_files = sorted(docs_dir.rglob("*.md"))
     record_check(errors, len(md_files) >= 1, "Expected >= 1 markdown file under docs/")
 
