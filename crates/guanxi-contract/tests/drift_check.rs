@@ -236,6 +236,23 @@ fn cli_rejects_missing_conflicting_or_unknown_flags() {
             "expected usage message in stderr for args {bad_args:?}"
         );
     }
+
+    // Regression (P3): `--write --root --check` must fail with exit 2 and write zero files.
+    let tmp = TempRoot::new("root_flag_collision");
+    let out = Command::new(env!("CARGO_BIN_EXE_generate_contract"))
+        .args(["--write", "--root", "--check"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("execute generate_contract with conflicting --root flag");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "expected exit code 2 for `--write --root --check`"
+    );
+    assert!(
+        fs::read_dir(tmp.path()).unwrap().next().is_none(),
+        "`--write --root --check` must not create any files or directories"
+    );
 }
 
 #[test]

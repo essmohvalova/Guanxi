@@ -26,6 +26,25 @@ const EXPECTED_V09_FILES = [
   "v0_9_vault_ipc.json",
 ];
 
+// Only enforce exact conversion of integer tokens in shared golden examples. This does
+// not shrink the Rust u64 wire range or alter the JSON Schema "integer" definition.
+function readGolden(raw, file) {
+  return JSON.parse(raw, (_key, value, context) => {
+    if (typeof value === "number" && /^-?[0-9]+$/.test(context.source)) {
+      if (!Number.isInteger(value) || BigInt(value) !== BigInt(context.source)) {
+        throw new Error(`${file}: integer lost precision during JSON.parse`);
+      }
+    }
+    return value;
+  });
+}
+
+test("shared golden integers must survive JSON.parse exactly", () => {
+  assert.throws(() => readGolden('{"id":9007199254740993}', "probe"), /lost precision/);
+  assert.equal(readGolden('{"id":"9007199254740993"}', "probe").id, "9007199254740993");
+  assert.equal(readGolden("9007199254740992", "probe"), 2 ** 53);
+});
+
 test("all 11 v0_9_*.json golden fixtures validate against Draft 2020-12 JSON Schema $defs", () => {
   const schema = JSON.parse(fs.readFileSync(schemaPath, "utf8"));
   assert.equal(schema.$schema, "https://json-schema.org/draft/2020-12/schema");
@@ -39,7 +58,7 @@ test("all 11 v0_9_*.json golden fixtures validate against Draft 2020-12 JSON Sch
   let totalCases = 0;
   for (const fileName of actualFiles) {
     const raw = fs.readFileSync(path.join(goldenDir, fileName), "utf8");
-    const envelope = JSON.parse(raw);
+    const envelope = readGolden(raw, fileName);
 
     assert.equal(envelope.contract_version, contract.CONTRACT_VERSION, `${fileName}: version`);
     assert.ok(Array.isArray(envelope.cases) && envelope.cases.length > 0, `${fileName}: cases`);
@@ -154,8 +173,8 @@ test("Draft 2020-12 validator negative self-tests catch mutated enum, missing re
   );
   assert.equal(validateAgainstSchema(schema, false, "anything").ok, false);
 
-  // 7. Fail-closed throw on unsupported structural keyword (even in a later anyOf branch),
-  //    malformed bound keywords, and dangling $ref
+  // 7. Fail-closed throw on unsupported structural keywords (even in a later anyOf branch or
+  //    inside an omitted optional property), unknown 2nd type entry, malformed bounds, and dangling $ref
   assert.throws(
     () => validateAgainstSchema(schema, { not: { type: "string" } }, 42),
     /unsupported JSON Schema keyword "not"/,
@@ -168,6 +187,19 @@ test("Draft 2020-12 validator negative self-tests catch mutated enum, missing re
         "matches-first-branch",
       ),
     /unsupported JSON Schema keyword "not"/,
+  );
+  assert.throws(
+    () =>
+      validateAgainstSchema(
+        schema,
+        { type: "object", properties: { omitted: { not: { type: "string" } } } },
+        {},
+      ),
+    /unsupported JSON Schema keyword "not"/,
+  );
+  assert.throws(
+    () => validateAgainstSchema(schema, { type: ["string", "bogus"] }, "matches-first-type"),
+    /unsupported JSON Schema type "bogus"/,
   );
   assert.throws(
     () => validateAgainstSchema(schema, { type: "number", minimum: "0" }, 1),

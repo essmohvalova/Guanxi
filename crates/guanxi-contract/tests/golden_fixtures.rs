@@ -3,7 +3,8 @@
 //! - domain `.validate()` checks and 100% `$defs` coverage;
 //! - `N-1` forward/backward compatibility checks for `v0_9_n_minus_1_compat.json`;
 //! - preservation of `fixtures/golden/contract_v0_1_smoke.json`;
-//! - mechanical `BANK_CARD_DENY` scan ensuring zero PAN/CVV digit sequences in any fixture.
+//! - best-effort detection of recognizable card data across full golden JSON documents
+//!   (does not replace full secret/PII scanning).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -81,6 +82,32 @@ where
         case.name, case.def
     );
     parsed
+}
+
+fn validate_event(event: &agui::AgUiEvent) -> Result<(), String> {
+    match event {
+        agui::AgUiEvent::StructuredPanelRendered { panel } => panel
+            .validate()
+            .map_err(|e| format!("invalid panel in AG-UI event: {e}")),
+        agui::AgUiEvent::ResourceSnapshotUpdated { snapshot } => snapshot
+            .validate()
+            .map_err(|e| format!("invalid resource snapshot in AG-UI event: {e}")),
+        agui::AgUiEvent::T2ProposalQueued { entry } => entry
+            .validate()
+            .map_err(|e| format!("invalid memory entry in AG-UI event: {e}")),
+        _ => Ok(()),
+    }
+}
+
+fn validate_envelope(envelope: &agui::AgUiEnvelope) -> Result<(), String> {
+    validate_event(&envelope.event)
+}
+
+fn validate_poll_events_response(resp: &rpc::PollEventsResponse) -> Result<(), String> {
+    for envelope in &resp.events {
+        validate_envelope(envelope)?;
+    }
+    Ok(())
 }
 
 fn verify_canonical_case(case: &GoldenCase) {
@@ -346,10 +373,14 @@ fn verify_canonical_case(case: &GoldenCase) {
             let _ = round_trip_typed::<agui::PanelActionAck>(case);
         }
         "AgUiEvent" => {
-            let _ = round_trip_typed::<agui::AgUiEvent>(case);
+            let ev = round_trip_typed::<agui::AgUiEvent>(case);
+            validate_event(&ev)
+                .unwrap_or_else(|e| panic!("AgUiEvent `{}` failed validation: {e}", case.name));
         }
         "AgUiEnvelope" => {
-            let _ = round_trip_typed::<agui::AgUiEnvelope>(case);
+            let env = round_trip_typed::<agui::AgUiEnvelope>(case);
+            validate_envelope(&env)
+                .unwrap_or_else(|e| panic!("AgUiEnvelope `{}` failed validation: {e}", case.name));
         }
 
         // 10. rpc
@@ -368,7 +399,13 @@ fn verify_canonical_case(case: &GoldenCase) {
                 .unwrap_or_else(|e| panic!("RpcRequest `{}` failed validate: {e}", case.name));
         }
         "RpcSuccessResponse" => {
-            let _ = round_trip_typed::<rpc::RpcSuccessResponse>(case);
+            let response = round_trip_typed::<rpc::RpcSuccessResponse>(case);
+            if case.name == "rpc_success_response_health" {
+                let health: rpc::HealthResponse = serde_json::from_value(response.result)
+                    .expect("rpc_success_response_health result must deserialize as HealthResponse");
+                assert_eq!(health.contract_version, CONTRACT_VERSION);
+                assert_eq!(health.schema_namespace, SCHEMA_NAMESPACE);
+            }
         }
         "RpcErrorResponse" => {
             let _ = round_trip_typed::<rpc::RpcErrorResponse>(case);
@@ -416,7 +453,15 @@ fn verify_canonical_case(case: &GoldenCase) {
             let _ = round_trip_typed::<rpc::MemoryQueryRequest>(case);
         }
         "MemoryQueryResponse" => {
-            let _ = round_trip_typed::<rpc::MemoryQueryResponse>(case);
+            let resp = round_trip_typed::<rpc::MemoryQueryResponse>(case);
+            for entry in &resp.entries {
+                entry.validate().unwrap_or_else(|e| {
+                    panic!(
+                        "MemoryQueryResponse `{}` contained invalid MemoryEntry: {e}",
+                        case.name
+                    )
+                });
+            }
         }
         "ConfirmT2Request" => {
             let _ = round_trip_typed::<rpc::ConfirmT2Request>(case);
@@ -428,32 +473,108 @@ fn verify_canonical_case(case: &GoldenCase) {
             let _ = round_trip_typed::<rpc::PollEventsRequest>(case);
         }
         "PollEventsResponse" => {
-            let _ = round_trip_typed::<rpc::PollEventsResponse>(case);
+            let resp = round_trip_typed::<rpc::PollEventsResponse>(case);
+            validate_poll_events_response(&resp).unwrap_or_else(|e| {
+                panic!("PollEventsResponse `{}` failed validation: {e}", case.name)
+            });
         }
 
         other => panic!("unhandled def `{other}` in golden case `{}`", case.name),
     }
 }
 
-fn assert_no_bank_card_digits_recursive(file: &str, path: &str, val: &Value) {
-    match val {
-        Value::String(s) => {
-            assert!(
-                !vault_ipc::contains_bank_card_input(s),
-                "DLP violation (NFT-7): golden fixture `{file}` at `{path}` triggered contains_bank_card_input"
-            );
-        }
-        Value::Array(items) => {
-            for (idx, item) in items.iter().enumerate() {
-                assert_no_bank_card_digits_recursive(file, &format!("{path}[{idx}]"), item);
+fn contains_card_signal(value: &Value) -> bool {
+    match value {
+        Value::String(s) => vault_ipc::contains_bank_card_input(s),
+        Value::Number(n) => vault_ipc::contains_bank_card_input(&n.to_string()),
+        Value::Array(items) => items.iter().any(contains_card_signal),
+        Value::Object(map) => map.iter().any(|(key, value)| {
+            if vault_ipc::contains_bank_card_input(key) || contains_card_signal(value) {
+                return true;
             }
-        }
-        Value::Object(map) => {
-            for (k, v) in map {
-                assert_no_bank_card_digits_recursive(file, &format!("{path}.{k}"), v);
+            if !vault_ipc::is_sensitive_card_field(key) {
+                return false;
             }
-        }
-        _ => {}
+            let digits = match value {
+                Value::String(s) => s.trim().to_owned(),
+                Value::Number(n) => n.to_string(),
+                _ => return false,
+            };
+            matches!(digits.len(), 3 | 4) && digits.bytes().all(|b| b.is_ascii_digit())
+        }),
+        _ => false,
+    }
+}
+
+fn check_fixture_for_card_signals(raw: &str, file: &str) {
+    let doc: Value = serde_json::from_str(raw).expect("golden JSON");
+    // Neither field names nor candidate values belong in this diagnostic.
+    assert!(
+        !contains_card_signal(&doc),
+        "possible card data detected in golden fixture `{file}`"
+    );
+}
+
+#[test]
+fn card_scan_handles_keys_numbers_and_ordinary_counters() {
+    // Synthetic test data constructed only in memory.
+    let sample = format!("4{}", "1".repeat(15));
+    let numeric: Value = serde_json::from_str(&sample).unwrap();
+    assert!(contains_card_signal(&numeric));
+    assert!(contains_card_signal(&serde_json::json!({ (sample): true })));
+    assert!(contains_card_signal(&serde_json::json!({ "cvv": 123 })));
+    assert!(contains_card_signal(&serde_json::json!({ "cvc": "1234" })));
+    assert!(!contains_card_signal(&serde_json::json!({
+        "max_steps": 123,
+        "timestamp_ms": 1734437205000_u64,
+        "input_field_hint": "cc-number"
+    })));
+}
+
+#[test]
+fn nested_panel_limit_512_passes_and_513_fails_across_event_envelope_and_poll_response() {
+    let make_panel = |node_count: usize| agui::StructuredPanel {
+        panel_id: "panel-limit-test".into(),
+        title: "Limit Test".into(),
+        nodes: (0..node_count)
+            .map(|i| agui::StructuredPanelNode::ActionButton {
+                action_id: format!("act-{i}"),
+                label: "Ok".into(),
+                style: agui::ActionButtonStyle::Primary,
+            })
+            .collect(),
+    };
+
+    for (count, expect_ok) in [(agui::MAX_PANEL_NODES, true), (agui::MAX_PANEL_NODES + 1, false)] {
+        let event = agui::AgUiEvent::StructuredPanelRendered {
+            panel: make_panel(count),
+        };
+        assert_eq!(
+            validate_event(&event).is_ok(),
+            expect_ok,
+            "AgUiEvent panel validation mismatch for {count} nodes"
+        );
+
+        let envelope = agui::AgUiEnvelope {
+            seq: 1,
+            timestamp_ms: 1_734_437_209_000,
+            event,
+        };
+        assert_eq!(
+            validate_envelope(&envelope).is_ok(),
+            expect_ok,
+            "AgUiEnvelope panel validation mismatch for {count} nodes"
+        );
+
+        let poll = rpc::PollEventsResponse {
+            events: vec![envelope],
+            next_seq: 2,
+        };
+        assert_eq!(
+            validate_poll_events_response(&poll).is_ok(),
+            expect_ok,
+            "PollEventsResponse panel validation mismatch for {count} nodes"
+        );
     }
 }
 
@@ -492,10 +613,19 @@ fn canonical_v0_9_golden_fixtures_round_trip_and_cover_all_defs() {
     for fname in CANONICAL_FILES {
         let raw = fs::read_to_string(golden_dir.join(fname))
             .unwrap_or_else(|e| panic!("failed to read {fname}: {e}"));
+        check_fixture_for_card_signals(&raw, fname);
         let env: GoldenEnvelope =
             serde_json::from_str(&raw).unwrap_or_else(|e| panic!("invalid envelope in {fname}: {e}"));
         assert_eq!(env.contract_version, CONTRACT_VERSION, "{fname}");
         assert!(!env.cases.is_empty(), "{fname} must have >= 1 case");
+        if fname == "v0_9_rpc.json" {
+            assert!(
+                env.cases.iter().any(|case| {
+                    case.name == "rpc_success_response_health" && case.def == "RpcSuccessResponse"
+                }),
+                "v0_9_rpc.json missing required system.health response example"
+            );
+        }
 
         let mut seen_names = BTreeSet::new();
         for case in &env.cases {
@@ -510,7 +640,6 @@ fn canonical_v0_9_golden_fixtures_round_trip_and_cover_all_defs() {
                 case.name,
                 case.def
             );
-            assert_no_bank_card_digits_recursive(fname, &case.name, &case.payload);
             verify_canonical_case(case);
             covered_defs.insert(case.def.clone());
         }
@@ -522,28 +651,103 @@ fn canonical_v0_9_golden_fixtures_round_trip_and_cover_all_defs() {
     );
 }
 
+fn read_compat<T: DeserializeOwned + Serialize>(case: &GoldenCase) -> T {
+    let parsed: T = serde_json::from_value(case.payload.clone())
+        .unwrap_or_else(|e| panic!("failed to parse N-1 case `{}`: {e}", case.name));
+    let output = serde_json::to_value(&parsed)
+        .unwrap_or_else(|e| panic!("failed to re-serialize N-1 case `{}`: {e}", case.name));
+    for (field, value) in case
+        .payload
+        .as_object()
+        .expect("N-1 compat payload must be a JSON object")
+    {
+        // `future_*` is the fixture marker for an unknown peer extension that must be ignored.
+        if field.starts_with("future_") {
+            assert!(
+                output.get(field).is_none(),
+                "unknown extension field `{field}` was not ignored in `{}`",
+                case.name
+            );
+        } else {
+            let serialized = output.get(field).unwrap_or_else(|| {
+                panic!(
+                    "known legacy field `{field}` disappeared after re-serialization in `{}`",
+                    case.name
+                )
+            });
+            assert_eq!(
+                serialized, value,
+                "known legacy field `{field}` changed after round-trip in `{}`",
+                case.name
+            );
+        }
+    }
+    parsed
+}
+
 #[test]
 fn n_minus_1_compat_fixture_ignores_unknown_fields_and_fills_defaults() {
     let path = repo_root().join("fixtures/golden").join(COMPAT_FILE);
     let raw = fs::read_to_string(&path).expect("read v0_9_n_minus_1_compat.json");
+    check_fixture_for_card_signals(&raw, COMPAT_FILE);
     let env: GoldenEnvelope = serde_json::from_str(&raw).expect("parse compat envelope");
     assert_eq!(env.contract_version, CONTRACT_VERSION);
-    assert!(!env.cases.is_empty());
+
+    // Minimum floor of 8 N-1 scenarios: each must exercise its omitted optional fields AND an
+    // unknown `future_*` extension (additional future compat cases remain allowed).
+    let required_scenarios: &[(&str, Option<&str>, &[&str])] = &[
+        (
+            "TaskSpec",
+            None,
+            &["parent_task_id", "constraints", "acceptance_criteria"],
+        ),
+        (
+            "PolicyRequestContext",
+            None,
+            &["taint_level", "target_origin", "sensitivity_class"],
+        ),
+        (
+            "VaultResolveRequest",
+            None,
+            &["target_host", "target_origin", "sensitivity_class"],
+        ),
+        ("PeerRevokeCommand", None, &["sla_ms"]),
+        ("StructuredPanelNode", Some("card"), &["children"]),
+        ("StructuredPanelNode", Some("action_button"), &["style"]),
+        ("RpcResponse", None, &[]),
+        (
+            "DomainTrustBinding",
+            None,
+            &["peer_scope", "revoked", "allowed_methods", "path_prefixes"],
+        ),
+    ];
+    for &(def, node_type, omitted_fields) in required_scenarios {
+        assert!(
+            env.cases.iter().any(|case| {
+                case.def == def
+                    && node_type.is_none_or(|tag| case.payload["node_type"] == tag)
+                    && case.payload.as_object().is_some_and(|fields| {
+                        fields.keys().any(|key| key.starts_with("future_"))
+                    })
+                    && omitted_fields
+                        .iter()
+                        .all(|key| case.payload.get(*key).is_none())
+            }),
+            "missing required N-1 scenario for `{def}` (node_type={node_type:?}, omitted={omitted_fields:?})"
+        );
+    }
 
     for case in &env.cases {
-        assert_no_bank_card_digits_recursive(COMPAT_FILE, &case.name, &case.payload);
         match case.def.as_str() {
             "TaskSpec" => {
-                let parsed: task_handoff::TaskSpec =
-                    serde_json::from_value(case.payload.clone()).expect("N-1 TaskSpec");
+                let parsed: task_handoff::TaskSpec = read_compat(case);
                 assert_eq!(parsed.task_id.as_str(), "task-compat-001");
                 assert_eq!(parsed.parent_task_id, None);
                 assert!(parsed.acceptance_criteria.is_empty());
                 assert!(parsed.constraints.is_empty());
             }
             "PolicyRequestContext" => {
-                let parsed: policy::PolicyRequestContext =
-                    serde_json::from_value(case.payload.clone()).expect("N-1 PolicyRequestContext");
+                let parsed: policy::PolicyRequestContext = read_compat(case);
                 assert!(parsed.web_tainted);
                 assert_eq!(parsed.taint_level, policy::TaintLevel::CleanUserIntent);
                 assert_eq!(parsed.effective_taint(), policy::TaintLevel::UntrustedWeb);
@@ -551,8 +755,7 @@ fn n_minus_1_compat_fixture_ignores_unknown_fields_and_fills_defaults() {
                 assert_eq!(parsed.sensitivity_class, None);
             }
             "VaultResolveRequest" => {
-                let parsed: vault_ipc::VaultResolveRequest =
-                    serde_json::from_value(case.payload.clone()).expect("N-1 VaultResolveRequest");
+                let parsed: vault_ipc::VaultResolveRequest = read_compat(case);
                 assert_eq!(parsed.vault_ref.as_str(), "vault://demo/legacy_key");
                 assert_eq!(parsed.requested_mode, vault_ipc::VaultMode::SandboxMcpEnv);
                 assert_eq!(parsed.target_host, None);
@@ -560,14 +763,12 @@ fn n_minus_1_compat_fixture_ignores_unknown_fields_and_fills_defaults() {
                 assert_eq!(parsed.sensitivity_class, None);
             }
             "PeerRevokeCommand" => {
-                let parsed: mesh_ops::PeerRevokeCommand =
-                    serde_json::from_value(case.payload.clone()).expect("N-1 PeerRevokeCommand");
+                let parsed: mesh_ops::PeerRevokeCommand = read_compat(case);
                 assert_eq!(parsed.peer_endpoint_id, "iroh-peer-compat");
                 assert_eq!(parsed.sla_ms, mesh_ops::DEFAULT_PEER_REVOKE_SLA_MS);
             }
             "StructuredPanelNode" => {
-                let parsed: agui::StructuredPanelNode =
-                    serde_json::from_value(case.payload.clone()).expect("N-1 StructuredPanelNode");
+                let parsed: agui::StructuredPanelNode = read_compat(case);
                 match case.name.as_str() {
                     "n_minus_1_structured_panel_node_card_defaults" => {
                         assert_eq!(
@@ -592,8 +793,7 @@ fn n_minus_1_compat_fixture_ignores_unknown_fields_and_fills_defaults() {
                 }
             }
             "RpcResponse" => {
-                let parsed: rpc::RpcResponse =
-                    serde_json::from_value(case.payload.clone()).expect("N-1 RpcResponse");
+                let parsed: rpc::RpcResponse = read_compat(case);
                 match parsed {
                     rpc::RpcResponse::Ok(ok) => {
                         assert_eq!(ok.jsonrpc, "2.0");
@@ -604,8 +804,7 @@ fn n_minus_1_compat_fixture_ignores_unknown_fields_and_fills_defaults() {
                 }
             }
             "DomainTrustBinding" => {
-                let parsed: vault_ipc::DomainTrustBinding =
-                    serde_json::from_value(case.payload.clone()).expect("N-1 DomainTrustBinding");
+                let parsed: vault_ipc::DomainTrustBinding = read_compat(case);
                 assert_eq!(parsed.binding_id, "tofu-compat-001");
                 assert_eq!(parsed.peer_scope, vault_ipc::PeerTrustScope::OwnerLocalOnly);
                 assert!(parsed.allowed_methods.is_empty());
@@ -622,6 +821,7 @@ fn n_minus_1_compat_fixture_ignores_unknown_fields_and_fills_defaults() {
 fn historical_v0_1_smoke_fixture_remains_unchanged_and_compatible() {
     let raw = fs::read_to_string(repo_root().join("fixtures/golden/contract_v0_1_smoke.json"))
         .expect("read contract_v0_1_smoke.json");
+    check_fixture_for_card_signals(&raw, "contract_v0_1_smoke.json");
     let parsed: V01SmokeFixture =
         serde_json::from_str(&raw).expect("v0.1 smoke fixture must remain N-1 compatible");
     assert_eq!(parsed.contract_version, "0.1.0-alpha");

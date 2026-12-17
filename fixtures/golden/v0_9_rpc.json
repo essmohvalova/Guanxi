@@ -62,7 +62,11 @@
         "id": 1,
         "result": {
           "ok": true,
-          "mock_mode": true
+          "mock_mode": true,
+          "contract_version": "0.9.0",
+          "schema_namespace": "guanxi.v1",
+          "governor_paused": false,
+          "uptime_ms": 1250
         }
       }
     },

@@ -17,17 +17,17 @@ export const BANK_CARD_DENY = "BANK_CARD_DENY" as const;
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 
-export interface AcquireLeaseRequest {
+export type AcquireLeaseRequest = {
   expected_epoch?: FencingEpoch | null;
   scope: LeaseScope;
   task_id: TaskId;
-}
+};
 
 export type ActionButtonStyle = "primary" | "secondary" | "danger";
 
 export type ActionClass = "read_only" | "draft_local" | "reversible_worktree" | "external_write" | "critical_biometric" | "browser_input";
 
-export interface ActionEnvelope {
+export type ActionEnvelope = {
   action_class: ActionClass;
   action_id: string;
   action_sha256: string;
@@ -36,21 +36,21 @@ export interface ActionEnvelope {
   target_resource: string;
   task_id: TaskId;
   vault_refs?: Array<VaultRef>;
-}
+};
 
 export type ActorRole = "planner" | "executor" | "verifier" | "system" | "human";
 
-export interface ActrDecayParams {
+export type ActrDecayParams = {
   d: number;
   mu: number;
   s: number;
-}
+};
 
-export interface AgUiEnvelope {
+export type AgUiEnvelope = {
   event: AgUiEvent;
   seq: number;
   timestamp_ms: number;
-}
+};
 
 export type AgUiEvent = {
   event_type: "task_status_updated";
@@ -86,31 +86,31 @@ export type AgUiEvent = {
   event_type: "peer_quota_updated";
 };
 
-export interface AppendJournalAck {
+export type AppendJournalAck = {
   fencing_epoch: FencingEpoch;
   step_index: number;
   task_id: TaskId;
-}
+};
 
-export interface BackupPreHook {
+export type BackupPreHook = {
   hook_id: string;
   target_store: string;
   timeout_ms: number;
-}
+};
 
-export interface BudgetEnvelope {
+export type BudgetEnvelope = {
   max_steps: number;
   max_tokens: number;
   max_usd_micros: number;
   max_wall_time_ms: number;
-}
+};
 
-export interface CapabilityDiff {
+export type CapabilityDiff = {
   added_permissions?: Array<string>;
   changed_egress?: Array<string>;
   removed_permissions?: Array<string>;
   requires_l4: boolean;
-}
+};
 
 export type CapabilityInvocation = {
   args_json: string;
@@ -122,19 +122,19 @@ export type CapabilityInvocation = {
   payload: JsonValue;
 };
 
-export interface CapabilityInvocationResult {
+export type CapabilityInvocationResult = {
   capability_id: string;
   duration_ms: number;
   ok: boolean;
   output: JsonValue;
   stderr?: string | null;
-}
+};
 
-export interface CapabilityListResponse {
+export type CapabilityListResponse = {
   capabilities: Array<CapabilityManifest>;
-}
+};
 
-export interface CapabilityManifest {
+export type CapabilityManifest = {
   capability_id: string;
   description: string;
   egress_allowlist?: Array<string>;
@@ -142,63 +142,63 @@ export interface CapabilityManifest {
   required_trust: TrustLevel;
   scope: InstallScope;
   version: string;
-}
+};
 
-export interface CapabilitySelector {
+export type CapabilitySelector = {
   egress_zone: EgressZone;
   labels?: Array<string>;
   prefer_local?: boolean;
   resources?: ResourceRequirements;
-}
+};
 
-export interface ColdArchiveIndexEntry {
+export type ColdArchiveIndexEntry = {
   archive_id: string;
   entry_count: number;
   max_ts_ms: number;
   min_ts_ms: number;
   sha256: string;
   summary: string;
-}
+};
 
-export interface CompactionSummary {
+export type CompactionSummary = {
   compacted_tokens: number;
   dropped_noise_notes?: Array<string>;
   original_tokens: number;
   preserved_requirements_count: number;
-}
+};
 
-export interface ConfirmT2Request {
+export type ConfirmT2Request = {
   confirmed_by: string;
   memory_id: string;
-}
+};
 
-export interface ConnectorManifest {
+export type ConnectorManifest = {
   connector_id: string;
   daily_token_subquota: number;
   display_name: string;
   egress_allowlist?: Array<string>;
-}
+};
 
-export interface CustomProbe {
+export type CustomProbe = {
   critical: boolean;
   name: string;
   probe_id: string;
   timeout_ms: number;
-}
+};
 
 export type DataSensitivityClass = "secret_credential" | "bank_card" | "gov_id_document" | "tax_id" | "social_insurance_id" | "financial_account" | "personal_pii" | "auth_otp_2fa";
 
 export type DlpAction = "allow" | "allow_blind_inject" | "redact" | "require_approval" | "deny";
 
-export interface DlpVerdict {
+export type DlpVerdict = {
   action: DlpAction;
   matched_classes?: Array<DataSensitivityClass>;
   reason_code: string;
   redacted_evidence_hash?: string | null;
   rule_id: string;
-}
+};
 
-export interface DomainTrustBinding {
+export type DomainTrustBinding = {
   allowed_classes?: Array<DataSensitivityClass>;
   allowed_methods?: Array<string>;
   approved_by: string;
@@ -211,13 +211,13 @@ export interface DomainTrustBinding {
   policy_sha256?: string | null;
   revoked?: boolean;
   verified_at_ms: number;
-}
+};
 
 export type EgressZone = "zero_egress" | "local_only" | "secret_vault" | "allowlisted_external" | "public_web";
 
 export type FencingEpoch = number;
 
-export interface FormField {
+export type FormField = {
   default_value?: string | null;
   field_type: FormFieldType;
   label: string;
@@ -225,22 +225,22 @@ export interface FormField {
   options?: Array<string>;
   placeholder?: string | null;
   required?: boolean;
-}
+};
 
 export type FormFieldType = "text" | "number" | "checkbox" | "select";
 
 export type GovernorPhase = "gate" | "os_throttle" | "drain_and_unload";
 
-export interface GrantToken {
+export type GrantToken = {
   allowed_paths?: Array<string>;
   budget: BudgetEnvelope;
   expires_at_ms?: number | null;
   grant_id: string;
   max_trust: TrustLevel;
   parent_grant_id?: string | null;
-}
+};
 
-export interface HandoffEnvelope {
+export type HandoffEnvelope = {
   artifact_refs?: Array<string>;
   compaction: CompactionSummary;
   confirmed_progress?: Array<string>;
@@ -249,16 +249,16 @@ export interface HandoffEnvelope {
   open_requirements?: Array<string>;
   task_id: TaskId;
   to_cycle: number;
-}
+};
 
-export interface HealthResponse {
+export type HealthResponse = {
   contract_version: string;
   governor_paused: boolean;
   mock_mode: boolean;
   ok: boolean;
   schema_namespace: string;
   uptime_ms: number;
-}
+};
 
 export type InstallScope = "user_plugin" | "harness_self_evolution";
 
@@ -280,23 +280,23 @@ export type IpcPeerIdentity = {
   sid: string;
 };
 
-export interface KeyValueItem {
+export type KeyValueItem = {
   key: string;
   value: string;
-}
+};
 
-export interface LeaseGrant {
+export type LeaseGrant = {
   fencing_epoch: FencingEpoch;
   granted_at_ms: number;
   scope: LeaseScope;
   task_id: TaskId;
-}
+};
 
 export type LeaseScope = "LocalSingleNode" | "FleetLinearizable";
 
 export type MemoryDecayClass = "episodic" | "semantic" | "procedural" | "pinned_hard";
 
-export interface MemoryEntry {
+export type MemoryEntry = {
   confidence: number;
   confirmed_by?: string | null;
   content: string;
@@ -305,31 +305,31 @@ export interface MemoryEntry {
   memory_id: string;
   source_task_id?: TaskId | null;
   tier: MemoryTier;
-}
+};
 
-export interface MemoryPutAck {
+export type MemoryPutAck = {
   memory_id: string;
   quarantined: boolean;
   tier: MemoryTier;
-}
+};
 
-export interface MemoryQueryRequest {
+export type MemoryQueryRequest = {
   limit?: number | null;
   query: string;
-}
+};
 
-export interface MemoryQueryResponse {
+export type MemoryQueryResponse = {
   entries: Array<MemoryEntry>;
-}
+};
 
 export type MemoryTier = "T0" | "T1" | "T2_PROPOSED" | "T2_CONFIRMED";
 
-export interface MintSubgrantParams {
+export type MintSubgrantParams = {
   parent_grant_id: string;
   request: SubgrantRequest;
-}
+};
 
-export interface OtelRecordV1 {
+export type OtelRecordV1 = {
   attributes?: Record<string, string>;
   cached_tokens: number;
   cost_usd_micros: number;
@@ -342,35 +342,35 @@ export interface OtelRecordV1 {
   task_id?: TaskId | null;
   timestamp_ms: number;
   trace_id: string;
-}
+};
 
-export interface PanelActionAck {
+export type PanelActionAck = {
   accepted: boolean;
   message?: string | null;
-}
+};
 
-export interface PanelActionCallback {
+export type PanelActionCallback = {
   action_id: string;
   form_values?: Record<string, string>;
   panel_id: string;
   submitted_at_ms: number;
-}
+};
 
-export interface PauseAck {
+export type PauseAck = {
   active_leases_parked: number;
   gate_latency_ms: number;
   paused: boolean;
   phase_reached: GovernorPhase;
-}
+};
 
-export interface PauseCommand {
+export type PauseCommand = {
   issued_at_ms: number;
   reason: string;
   requested_by: string;
   unload_vram?: boolean;
-}
+};
 
-export interface PeerQuotaLedgerEntry {
+export type PeerQuotaLedgerEntry = {
   entry_id: string;
   peer_endpoint_id: string;
   state: QuotaEntryState;
@@ -379,33 +379,33 @@ export interface PeerQuotaLedgerEntry {
   tokens_settled: number;
   updated_at_ms: number;
   usd_micros: number;
-}
+};
 
-export interface PeerRevokeAck {
+export type PeerRevokeAck = {
   elapsed_ms: number;
   peer_endpoint_id: string;
   revoked: boolean;
-}
+};
 
-export interface PeerRevokeCommand {
+export type PeerRevokeCommand = {
   issued_at_ms: number;
   peer_endpoint_id: string;
   reason: string;
   sla_ms?: number;
-}
+};
 
 export type PeerTrustScope = "owner_local_only";
 
-export interface PolicyDecision {
+export type PolicyDecision = {
   effect: PolicyEffect;
   explanation: string;
   matched_rule?: string | null;
   reason_code: string;
-}
+};
 
 export type PolicyEffect = "allow" | "deny" | "require_sec_ui_approval";
 
-export interface PolicyRequestContext {
+export type PolicyRequestContext = {
   canonical_target_path?: string | null;
   egress_zone: EgressZone;
   grant_id?: string | null;
@@ -417,29 +417,29 @@ export interface PolicyRequestContext {
   target_origin?: string | null;
   web_tainted?: boolean;
   worktree_path?: string | null;
-}
+};
 
-export interface PollEventsRequest {
+export type PollEventsRequest = {
   limit?: number | null;
   since_seq?: number;
-}
+};
 
-export interface PollEventsResponse {
+export type PollEventsResponse = {
   events: Array<AgUiEnvelope>;
   next_seq: number;
-}
+};
 
 export type ProcessSignal = "SIGTERM" | "SIGKILL" | "SIGINT";
 
 export type QuotaEntryState = "reserved" | "settled" | "released" | "revoked";
 
-export interface ResourceRequirements {
+export type ResourceRequirements = {
   min_ram_mb?: number | null;
   min_vram_mb?: number | null;
   required_models?: Array<string>;
-}
+};
 
-export interface ResourceSnapshot {
+export type ResourceSnapshot = {
   active_workers: number;
   captured_at_ms: number;
   cpu_percent: number;
@@ -448,37 +448,37 @@ export interface ResourceSnapshot {
   ram_used_mb: number;
   vram_limit_mb: number;
   vram_used_mb: number;
-}
+};
 
-export interface ResumeAck {
+export type ResumeAck = {
   paused: boolean;
   resumed_at_ms: number;
-}
+};
 
 export type RpcErrorCode = number;
 
-export interface RpcErrorObject {
+export type RpcErrorObject = {
   code: RpcErrorCode;
   data?: JsonValue;
   message: string;
-}
+};
 
-export interface RpcErrorResponse {
+export type RpcErrorResponse = {
   error: RpcErrorObject;
   id: RpcId | null;
   jsonrpc: "2.0";
-}
+};
 
 export type RpcId = number | string;
 
 export type RpcMethod = "system.health" | "system.version" | "system.shutdown" | "policy.evaluate" | "policy.mint_subgrant" | "vault.resolve_ref" | "task.create" | "task.append_journal" | "task.get_handoff" | "task.acquire_lease" | "memory.put" | "memory.query_prompt" | "memory.confirm_t2" | "governor.pause_all" | "governor.resume" | "governor.snapshot" | "capability.list" | "capability.invoke" | "mesh.revoke_peer" | "agui.poll_events" | "agui.submit_panel_action";
 
-export interface RpcRequest {
+export type RpcRequest = {
   id?: RpcId | null;
   jsonrpc: "2.0";
   method: string;
   params?: JsonValue;
-}
+};
 
 export type RpcResponse = (RpcSuccessResponse & {
   error?: never;
@@ -486,53 +486,53 @@ export type RpcResponse = (RpcSuccessResponse & {
   result?: never;
 });
 
-export interface RpcSuccessResponse {
+export type RpcSuccessResponse = {
   id: RpcId | null;
   jsonrpc: "2.0";
   result: JsonValue;
-}
+};
 
-export interface SecUiApproval {
+export type SecUiApproval = {
   action_sha256: string;
   approval_id: string;
   approved: boolean;
   decided_at_ms: number;
   localized_reason: string;
   trust_level: TrustLevel;
-}
+};
 
-export interface ShutdownAck {
+export type ShutdownAck = {
   shutting_down: boolean;
-}
+};
 
-export interface ShutdownRequest {
+export type ShutdownRequest = {
   reason?: string | null;
-}
+};
 
-export interface SidecarStopPolicy {
+export type SidecarStopPolicy = {
   force_signal: ProcessSignal;
   grace_timeout_ms: number;
   graceful_signal: ProcessSignal;
-}
+};
 
-export interface SkillCheckReport {
+export type SkillCheckReport = {
   capability_id: string;
   diff: CapabilityDiff;
   findings?: Array<string>;
   passed: boolean;
-}
+};
 
-export interface SleepHandoffBudget {
+export type SleepHandoffBudget = {
   max_payload_bytes: number;
   platform_budget_ms: number;
   wire_factor_bps: number;
-}
+};
 
-export interface StructuredPanel {
+export type StructuredPanel = {
   nodes?: Array<StructuredPanelNode>;
   panel_id: string;
   title: string;
-}
+};
 
 export type StructuredPanelNode = {
   children?: Array<StructuredPanelNode>;
@@ -560,23 +560,23 @@ export type StructuredPanelNode = {
   style?: ActionButtonStyle;
 };
 
-export interface SubgrantRequest {
+export type SubgrantRequest = {
   allowed_paths?: Array<string>;
   budget: BudgetEnvelope;
   expires_at_ms?: number | null;
   max_trust: TrustLevel;
   requested_grant_id: string;
-}
+};
 
 export type TaintLevel = "clean_user_intent" | "untrusted_web" | "untrusted_external";
 
 export type TaskId = string;
 
-export interface TaskIdParams {
+export type TaskIdParams = {
   task_id: TaskId;
-}
+};
 
-export interface TaskJournalEntry {
+export type TaskJournalEntry = {
   actor_role: ActorRole;
   artifacts?: Array<string>;
   entry_id: string;
@@ -586,18 +586,18 @@ export interface TaskJournalEntry {
   task_id: TaskId;
   timestamp_ms: number;
   verdict?: VerifierVerdict | null;
-}
+};
 
 export type TaskLocality = "migratable" | "local_bound";
 
-export interface TaskRecord {
+export type TaskRecord = {
   created_at_ms: number;
   fencing_epoch: FencingEpoch;
   spec: TaskSpec;
   state: TaskState;
-}
+};
 
-export interface TaskSpec {
+export type TaskSpec = {
   acceptance_criteria?: Array<string>;
   budget: BudgetEnvelope;
   constraints?: Array<string>;
@@ -606,7 +606,7 @@ export interface TaskSpec {
   locality: TaskLocality;
   parent_task_id?: TaskId | null;
   task_id: TaskId;
-}
+};
 
 export type TaskState = "pending" | "running" | "paused_on_sleep" | "paused_by_governor" | "verifying" | "completed" | "failed" | "cancelled";
 
@@ -624,13 +624,13 @@ export type TriggerKind = {
   topic: string;
 };
 
-export interface TriggerSpec {
+export type TriggerSpec = {
   enabled: boolean;
   kind: TriggerKind;
   max_budget: BudgetEnvelope;
   trigger_id: string;
   zero_token_filter?: string | null;
-}
+};
 
 export type TrustLevel = "L0" | "L1" | "L2" | "L3" | "L4";
 
@@ -638,35 +638,35 @@ export type VaultMode = "reverse_proxy_oauth2" | "protocol_sidecar" | "sandbox_m
 
 export type VaultRef = string;
 
-export interface VaultResolveRequest {
+export type VaultResolveRequest = {
   requested_mode: VaultMode;
   sensitivity_class?: DataSensitivityClass | null;
   target_host?: string | null;
   target_origin?: string | null;
   vault_ref: VaultRef;
-}
+};
 
-export interface VaultResolveResult {
+export type VaultResolveResult = {
   egress_allowlist?: Array<string>;
   handle_id: string;
   mode: VaultMode;
   redacted_hint: string;
   vault_ref: VaultRef;
-}
+};
 
 export type VerifierOutcome = "pass" | "retry" | "escalate";
 
-export interface VerifierVerdict {
+export type VerifierVerdict = {
   checks_failed?: Array<string>;
   checks_passed?: Array<string>;
   evidence_refs?: Array<string>;
   outcome: VerifierOutcome;
   reason: string;
-}
+};
 
-export interface VersionResponse {
+export type VersionResponse = {
   contract_version: string;
   crate_version: string;
   ports: Array<string>;
   schema_namespace: string;
-}
+};

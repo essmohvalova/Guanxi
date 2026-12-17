@@ -2,10 +2,12 @@
  * Zero-dependency fail-closed JSON Schema Draft 2020-12 subset validator matching
  * the `schemars` v1 keyword surface emitted by `crates/guanxi-contract`.
  *
+ * - Validates the entire reachable schema graph up front (`assertSchemaSupported`) so
+ *   unsupported keywords, unknown `type` entries, malformed bounds, or dangling `$ref`s
+ *   inside omitted optional properties or unmatched branches always fail closed.
  * - Evaluates `$ref` conjunctively alongside sibling structural keywords (`properties`,
  *   `required`, `additionalProperties`, `type`, `allOf`, `anyOf`, `oneOf`, etc.).
  * - Treats boolean schema `true` and annotation-only objects (0 structural keywords) as valid.
- * - Throws an Error (fail-closed) on any unsupported keyword or dangling/external `$ref`.
  */
 
 const ANNOTATION_KEYS = new Set([
@@ -46,6 +48,16 @@ const STRUCTURAL_KEYS = new Set([
   "allOf",
   "anyOf",
   "oneOf",
+]);
+
+const VALID_JSON_SCHEMA_TYPES = new Set([
+  "null",
+  "boolean",
+  "string",
+  "array",
+  "object",
+  "number",
+  "integer",
 ]);
 
 function isPlainObject(value) {
@@ -107,13 +119,10 @@ function matchesSingleType(typeName, instance) {
   }
 }
 
-export function validateAgainstSchema(rootSchema, schema, instance, path = "$") {
+export function assertSchemaSupported(rootSchema, schema, path = "$", visitedDefs = new Set()) {
   if (typeof schema === "boolean") {
-    return schema
-      ? { ok: true, errors: [] }
-      : { ok: false, errors: [`${path}: rejected by boolean schema false`] };
+    return;
   }
-
   if (!isPlainObject(schema)) {
     throw new Error(`${path}: invalid JSON Schema node (expected boolean or object)`);
   }
@@ -124,9 +133,6 @@ export function validateAgainstSchema(rootSchema, schema, instance, path = "$") 
     }
   }
 
-  const errors = [];
-
-  // 1. $ref (evaluated conjunctively with all sibling keywords in Draft 2020-12)
   if (Object.prototype.hasOwnProperty.call(schema, "$ref")) {
     const refStr = schema.$ref;
     if (typeof refStr !== "string" || !refStr.startsWith("#/$defs/")) {
@@ -137,7 +143,135 @@ export function validateAgainstSchema(rootSchema, schema, instance, path = "$") 
     if (!isPlainObject(defs) || !Object.prototype.hasOwnProperty.call(defs, defName)) {
       throw new Error(`${path}: dangling $ref to missing $defs/${defName}`);
     }
-    const refResult = validateAgainstSchema(rootSchema, defs[defName], instance, path);
+    if (!visitedDefs.has(defName)) {
+      visitedDefs.add(defName);
+      assertSchemaSupported(rootSchema, defs[defName], `#/$defs/${defName}`, visitedDefs);
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(schema, "enum") && !Array.isArray(schema.enum)) {
+    throw new Error(`${path}: "enum" must be an array`);
+  }
+
+  if (Object.prototype.hasOwnProperty.call(schema, "type")) {
+    const ty = schema.type;
+    if (typeof ty === "string") {
+      if (!VALID_JSON_SCHEMA_TYPES.has(ty)) {
+        throw new Error(`${path}: unsupported JSON Schema type "${ty}"`);
+      }
+    } else if (Array.isArray(ty)) {
+      if (ty.length === 0) {
+        throw new Error(`${path}: "type" array must not be empty`);
+      }
+      for (const entry of ty) {
+        if (typeof entry !== "string") {
+          throw new Error(`${path}: "type" array entries must be strings`);
+        }
+        if (!VALID_JSON_SCHEMA_TYPES.has(entry)) {
+          throw new Error(`${path}: unsupported JSON Schema type "${entry}"`);
+        }
+      }
+    } else {
+      throw new Error(`${path}: "type" must be a string or array of strings`);
+    }
+  }
+
+  for (const boundKey of ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"]) {
+    if (Object.prototype.hasOwnProperty.call(schema, boundKey)) {
+      if (typeof schema[boundKey] !== "number" || !Number.isFinite(schema[boundKey])) {
+        throw new Error(`${path}: "${boundKey}" must be a finite number`);
+      }
+    }
+  }
+
+  for (const lenKey of ["minLength", "maxLength", "minItems", "maxItems"]) {
+    if (Object.prototype.hasOwnProperty.call(schema, lenKey)) {
+      if (
+        typeof schema[lenKey] !== "number" ||
+        !Number.isInteger(schema[lenKey]) ||
+        schema[lenKey] < 0
+      ) {
+        throw new Error(`${path}: "${lenKey}" must be a non-negative integer`);
+      }
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(schema, "pattern") && typeof schema.pattern !== "string") {
+    throw new Error(`${path}: "pattern" must be a string`);
+  }
+
+  if (
+    Object.prototype.hasOwnProperty.call(schema, "uniqueItems") &&
+    typeof schema.uniqueItems !== "boolean"
+  ) {
+    throw new Error(`${path}: "uniqueItems" must be a boolean`);
+  }
+
+  if (Object.prototype.hasOwnProperty.call(schema, "prefixItems")) {
+    if (!Array.isArray(schema.prefixItems)) {
+      throw new Error(`${path}: "prefixItems" must be an array`);
+    }
+    for (let i = 0; i < schema.prefixItems.length; i += 1) {
+      assertSchemaSupported(rootSchema, schema.prefixItems[i], `${path}.prefixItems[${i}]`, visitedDefs);
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(schema, "items")) {
+    if (Array.isArray(schema.items)) {
+      throw new Error(`${path}: Draft-07 array-form "items" is unsupported`);
+    }
+    assertSchemaSupported(rootSchema, schema.items, `${path}.items`, visitedDefs);
+  }
+
+  if (Object.prototype.hasOwnProperty.call(schema, "required")) {
+    if (!Array.isArray(schema.required) || !schema.required.every((k) => typeof k === "string")) {
+      throw new Error(`${path}: "required" must be an array of strings`);
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(schema, "properties")) {
+    if (!isPlainObject(schema.properties)) {
+      throw new Error(`${path}: "properties" must be an object`);
+    }
+    for (const [key, propSchema] of Object.entries(schema.properties)) {
+      assertSchemaSupported(rootSchema, propSchema, `${path}.properties.${key}`, visitedDefs);
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(schema, "additionalProperties")) {
+    assertSchemaSupported(
+      rootSchema,
+      schema.additionalProperties,
+      `${path}.additionalProperties`,
+      visitedDefs,
+    );
+  }
+
+  for (const combKey of ["allOf", "anyOf", "oneOf"]) {
+    if (Object.prototype.hasOwnProperty.call(schema, combKey)) {
+      if (!Array.isArray(schema[combKey])) {
+        throw new Error(`${path}: "${combKey}" must be an array`);
+      }
+      for (let i = 0; i < schema[combKey].length; i += 1) {
+        assertSchemaSupported(rootSchema, schema[combKey][i], `${path}.${combKey}[${i}]`, visitedDefs);
+      }
+    }
+  }
+}
+
+function validateInstance(rootSchema, schema, instance, path) {
+  if (typeof schema === "boolean") {
+    return schema
+      ? { ok: true, errors: [] }
+      : { ok: false, errors: [`${path}: rejected by boolean schema false`] };
+  }
+
+  const errors = [];
+
+  // 1. $ref (evaluated conjunctively with all sibling keywords in Draft 2020-12)
+  if (Object.prototype.hasOwnProperty.call(schema, "$ref")) {
+    const defName = schema.$ref.slice("#/$defs/".length);
+    const refResult = validateInstance(rootSchema, rootSchema.$defs[defName], instance, path);
     if (!refResult.ok) {
       errors.push(...refResult.errors);
     }
@@ -152,9 +286,6 @@ export function validateAgainstSchema(rootSchema, schema, instance, path = "$") 
 
   // 3. enum
   if (Object.prototype.hasOwnProperty.call(schema, "enum")) {
-    if (!Array.isArray(schema.enum)) {
-      throw new Error(`${path}: "enum" must be an array`);
-    }
     if (!schema.enum.some((candidate) => deepEqual(instance, candidate))) {
       errors.push(`${path}: value ${JSON.stringify(instance)} not in enum`);
     }
@@ -163,32 +294,16 @@ export function validateAgainstSchema(rootSchema, schema, instance, path = "$") 
   // 4. type (string or array of strings)
   if (Object.prototype.hasOwnProperty.call(schema, "type")) {
     const ty = schema.type;
-    let matched = false;
-    if (typeof ty === "string") {
-      matched = matchesSingleType(ty, instance);
-    } else if (Array.isArray(ty)) {
-      matched = ty.some((entry) => {
-        if (typeof entry !== "string") {
-          throw new Error(`${path}: "type" array entries must be strings`);
-        }
-        return matchesSingleType(entry, instance);
-      });
-    } else {
-      throw new Error(`${path}: "type" must be a string or array of strings`);
-    }
+    const matched =
+      typeof ty === "string"
+        ? matchesSingleType(ty, instance)
+        : ty.some((entry) => matchesSingleType(entry, instance));
     if (!matched) {
       errors.push(`${path}: expected type ${JSON.stringify(ty)}, got ${JSON.stringify(instance)}`);
     }
   }
 
-  // 5. Numeric bounds (strictly validate schema keyword types even for non-number instances)
-  for (const boundKey of ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"]) {
-    if (Object.prototype.hasOwnProperty.call(schema, boundKey)) {
-      if (typeof schema[boundKey] !== "number" || !Number.isFinite(schema[boundKey])) {
-        throw new Error(`${path}: "${boundKey}" must be a finite number`);
-      }
-    }
-  }
+  // 5. Numeric bounds
   if (typeof instance === "number" && Number.isFinite(instance)) {
     if (typeof schema.minimum === "number" && instance < schema.minimum) {
       errors.push(`${path}: ${instance} < minimum ${schema.minimum}`);
@@ -205,16 +320,6 @@ export function validateAgainstSchema(rootSchema, schema, instance, path = "$") 
   }
 
   // 6. String bounds
-  for (const lenKey of ["minLength", "maxLength"]) {
-    if (Object.prototype.hasOwnProperty.call(schema, lenKey)) {
-      if (typeof schema[lenKey] !== "number" || !Number.isInteger(schema[lenKey]) || schema[lenKey] < 0) {
-        throw new Error(`${path}: "${lenKey}" must be a non-negative integer`);
-      }
-    }
-  }
-  if (Object.prototype.hasOwnProperty.call(schema, "pattern") && typeof schema.pattern !== "string") {
-    throw new Error(`${path}: "pattern" must be a string`);
-  }
   if (typeof instance === "string") {
     const codePointLen = [...instance].length;
     if (typeof schema.minLength === "number" && codePointLen < schema.minLength) {
@@ -232,16 +337,6 @@ export function validateAgainstSchema(rootSchema, schema, instance, path = "$") 
   }
 
   // 7. Array constraints (Draft 2020-12 prefixItems + items)
-  for (const arrKey of ["minItems", "maxItems"]) {
-    if (Object.prototype.hasOwnProperty.call(schema, arrKey)) {
-      if (typeof schema[arrKey] !== "number" || !Number.isInteger(schema[arrKey]) || schema[arrKey] < 0) {
-        throw new Error(`${path}: "${arrKey}" must be a non-negative integer`);
-      }
-    }
-  }
-  if (Object.prototype.hasOwnProperty.call(schema, "uniqueItems") && typeof schema.uniqueItems !== "boolean") {
-    throw new Error(`${path}: "uniqueItems" must be a boolean`);
-  }
   if (Array.isArray(instance)) {
     if (typeof schema.minItems === "number" && instance.length < schema.minItems) {
       errors.push(`${path}: array length ${instance.length} < minItems ${schema.minItems}`);
@@ -260,29 +355,18 @@ export function validateAgainstSchema(rootSchema, schema, instance, path = "$") 
     }
     let startItemsAt = 0;
     if (Object.prototype.hasOwnProperty.call(schema, "prefixItems")) {
-      if (!Array.isArray(schema.prefixItems)) {
-        throw new Error(`${path}: "prefixItems" must be an array`);
-      }
       startItemsAt = schema.prefixItems.length;
       const limit = Math.min(instance.length, schema.prefixItems.length);
       for (let i = 0; i < limit; i += 1) {
-        const res = validateAgainstSchema(
-          rootSchema,
-          schema.prefixItems[i],
-          instance[i],
-          `${path}[${i}]`,
-        );
+        const res = validateInstance(rootSchema, schema.prefixItems[i], instance[i], `${path}[${i}]`);
         if (!res.ok) {
           errors.push(...res.errors);
         }
       }
     }
     if (Object.prototype.hasOwnProperty.call(schema, "items")) {
-      if (Array.isArray(schema.items)) {
-        throw new Error(`${path}: Draft-07 array-form "items" is unsupported`);
-      }
       for (let i = startItemsAt; i < instance.length; i += 1) {
-        const res = validateAgainstSchema(rootSchema, schema.items, instance[i], `${path}[${i}]`);
+        const res = validateInstance(rootSchema, schema.items, instance[i], `${path}[${i}]`);
         if (!res.ok) {
           errors.push(...res.errors);
         }
@@ -293,9 +377,6 @@ export function validateAgainstSchema(rootSchema, schema, instance, path = "$") 
   // 8. Object constraints
   if (isPlainObject(instance)) {
     if (Object.prototype.hasOwnProperty.call(schema, "required")) {
-      if (!Array.isArray(schema.required)) {
-        throw new Error(`${path}: "required" must be an array`);
-      }
       for (const reqKey of schema.required) {
         if (!Object.prototype.hasOwnProperty.call(instance, reqKey)) {
           errors.push(`${path}: missing required property "${reqKey}"`);
@@ -307,12 +388,9 @@ export function validateAgainstSchema(rootSchema, schema, instance, path = "$") 
       ? schema.properties
       : null;
     if (props !== null) {
-      if (!isPlainObject(props)) {
-        throw new Error(`${path}: "properties" must be an object`);
-      }
       for (const [key, propSchema] of Object.entries(props)) {
         if (Object.prototype.hasOwnProperty.call(instance, key)) {
-          const res = validateAgainstSchema(rootSchema, propSchema, instance[key], `${path}.${key}`);
+          const res = validateInstance(rootSchema, propSchema, instance[key], `${path}.${key}`);
           if (!res.ok) {
             errors.push(...res.errors);
           }
@@ -324,7 +402,7 @@ export function validateAgainstSchema(rootSchema, schema, instance, path = "$") 
       for (const [key, val] of Object.entries(instance)) {
         const declared = props !== null && Object.prototype.hasOwnProperty.call(props, key);
         if (!declared) {
-          const res = validateAgainstSchema(
+          const res = validateInstance(
             rootSchema,
             schema.additionalProperties,
             val,
@@ -340,11 +418,8 @@ export function validateAgainstSchema(rootSchema, schema, instance, path = "$") 
 
   // 9. Combinators
   if (Object.prototype.hasOwnProperty.call(schema, "allOf")) {
-    if (!Array.isArray(schema.allOf)) {
-      throw new Error(`${path}: "allOf" must be an array`);
-    }
-    for (let i = 0; i < schema.allOf.length; i += 1) {
-      const res = validateAgainstSchema(rootSchema, schema.allOf[i], instance, path);
+    for (const sub of schema.allOf) {
+      const res = validateInstance(rootSchema, sub, instance, path);
       if (!res.ok) {
         errors.push(...res.errors);
       }
@@ -352,14 +427,9 @@ export function validateAgainstSchema(rootSchema, schema, instance, path = "$") 
   }
 
   if (Object.prototype.hasOwnProperty.call(schema, "anyOf")) {
-    if (!Array.isArray(schema.anyOf)) {
-      throw new Error(`${path}: "anyOf" must be an array`);
-    }
-    // Evaluate every branch without short-circuiting so unsupported keywords or dangling $refs in
-    // later branches still fail closed even when an earlier branch matches.
     let anyPass = false;
     for (const sub of schema.anyOf) {
-      if (validateAgainstSchema(rootSchema, sub, instance, path).ok) {
+      if (validateInstance(rootSchema, sub, instance, path).ok) {
         anyPass = true;
       }
     }
@@ -369,12 +439,9 @@ export function validateAgainstSchema(rootSchema, schema, instance, path = "$") 
   }
 
   if (Object.prototype.hasOwnProperty.call(schema, "oneOf")) {
-    if (!Array.isArray(schema.oneOf)) {
-      throw new Error(`${path}: "oneOf" must be an array`);
-    }
     let passing = 0;
     for (const sub of schema.oneOf) {
-      if (validateAgainstSchema(rootSchema, sub, instance, path).ok) {
+      if (validateInstance(rootSchema, sub, instance, path).ok) {
         passing += 1;
       }
     }
@@ -384,6 +451,11 @@ export function validateAgainstSchema(rootSchema, schema, instance, path = "$") 
   }
 
   return { ok: errors.length === 0, errors };
+}
+
+export function validateAgainstSchema(rootSchema, schema, instance, path = "$") {
+  assertSchemaSupported(rootSchema, schema, path, new Set());
+  return validateInstance(rootSchema, schema, instance, path);
 }
 
 export function validateAgainstDef(rootSchema, defName, instance) {

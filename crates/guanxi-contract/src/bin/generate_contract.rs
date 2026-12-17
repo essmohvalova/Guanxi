@@ -301,6 +301,11 @@ where
                 if val.is_empty() {
                     return Err(format!("empty directory argument for `--root`\n{USAGE}"));
                 }
+                if val.starts_with("--") {
+                    return Err(format!(
+                        "missing directory after --root (use --root= for names starting with --)\n{USAGE}"
+                    ));
+                }
                 root = Some(PathBuf::from(val));
             }
             other => {
@@ -417,78 +422,20 @@ fn emit_typescript(schema_root: &Value) -> Result<String, String> {
 
     for (name, def_schema) in &defs {
         out.push('\n');
-        if let Some(props) = try_compile_plain_interface(def_schema, &defs)? {
+        // RPC params and results use JsonValue (`{ [key: string]: JsonValue }`). Object type
+        // aliases receive an implicit index signature in TypeScript (unlike interfaces,
+        // microsoft/TypeScript#15300) without opening every DTO to arbitrary extra keys.
+        let expr = compile_schema(def_schema, &defs)?;
+        if *name == "JsonValue" && expr == TsExpr::json_value() {
             out.push_str(&format!(
-                "export interface {name} {}\n",
-                render_object_props(&props, 0)
+                "export type JsonValue = {BUILTIN_JSON_VALUE_DEF};\n"
             ));
         } else {
-            let expr = compile_schema(def_schema, &defs)?;
-            if *name == "JsonValue" && expr == TsExpr::json_value() {
-                out.push_str(&format!(
-                    "export type JsonValue = {BUILTIN_JSON_VALUE_DEF};\n"
-                ));
-            } else {
-                out.push_str(&format!("export type {name} = {};\n", expr.render(0)));
-            }
+            out.push_str(&format!("export type {name} = {};\n", expr.render(0)));
         }
     }
 
     Ok(normalize_lf(&out))
-}
-
-fn try_compile_plain_interface(
-    schema: &Value,
-    defs: &BTreeMap<&str, &Value>,
-) -> Result<Option<Vec<TsProp>>, String> {
-    let Some(obj) = schema.as_object() else {
-        return Ok(None);
-    };
-    validate_schema_object_keys(obj)?;
-
-    for disallowed in [
-        "$ref",
-        "const",
-        "enum",
-        "allOf",
-        "anyOf",
-        "oneOf",
-        "items",
-        "prefixItems",
-    ] {
-        if obj.contains_key(disallowed) {
-            return Ok(None);
-        }
-    }
-
-    if let Some(ty) = obj.get("type") {
-        if ty.as_str() != Some("object") {
-            return Ok(None);
-        }
-    }
-
-    if let Some(addl) = obj.get("additionalProperties") {
-        if addl.as_bool() != Some(false) {
-            return Ok(None);
-        }
-    }
-
-    let has_props = obj
-        .get("properties")
-        .and_then(Value::as_object)
-        .is_some_and(|p| !p.is_empty());
-    let has_req = obj
-        .get("required")
-        .and_then(Value::as_array)
-        .is_some_and(|r| !r.is_empty());
-    if !has_props && !has_req {
-        return Ok(None);
-    }
-
-    match compile_object_schema(obj, defs)? {
-        TsExpr::Object(props) if !props.is_empty() => Ok(Some(props)),
-        _ => Ok(None),
-    }
 }
 
 fn validate_schema_object_keys(obj: &serde_json::Map<String, Value>) -> Result<(), String> {
@@ -1402,6 +1349,15 @@ mod tests {
         assert!(parse_args(["--check", "--root"].map(str::to_owned)).is_err());
         assert!(parse_args(["--check", "--root="].map(str::to_owned)).is_err());
 
+        for flag in ["--check", "--write", "--unknown", "--root"] {
+            assert!(
+                parse_args(["--write", "--root", flag].map(str::to_owned)).is_err(),
+                "expected --root {flag} to fail without --root= prefix"
+            );
+        }
+        let literal = parse_args(["--write", "--root=--check"].map(str::to_owned)).unwrap();
+        assert_eq!(literal.root, PathBuf::from("--check"));
+
         let parsed = parse_args(["--check", "--root", "/tmp/x"].map(str::to_owned)).unwrap();
         assert_eq!(parsed.mode, Mode::Check);
         assert_eq!(parsed.root, PathBuf::from("/tmp/x"));
@@ -1609,6 +1565,10 @@ mod tests {
         assert!(!a1.schema_json.contains('\r'));
         assert!(!a1.contract_ts.contains('\r'));
         assert!(!a1.contract_ts.contains("ContractSchemaRoot"));
+        assert!(
+            !a1.contract_ts.contains("export interface "),
+            "DTOs must emit `export type` aliases (not `export interface`) for JsonValue assignability"
+        );
         assert_eq!(a1.contract_ts.matches("export type JsonValue").count(), 1);
         assert!(
             a1.contract_ts.contains(
