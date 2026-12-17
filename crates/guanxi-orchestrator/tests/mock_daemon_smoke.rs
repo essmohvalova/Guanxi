@@ -1123,3 +1123,130 @@ fn orchestrator_to_mock_daemon_oversized_response_recovery_and_agui_byte_paginat
         daemon.log_contents()
     );
 }
+
+#[test]
+fn orchestrator_to_mock_daemon_rejects_oversized_t2_proposal_without_blocking_agui_queue() {
+    let tmp_dir = ShortTempDir::new();
+    let args = vec!["--tcp".to_owned(), "127.0.0.1:0".to_owned()];
+    let mut daemon = SpawnedDaemon::spawn(tmp_dir, &args);
+
+    let endpoint = daemon.ready["endpoint"]
+        .as_str()
+        .expect("ready.json must contain string endpoint");
+    let addr: SocketAddr = endpoint
+        .parse()
+        .unwrap_or_else(|e| panic!("invalid TCP endpoint {endpoint:?}: {e}"));
+
+    let mut client = GuanxidRpcClient::connect_tcp(addr, SMOKE_TIMEOUT).expect("connect_tcp");
+    let baseline = client
+        .poll_agui_events(&PollEventsRequest {
+            since_seq: 0,
+            limit: Some(100),
+        })
+        .expect("baseline agui.poll_events");
+
+    // Payload fits in incoming memory.put (< 1 MiB) but exceeds MAX_FRAME_BYTES when wrapped
+    // in a single-event AG-UI poll response -> rejected at put-time without mutating state.
+    let oversized_entry = MemoryEntry {
+        memory_id: "t2-oversize-retry".to_owned(),
+        tier: MemoryTier::T2Proposed,
+        decay_class: MemoryDecayClass::Episodic,
+        content: "x".repeat(guanxi_contract::rpc::MAX_FRAME_BYTES - 250),
+        source_task_id: None,
+        confidence: 0.9,
+        created_at_ms: 1_734_437_400_000,
+        confirmed_by: None,
+    };
+    let err = client
+        .put_memory(&oversized_entry)
+        .expect_err("oversized T2_PROPOSED must be rejected before AG-UI enqueue");
+    match err {
+        ClientError::Rpc(rpc_err) => {
+            assert_eq!(rpc_err.code, RpcErrorCode::CAPACITY_LIMIT_EXCEEDED);
+        }
+        other => panic!("expected ClientError::Rpc(CAPACITY_LIMIT_EXCEEDED), got {other:?}"),
+    }
+    assert!(client.is_open(), "connection must stay open after put rejection");
+
+    // Subsequent valid T2_PROPOSED entry succeeds and does not suffer any cursor gap.
+    client
+        .put_memory(&MemoryEntry {
+            memory_id: "t2-small-second".to_owned(),
+            tier: MemoryTier::T2Proposed,
+            decay_class: MemoryDecayClass::Episodic,
+            content: "small-valid-proposal".to_owned(),
+            source_task_id: None,
+            confidence: 0.9,
+            created_at_ms: 1_734_437_400_001,
+            confirmed_by: None,
+        })
+        .expect("small valid T2_PROPOSED must succeed");
+
+    // Retry with the SAME memory_id and smaller content succeeds (proving rejected put did not insert).
+    client
+        .put_memory(&MemoryEntry {
+            memory_id: "t2-oversize-retry".to_owned(),
+            tier: MemoryTier::T2Proposed,
+            decay_class: MemoryDecayClass::Episodic,
+            content: "smaller-retry-content".to_owned(),
+            source_task_id: None,
+            confidence: 0.9,
+            created_at_ms: 1_734_437_400_002,
+            confirmed_by: None,
+        })
+        .expect("retry with same memory_id and smaller content must succeed");
+
+    // Poll from original baseline cursor with limit=1 on same connection: zero skips, zero dupes.
+    let p1 = client
+        .poll_agui_events(&PollEventsRequest {
+            since_seq: baseline.next_seq,
+            limit: Some(1),
+        })
+        .expect("poll event 1");
+    assert_eq!(p1.events.len(), 1);
+    assert_eq!(p1.events[0].seq, baseline.next_seq + 1);
+    match &p1.events[0].event {
+        AgUiEvent::T2ProposalQueued { entry } => assert_eq!(entry.memory_id, "t2-small-second"),
+        other => panic!("expected T2ProposalQueued(t2-small-second), got {other:?}"),
+    }
+
+    let p2 = client
+        .poll_agui_events(&PollEventsRequest {
+            since_seq: p1.next_seq,
+            limit: Some(1),
+        })
+        .expect("poll event 2");
+    assert_eq!(p2.events.len(), 1);
+    assert_eq!(p2.events[0].seq, baseline.next_seq + 2);
+    match &p2.events[0].event {
+        AgUiEvent::T2ProposalQueued { entry } => {
+            assert_eq!(entry.memory_id, "t2-oversize-retry");
+            assert_eq!(entry.content, "smaller-retry-content");
+        }
+        other => panic!("expected T2ProposalQueued(t2-oversize-retry), got {other:?}"),
+    }
+
+    let p3 = client
+        .poll_agui_events(&PollEventsRequest {
+            since_seq: p2.next_seq,
+            limit: Some(1),
+        })
+        .expect("poll empty tail");
+    assert!(p3.events.is_empty());
+    assert_eq!(p3.next_seq, p2.next_seq);
+
+    let ack = client
+        .shutdown(&ShutdownRequest {
+            reason: Some("t2 oversize non-blocking smoke complete".to_owned()),
+        })
+        .expect("system.shutdown");
+    assert!(ack.shutting_down);
+    drop(client);
+
+    let status = daemon.wait_for_exit(SMOKE_TIMEOUT);
+    assert!(
+        status.success(),
+        "guanxid TCP daemon exited with non-zero status {status}\n--- guanxid.log ---\n{}",
+        daemon.log_contents()
+    );
+}

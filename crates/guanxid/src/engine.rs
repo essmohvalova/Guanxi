@@ -37,7 +37,7 @@ use guanxi_contract::rpc::{
     AcquireLeaseRequest, AppendJournalAck, CapabilityListResponse, ConfirmT2Request,
     HealthResponse, LeaseGrant, MemoryPutAck, MemoryQueryRequest, MemoryQueryResponse,
     MintSubgrantParams, PollEventsRequest, PollEventsResponse, RpcErrorCode, TaskRecord,
-    VersionResponse,
+    VersionResponse, MAX_FRAME_BYTES,
 };
 use guanxi_contract::task_handoff::{
     CompactionSummary, HandoffEnvelope, TaskId, TaskJournalEntry, TaskSpec, TaskState,
@@ -174,16 +174,23 @@ impl MockState {
         state
     }
 
+    fn push_prepared_agui_event(&mut self, envelope: AgUiEnvelope) {
+        if self.max_agui_events == 0 {
+            return;
+        }
+        self.next_event_seq = envelope.seq.saturating_add(1);
+        while self.agui_events.len() >= self.max_agui_events {
+            self.agui_events.pop_front();
+        }
+        self.agui_events.push_back(envelope);
+    }
+
     fn push_agui_event(&mut self, event: AgUiEvent) {
         if self.max_agui_events == 0 {
             return;
         }
         let seq = self.next_event_seq;
-        self.next_event_seq = self.next_event_seq.saturating_add(1);
-        while self.agui_events.len() >= self.max_agui_events {
-            self.agui_events.pop_front();
-        }
-        self.agui_events.push_back(AgUiEnvelope {
+        self.push_prepared_agui_event(AgUiEnvelope {
             seq,
             timestamp_ms: now_unix_ms(),
             event,
@@ -875,15 +882,39 @@ impl MemoryPort for MockEngine {
         }
 
         let quarantined = entry.tier == MemoryTier::T2Proposed;
+        let prepared_agui_event = if quarantined && state.max_agui_events > 0 {
+            let candidate_env = AgUiEnvelope {
+                seq: state.next_event_seq,
+                timestamp_ms: now_unix_ms(),
+                event: AgUiEvent::T2ProposalQueued {
+                    entry: entry.clone(),
+                },
+            };
+            let fits = crate::rpc::single_event_poll_wire_len(
+                Some(crate::rpc::MAX_NUMERIC_RPC_ID_FOR_SIZE_CHECK),
+                &candidate_env,
+            )
+            .is_ok_and(|wire_len| wire_len <= MAX_FRAME_BYTES);
+            if !fits {
+                return Err(PortError::new(
+                    RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
+                    format!(
+                        "T2_PROPOSED AG-UI event exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES}) wire limit"
+                    ),
+                ));
+            }
+            Some(candidate_env)
+        } else {
+            None
+        };
+
         let ack = MemoryPutAck {
             memory_id: entry.memory_id.clone(),
             tier: entry.tier,
             quarantined,
         };
-        if quarantined {
-            state.push_agui_event(AgUiEvent::T2ProposalQueued {
-                entry: entry.clone(),
-            });
+        if let Some(envelope) = prepared_agui_event {
+            state.push_prepared_agui_event(envelope);
         }
         state.memories.insert(entry.memory_id.clone(), entry);
         Ok(ack)

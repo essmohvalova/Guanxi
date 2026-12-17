@@ -470,6 +470,25 @@ fn serialized_wire_len(resp: &RpcResponse) -> Result<usize, serde_json::Error> {
     serde_json::to_vec(resp).map(|v| v.len().saturating_add(1))
 }
 
+/// Worst-case numeric JSON-RPC `id` (`u64::MAX` = 20 ASCII digits) reserved when checking
+/// whether a newly enqueued AG-UI event fits inside `MAX_FRAME_BYTES`.
+pub(crate) const MAX_NUMERIC_RPC_ID_FOR_SIZE_CHECK: RpcId = RpcId::Number(u64::MAX);
+
+/// Computes the exact serialized NDJSON wire length (including JSON-RPC 2.0 wrapper, `id`,
+/// `PollEventsResponse { events: [envelope], next_seq: envelope.seq }`, and trailing `\n`)
+/// for delivering a single AG-UI event.
+pub(crate) fn single_event_poll_wire_len(
+    id: Option<RpcId>,
+    envelope: &AgUiEnvelope,
+) -> Result<usize, serde_json::Error> {
+    let page = PollEventsResponse {
+        events: vec![envelope.clone()],
+        next_seq: envelope.seq,
+    };
+    let val = serde_json::to_value(&page)?;
+    serialized_wire_len(&RpcResponse::ok(id, val))
+}
+
 fn decimal_digits(mut n: u64) -> usize {
     if n == 0 {
         return 1;
@@ -1137,7 +1156,8 @@ mod tests {
         assert!(page3.events.is_empty());
         assert_eq!(page3.next_seq, page2.next_seq);
 
-        // Single event exceeding MAX_FRAME_BYTES -> explicit CAPACITY_LIMIT_EXCEEDED error.
+        // Single event that fits under numeric u64::MAX id reserve at put-time, but exceeds
+        // MAX_FRAME_BYTES when polled with a longer string id -> explicit CAPACITY_LIMIT_EXCEEDED.
         let engine_single = new_engine();
         let baseline_single = engine_single
             .poll_events(&PollEventsRequest {
@@ -1145,20 +1165,36 @@ mod tests {
                 limit: Some(100),
             })
             .expect("baseline single poll");
+        let base_entry = MemoryEntry {
+            memory_id: "t2-borderline-single".to_owned(),
+            tier: guanxi_contract::memory_otel::MemoryTier::T2Proposed,
+            decay_class: guanxi_contract::memory_otel::MemoryDecayClass::Episodic,
+            content: String::new(),
+            source_task_id: None,
+            confidence: 0.9,
+            created_at_ms: 500,
+            confirmed_by: None,
+        };
+        let probe_env = AgUiEnvelope {
+            seq: baseline_single.next_seq + 1,
+            timestamp_ms: baseline_single.events.last().map_or(1_700_000_000_000, |e| e.timestamp_ms),
+            event: guanxi_contract::agui::AgUiEvent::T2ProposalQueued {
+                entry: base_entry.clone(),
+            },
+        };
+        let base_wire = single_event_poll_wire_len(
+            Some(MAX_NUMERIC_RPC_ID_FOR_SIZE_CHECK),
+            &probe_env,
+        )
+        .expect("probe wire len");
+        let mut borderline = base_entry;
+        borderline.content = "z".repeat(MAX_FRAME_BYTES - base_wire);
         engine_single
-            .put(MemoryEntry {
-                memory_id: "t2-huge-single".to_owned(),
-                tier: guanxi_contract::memory_otel::MemoryTier::T2Proposed,
-                decay_class: guanxi_contract::memory_otel::MemoryDecayClass::Episodic,
-                content: "z".repeat(MAX_FRAME_BYTES - 100),
-                source_task_id: None,
-                confidence: 0.9,
-                created_at_ms: 500,
-                confirmed_by: None,
-            })
-            .expect("put huge single T2Proposed");
+            .put(borderline)
+            .expect("exact MAX_FRAME_BYTES under u64::MAX reserve must be accepted by put");
+        let long_str_id = "s".repeat(128);
         let req_single = format!(
-            r#"{{"jsonrpc":"2.0","id":"single-over","method":"agui.poll_events","params":{{"since_seq":{},"limit":10}}}}"#,
+            r#"{{"jsonrpc":"2.0","id":"{long_str_id}","method":"agui.poll_events","params":{{"since_seq":{},"limit":10}}}}"#,
             baseline_single.next_seq
         );
         let out_single = dispatch_frame(&engine_single, req_single.as_bytes());
@@ -1166,7 +1202,7 @@ mod tests {
         assert!(serialized_wire_len(&resp_single).expect("len single") <= MAX_FRAME_BYTES);
         match resp_single {
             RpcResponse::Err(e) => {
-                assert_eq!(e.id, Some(RpcId::String("single-over".to_owned())));
+                assert_eq!(e.id, Some(RpcId::String(long_str_id)));
                 assert_eq!(e.error.code, RpcErrorCode::CAPACITY_LIMIT_EXCEEDED);
             }
             other => panic!("expected Err(CAPACITY_LIMIT_EXCEEDED), got {other:?}"),
@@ -1228,6 +1264,112 @@ mod tests {
                 assert!(e.error.data.is_none());
             }
             other => panic!("expected compact Err(-32007) preserving recoverable id, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn memory_put_t2_proposed_enforces_exact_single_event_agui_wire_boundary() {
+        let engine = new_engine();
+        let baseline = engine
+            .poll_events(&PollEventsRequest {
+                since_seq: 0,
+                limit: Some(100),
+            })
+            .expect("baseline poll");
+        let ts_sample = baseline
+            .events
+            .last()
+            .map_or(1_700_000_000_000, |e| e.timestamp_ms);
+
+        let template = MemoryEntry {
+            memory_id: "t2-boundary".to_owned(),
+            tier: guanxi_contract::memory_otel::MemoryTier::T2Proposed,
+            decay_class: guanxi_contract::memory_otel::MemoryDecayClass::Episodic,
+            content: String::new(),
+            source_task_id: None,
+            confidence: 0.9,
+            created_at_ms: 1_734_437_200_000,
+            confirmed_by: None,
+        };
+        let probe_env = AgUiEnvelope {
+            seq: baseline.next_seq + 1,
+            timestamp_ms: ts_sample,
+            event: guanxi_contract::agui::AgUiEvent::T2ProposalQueued {
+                entry: template.clone(),
+            },
+        };
+        let overhead = single_event_poll_wire_len(
+            Some(MAX_NUMERIC_RPC_ID_FOR_SIZE_CHECK),
+            &probe_env,
+        )
+        .expect("probe overhead");
+        let max_exact_content_len = MAX_FRAME_BYTES - overhead;
+
+        // 1. MAX_FRAME_BYTES + 1 -> rejected BEFORE mutating memory, queue, or event seq.
+        let mut over_entry = template.clone();
+        over_entry.content = "x".repeat(max_exact_content_len + 1);
+        let err = engine
+            .put(over_entry)
+            .expect_err("MAX_FRAME_BYTES + 1 T2_PROPOSED must be rejected at put");
+        assert_eq!(err.code, RpcErrorCode::CAPACITY_LIMIT_EXCEEDED);
+
+        let after_reject = engine
+            .poll_events(&PollEventsRequest {
+                since_seq: baseline.next_seq,
+                limit: Some(10),
+            })
+            .expect("poll after reject");
+        assert!(after_reject.events.is_empty());
+        assert_eq!(after_reject.next_seq, baseline.next_seq);
+
+        // Retry with the SAME memory_id and smaller content succeeds with no seq gap.
+        let mut retry_entry = template.clone();
+        retry_entry.content = "smaller-retry".to_owned();
+        engine
+            .put(retry_entry)
+            .expect("retry with same memory_id must succeed");
+        let after_retry = engine
+            .poll_events(&PollEventsRequest {
+                since_seq: baseline.next_seq,
+                limit: Some(10),
+            })
+            .expect("poll after retry");
+        assert_eq!(after_retry.events.len(), 1);
+        assert_eq!(after_retry.events[0].seq, baseline.next_seq + 1);
+
+        // 2. Exact MAX_FRAME_BYTES (including LF under u64::MAX id reserve) -> accepted & delivered.
+        let engine_exact = new_engine();
+        let baseline_exact = engine_exact
+            .poll_events(&PollEventsRequest {
+                since_seq: 0,
+                limit: Some(100),
+            })
+            .expect("baseline exact");
+        let mut exact_entry = template;
+        exact_entry.content = "y".repeat(max_exact_content_len);
+        engine_exact
+            .put(exact_entry)
+            .expect("exact MAX_FRAME_BYTES T2_PROPOSED must be accepted");
+
+        let req_exact = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"method":"agui.poll_events","params":{{"since_seq":{},"limit":1}}}}"#,
+            u64::MAX,
+            baseline_exact.next_seq
+        );
+        let out_exact = dispatch_frame(&engine_exact, req_exact.as_bytes());
+        let resp_exact = out_exact.response.expect("exact boundary response");
+        assert_eq!(
+            serialized_wire_len(&resp_exact).expect("exact wire len"),
+            MAX_FRAME_BYTES
+        );
+        match resp_exact {
+            RpcResponse::Ok(ok) => {
+                let page: PollEventsResponse =
+                    serde_json::from_value(ok.result).expect("decode exact page");
+                assert_eq!(page.events.len(), 1);
+                assert_eq!(page.events[0].seq, baseline_exact.next_seq + 1);
+            }
+            other => panic!("expected Ok for exact MAX_FRAME_BYTES, got {other:?}"),
         }
     }
 }
