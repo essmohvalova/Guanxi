@@ -152,6 +152,7 @@ impl ShortTempDir {
         for _ in 0..64 {
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = base.join(format!("gx-{pid}-{seq}"));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = DirBuilder::new();
             #[cfg(unix)]
             builder.mode(0o700);

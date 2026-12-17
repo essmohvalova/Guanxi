@@ -379,23 +379,16 @@ impl GuanxidRpcClient {
     }
 
     fn write_bounded_frame(&mut self, mut remaining: &[u8], deadline: Instant) -> Result<(), ClientError> {
-        let mut timeout_narrowed = false;
-        let mut first_attempt = true;
-
         while !remaining.is_empty() {
-            if !first_attempt {
-                let rem_time = deadline.saturating_duration_since(Instant::now());
-                if rem_time.is_zero() {
-                    self.poison();
-                    return Err(ClientError::Timeout);
-                }
-                if let Err(err) = self.writer.set_write_timeout(Some(rem_time)) {
-                    self.poison();
-                    return Err(ClientError::Io(err));
-                }
-                timeout_narrowed = true;
+            let rem_time = deadline.saturating_duration_since(Instant::now());
+            if rem_time.is_zero() {
+                self.poison();
+                return Err(ClientError::Timeout);
             }
-            first_attempt = false;
+            if let Err(err) = self.writer.set_write_timeout(Some(rem_time)) {
+                self.poison();
+                return Err(ClientError::Io(err));
+            }
 
             match self.writer.write(remaining) {
                 Ok(0) => {
@@ -416,31 +409,23 @@ impl GuanxidRpcClient {
         }
 
         loop {
+            let rem_time = deadline.saturating_duration_since(Instant::now());
+            if rem_time.is_zero() {
+                self.poison();
+                return Err(ClientError::Timeout);
+            }
+            if let Err(err) = self.writer.set_write_timeout(Some(rem_time)) {
+                self.poison();
+                return Err(ClientError::Io(err));
+            }
+
             match self.writer.flush() {
                 Ok(()) => break,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {
-                    let rem_time = deadline.saturating_duration_since(Instant::now());
-                    if rem_time.is_zero() {
-                        self.poison();
-                        return Err(ClientError::Timeout);
-                    }
-                    if let Err(set_err) = self.writer.set_write_timeout(Some(rem_time)) {
-                        self.poison();
-                        return Err(ClientError::Io(set_err));
-                    }
-                    timeout_narrowed = true;
-                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => {
                     self.poison();
                     return Err(map_transport_io_error(err));
                 }
-            }
-        }
-
-        if timeout_narrowed {
-            if let Err(err) = self.writer.set_write_timeout(Some(self.timeout)) {
-                self.poison();
-                return Err(ClientError::Io(err));
             }
         }
 
@@ -449,8 +434,6 @@ impl GuanxidRpcClient {
 
     fn read_bounded_frame(&mut self, deadline: Instant) -> Result<Vec<u8>, ClientError> {
         let mut buf = Vec::new();
-        let mut timeout_narrowed = false;
-        let mut first_fill = true;
 
         loop {
             let remaining_budget = (MAX_FRAME_BYTES + 1).saturating_sub(buf.len());
@@ -467,22 +450,15 @@ impl GuanxidRpcClient {
                     self.poison();
                     return Err(ClientError::Timeout);
                 }
-                if !first_fill {
-                    if let Err(err) = self.reader.get_ref().set_read_timeout(Some(rem_time)) {
-                        self.poison();
-                        return Err(ClientError::Io(err));
-                    }
-                    timeout_narrowed = true;
+                if let Err(err) = self.reader.get_ref().set_read_timeout(Some(rem_time)) {
+                    self.poison();
+                    return Err(ClientError::Io(err));
                 }
-                first_fill = false;
             }
 
             let available = match self.reader.fill_buf() {
                 Ok(chunk) => chunk,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {
-                    first_fill = false;
-                    continue;
-                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => {
                     self.poison();
                     return Err(map_transport_io_error(err));
@@ -523,13 +499,6 @@ impl GuanxidRpcClient {
                 return Err(ClientError::Protocol(format!(
                     "JSON-RPC response frame exceeds {MAX_FRAME_BYTES} byte limit"
                 )));
-            }
-        }
-
-        if timeout_narrowed {
-            if let Err(err) = self.reader.get_ref().set_read_timeout(Some(self.timeout)) {
-                self.poison();
-                return Err(ClientError::Io(err));
             }
         }
 
@@ -891,6 +860,37 @@ mod tests {
             client.call_raw("system.health", None),
             Err(ClientError::Closed(_))
         ));
+
+        handle.join().expect("server thread join");
+    }
+
+    #[test]
+    fn enforces_shared_deadline_across_write_and_read_on_first_fill() {
+        let (addr, handle) = spawn_scripted_tcp_server(|_stream| {
+            // Keep connection open without replying so read_bounded_frame blocks on first fill.
+            thread::sleep(Duration::from_millis(600));
+        });
+
+        let mut client =
+            GuanxidRpcClient::connect_tcp(addr, Duration::from_millis(250)).expect("connect tcp");
+        // Simulate write phase having already consumed ~180ms of the shared 250ms deadline:
+        // read_bounded_frame must bound its very first fill_buf() to the remaining ~70ms,
+        // NOT a fresh 250ms SO_RCVTIMEO.
+        let narrowed_deadline = Instant::now() + Duration::from_millis(70);
+        let start = Instant::now();
+        let err = client
+            .read_bounded_frame(narrowed_deadline)
+            .expect_err("first fill must obey remaining shared deadline");
+        assert!(
+            matches!(err, ClientError::Timeout),
+            "expected Timeout, got {err:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "read_bounded_frame ignored remaining shared deadline: elapsed {:?}",
+            start.elapsed()
+        );
+        assert!(!client.is_open());
 
         handle.join().expect("server thread join");
     }

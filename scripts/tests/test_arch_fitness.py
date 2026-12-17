@@ -330,11 +330,16 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ws = pathlib.Path(tmp)
             (ws / "docs").mkdir(parents=True)
+            (ws / "docs" / "real.md").write_text("# Real\n", encoding="utf-8")
             (ws / "docs" / "edge.md").write_text(
                 "\n".join(
                     [
                         "```inline``` [broken-after-triple](missing1.md)",
                         r"Use \` ticks [broken-after-escaped](missing2.md) \` end",
+                        r"Double slash \\`code` [broken-after-bs-code](missing3.md) `code2`",
+                        r"Double slash code span \\`[not-a-link](ignored-in-code.md)` tail",
+                        '[ref]: real.md "title with [x](ignored-in-title.md)"',
+                        "[nul-byte](bad%00path.md)",
                         "[P0]: critical blocker note with multiple words",
                         "unmatched foo](not-a-link.md) and [unclosed](still-not-closed",
                     ]
@@ -345,9 +350,13 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             errors: list[str] = []
             arch_fitness.check_docs_relative_links(ws, errors)
             joined = "\n".join(errors)
-            self.assertEqual(len(errors), 2, f"Expected exactly 2 broken links, got: {errors}")
+            self.assertEqual(len(errors), 4, f"Expected exactly 4 errors, got: {errors}")
             self.assertIn("missing1.md", joined)
             self.assertIn("missing2.md", joined)
+            self.assertIn("missing3.md", joined)
+            self.assertIn("bad%00path.md", joined)
+            self.assertNotIn("ignored-in-code.md", joined)
+            self.assertNotIn("ignored-in-title.md", joined)
 
 
 if __name__ == "__main__":

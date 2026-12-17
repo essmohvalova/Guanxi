@@ -283,8 +283,8 @@ def _strip_inline_code_spans(line: str) -> str:
     i = 0
     n = len(line)
     while i < n:
-        if line[i] == "\\" and i + 1 < n and line[i + 1] == "`":
-            out.append("\\`")
+        if line[i] == "\\" and i + 1 < n and line[i + 1] in ("\\", "`"):
+            out.append(line[i : i + 2])
             i += 2
             continue
         if line[i] != "`":
@@ -363,6 +363,7 @@ def _extract_markdown_link_targets(line: str) -> list[str]:
             raw = raw[1:-1].strip()
         if raw:
             targets.append(raw)
+        return targets
 
     i = 0
     n = len(line)
@@ -498,7 +499,8 @@ def check_docs_relative_links(root: Path, errors: list[str]) -> None:
 
                 decoded = unquote(path_part)
                 if (
-                    decoded.startswith("/")
+                    "\x00" in decoded
+                    or decoded.startswith("/")
                     or "\\" in decoded
                     or re.match(r"^[a-zA-Z]:", decoded) is not None
                     or Path(decoded).is_absolute()
@@ -517,7 +519,7 @@ def check_docs_relative_links(root: Path, errors: list[str]) -> None:
 
                 try:
                     resolved = (md_path.parent / decoded).resolve(strict=True)
-                except (FileNotFoundError, NotADirectoryError, RuntimeError, OSError):
+                except (FileNotFoundError, NotADirectoryError, RuntimeError, ValueError, OSError):
                     errors.append(
                         f"Broken relative link in {rel_md}:{lineno}: '{raw_target}' -> target not found"
                     )
