@@ -181,5 +181,58 @@ class TestArchFitnessCrateBoundaries(unittest.TestCase):
             self.assertIn("external-shim", joined)
 
 
+class TestArchFitnessSchemaFixtures(unittest.TestCase):
+    def test_repo_schema_fixtures_pass(self) -> None:
+        errors: list[str] = []
+        arch_fitness.check_schema_fixtures(ROOT, errors)
+        self.assertEqual(errors, [])
+
+    def test_valid_isolated_schema_fixture_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            sdir = ws / "fixtures" / "schema"
+            sdir.mkdir(parents=True)
+            (sdir / "contract.schema.json").write_text('{"$defs": {}}\n', encoding="utf-8")
+            errors: list[str] = []
+            arch_fitness.check_schema_fixtures(ws, errors)
+            self.assertEqual(errors, [])
+
+    def test_malformed_schema_json_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            sdir = ws / "fixtures" / "schema"
+            sdir.mkdir(parents=True)
+            (sdir / "broken.json").write_text("{not valid json", encoding="utf-8")
+            errors: list[str] = []
+            arch_fitness.check_schema_fixtures(ws, errors)
+            self.assertTrue(errors, "Expected invalid JSON error")
+            self.assertIn("fixtures/schema/broken.json", "\n".join(errors))
+
+    def test_non_object_schema_json_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            sdir = ws / "fixtures" / "schema"
+            sdir.mkdir(parents=True)
+            (sdir / "array.json").write_text("[]\n", encoding="utf-8")
+            errors: list[str] = []
+            arch_fitness.check_schema_fixtures(ws, errors)
+            self.assertTrue(errors, "Expected non-object schema JSON error")
+            self.assertIn("fixtures/schema/array.json", "\n".join(errors))
+
+    def test_missing_or_empty_schema_dir_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            errors_missing: list[str] = []
+            arch_fitness.check_schema_fixtures(ws, errors_missing)
+            self.assertTrue(errors_missing)
+            self.assertIn("Missing fixtures/schema/", "\n".join(errors_missing))
+
+            (ws / "fixtures" / "schema").mkdir(parents=True)
+            errors_empty: list[str] = []
+            arch_fitness.check_schema_fixtures(ws, errors_empty)
+            self.assertTrue(errors_empty)
+            self.assertIn("Expected >= 1 JSON Schema file", "\n".join(errors_empty))
+
+
 if __name__ == "__main__":
     unittest.main()

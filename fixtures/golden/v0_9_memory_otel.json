@@ -1,0 +1,71 @@
+{
+  "contract_version": "0.9.0",
+  "cases": [
+    {
+      "name": "memory_tier_t2_proposed",
+      "def": "MemoryTier",
+      "payload": "T2_PROPOSED"
+    },
+    {
+      "name": "actr_decay_params_episodic",
+      "def": "ActrDecayParams",
+      "payload": {
+        "d": 0.65,
+        "mu": -1.5,
+        "s": 1.0
+      }
+    },
+    {
+      "name": "memory_decay_class_pinned_hard",
+      "def": "MemoryDecayClass",
+      "payload": "pinned_hard"
+    },
+    {
+      "name": "memory_entry_t2_proposed_quarantined",
+      "def": "MemoryEntry",
+      "payload": {
+        "memory_id": "mem-demo-001",
+        "tier": "T2_PROPOSED",
+        "decay_class": "semantic",
+        "content": "Prefer offline deterministic checks in CI",
+        "source_task_id": "task-demo-001",
+        "confidence": 0.875,
+        "created_at_ms": 1734437202000,
+        "confirmed_by": null
+      }
+    },
+    {
+      "name": "cold_archive_index_entry_dec_2026",
+      "def": "ColdArchiveIndexEntry",
+      "payload": {
+        "archive_id": "archive-2026-12-demo",
+        "summary": "Archived warm memories older than 50K window",
+        "entry_count": 12400,
+        "min_ts_ms": 1733000000000,
+        "max_ts_ms": 1734437200000,
+        "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      }
+    },
+    {
+      "name": "otel_record_v1_llm_turn",
+      "def": "OtelRecordV1",
+      "payload": {
+        "schema_namespace": "guanxi.v1",
+        "event_name": "guanxi.v1.llm.turn",
+        "trace_id": "trace-demo-001",
+        "task_id": "task-demo-001",
+        "model_id": "deepseek-chat",
+        "input_tokens": 1200,
+        "output_tokens": 320,
+        "cached_tokens": 960,
+        "latency_ms": 420,
+        "cost_usd_micros": 185,
+        "timestamp_ms": 1734437204000,
+        "attributes": {
+          "guanxi.v1.node": "local-mac",
+          "guanxi.v1.tier": "B"
+        }
+      }
+    }
+  ]
+}

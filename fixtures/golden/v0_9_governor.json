@@ -1,0 +1,66 @@
+{
+  "contract_version": "0.9.0",
+  "cases": [
+    {
+      "name": "governor_phase_drain_and_unload",
+      "def": "GovernorPhase",
+      "payload": "drain_and_unload"
+    },
+    {
+      "name": "process_signal_sigterm",
+      "def": "ProcessSignal",
+      "payload": "SIGTERM"
+    },
+    {
+      "name": "pause_command_unload_vram",
+      "def": "PauseCommand",
+      "payload": {
+        "reason": "User clicked PAUSE ALL in desktop UI",
+        "requested_by": "guanxi-ui",
+        "unload_vram": true,
+        "issued_at_ms": 1734437202000
+      }
+    },
+    {
+      "name": "pause_ack_under_sla",
+      "def": "PauseAck",
+      "payload": {
+        "paused": true,
+        "phase_reached": "drain_and_unload",
+        "gate_latency_ms": 14,
+        "active_leases_parked": 2
+      }
+    },
+    {
+      "name": "resume_ack_ok",
+      "def": "ResumeAck",
+      "payload": {
+        "paused": false,
+        "resumed_at_ms": 1734437215000
+      }
+    },
+    {
+      "name": "sidecar_stop_policy_default",
+      "def": "SidecarStopPolicy",
+      "payload": {
+        "graceful_signal": "SIGTERM",
+        "grace_timeout_ms": 1500,
+        "force_signal": "SIGKILL"
+      }
+    },
+    {
+      "name": "resource_snapshot_apple_silicon",
+      "def": "ResourceSnapshot",
+      "payload": {
+        "cpu_percent": 37.5,
+        "ram_used_mb": 7680,
+        "ram_total_mb": 16384,
+        "vram_used_mb": 4096,
+        "vram_limit_mb": 10922,
+        "active_workers": 2,
+        "governor_paused": false,
+        "captured_at_ms": 1734437202000
+      }
+    }
+  ]
+}

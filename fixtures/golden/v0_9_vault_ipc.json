@@ -1,0 +1,141 @@
+{
+  "contract_version": "0.9.0",
+  "cases": [
+    {
+      "name": "vault_ref_demo_token",
+      "def": "VaultRef",
+      "payload": "vault://demo/github_pat"
+    },
+    {
+      "name": "vault_mode_reverse_proxy_oauth2",
+      "def": "VaultMode",
+      "payload": "reverse_proxy_oauth2"
+    },
+    {
+      "name": "data_sensitivity_class_auth_otp_2fa",
+      "def": "DataSensitivityClass",
+      "payload": "auth_otp_2fa"
+    },
+    {
+      "name": "dlp_action_allow_blind_inject",
+      "def": "DlpAction",
+      "payload": "allow_blind_inject"
+    },
+    {
+      "name": "dlp_verdict_bank_card_deny_policy_only",
+      "def": "DlpVerdict",
+      "payload": {
+        "action": "deny",
+        "matched_classes": [
+          "bank_card"
+        ],
+        "rule_id": "BANK_CARD_DENY",
+        "reason_code": "RAW_CARD_BLOCKED_AT_TIER0",
+        "redacted_evidence_hash": "blake3:a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+      }
+    },
+    {
+      "name": "peer_trust_scope_owner_local_only",
+      "def": "PeerTrustScope",
+      "payload": "owner_local_only"
+    },
+    {
+      "name": "vault_resolve_request_with_origin_and_sensitivity",
+      "def": "VaultResolveRequest",
+      "payload": {
+        "vault_ref": "vault://demo/github_pat",
+        "requested_mode": "reverse_proxy_oauth2",
+        "target_host": "api.example.com",
+        "target_origin": "https://api.example.com",
+        "sensitivity_class": "secret_credential"
+      }
+    },
+    {
+      "name": "vault_resolve_result_redacted_handle",
+      "def": "VaultResolveResult",
+      "payload": {
+        "handle_id": "vh-demo-001",
+        "vault_ref": "vault://demo/github_pat",
+        "mode": "reverse_proxy_oauth2",
+        "egress_allowlist": [
+          "api.example.com"
+        ],
+        "redacted_hint": "vault-handle:demo****"
+      }
+    },
+    {
+      "name": "domain_trust_binding_tofu_valid",
+      "def": "DomainTrustBinding",
+      "payload": {
+        "binding_id": "tofu-demo-001",
+        "origin": "https://api.example.com",
+        "peer_scope": "owner_local_only",
+        "allowed_classes": [
+          "secret_credential",
+          "personal_pii"
+        ],
+        "allowed_methods": [
+          "GET",
+          "POST"
+        ],
+        "path_prefixes": [
+          "/v1/repos"
+        ],
+        "max_budget": {
+          "max_usd_micros": 100000,
+          "max_tokens": 20000,
+          "max_wall_time_ms": 30000,
+          "max_steps": 5
+        },
+        "approved_by": "owner-local-secui",
+        "verified_at_ms": 1734437200000,
+        "expires_at_ms": 1734523600000,
+        "policy_sha256": "f0e1d2c3b4a5f0e1d2c3b4a5f0e1d2c3b4a5f0e1d2c3b4a5f0e1d2c3b4a5f0e1",
+        "revoked": false
+      }
+    },
+    {
+      "name": "ipc_peer_macos_audit_token",
+      "def": "IpcPeerIdentity",
+      "payload": {
+        "platform": "macos_audit_token",
+        "pid": 4242,
+        "uid": 501,
+        "audit_token_sha256": "c0ffee01c0ffee01c0ffee01c0ffee01c0ffee01c0ffee01c0ffee01c0ffee01",
+        "code_signing_id": "dev.guanxi.orchestrator"
+      }
+    },
+    {
+      "name": "ipc_peer_linux_ucred",
+      "def": "IpcPeerIdentity",
+      "payload": {
+        "platform": "linux_ucred",
+        "pid": 4243,
+        "uid": 1000,
+        "gid": 1000
+      }
+    },
+    {
+      "name": "ipc_peer_windows_pipe_dacl",
+      "def": "IpcPeerIdentity",
+      "payload": {
+        "platform": "windows_pipe_dacl",
+        "pid": 4244,
+        "sid": "S-1-5-21-000000-000000-000000-1001",
+        "boot_token_sha256": "beefcafe01beefcafe01beefcafe01beefcafe01beefcafe01beefcafe01beef"
+      }
+    },
+    {
+      "name": "sec_ui_approval_l4_granted",
+      "def": "SecUiApproval",
+      "payload": {
+        "approval_id": "secui-demo-001",
+        "action_sha256": "deadbeefcafe0123456789abcdef0123456789abcdef0123456789abcdef0123",
+        "localized_reason": "Approve TOFU domain binding for https://api.example.com",
+        "trust_level": "L4",
+        "approved": true,
+        "decided_at_ms": 1734437205000
+      }
+    }
+  ]
+}

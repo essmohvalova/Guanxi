@@ -458,6 +458,51 @@ class TestPrPolicyRenamesAndSize(unittest.TestCase):
         self.assertEqual(result.net_loc, 401)
         self.assertTrue(result.needs_partner_review)
 
+    def test_schema_fixture_changes_are_excluded_from_net_loc(self) -> None:
+        mock = MockGhApi(
+            pr_responses=[make_pr(changed_files=1)],
+            files_response=CommandResult(
+                0,
+                json.dumps(
+                    [
+                        {
+                            "filename": "fixtures/schema/guanxi-contract-v0.9.schema.json",
+                            "status": "modified",
+                            "additions": 650,
+                            "deletions": 120,
+                        }
+                    ]
+                ),
+            ),
+        )
+        result = pr_policy.evaluate_pr("o/r", "56", "ready_for_review", False, gh_api=mock)
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.net_loc, 0)
+        self.assertFalse(result.needs_partner_review)
+
+    def test_rename_regular_file_into_schema_dir_still_counts_loc(self) -> None:
+        mock = MockGhApi(
+            pr_responses=[make_pr(changed_files=1)],
+            files_response=CommandResult(
+                0,
+                json.dumps(
+                    [
+                        {
+                            "filename": "fixtures/schema/moved.json",
+                            "previous_filename": "apps/guanxi-ui/src/moved.json",
+                            "status": "renamed",
+                            "additions": 401,
+                            "deletions": 0,
+                        }
+                    ]
+                ),
+            ),
+        )
+        result = pr_policy.evaluate_pr("o/r", "56", "ready_for_review", False, gh_api=mock)
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.net_loc, 401)
+        self.assertTrue(result.needs_partner_review)
+
 
 if __name__ == "__main__":
     unittest.main()

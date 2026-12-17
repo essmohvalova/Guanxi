@@ -1,0 +1,86 @@
+{
+  "contract_version": "0.9.0",
+  "cases": [
+    {
+      "name": "fencing_epoch_7",
+      "def": "FencingEpoch",
+      "payload": 7
+    },
+    {
+      "name": "lease_scope_fleet_linearizable",
+      "def": "LeaseScope",
+      "payload": "FleetLinearizable"
+    },
+    {
+      "name": "task_locality_local_bound",
+      "def": "TaskLocality",
+      "payload": "local_bound"
+    },
+    {
+      "name": "sleep_handoff_budget_macos_default",
+      "def": "SleepHandoffBudget",
+      "payload": {
+        "max_payload_bytes": 5242880,
+        "wire_factor_bps": 11500,
+        "platform_budget_ms": 30000
+      }
+    },
+    {
+      "name": "quota_entry_state_settled",
+      "def": "QuotaEntryState",
+      "payload": "settled"
+    },
+    {
+      "name": "peer_quota_ledger_entry_settled",
+      "def": "PeerQuotaLedgerEntry",
+      "payload": {
+        "entry_id": "quota-demo-001",
+        "peer_endpoint_id": "iroh-peer-demo-a",
+        "task_id": "task-demo-001",
+        "state": "settled",
+        "tokens_reserved": 4000,
+        "tokens_settled": 3450,
+        "usd_micros": 1200,
+        "updated_at_ms": 1734437205000
+      }
+    },
+    {
+      "name": "peer_revoke_command_500ms_sla",
+      "def": "PeerRevokeCommand",
+      "payload": {
+        "peer_endpoint_id": "iroh-peer-demo-b",
+        "reason": "Group quota limit reached",
+        "issued_at_ms": 1734437206000,
+        "sla_ms": 500
+      }
+    },
+    {
+      "name": "peer_revoke_ack_fast",
+      "def": "PeerRevokeAck",
+      "payload": {
+        "peer_endpoint_id": "iroh-peer-demo-b",
+        "revoked": true,
+        "elapsed_ms": 84
+      }
+    },
+    {
+      "name": "backup_pre_hook_dendrem",
+      "def": "BackupPreHook",
+      "payload": {
+        "hook_id": "backup-demo-dendrem",
+        "target_store": "dendrem.sqlite",
+        "timeout_ms": 3000
+      }
+    },
+    {
+      "name": "custom_probe_core_health",
+      "def": "CustomProbe",
+      "payload": {
+        "probe_id": "probe-demo-health",
+        "name": "guanxid-rpc-health",
+        "timeout_ms": 1500,
+        "critical": true
+      }
+    }
+  ]
+}

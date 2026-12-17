@@ -32,6 +32,7 @@ PR_SIZE_THRESHOLD = 400
 EXCLUDED_SIZE_PREFIXES = (
     "packages/contract-ts/",
     "fixtures/golden/",
+    "fixtures/schema/",
 )
 EXCLUDED_SIZE_FILES = {
     "Cargo.lock",

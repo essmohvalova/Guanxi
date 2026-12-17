@@ -3,6 +3,6 @@
   "private": true,
   "packageManager": "pnpm@12.4.2",
   "scripts": {
-    "test:contract": "node packages/contract-ts/test/smoke.mjs"
+    "test:contract": "node --test packages/contract-ts/test/*.mjs"
   }
 }

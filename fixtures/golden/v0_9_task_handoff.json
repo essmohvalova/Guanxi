@@ -1,0 +1,135 @@
+{
+  "contract_version": "0.9.0",
+  "cases": [
+    {
+      "name": "task_id_valid",
+      "def": "TaskId",
+      "payload": "task-demo-001"
+    },
+    {
+      "name": "actor_role_verifier",
+      "def": "ActorRole",
+      "payload": "verifier"
+    },
+    {
+      "name": "task_state_paused_on_sleep",
+      "def": "TaskState",
+      "payload": "paused_on_sleep"
+    },
+    {
+      "name": "task_spec_migratable",
+      "def": "TaskSpec",
+      "payload": {
+        "task_id": "task-demo-001",
+        "parent_task_id": null,
+        "goal": "Implement deterministic contract codegen and golden validation",
+        "acceptance_criteria": [
+          "generate_contract --check exits 0",
+          "all three sides validate golden fixtures"
+        ],
+        "budget": {
+          "max_usd_micros": 500000,
+          "max_tokens": 120000,
+          "max_wall_time_ms": 180000,
+          "max_steps": 24
+        },
+        "locality": "migratable",
+        "lease_scope": "LocalSingleNode",
+        "constraints": [
+          "zero_external_crates",
+          "offline_ci"
+        ]
+      }
+    },
+    {
+      "name": "verifier_outcome_escalate",
+      "def": "VerifierOutcome",
+      "payload": "escalate"
+    },
+    {
+      "name": "verifier_verdict_pass",
+      "def": "VerifierVerdict",
+      "payload": {
+        "outcome": "pass",
+        "reason": "All unit tests and 0-drift checks passed",
+        "checks_passed": [
+          "arch_fitness",
+          "cargo_test_workspace",
+          "generate_contract_check"
+        ],
+        "checks_failed": [],
+        "evidence_refs": [
+          "artifact://demo/run-001/unit.log"
+        ]
+      }
+    },
+    {
+      "name": "compaction_summary_cycle_1",
+      "def": "CompactionSummary",
+      "payload": {
+        "original_tokens": 48000,
+        "compacted_tokens": 7200,
+        "preserved_requirements_count": 6,
+        "dropped_noise_notes": [
+          "dropped verbose compiler rebuild logs"
+        ]
+      }
+    },
+    {
+      "name": "task_journal_entry_with_verdict",
+      "def": "TaskJournalEntry",
+      "payload": {
+        "entry_id": "journal-demo-001",
+        "task_id": "task-demo-001",
+        "step_index": 2,
+        "fencing_epoch": 3,
+        "actor_role": "verifier",
+        "summary": "Verified generated JSON Schema and TypeScript contract types",
+        "artifacts": [
+          "fixtures/schema/guanxi-contract-v0.9.schema.json",
+          "packages/contract-ts/src/index.ts"
+        ],
+        "verdict": {
+          "outcome": "pass",
+          "reason": "0 drift confirmed",
+          "checks_passed": [
+            "generate_contract --check"
+          ],
+          "checks_failed": [],
+          "evidence_refs": [
+            "artifact://demo/drift.log"
+          ]
+        },
+        "timestamp_ms": 1734437202000
+      }
+    },
+    {
+      "name": "handoff_envelope_cycle_1_to_2",
+      "def": "HandoffEnvelope",
+      "payload": {
+        "task_id": "task-demo-001",
+        "from_cycle": 1,
+        "to_cycle": 2,
+        "confirmed_progress": [
+          "JSON Schema Draft 2020-12 generated",
+          "TypeScript types verified via Node ESM import"
+        ],
+        "open_requirements": [
+          "Wire guanxid --mock RPC dispatcher in PR 3/4"
+        ],
+        "artifact_refs": [
+          "artifact://demo/handoff-cycle-1.json"
+        ],
+        "compaction": {
+          "original_tokens": 42000,
+          "compacted_tokens": 6400,
+          "preserved_requirements_count": 4,
+          "dropped_noise_notes": [
+            "elided repeated test runner headers"
+          ]
+        },
+        "fencing_epoch": 3
+      }
+    }
+  ]
+}

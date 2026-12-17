@@ -1,0 +1,329 @@
+{
+  "contract_version": "0.9.0",
+  "cases": [
+    {
+      "name": "rpc_id_number",
+      "def": "RpcId",
+      "payload": 42
+    },
+    {
+      "name": "rpc_id_string",
+      "def": "RpcId",
+      "payload": "req-demo-001"
+    },
+    {
+      "name": "rpc_error_code_bank_card_deny",
+      "def": "RpcErrorCode",
+      "payload": -32005
+    },
+    {
+      "name": "rpc_error_object_fencing_conflict",
+      "def": "RpcErrorObject",
+      "payload": {
+        "code": -32003,
+        "message": "stale fencing epoch",
+        "data": {
+          "current_epoch": 4
+        }
+      }
+    },
+    {
+      "name": "rpc_request_with_string_id",
+      "def": "RpcRequest",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": "req-demo-001",
+        "method": "system.health",
+        "params": {}
+      }
+    },
+    {
+      "name": "rpc_request_notification_without_id",
+      "def": "RpcRequest",
+      "payload": {
+        "jsonrpc": "2.0",
+        "method": "system.health"
+      }
+    },
+    {
+      "name": "rpc_request_with_null_id",
+      "def": "RpcRequest",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": null,
+        "method": "system.version"
+      }
+    },
+    {
+      "name": "rpc_success_response_health",
+      "def": "RpcSuccessResponse",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "ok": true,
+          "mock_mode": true,
+          "contract_version": "0.9.0",
+          "schema_namespace": "guanxi.v1",
+          "governor_paused": false,
+          "uptime_ms": 1250
+        }
+      }
+    },
+    {
+      "name": "rpc_error_response_parse_null_id",
+      "def": "RpcErrorResponse",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": {
+          "code": -32700,
+          "message": "Parse error"
+        }
+      }
+    },
+    {
+      "name": "rpc_response_ok",
+      "def": "RpcResponse",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": "req-demo-001",
+        "result": {
+          "status": "ok"
+        }
+      }
+    },
+    {
+      "name": "rpc_response_err_null_id",
+      "def": "RpcResponse",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": {
+          "code": -32600,
+          "message": "Invalid Request"
+        }
+      }
+    },
+    {
+      "name": "rpc_method_policy_evaluate",
+      "def": "RpcMethod",
+      "payload": "policy.evaluate"
+    },
+    {
+      "name": "health_response_mock",
+      "def": "HealthResponse",
+      "payload": {
+        "ok": true,
+        "mock_mode": true,
+        "contract_version": "0.9.0",
+        "schema_namespace": "guanxi.v1",
+        "governor_paused": false,
+        "uptime_ms": 1250
+      }
+    },
+    {
+      "name": "version_response_v0_9",
+      "def": "VersionResponse",
+      "payload": {
+        "crate_version": "0.9.0",
+        "contract_version": "0.9.0",
+        "schema_namespace": "guanxi.v1",
+        "ports": [
+          "task_handoff",
+          "policy",
+          "vault_ipc",
+          "governor",
+          "capability",
+          "intake",
+          "mesh_ops",
+          "memory_otel",
+          "agui"
+        ]
+      }
+    },
+    {
+      "name": "shutdown_request_with_reason",
+      "def": "ShutdownRequest",
+      "payload": {
+        "reason": "integration test finished"
+      }
+    },
+    {
+      "name": "shutdown_ack_ok",
+      "def": "ShutdownAck",
+      "payload": {
+        "shutting_down": true
+      }
+    },
+    {
+      "name": "mint_subgrant_params_narrowed",
+      "def": "MintSubgrantParams",
+      "payload": {
+        "parent_grant_id": "grant-demo-parent",
+        "request": {
+          "requested_grant_id": "grant-demo-child-2",
+          "max_trust": "L1",
+          "allowed_paths": [
+            "/workspace/guanxi-worktree/docs"
+          ],
+          "budget": {
+            "max_usd_micros": 50000,
+            "max_tokens": 10000,
+            "max_wall_time_ms": 30000,
+            "max_steps": 5
+          },
+          "expires_at_ms": 1734480000000
+        }
+      }
+    },
+    {
+      "name": "task_record_created",
+      "def": "TaskRecord",
+      "payload": {
+        "spec": {
+          "task_id": "task-demo-002",
+          "parent_task_id": null,
+          "goal": "Verify mock RPC round-trip",
+          "acceptance_criteria": [
+            "task.create returns epoch 1"
+          ],
+          "budget": {
+            "max_usd_micros": 100000,
+            "max_tokens": 20000,
+            "max_wall_time_ms": 60000,
+            "max_steps": 10
+          },
+          "locality": "migratable",
+          "lease_scope": "LocalSingleNode",
+          "constraints": []
+        },
+        "state": "pending",
+        "fencing_epoch": 1,
+        "created_at_ms": 1734437201000
+      }
+    },
+    {
+      "name": "append_journal_ack_step_1",
+      "def": "AppendJournalAck",
+      "payload": {
+        "task_id": "task-demo-002",
+        "step_index": 1,
+        "fencing_epoch": 1
+      }
+    },
+    {
+      "name": "task_id_params_demo",
+      "def": "TaskIdParams",
+      "payload": {
+        "task_id": "task-demo-002"
+      }
+    },
+    {
+      "name": "acquire_lease_request_cas",
+      "def": "AcquireLeaseRequest",
+      "payload": {
+        "task_id": "task-demo-002",
+        "scope": "LocalSingleNode",
+        "expected_epoch": 1
+      }
+    },
+    {
+      "name": "lease_grant_epoch_2",
+      "def": "LeaseGrant",
+      "payload": {
+        "task_id": "task-demo-002",
+        "scope": "LocalSingleNode",
+        "fencing_epoch": 2,
+        "granted_at_ms": 1734437203000
+      }
+    },
+    {
+      "name": "memory_put_ack_quarantined",
+      "def": "MemoryPutAck",
+      "payload": {
+        "memory_id": "mem-demo-001",
+        "tier": "T2_PROPOSED",
+        "quarantined": true
+      }
+    },
+    {
+      "name": "memory_query_request_prompt",
+      "def": "MemoryQueryRequest",
+      "payload": {
+        "query": "deterministic contract checks",
+        "limit": 10
+      }
+    },
+    {
+      "name": "memory_query_response_confirmed_only",
+      "def": "MemoryQueryResponse",
+      "payload": {
+        "entries": [
+          {
+            "memory_id": "mem-demo-002",
+            "tier": "T2_CONFIRMED",
+            "decay_class": "procedural",
+            "content": "Run generate_contract --check in CI",
+            "source_task_id": "task-demo-001",
+            "confidence": 0.95,
+            "created_at_ms": 1734437200000,
+            "confirmed_by": "owner-local"
+          }
+        ]
+      }
+    },
+    {
+      "name": "confirm_t2_request_owner",
+      "def": "ConfirmT2Request",
+      "payload": {
+        "memory_id": "mem-demo-001",
+        "confirmed_by": "owner-local"
+      }
+    },
+    {
+      "name": "capability_list_response_single",
+      "def": "CapabilityListResponse",
+      "payload": {
+        "capabilities": [
+          {
+            "capability_id": "mock.echo",
+            "version": "0.9.0",
+            "description": "Echo test capability",
+            "scope": "user_plugin",
+            "required_trust": "L0",
+            "egress_allowlist": [],
+            "entrypoint": "guanxi cap run mock.echo --json"
+          }
+        ]
+      }
+    },
+    {
+      "name": "poll_events_request_since_0",
+      "def": "PollEventsRequest",
+      "payload": {
+        "since_seq": 0,
+        "limit": 50
+      }
+    },
+    {
+      "name": "poll_events_response_single_event",
+      "def": "PollEventsResponse",
+      "payload": {
+        "events": [
+          {
+            "seq": 1,
+            "timestamp_ms": 1734437209000,
+            "event": {
+              "event_type": "task_status_updated",
+              "task_id": "task-demo-002",
+              "state": "running",
+              "fencing_epoch": 2
+            }
+          }
+        ],
+        "next_seq": 2
+      }
+    }
+  ]
+}
