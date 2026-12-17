@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+import html
 import json
 import os
 import re
@@ -537,8 +538,12 @@ def _match_list_marker_at(
     col: int,
     pending_spaces: int,
     end: int,
+    *,
+    interrupting_paragraph: bool = False,
 ) -> tuple[int, int, int, int] | None:
     """Match a CommonMark bullet or ordered list marker at `(pos, col, pending_spaces)` in O(1).
+    Enforces CommonMark §5.2 paragraph-interruption rules when `interrupting_paragraph` is True
+    (empty items cannot interrupt; ordered lists can interrupt only when starting at `1`).
     Returns `(content_indent, new_pos, new_col, new_pending_spaces)` or `None`."""
     lead = pending_spaces
     if lead > 3:
@@ -561,6 +566,8 @@ def _match_list_marker_at(
             d_end += 1
         if d_end >= end or line[d_end] not in (".", ")"):
             return None
+        if interrupting_paragraph and int(line[cur_pos:d_end]) != 1:
+            return None
         marker_len = (d_end - cur_pos) + 1
         after_marker = d_end + 1
     else:
@@ -570,6 +577,8 @@ def _match_list_marker_at(
     after_marker_col = col + marker_width
 
     if after_marker >= end:
+        if interrupting_paragraph:
+            return None
         return marker_width + 1, end, after_marker_col + 1, 0
     if line[after_marker] not in (" ", "\t"):
         return None
@@ -588,6 +597,8 @@ def _match_list_marker_at(
         ws_pos += 1
 
     if ws_pos >= end:
+        if interrupting_paragraph:
+            return None
         return marker_width + 1, end, after_marker_col + 1, 0
     if ws_cols <= 4:
         return marker_width + ws_cols, ws_pos, c, 0
@@ -615,6 +626,15 @@ def _is_setext_underline_at(
     return k == end
 
 
+def _is_single_line_ref_def(line_text: str) -> bool:
+    """Return True if `line_text` is a complete single-line CommonMark link reference definition."""
+    stripped = line_text.lstrip(" ")
+    if len(line_text) - len(stripped) > 3 or not stripped.startswith("["):
+        return False
+    _, spans = _parse_ref_defs(line_text)
+    return len(spans) == 1 and spans[0][0] == 0 and spans[0][1] >= len(line_text.rstrip(" \t"))
+
+
 def _mask_markdown_code_and_blocks(text: str) -> str:
     """Mask CommonMark block containers, fenced/indented code blocks, ATX/Setext headings, and
     thematic breaks in strict O(n) time, preserving exact newlines and `_BLOCK_SEP` boundaries.
@@ -624,11 +644,17 @@ def _mask_markdown_code_and_blocks(text: str) -> str:
     lines = sanitized.splitlines()
     masked_lines: list[str] = []
     containers: list[tuple[str, int]] = []
+    bq_indices: list[int] = []
     fence_char: str | None = None
     fence_len = 0
     fence_owner_depth = 0
     can_start_indented_code = True
     in_paragraph = False
+
+    def _truncate_containers(new_len: int) -> None:
+        del containers[new_len:]
+        while bq_indices and bq_indices[-1] >= new_len:
+            bq_indices.pop()
 
     for raw_line in lines:
         rstripped_end = len(raw_line.rstrip(" \t"))
@@ -636,6 +662,29 @@ def _mask_markdown_code_and_blocks(text: str) -> str:
         col = 0
         pending_spaces = 0
         matched = 0
+
+        # O(1) blank-line continuation: a truly blank line stays inside any leading list containers
+        # and terminates at the first blockquote (`bq_indices[0]`), without walking the list stack.
+        if rstripped_end == 0:
+            matched = bq_indices[0] if bq_indices else len(containers)
+            if fence_char is not None:
+                if matched < fence_owner_depth:
+                    fence_char = None
+                    fence_len = 0
+                    fence_owner_depth = 0
+                    _truncate_containers(matched)
+                    masked_lines.append("")
+                    can_start_indented_code = True
+                else:
+                    masked_lines.append(_BLOCK_SEP)
+                in_paragraph = False
+                continue
+            if matched < len(containers):
+                _truncate_containers(matched)
+            masked_lines.append("")
+            can_start_indented_code = True
+            in_paragraph = False
+            continue
 
         while matched < len(containers):
             kind, req = containers[matched]
@@ -664,7 +713,7 @@ def _mask_markdown_code_and_blocks(text: str) -> str:
                 fence_char = None
                 fence_len = 0
                 fence_owner_depth = 0
-                containers = containers[:matched]
+                _truncate_containers(matched)
                 in_paragraph = False
             else:
                 if pos < rstripped_end:
@@ -685,7 +734,7 @@ def _mask_markdown_code_and_blocks(text: str) -> str:
                 continue
 
         if matched < len(containers):
-            containers = containers[:matched]
+            _truncate_containers(matched)
             in_paragraph = False
 
         if pos >= rstripped_end:
@@ -735,12 +784,20 @@ def _mask_markdown_code_and_blocks(text: str) -> str:
             bq_res = _consume_blockquote_at(raw_line, pos, col, pending_spaces, rstripped_end)
             if bq_res is not None:
                 pos, col, pending_spaces = bq_res
+                bq_indices.append(len(containers))
                 containers.append(("bq", 0))
                 new_container_opened = True
                 can_start_indented_code = True
                 in_paragraph = False
                 continue
-            list_res = _match_list_marker_at(raw_line, pos, col, pending_spaces, rstripped_end)
+            list_res = _match_list_marker_at(
+                raw_line,
+                pos,
+                col,
+                pending_spaces,
+                rstripped_end,
+                interrupting_paragraph=(in_paragraph and not new_container_opened),
+            )
             if list_res is not None:
                 content_indent, pos, col, pending_spaces = list_res
                 containers.append(("list", content_indent))
@@ -792,6 +849,10 @@ def _mask_markdown_code_and_blocks(text: str) -> str:
         is_heading = _ATX_HEADING_RE.match(rem) is not None
         if is_heading:
             masked_lines.append(_BLOCK_SEP + rem + _BLOCK_SEP)
+            can_start_indented_code = True
+            in_paragraph = False
+        elif not in_paragraph and _is_single_line_ref_def(rem):
+            masked_lines.append((_BLOCK_SEP + rem) if new_container_opened else rem)
             can_start_indented_code = True
             in_paragraph = False
         elif new_container_opened:
@@ -950,7 +1011,7 @@ def _parse_ref_defs(masked: str) -> tuple[list[tuple[int, str]], list[tuple[int,
                 if ws_ok and cur < n and masked[cur] != _BLOCK_SEP:
                     dest_start = cur
                     dest, after_dest, _ = _parse_link_destination(masked, cur, n, -1)
-                    if dest:
+                    if dest is not None:
                         # Check whether the destination alone ends its line cleanly.
                         eol = after_dest
                         while eol < n and masked[eol] in (" ", "\t"):
@@ -1001,8 +1062,9 @@ def _parse_ref_defs(masked: str) -> tuple[list[tuple[int, str]], list[tuple[int,
 
                         span_end = title_end if title_end is not None else valid_without_title_end
                         if span_end is not None:
-                            dest_lineno = line_no + masked.count("\n", line_start, dest_start)
-                            results.append((dest_lineno, dest))
+                            if dest:
+                                dest_lineno = line_no + masked.count("\n", line_start, dest_start)
+                                results.append((dest_lineno, dest))
                             ref_spans.append((line_start, span_end))
                             after_span_nl = masked.find("\n", span_end)
                             next_pos = (after_span_nl + 1) if after_span_nl != -1 else n
@@ -1044,7 +1106,12 @@ def _index_backtick_runs(
             while run_end < end and text[run_end] == "`":
                 run_end += 1
             tick_len = run_end - k
-            runs_by_start[k] = (run_end, (consecutive_bs % 2) == 1)
+            escaped_opener = (consecutive_bs % 2) == 1
+            runs_by_start[k] = (run_end, escaped_opener)
+            if escaped_opener and run_end > k + 1:
+                # Escaping the first backtick of a multi-backtick run leaves an unescaped
+                # remainder run starting at `k + 1` with length `run_end - (k + 1)`.
+                runs_by_start[k + 1] = (run_end, False)
             q = runs_by_len.get(tick_len)
             if q is None:
                 q = deque()
@@ -1058,9 +1125,66 @@ def _index_backtick_runs(
     return runs_by_start, runs_by_len
 
 
+_AUTOLINK_URI_RE = re.compile(r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>")
+_AUTOLINK_EMAIL_RE = re.compile(
+    r"<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*>"
+)
+_INLINE_HTML_RE = re.compile(
+    r"<!--(?:(?!-->).)*-->"
+    r"|<[A-Za-z][A-Za-z0-9-]*(?:\s+[^<>]*)?/?>"
+    r"|</[A-Za-z][A-Za-z0-9-]*\s*>",
+    re.DOTALL,
+)
+
+
+def _match_autolink_or_html_tag(
+    text: str,
+    pos: int,
+    end: int,
+    no_gt_until: int,
+) -> tuple[int | None, int]:
+    """Match a CommonMark §6.5 autolink or §6.6 inline HTML tag/comment at `pos` in O(1) amortized."""
+    if pos >= end or text[pos] != "<" or pos < no_gt_until:
+        return None, no_gt_until
+    gt = text.find(">", pos + 1, end)
+    if gt == -1:
+        return None, end
+    # Only scan up to the closing `>` (or `-->` for HTML comments) so regex work stays bounded.
+    if text.startswith("<!--", pos):
+        comment_end = text.find("-->", pos + 4, end)
+        if comment_end != -1:
+            return comment_end + 3, no_gt_until
+        return None, no_gt_until
+    candidate_end = gt + 1
+    for pattern in (_AUTOLINK_URI_RE, _AUTOLINK_EMAIL_RE, _INLINE_HTML_RE):
+        m = pattern.match(text, pos, candidate_end)
+        if m is not None:
+            return m.end(), no_gt_until
+    return None, no_gt_until
+
+
+_COMMONMARK_DEST_UNESCAPE_RE = re.compile(
+    r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])"
+    r"|(&(?:#\d{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,31});)"
+)
+
+
+def _unescape_commonmark_destination(raw: str) -> str:
+    """Decode CommonMark §2.4 ASCII punctuation backslash escapes and HTML character references
+    in a single non-overlapping pass (so `\\&period;` stays literal `&period;`, while
+    `README\\.md` and `README&period;md` decode to `README.md`)."""
+    def _repl(m: re.Match[str]) -> str:
+        if m.group(1) is not None:
+            return m.group(1)
+        return html.unescape(m.group(2))
+
+    return _COMMONMARK_DEST_UNESCAPE_RE.sub(_repl, raw)
+
+
 def _extract_markdown_link_targets_with_lines(masked: str) -> list[tuple[int, str]]:
     """Extract `(lineno, target)` pairs from CommonMark reference definitions and inline links
-    in strict O(n) time, applying inline code spans and inline links in CommonMark §6 precedence."""
+    in strict O(n) time, applying inline code spans, autolinks/HTML, and inline links in
+    CommonMark §6 precedence."""
     results, ref_spans = _parse_ref_defs(masked)
     n = len(masked)
 
@@ -1099,8 +1223,6 @@ def _extract_markdown_link_targets_with_lines(masked: str) -> list[tuple[int, st
                 if blk_start is not None:
                     blocks.append((blk_start, pos, blk_lineno))
                     blk_start = None
-            elif blk_start is None:
-                pass
             lineno += 1
             pos += 1
             continue
@@ -1118,8 +1240,9 @@ def _extract_markdown_link_targets_with_lines(masked: str) -> list[tuple[int, st
         runs_by_start, runs_by_len = _index_backtick_runs(masked, blk_start, blk_end)
         i = blk_start
         cur_line = start_lineno
-        open_brackets: list[int] = []
+        open_brackets: list[tuple[int, bool, bool]] = []  # (pos, is_image, active)
         no_angle_until = -1
+        no_gt_until = -1
         unmatched_title_end: dict[str, int] = {}
 
         def _skip_opt_ws_and_one_nl(cursor: int) -> int | None:
@@ -1141,29 +1264,49 @@ def _extract_markdown_link_targets_with_lines(masked: str) -> list[tuple[int, st
             if ch == "\\" and i + 1 < blk_end and masked[i + 1] != "\n":
                 i += 2
                 continue
+            if ch == "<":
+                tag_end, no_gt_until = _match_autolink_or_html_tag(masked, i, blk_end, no_gt_until)
+                if tag_end is not None:
+                    cur_line += masked.count("\n", i, tag_end)
+                    i = tag_end
+                    continue
+                i += 1
+                continue
             if ch == "`":
-                run_end, escaped_opener = runs_by_start[i]
+                entry = runs_by_start.get(i)
+                if entry is not None:
+                    run_end, escaped_opener = entry
+                else:
+                    run_end = i + 1
+                    while run_end < blk_end and masked[run_end] == "`":
+                        run_end += 1
+                    escaped_opener = False
                 if not escaped_opener:
-                    q = runs_by_len[run_end - i]
-                    while q and q[0][0] <= i:
-                        q.popleft()
-                    if q:
-                        _, close_end = q[0]
-                        cur_line += masked.count("\n", i, close_end)
-                        i = close_end
-                        continue
+                    q = runs_by_len.get(run_end - i)
+                    if q is not None:
+                        while q and q[0][0] <= i:
+                            q.popleft()
+                        if q:
+                            _, close_end = q[0]
+                            cur_line += masked.count("\n", i, close_end)
+                            i = close_end
+                            continue
                 i = run_end
                 continue
+            if ch == "!" and i + 1 < blk_end and masked[i + 1] == "[":
+                open_brackets.append((i + 1, True, True))
+                i += 2
+                continue
             if ch == "[":
-                open_brackets.append(i)
+                open_brackets.append((i, False, True))
                 i += 1
                 continue
             if ch == "]":
                 if not open_brackets:
                     i += 1
                     continue
-                open_brackets.pop()
-                if i + 1 >= blk_end or masked[i + 1] != "(":
+                _, is_image, active = open_brackets.pop()
+                if not active or i + 1 >= blk_end or masked[i + 1] != "(":
                     i += 1
                     continue
 
@@ -1217,6 +1360,16 @@ def _extract_markdown_link_targets_with_lines(masked: str) -> list[tuple[int, st
                 if close_pos == -1:
                     i += 2
                     continue
+
+                # CommonMark §6.3: ordinary links may not contain other links, so invalidate
+                # enclosing non-image link openers (O(n) amortized by stopping at first inactive).
+                if not is_image:
+                    for b_idx in range(len(open_brackets) - 1, -1, -1):
+                        b_pos, b_img, b_act = open_brackets[b_idx]
+                        if not b_img:
+                            if not b_act:
+                                break
+                            open_brackets[b_idx] = (b_pos, False, False)
 
                 if dest:
                     dest_lineno = cur_line + masked.count("\n", i, dest_start)
@@ -1282,14 +1435,15 @@ def check_docs_relative_links(root: Path, errors: list[str]) -> None:
 
         masked = _mask_markdown_code_and_blocks(content)
         for lineno, raw_target in _extract_markdown_link_targets_with_lines(masked):
-            lower = raw_target.lower()
+            unescaped_target = _unescape_commonmark_destination(raw_target)
+            lower = unescaped_target.lower()
             if (
                 lower.startswith(("http://", "https://", "mailto:"))
-                or raw_target.startswith("#")
+                or unescaped_target.startswith("#")
             ):
                 continue
 
-            path_part = raw_target.split("#", 1)[0].split("?", 1)[0]
+            path_part = unescaped_target.split("#", 1)[0].split("?", 1)[0]
             if not path_part:
                 continue
 

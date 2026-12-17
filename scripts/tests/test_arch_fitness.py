@@ -500,6 +500,21 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
                         "",
                         "intro",
                         '[foo]: multi.md "[go](../../outside-ref-interrupt-para.md)"',
+                        "",
+                        "plain",
+                        "2. ~~~",
+                        "   [ord-interrupt](../../outside-ord-interrupt.md)",
+                        "",
+                        '[a [b](multi.md)](https://e.test/ "[x](../../outside-nested-link.md)")',
+                        "",
+                        "word <https://example.com/`> [go](../../outside-autolink-tick.md) `",
+                        "",
+                        '[r]: <> "`"',
+                        "[bad](../../outside-empty-ref-dest.md) `",
+                        "",
+                        "[r2]: multi.md",
+                        "===",
+                        '[t]: multi.md "[go](../../outside-ref-setext.md)"',
                     ]
                 )
                 + "\n",
@@ -508,7 +523,7 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             errors: list[str] = []
             arch_fitness.check_docs_relative_links(ws, errors)
             joined = "\n".join(errors)
-            self.assertEqual(len(errors), 18, f"Expected exactly 18 errors, got: {errors}")
+            self.assertEqual(len(errors), 23, f"Expected exactly 23 errors, got: {errors}")
             self.assertIn("outside-list.md", joined)
             self.assertIn("outside-after-list-fence.md", joined)
             self.assertIn("outside-heading-backtick.md", joined)
@@ -527,6 +542,11 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             self.assertIn("outside-after-backtick-title.md", joined)
             self.assertIn("outside-after-setext.md", joined)
             self.assertIn("outside-ref-interrupt-para.md", joined)
+            self.assertIn("outside-ord-interrupt.md", joined)
+            self.assertIn("outside-nested-link.md", joined)
+            self.assertIn("outside-autolink-tick.md", joined)
+            self.assertIn("outside-empty-ref-dest.md", joined)
+            self.assertIn("outside-ref-setext.md", joined)
             self.assertNotIn("missing-heading-code.md", joined)
             self.assertNotIn("missing-indented.md", joined)
             self.assertNotIn("missing-bq.md", joined)
@@ -544,6 +564,8 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             "- " * 8000 + "x",
             "> " * 8000 + "x",
             "- > " * 4000 + "x",
+            "- " * 4000 + "x\n" + "\n" * 4000,
+            "<" * 8000,
         ]
         start = time.monotonic()
         for sample in adversarial_inputs:
@@ -568,6 +590,12 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
                         r"Use \` ticks [broken-after-escaped](missing2.md) \` end",
                         r"Double slash \\`code` [broken-after-bs-code](missing3.md) `code2`",
                         r"Double slash code span \\`[not-a-link](ignored-in-code.md)` tail",
+                        r"\`` [escaped-multi-tick](ignored-in-escaped-multi-tick.md)`",
+                        r"[ok-escaped-dot](real\.md)",
+                        "[ok-entity-dot](real&period;md)",
+                        r"[bad-escaped-bs](sub\\target.md)",
+                        "[bad-entity-bs](sub&#92;target.md)",
+                        "[bad-entity-escape](..&#47;..&#47;secret.txt)",
                         "",
                         '[ref]: real.md "title with [x](ignored-in-title.md)"',
                         "[nul-byte](bad%00path.md)",
@@ -581,13 +609,19 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             errors: list[str] = []
             arch_fitness.check_docs_relative_links(ws, errors)
             joined = "\n".join(errors)
-            self.assertEqual(len(errors), 4, f"Expected exactly 4 errors, got: {errors}")
+            self.assertEqual(len(errors), 7, f"Expected exactly 7 errors, got: {errors}")
             self.assertIn("missing1.md", joined)
             self.assertIn("missing2.md", joined)
             self.assertIn("missing3.md", joined)
             self.assertIn("bad%00path.md", joined)
+            self.assertIn(r"sub\\target.md", joined)
+            self.assertIn("sub&#92;target.md", joined)
+            self.assertIn("..&#47;..&#47;secret.txt", joined)
             self.assertNotIn("ignored-in-code.md", joined)
+            self.assertNotIn("ignored-in-escaped-multi-tick.md", joined)
             self.assertNotIn("ignored-in-title.md", joined)
+            self.assertNotIn(r"real\.md", joined)
+            self.assertNotIn("real&period;md", joined)
 
 
 if __name__ == "__main__":

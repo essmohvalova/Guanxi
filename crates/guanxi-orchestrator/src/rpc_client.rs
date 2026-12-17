@@ -316,6 +316,22 @@ impl fmt::Debug for GuanxidRpcClient {
     }
 }
 
+fn require_string_field(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    ctx: &str,
+) -> Result<(), ClientError> {
+    let Some(val) = obj.get(key) else {
+        return Ok(());
+    };
+    if !val.is_string() {
+        return Err(ClientError::Serialization(format!(
+            "expected JSON string for {ctx}.{key}"
+        )));
+    }
+    Ok(())
+}
+
 fn require_object_field<'a>(
     obj: &'a serde_json::Map<String, serde_json::Value>,
     key: &str,
@@ -366,9 +382,51 @@ fn require_array_of_objects_field<'a>(
     Ok(Some(items.as_slice()))
 }
 
-/// Validates that the top-level JSON value and every schema-defined nested struct field for
-/// `method` are JSON objects (rejecting positional arrays that derived `serde` structs would
-/// otherwise accept), while preserving unknown fields for `N-1` forward compatibility.
+fn validate_panel_nodes(nodes: &[serde_json::Value]) -> Result<(), ClientError> {
+    let mut stack: Vec<&serde_json::Value> = nodes.iter().collect();
+    while let Some(node_val) = stack.pop() {
+        let Some(node) = node_val.as_object() else {
+            return Err(ClientError::Serialization(
+                "expected JSON object for StructuredPanelNode".into(),
+            ));
+        };
+        match node.get("node_type").and_then(serde_json::Value::as_str) {
+            Some("card") => {
+                if let Some(children) =
+                    require_array_of_objects_field(node, "children", "StructuredPanelNode::Card")?
+                {
+                    stack.extend(children.iter());
+                }
+            }
+            Some("key_value") => {
+                require_array_of_objects_field(node, "items", "StructuredPanelNode::KeyValue")?;
+            }
+            Some("form") => {
+                if let Some(fields) =
+                    require_array_of_objects_field(node, "fields", "StructuredPanelNode::Form")?
+                {
+                    for field in fields {
+                        if let Some(fobj) = field.as_object() {
+                            require_string_field(fobj, "field_type", "FormField")?;
+                        }
+                    }
+                }
+            }
+            Some("action_button") => {
+                require_string_field(node, "style", "StructuredPanelNode::ActionButton")?;
+            }
+            Some("markdown") | Some("table") => {}
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Validates that the top-level JSON value, every schema-defined nested struct field (including
+/// recursive `Card.children`), and every string-valued wire enum for `method` match their JSON
+/// Schema types (rejecting positional arrays for structs and map-encoded unit enums such as
+/// `{"allow": null}`), dispatching strictly by `event_type`/`node_type` so additive unknown
+/// fields on any variant remain `N-1` forward compatible.
 fn validate_typed_dto_shape(
     method: RpcMethod,
     raw: &serde_json::Value,
@@ -380,22 +438,63 @@ fn validate_typed_dto_shape(
         )));
     };
     match method {
+        RpcMethod::PolicyEvaluate => {
+            require_string_field(obj, "effect", "PolicyDecision")?;
+        }
         RpcMethod::PolicyMintSubgrant => {
+            require_string_field(obj, "max_trust", "GrantToken")?;
             require_object_field(obj, "budget", "GrantToken")?;
         }
+        RpcMethod::VaultResolveRef => {
+            require_string_field(obj, "mode", "VaultResolveResult")?;
+        }
         RpcMethod::TaskCreate => {
+            require_string_field(obj, "state", "TaskRecord")?;
             if let Some(spec) = require_object_field(obj, "spec", "TaskRecord")? {
+                require_string_field(spec, "locality", "TaskSpec")?;
+                require_string_field(spec, "lease_scope", "TaskSpec")?;
                 require_object_field(spec, "budget", "TaskSpec")?;
             }
         }
         RpcMethod::TaskGetHandoff => {
             require_opt_object_field(obj, "compaction", "HandoffEnvelope")?;
         }
+        RpcMethod::TaskAcquireLease => {
+            require_string_field(obj, "scope", "LeaseGrant")?;
+        }
+        RpcMethod::MemoryPut => {
+            require_string_field(obj, "tier", "MemoryPutAck")?;
+        }
         RpcMethod::MemoryQueryPrompt => {
-            require_array_of_objects_field(obj, "entries", "MemoryQueryResponse")?;
+            if let Some(entries) =
+                require_array_of_objects_field(obj, "entries", "MemoryQueryResponse")?
+            {
+                for entry in entries {
+                    if let Some(eobj) = entry.as_object() {
+                        require_string_field(eobj, "tier", "MemoryEntry")?;
+                        require_string_field(eobj, "decay_class", "MemoryEntry")?;
+                    }
+                }
+            }
+        }
+        RpcMethod::MemoryConfirmT2 => {
+            require_string_field(obj, "tier", "MemoryEntry")?;
+            require_string_field(obj, "decay_class", "MemoryEntry")?;
+        }
+        RpcMethod::GovernorPauseAll => {
+            require_string_field(obj, "phase_reached", "PauseAck")?;
         }
         RpcMethod::CapabilityList => {
-            require_array_of_objects_field(obj, "capabilities", "CapabilityListResponse")?;
+            if let Some(caps) =
+                require_array_of_objects_field(obj, "capabilities", "CapabilityListResponse")?
+            {
+                for cap in caps {
+                    if let Some(cobj) = cap.as_object() {
+                        require_string_field(cobj, "required_trust", "CapabilityManifest")?;
+                        require_string_field(cobj, "scope", "CapabilityManifest")?;
+                    }
+                }
+            }
         }
         RpcMethod::AgUiPollEvents => {
             if let Some(events) =
@@ -406,37 +505,82 @@ fn validate_typed_dto_shape(
                         continue;
                     };
                     if let Some(event) = require_object_field(env, "event", "AgUiEnvelope")? {
-                        if let Some(entry) =
-                            require_opt_object_field(event, "entry", "AgUiEvent")?
-                        {
-                            require_opt_object_field(entry, "verdict", "TaskJournalEntry")?;
-                        }
-                        require_opt_object_field(event, "verdict", "AgUiEvent")?;
-                        require_opt_object_field(event, "snapshot", "AgUiEvent")?;
-                        if let Some(panel) =
-                            require_opt_object_field(event, "panel", "AgUiEvent")?
-                        {
-                            if let Some(nodes) = require_array_of_objects_field(
-                                panel,
-                                "nodes",
-                                "StructuredPanel",
-                            )? {
-                                for node_val in nodes {
-                                    let Some(node) = node_val.as_object() else {
-                                        continue;
-                                    };
-                                    require_array_of_objects_field(
-                                        node,
-                                        "items",
-                                        "StructuredPanelNode",
-                                    )?;
-                                    require_array_of_objects_field(
-                                        node,
-                                        "fields",
-                                        "StructuredPanelNode",
-                                    )?;
+                        match event.get("event_type").and_then(serde_json::Value::as_str) {
+                            Some("task_status_updated") => {
+                                require_string_field(event, "state", "AgUiEvent::TaskStatusUpdated")?;
+                            }
+                            Some("agent_action_logged") => {
+                                if let Some(entry) = require_object_field(
+                                    event,
+                                    "entry",
+                                    "AgUiEvent::AgentActionLogged",
+                                )? {
+                                    require_string_field(entry, "actor_role", "TaskJournalEntry")?;
+                                    if let Some(verdict) =
+                                        require_opt_object_field(entry, "verdict", "TaskJournalEntry")?
+                                    {
+                                        require_string_field(verdict, "outcome", "VerifierVerdict")?;
+                                    }
                                 }
                             }
+                            Some("verifier_verdict_emitted") => {
+                                if let Some(verdict) = require_object_field(
+                                    event,
+                                    "verdict",
+                                    "AgUiEvent::VerifierVerdictEmitted",
+                                )? {
+                                    require_string_field(verdict, "outcome", "VerifierVerdict")?;
+                                }
+                            }
+                            Some("resource_snapshot_updated") => {
+                                require_object_field(
+                                    event,
+                                    "snapshot",
+                                    "AgUiEvent::ResourceSnapshotUpdated",
+                                )?;
+                            }
+                            Some("structured_panel_rendered") => {
+                                if let Some(panel) = require_object_field(
+                                    event,
+                                    "panel",
+                                    "AgUiEvent::StructuredPanelRendered",
+                                )? {
+                                    if let Some(nodes) = require_array_of_objects_field(
+                                        panel,
+                                        "nodes",
+                                        "StructuredPanel",
+                                    )? {
+                                        validate_panel_nodes(nodes)?;
+                                    }
+                                }
+                            }
+                            Some("approval_requested") => {
+                                require_string_field(
+                                    event,
+                                    "trust_level",
+                                    "AgUiEvent::ApprovalRequested",
+                                )?;
+                            }
+                            Some("t2_proposal_queued") => {
+                                if let Some(entry) = require_object_field(
+                                    event,
+                                    "entry",
+                                    "AgUiEvent::T2ProposalQueued",
+                                )? {
+                                    require_string_field(entry, "tier", "MemoryEntry")?;
+                                    require_string_field(entry, "decay_class", "MemoryEntry")?;
+                                }
+                            }
+                            Some("peer_quota_updated") => {
+                                if let Some(entry) = require_object_field(
+                                    event,
+                                    "entry",
+                                    "AgUiEvent::PeerQuotaUpdated",
+                                )? {
+                                    require_string_field(entry, "state", "PeerQuotaLedgerEntry")?;
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -445,13 +589,7 @@ fn validate_typed_dto_shape(
         RpcMethod::SystemHealth
         | RpcMethod::SystemVersion
         | RpcMethod::SystemShutdown
-        | RpcMethod::PolicyEvaluate
-        | RpcMethod::VaultResolveRef
         | RpcMethod::TaskAppendJournal
-        | RpcMethod::TaskAcquireLease
-        | RpcMethod::MemoryPut
-        | RpcMethod::MemoryConfirmT2
-        | RpcMethod::GovernorPauseAll
         | RpcMethod::GovernorResume
         | RpcMethod::GovernorSnapshot
         | RpcMethod::CapabilityInvoke
@@ -486,13 +624,17 @@ impl GuanxidRpcClient {
     ///
     /// Rejects `timeout.is_zero()` and overflowing durations strictly before opening any socket,
     /// canonicalizes symlink aliases once inside the deadline-bounded helper, checks `(st_dev, st_ino)`
-    /// via `symlink_metadata`, and connects strictly to the canonicalized path so symlink-retargeting
-    /// aliases cannot bypass per-target concurrency isolation. Note: without OS fd-pinned `connect`,
-    /// concurrent replacement/rename of the canonical socket path or its parent directories remains a
-    /// best-effort POSIX kernel boundary rather than kernel-atomic isolation.
+    /// via `symlink_metadata`, re-checks the absolute deadline before initiating `UnixStream::connect`
+    /// on the canonicalized path, and caps concurrent helpers per target and globally.
+    /// Note: without OS fd-pinned or interruptible `connect(2)` in safe Rust stdlib, concurrent
+    /// rename/replacement of the canonical path itself and an already-blocking kernel `connect(2)`
+    /// syscall remain best-effort POSIX kernel boundaries.
     #[cfg(unix)]
     pub fn connect_unix(path: impl AsRef<Path>, timeout: Duration) -> Result<Self, ClientError> {
         validate_timeout(timeout)?;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| ClientError::InvalidConfig("timeout overflows monotonic clock".into()))?;
         let path_owned = path.as_ref().to_path_buf();
         let mut permit =
             UnixConnectPermit::try_acquire_raw(&path_owned).ok_or(ClientError::Timeout)?;
@@ -500,6 +642,13 @@ impl GuanxidRpcClient {
         thread::Builder::new()
             .name("guanxid-unix-connect".into())
             .spawn(move || {
+                if Instant::now() >= deadline {
+                    let _ = tx.send(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Unix connect deadline expired before path resolution",
+                    )));
+                    return;
+                }
                 let (connect_path, target_key) = match resolve_canonical_unix_target(&path_owned) {
                     Ok(pair) => pair,
                     Err(err) => {
@@ -507,10 +656,24 @@ impl GuanxidRpcClient {
                         return;
                     }
                 };
+                if Instant::now() >= deadline {
+                    let _ = tx.send(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Unix connect deadline expired after path resolution",
+                    )));
+                    return;
+                }
                 if !permit.try_claim_target(target_key) {
                     let _ = tx.send(Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "too many concurrent Unix connects to target socket",
+                    )));
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    let _ = tx.send(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Unix connect deadline expired before socket connect",
                     )));
                     return;
                 }
@@ -520,7 +683,8 @@ impl GuanxidRpcClient {
                 drop(permit);
             })
             .map_err(ClientError::Io)?;
-        let stream = match rx.recv_timeout(timeout) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let stream = match rx.recv_timeout(remaining) {
             Ok(res) => res.map_err(map_connect_io_error)?,
             Err(mpsc::RecvTimeoutError::Timeout) => return Err(ClientError::Timeout),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -1981,29 +2145,256 @@ mod tests {
     }
 
     #[test]
-    fn rejects_nested_array_shaped_dto_fields_while_preserving_unknown_fields() {
+    fn rejects_nested_array_shaped_dto_fields_and_map_enums_while_preserving_unknown_fields() {
         use guanxi_contract::mesh_ops::{LeaseScope, TaskLocality};
-        use guanxi_contract::policy::{BudgetEnvelope, SubgrantRequest, TrustLevel};
+        use guanxi_contract::policy::{
+            ActionClass, BudgetEnvelope, EgressZone, PolicyRequestContext, SubgrantRequest,
+            TaintLevel, TrustLevel,
+        };
 
-        let (addr, handle) = spawn_scripted_tcp_server(|stream| {
+        // 1. Valid GrantToken baseline -> mutate only `budget` to positional array, or `max_trust` to map enum.
+        let valid_grant = serde_json::json!({
+            "grant_id": "g-ok",
+            "parent_grant_id": "root",
+            "max_trust": "L2",
+            "allowed_paths": ["/workspace"],
+            "budget": {
+                "max_usd_micros": 100,
+                "max_tokens": 10,
+                "max_wall_time_ms": 50,
+                "max_steps": 2
+            },
+            "expires_at_ms": null
+        });
+        assert!(serde_json::from_value::<GrantToken>(valid_grant.clone()).is_ok());
+
+        let mut grant_arr_budget = valid_grant.clone();
+        grant_arr_budget["budget"] = serde_json::json!([100, 10, 50, 2]);
+        assert!(
+            serde_json::from_value::<GrantToken>(grant_arr_budget.clone()).is_ok(),
+            "serde_json alone accepts positional-array BudgetEnvelope"
+        );
+
+        let mut grant_map_trust = valid_grant.clone();
+        grant_map_trust["max_trust"] = serde_json::json!({"L2": null});
+        assert!(
+            serde_json::from_value::<GrantToken>(grant_map_trust.clone()).is_ok(),
+            "serde_json alone accepts map-encoded TrustLevel"
+        );
+
+        let mut grant_n1 = valid_grant.clone();
+        grant_n1["future_grant_field"] = serde_json::json!("ignored");
+        grant_n1["budget"]["future_budget_flag"] = serde_json::json!(true);
+
+        // 2. Valid TaskRecord baseline -> mutate only `spec.budget` to positional array.
+        let valid_task = serde_json::json!({
+            "spec": {
+                "task_id": "task-1",
+                "parent_task_id": null,
+                "goal": "g",
+                "acceptance_criteria": [],
+                "constraints": [],
+                "locality": "local_bound",
+                "lease_scope": "LocalSingleNode",
+                "budget": {
+                    "max_usd_micros": 100,
+                    "max_tokens": 10,
+                    "max_wall_time_ms": 50,
+                    "max_steps": 2
+                }
+            },
+            "state": "pending",
+            "fencing_epoch": 1,
+            "created_at_ms": 1_700_000_000_000u64
+        });
+        assert!(serde_json::from_value::<TaskRecord>(valid_task.clone()).is_ok());
+
+        let mut task_arr_budget = valid_task.clone();
+        task_arr_budget["spec"]["budget"] = serde_json::json!([100, 10, 50, 2]);
+        assert!(
+            serde_json::from_value::<TaskRecord>(task_arr_budget.clone()).is_ok(),
+            "serde_json alone accepts positional-array TaskSpec.budget"
+        );
+
+        // 3. Valid PollEventsResponse baselines -> mutate exactly one nested struct per case.
+        let valid_snap_poll = serde_json::json!({
+            "events": [{
+                "seq": 1,
+                "timestamp_ms": 10,
+                "event": {
+                    "event_type": "resource_snapshot_updated",
+                    "snapshot": {
+                        "cpu_percent": 12.5,
+                        "ram_used_mb": 100,
+                        "ram_total_mb": 1000,
+                        "vram_used_mb": 0,
+                        "vram_limit_mb": 0,
+                        "active_workers": 1,
+                        "governor_paused": false,
+                        "captured_at_ms": 10
+                    }
+                }
+            }],
+            "next_seq": 2
+        });
+        assert!(serde_json::from_value::<PollEventsResponse>(valid_snap_poll.clone()).is_ok());
+        let mut snap_arr_poll = valid_snap_poll.clone();
+        snap_arr_poll["events"][0]["event"]["snapshot"] =
+            serde_json::json!([12.5, 100, 1000, 0, 0, 1, false, 10]);
+        assert!(
+            serde_json::from_value::<PollEventsResponse>(snap_arr_poll.clone()).is_ok(),
+            "serde_json alone accepts positional-array ResourceSnapshot"
+        );
+
+        // 4. Nested Card.children -> KeyValue.items positional array.
+        let valid_card_kv_poll = serde_json::json!({
+            "events": [{
+                "seq": 2,
+                "timestamp_ms": 20,
+                "event": {
+                    "event_type": "structured_panel_rendered",
+                    "panel": {
+                        "panel_id": "p1",
+                        "title": "T",
+                        "nodes": [{
+                            "node_type": "card",
+                            "title": "Outer",
+                            "children": [{
+                                "node_type": "key_value",
+                                "items": [{"key": "k", "value": "v"}]
+                            }]
+                        }]
+                    }
+                }
+            }],
+            "next_seq": 3
+        });
+        assert!(serde_json::from_value::<PollEventsResponse>(valid_card_kv_poll.clone()).is_ok());
+        let mut card_kv_arr_poll = valid_card_kv_poll.clone();
+        card_kv_arr_poll["events"][0]["event"]["panel"]["nodes"][0]["children"][0]["items"] =
+            serde_json::json!([["k", "v"]]);
+        assert!(
+            serde_json::from_value::<PollEventsResponse>(card_kv_arr_poll.clone()).is_ok(),
+            "serde_json alone accepts positional-array KeyValueItem inside Card.children"
+        );
+
+        // 5. Nested Card.children -> Form.fields positional array.
+        let valid_card_form_poll = serde_json::json!({
+            "events": [{
+                "seq": 3,
+                "timestamp_ms": 30,
+                "event": {
+                    "event_type": "structured_panel_rendered",
+                    "panel": {
+                        "panel_id": "p2",
+                        "title": "FormPanel",
+                        "nodes": [{
+                            "node_type": "card",
+                            "title": "OuterForm",
+                            "children": [{
+                                "node_type": "form",
+                                "form_id": "f1",
+                                "submit_label": "Go",
+                                "fields": [{
+                                    "name": "q",
+                                    "label": "Query",
+                                    "field_type": "text",
+                                    "required": true,
+                                    "options": []
+                                }]
+                            }]
+                        }]
+                    }
+                }
+            }],
+            "next_seq": 4
+        });
+        assert!(serde_json::from_value::<PollEventsResponse>(valid_card_form_poll.clone()).is_ok());
+        let mut card_form_arr_poll = valid_card_form_poll.clone();
+        card_form_arr_poll["events"][0]["event"]["panel"]["nodes"][0]["children"][0]["fields"] =
+            serde_json::json!([["q", "Query", "text", true, null, null, []]]);
+        assert!(
+            serde_json::from_value::<PollEventsResponse>(card_form_arr_poll.clone()).is_ok(),
+            "serde_json alone accepts positional-array FormField inside Card.children"
+        );
+
+        // 6. PolicyDecision with map-encoded unit enum `{"allow": null}`.
+        let valid_policy = serde_json::json!({
+            "effect": "allow",
+            "reason_code": "OK",
+            "explanation": "ok",
+            "matched_rule": null
+        });
+        assert!(serde_json::from_value::<PolicyDecision>(valid_policy.clone()).is_ok());
+        let mut policy_map_effect = valid_policy.clone();
+        policy_map_effect["effect"] = serde_json::json!({"allow": null});
+        assert!(
+            serde_json::from_value::<PolicyDecision>(policy_map_effect.clone()).is_ok(),
+            "serde_json alone accepts map-encoded PolicyEffect::Allow"
+        );
+
+        // 7. Forward-compatible additive unknown fields on unrelated variants MUST succeed.
+        let n1_unrelated_variant_poll = serde_json::json!({
+            "events": [
+                {
+                    "seq": 4,
+                    "timestamp_ms": 40,
+                    "event": {
+                        "event_type": "task_status_updated",
+                        "task_id": "task-1",
+                        "state": "pending",
+                        "fencing_epoch": 1,
+                        "snapshot": "v2-additive-string"
+                    }
+                },
+                {
+                    "seq": 5,
+                    "timestamp_ms": 50,
+                    "event": {
+                        "event_type": "structured_panel_rendered",
+                        "panel": {
+                            "panel_id": "p3",
+                            "title": "MarkdownPanel",
+                            "nodes": [{
+                                "node_type": "markdown",
+                                "text": "hello",
+                                "items": ["additive-string"]
+                            }]
+                        }
+                    }
+                }
+            ],
+            "next_seq": 6
+        });
+        assert!(
+            serde_json::from_value::<PollEventsResponse>(n1_unrelated_variant_poll.clone()).is_ok()
+        );
+
+        let wire_payloads = vec![
+            grant_arr_budget,
+            grant_map_trust,
+            task_arr_budget,
+            snap_arr_poll,
+            card_kv_arr_poll,
+            card_form_arr_poll,
+            policy_map_effect,
+            n1_unrelated_variant_poll,
+            grant_n1,
+        ];
+
+        let (addr, handle) = spawn_scripted_tcp_server(move |stream| {
             let mut reader = BufReader::new(stream.try_clone().expect("clone"));
             let mut writer = stream;
-            let responses = [
-                // 1. GrantToken with positional-array `budget` -> MUST reject.
-                r#"{"jsonrpc":"2.0","id":1,"result":{"grant_id":"g","parent_grant_id":null,"max_trust":"L2","allowed_paths":[],"budget":[1,2,3,4],"expires_at_ms":null}}"#,
-                // 2. TaskRecord with positional-array `spec.budget` -> MUST reject.
-                r#"{"jsonrpc":"2.0","id":2,"result":{"spec":{"task_id":"task-1","parent_task_id":null,"goal":"g","acceptance_criteria":[],"constraints":[],"locality":"local","lease_scope":"task_local","budget":[1,2,3,4]},"state":"queued","fencing_epoch":1}}"#,
-                // 3. PollEventsResponse with positional-array `event.snapshot` -> MUST reject.
-                r#"{"jsonrpc":"2.0","id":3,"result":{"events":[{"seq":1,"timestamp_ms":1,"event":{"type":"resource_snapshot","snapshot":[1,2,3,4,false]}}],"next_cursor":2}}"#,
-                // 4. PollEventsResponse with positional-array `panel.nodes[0].items[0]` -> MUST reject.
-                r#"{"jsonrpc":"2.0","id":4,"result":{"events":[{"seq":2,"timestamp_ms":2,"event":{"type":"structured_panel","panel":{"panel_id":"p1","title":"T","nodes":[{"kind":"key_value","items":[["k","v"]]}]}}}],"next_cursor":3}}"#,
-                // 5. GrantToken with valid object `budget` AND unknown extra N-1 fields -> MUST succeed.
-                r#"{"jsonrpc":"2.0","id":5,"result":{"grant_id":"g-ok","parent_grant_id":"root","max_trust":"L2","allowed_paths":["/workspace"],"budget":{"max_usd_micros":100,"max_tokens":10,"max_wall_time_ms":50,"max_steps":2,"future_budget_flag":true},"expires_at_ms":null,"future_grant_field":"ignored"}}"#,
-            ];
-            for resp in responses {
+            for (idx, result_val) in wire_payloads.into_iter().enumerate() {
                 let mut line = String::new();
                 reader.read_line(&mut line).expect("read req");
-                writer.write_all(resp.as_bytes()).expect("write resp");
+                let env = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": (idx as u64) + 1,
+                    "result": result_val,
+                });
+                let encoded = serde_json::to_string(&env).expect("encode resp");
+                writer.write_all(encoded.as_bytes()).expect("write resp");
                 writer.write_all(b"\n").expect("write nl");
                 writer.flush().expect("flush");
             }
@@ -2027,10 +2418,14 @@ mod tests {
                 expires_at_ms: None,
             },
         };
-        let err1 = client
-            .mint_subgrant(&mint_params)
-            .expect_err("array-shaped GrantToken.budget must be rejected");
-        assert!(matches!(err1, ClientError::Serialization(_)));
+        assert!(matches!(
+            client.mint_subgrant(&mint_params),
+            Err(ClientError::Serialization(_))
+        ));
+        assert!(matches!(
+            client.mint_subgrant(&mint_params),
+            Err(ClientError::Serialization(_))
+        ));
 
         let spec = TaskSpec {
             task_id: TaskId::new("task-1").expect("task id"),
@@ -2047,24 +2442,60 @@ mod tests {
                 max_steps: 2,
             },
         };
-        let err2 = client
-            .create_task(&spec)
-            .expect_err("array-shaped TaskRecord.spec.budget must be rejected");
-        assert!(matches!(err2, ClientError::Serialization(_)));
+        assert!(matches!(
+            client.create_task(&spec),
+            Err(ClientError::Serialization(_))
+        ));
 
         let poll_req = PollEventsRequest {
             since_seq: 0,
             limit: Some(10),
         };
-        let err3 = client
-            .poll_agui_events(&poll_req)
-            .expect_err("array-shaped AgUiEvent.snapshot must be rejected");
-        assert!(matches!(err3, ClientError::Serialization(_)));
+        assert!(matches!(
+            client.poll_agui_events(&poll_req),
+            Err(ClientError::Serialization(_))
+        ));
+        assert!(matches!(
+            client.poll_agui_events(&poll_req),
+            Err(ClientError::Serialization(_))
+        ));
+        assert!(matches!(
+            client.poll_agui_events(&poll_req),
+            Err(ClientError::Serialization(_))
+        ));
 
-        let err4 = client
+        let envelope = ActionEnvelope {
+            action_id: "act-enum-1".into(),
+            task_id: TaskId::new("task-1").expect("task id"),
+            action_class: ActionClass::ReversibleWorktree,
+            required_trust: TrustLevel::L2,
+            target_resource: "/workspace/README.md".into(),
+            vault_refs: vec![],
+            context: PolicyRequestContext {
+                grant_id: None,
+                web_tainted: false,
+                taint_level: TaintLevel::CleanUserIntent,
+                egress_zone: EgressZone::ZeroEgress,
+                worktree_path: None,
+                canonical_target_path: None,
+                peer_id: None,
+                target_origin: None,
+                sensitivity_class: None,
+                input_field_hint: None,
+                input_text_preview: None,
+            },
+            action_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                .into(),
+        };
+        assert!(matches!(
+            client.evaluate_policy(&envelope),
+            Err(ClientError::Serialization(_))
+        ));
+
+        let ok_poll = client
             .poll_agui_events(&poll_req)
-            .expect_err("array-shaped StructuredPanelNode.items[0] must be rejected");
-        assert!(matches!(err4, ClientError::Serialization(_)));
+            .expect("additive unknown fields on unrelated variants must remain N-1 compatible");
+        assert_eq!(ok_poll.events.len(), 2);
 
         let ok_grant = client
             .mint_subgrant(&mint_params)
