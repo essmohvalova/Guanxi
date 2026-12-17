@@ -236,6 +236,72 @@ class TestArchFitnessSchemaFixtures(unittest.TestCase):
             self.assertTrue(errors_empty)
             self.assertIn("Expected >= 1 JSON Schema file", "\n".join(errors_empty))
 
+    def _create_symlink_or_skip(self, link_path: pathlib.Path, target_path: pathlib.Path) -> None:
+        try:
+            link_path.symlink_to(target_path)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlink creation unavailable in this environment: {exc}")
+
+    def test_fixture_discovery_and_json_reads_reject_symlinks_and_escapes(self) -> None:
+        with tempfile.TemporaryDirectory() as outer:
+            outer_path = pathlib.Path(outer)
+            outside_dir = outer_path / "outside_fixtures"
+            outside_dir.mkdir()
+            (outside_dir / "secret_outside.json").write_text('{"secret": true}\n', encoding="utf-8")
+
+            # 1. Escaping fixtures/golden and fixtures/schema directories rejected before glob().
+            ws_dir_escape = outer_path / "repo_dir_escape"
+            (ws_dir_escape / "fixtures").mkdir(parents=True)
+            self._create_symlink_or_skip(ws_dir_escape / "fixtures" / "golden", outside_dir)
+            self._create_symlink_or_skip(ws_dir_escape / "fixtures" / "schema", outside_dir)
+
+            golden_dir_errors: list[str] = []
+            arch_fitness.check_golden_fixtures(ws_dir_escape, golden_dir_errors)
+            golden_dir_joined = "\n".join(golden_dir_errors)
+            self.assertIn("Directory escapes repository root: fixtures/golden", golden_dir_joined)
+            self.assertNotIn("secret_outside.json", golden_dir_joined)
+
+            schema_dir_errors: list[str] = []
+            arch_fitness.check_schema_fixtures(ws_dir_escape, schema_dir_errors)
+            schema_dir_joined = "\n".join(schema_dir_errors)
+            self.assertIn("Directory escapes repository root: fixtures/schema", schema_dir_joined)
+            self.assertNotIn("secret_outside.json", schema_dir_joined)
+
+            # 2. Individual escaping and internal symlinked JSON fixtures rejected.
+            ws_file_sym = outer_path / "repo_file_sym"
+            (ws_file_sym / "fixtures" / "golden").mkdir(parents=True)
+            (ws_file_sym / "fixtures" / "schema").mkdir(parents=True)
+            (ws_file_sym / "fixtures" / "golden" / "real.json").write_text('{"ok": true}\n', encoding="utf-8")
+            (ws_file_sym / "fixtures" / "schema" / "real.json").write_text('{"$defs": {}}\n', encoding="utf-8")
+            self._create_symlink_or_skip(
+                ws_file_sym / "fixtures" / "golden" / "esc.json",
+                outside_dir / "secret_outside.json",
+            )
+            self._create_symlink_or_skip(
+                ws_file_sym / "fixtures" / "golden" / "alias.json",
+                pathlib.Path("real.json"),
+            )
+            self._create_symlink_or_skip(
+                ws_file_sym / "fixtures" / "schema" / "esc.json",
+                outside_dir / "secret_outside.json",
+            )
+            self._create_symlink_or_skip(
+                ws_file_sym / "fixtures" / "schema" / "alias.json",
+                pathlib.Path("real.json"),
+            )
+
+            golden_file_errors: list[str] = []
+            arch_fitness.check_golden_fixtures(ws_file_sym, golden_file_errors)
+            golden_file_joined = "\n".join(golden_file_errors)
+            self.assertIn("JSON fixture escapes repository root: fixtures/golden/esc.json", golden_file_joined)
+            self.assertIn("Forbidden symlinked json fixture: fixtures/golden/alias.json", golden_file_joined)
+
+            schema_file_errors: list[str] = []
+            arch_fitness.check_schema_fixtures(ws_file_sym, schema_file_errors)
+            schema_file_joined = "\n".join(schema_file_errors)
+            self.assertIn("JSON fixture escapes repository root: fixtures/schema/esc.json", schema_file_joined)
+            self.assertIn("Forbidden symlinked json fixture: fixtures/schema/alias.json", schema_file_joined)
+
 
 class TestArchFitnessDocsLinks(unittest.TestCase):
     def test_repo_docs_relative_links_pass(self) -> None:
@@ -753,6 +819,93 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             arch_fitness.check_docs_relative_links(ws, broken_errors)
             broken_link_diags = [e for e in broken_errors if "nope.md" in e]
             self.assertEqual(len(broken_link_diags), 1, f"Expected 1 broken-link diagnostic, got: {broken_link_diags}")
+
+    def test_shared_symlink_chain_cached_with_exact_hop_accounting_and_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            docs = ws / "docs"
+            (docs / "sub").mkdir(parents=True)
+            targets = docs / "targets"
+            targets.mkdir(parents=True)
+
+            # Build a 16-hop symlink chain s0 -> s1 -> ... -> s15 -> targets/ with repeated "sub/../" segments.
+            for idx in range(16):
+                nxt = "targets/" if idx == 15 else f"s{idx + 1}"
+                target_str = "sub/../" * 20 + nxt
+                self._create_symlink_or_skip(docs / f"s{idx}", pathlib.Path(target_str))
+
+            links = []
+            for idx in range(64):
+                fname = f"f{idx}.md"
+                (targets / fname).write_text(f"# F{idx}\n", encoding="utf-8")
+                links.append(f"[f{idx}](s0/{fname})")
+            (docs / "README.md").write_text("# Chain\n" + "\n".join(links) + "\n", encoding="utf-8")
+
+            real_readlink = arch_fitness.os.readlink
+            ws_resolved_str = str(ws.resolve())
+            readlink_calls = 0
+
+            def counting_readlink(path):
+                nonlocal readlink_calls
+                if str(path).startswith(ws_resolved_str):
+                    readlink_calls += 1
+                return real_readlink(path)
+
+            errors: list[str] = []
+            with mock.patch.object(arch_fitness.os, "readlink", side_effect=counting_readlink):
+                arch_fitness.check_docs_relative_links(ws, errors)
+
+            self.assertEqual(errors, [], f"Expected all 64 chained links valid, got: {errors[:5]}")
+            self.assertEqual(
+                readlink_calls,
+                16,
+                f"Expected each of the 16 unique symlinks read once, got {readlink_calls} readlink calls",
+            )
+
+            # Exact hop accounting across cache hits: 21-hop chain h0 -> ... -> h20 -> .
+            # h0/README.md uses 21 hops (<= 40, passes), h0/h0/README.md uses 42 hops (> 40, fails).
+            for idx in range(21):
+                nxt = "." if idx == 20 else f"h{idx + 1}"
+                self._create_symlink_or_skip(docs / f"h{idx}", pathlib.Path(nxt))
+            (docs / "README.md").write_text(
+                "# Hops\n[ok](h0/README.md)\n[too-many](h0/h0/README.md)\n",
+                encoding="utf-8",
+            )
+            hop_errors: list[str] = []
+            arch_fitness.check_docs_relative_links(ws, hop_errors)
+            self.assertEqual(len(hop_errors), 1, f"Expected exactly 1 >40-hop error, got: {hop_errors}")
+            self.assertIn("h0/h0/README.md", hop_errors[0])
+
+            # Symlink cycle must fail cleanly with no RecursionError and bounded readlink calls.
+            self._create_symlink_or_skip(docs / "loop_a", pathlib.Path("loop_b"))
+            self._create_symlink_or_skip(docs / "loop_b", pathlib.Path("loop_a"))
+            (docs / "README.md").write_text("# Loop\n[l1](loop_a)\n[l2](loop_b)\n", encoding="utf-8")
+            loop_errors: list[str] = []
+            loop_readlinks = 0
+
+            def counting_loop_readlink(path):
+                nonlocal loop_readlinks
+                loop_readlinks += 1
+                return real_readlink(path)
+
+            with mock.patch.object(arch_fitness.os, "readlink", side_effect=counting_loop_readlink):
+                arch_fitness.check_docs_relative_links(ws, loop_errors)
+            self.assertEqual(len(loop_errors), 2, f"Expected 2 cycle errors, got: {loop_errors}")
+            self.assertLessEqual(loop_readlinks, 4, f"Expected bounded readlinks on cycle, got {loop_readlinks}")
+
+            # Cumulative symlink expansion budget must fail closed cleanly.
+            root_resolved = ws.resolve()
+            resolved, err_kind = arch_fitness._resolve_repo_path_strict(
+                root_resolved,
+                ws,
+                root_resolved / "docs",
+                "s0/f0.md",
+                require_dir=False,
+                symlink_cache={},
+                symlink_budget=[10],
+            )
+            self.assertIsNone(resolved)
+            self.assertEqual(err_kind, "symlink_budget")
 
 
 if __name__ == "__main__":

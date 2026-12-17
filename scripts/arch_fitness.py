@@ -52,6 +52,161 @@ def _has_trailing_dir_syntax(raw_path: str) -> bool:
     )
 
 
+def _resolve_repo_path_strict_counted(
+    root_resolved: Path,
+    root: Path,
+    start_dir: Path,
+    rel_posix: str,
+    *,
+    require_dir: bool,
+    symlink_cache: dict[Path, tuple[Path | None, str | None, int]],
+    active_symlinks: set[Path],
+    symlink_budget: list[int] | None = None,
+    inside_symlink: bool = False,
+) -> tuple[Path | None, str | None, int, Path | None, bool]:
+    """Walk `rel_posix` component-by-component from `start_dir`, validating that every intermediate
+    step and symlink target stays strictly within `root_resolved` (preventing escape-and-reentry),
+    enforcing directory syntax (`/` or `/.`) on both links and raw symlink targets, memoizing
+    symlink expansions in `symlink_cache` with exact hop accounting, and enforcing an optional
+    cumulative expansion budget."""
+    cur = start_dir
+    queue: deque[str] = deque(seg for seg in rel_posix.split("/") if seg != "")
+    symlinks_followed = 0
+    max_symlinks = 40
+
+    while queue:
+        if inside_symlink and symlink_budget is not None:
+            if symlink_budget[0] <= 0:
+                return None, "symlink_budget", max_symlinks + 1, None, True
+            symlink_budget[0] -= 1
+
+        seg = queue.popleft()
+        if seg == ".":
+            if not cur.is_dir():
+                return None, "not_a_dir", symlinks_followed, None, False
+            continue
+        if seg == "..":
+            if not cur.is_dir():
+                return None, "broken", symlinks_followed, None, False
+            if cur == root_resolved:
+                return None, "escape", symlinks_followed, None, False
+            cur = cur.parent
+            if not cur.is_relative_to(root_resolved):
+                return None, "escape", symlinks_followed, None, False
+            continue
+
+        if not cur.is_dir():
+            return None, "broken", symlinks_followed, None, False
+        candidate = cur / seg
+        try:
+            is_sym = candidate.is_symlink()
+        except OSError:
+            return None, "broken", symlinks_followed, None, False
+
+        if is_sym:
+            cached = symlink_cache.get(candidate)
+            if cached is not None:
+                sym_resolved, sym_err, sym_hops = cached
+                if sym_err is not None:
+                    return None, sym_err, symlinks_followed + sym_hops, None, False
+                symlinks_followed += sym_hops
+                if symlinks_followed > max_symlinks:
+                    return None, "broken", symlinks_followed, None, False
+                assert sym_resolved is not None
+                cur = sym_resolved
+                continue
+
+            if candidate in active_symlinks:
+                return None, "broken", max_symlinks + 1, candidate, False
+            if len(active_symlinks) >= max_symlinks:
+                return None, "broken", max_symlinks + 1, None, True
+
+            try:
+                link_target = os.readlink(candidate)
+            except OSError:
+                return None, "broken", symlinks_followed + 1, None, False
+            if not link_target:
+                return None, "broken", symlinks_followed + 1, None, False
+
+            target_requires_dir = _has_trailing_dir_syntax(link_target)
+            link_path = Path(link_target)
+            if link_path.is_absolute():
+                if link_path.is_relative_to(root_resolved):
+                    next_start = root_resolved
+                    rel_parts = [p for p in link_path.relative_to(root_resolved).parts if p not in ("", "/")]
+                elif link_path.is_relative_to(root):
+                    next_start = root_resolved
+                    rel_parts = [p for p in link_path.relative_to(root).parts if p not in ("", "/")]
+                else:
+                    symlink_cache[candidate] = (None, "escape", 1)
+                    return None, "escape", symlinks_followed + 1, None, False
+            else:
+                next_start = cur
+                rel_parts = [p for p in link_path.parts if p != ""]
+            sub_rel = "/".join(rel_parts)
+
+            active_symlinks.add(candidate)
+            try:
+                sub_res, sub_err, sub_hops, cycle_root, aborted = _resolve_repo_path_strict_counted(
+                    root_resolved,
+                    root,
+                    next_start,
+                    sub_rel,
+                    require_dir=target_requires_dir,
+                    symlink_cache=symlink_cache,
+                    active_symlinks=active_symlinks,
+                    symlink_budget=symlink_budget,
+                    inside_symlink=True,
+                )
+            finally:
+                active_symlinks.remove(candidate)
+
+            if sub_err == "symlink_budget":
+                return None, "symlink_budget", max_symlinks + 1, None, True
+
+            total_sym_hops = 1 + sub_hops
+            if total_sym_hops > max_symlinks and sub_err is None:
+                sub_res, sub_err = None, "broken"
+
+            if aborted:
+                if len(active_symlinks) == 0:
+                    symlink_cache[candidate] = (None, "broken", total_sym_hops)
+            elif cycle_root is None or cycle_root == candidate:
+                symlink_cache[candidate] = (sub_res, sub_err, total_sym_hops)
+                cycle_root = None
+
+            if sub_err is not None:
+                return None, sub_err, symlinks_followed + total_sym_hops, cycle_root, aborted
+            symlinks_followed += total_sym_hops
+            if symlinks_followed > max_symlinks:
+                return None, "broken", symlinks_followed, None, False
+            assert sub_res is not None
+            cur = sub_res
+            continue
+        else:
+            try:
+                exists = candidate.exists()
+            except OSError:
+                return None, "broken", symlinks_followed, None, False
+            if not exists:
+                return None, "broken", symlinks_followed, None, False
+            cur = candidate
+
+    if not cur.is_relative_to(root_resolved):
+        return None, "escape", symlinks_followed, None, False
+    if require_dir and not cur.is_dir():
+        return None, "not_a_dir", symlinks_followed, None, False
+    try:
+        resolved = cur.resolve(strict=True)
+    except (FileNotFoundError, NotADirectoryError, RuntimeError, ValueError, OSError):
+        return None, "broken", symlinks_followed, None, False
+    if not resolved.is_relative_to(root_resolved):
+        return None, "escape", symlinks_followed, None, False
+    if require_dir and not resolved.is_dir():
+        return None, "not_a_dir", symlinks_followed, None, False
+    return resolved, None, symlinks_followed, None, False
+
+
 def _resolve_repo_path_strict(
     root_resolved: Path,
     root: Path,
@@ -59,86 +214,65 @@ def _resolve_repo_path_strict(
     rel_posix: str,
     *,
     require_dir: bool = False,
+    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] | None = None,
+    symlink_budget: list[int] | None = None,
 ) -> tuple[Path | None, str | None]:
     """Walk `rel_posix` component-by-component from `start_dir`, validating that every intermediate
     step and symlink target stays strictly within `root_resolved` (preventing escape-and-reentry)
     and enforcing directory syntax (`/` or `/.`) on both links and raw symlink targets."""
-    cur = start_dir
-    queue: deque[str] = deque(seg for seg in rel_posix.split("/") if seg != "")
-    symlinks_followed = 0
-    max_symlinks = 40
+    cache = symlink_cache if symlink_cache is not None else {}
+    resolved, err_kind, _, _, _ = _resolve_repo_path_strict_counted(
+        root_resolved,
+        root,
+        start_dir,
+        rel_posix,
+        require_dir=require_dir,
+        symlink_cache=cache,
+        active_symlinks=set(),
+        symlink_budget=symlink_budget,
+        inside_symlink=False,
+    )
+    return resolved, err_kind
 
-    while queue:
-        seg = queue.popleft()
-        if seg == ".":
-            if not cur.is_dir():
-                return None, "not_a_dir"
-            continue
-        if seg == "..":
-            if not cur.is_dir():
-                return None, "broken"
-            if cur == root_resolved:
-                return None, "escape"
-            cur = cur.parent
-            if not cur.is_relative_to(root_resolved):
-                return None, "escape"
-            continue
 
-        if not cur.is_dir():
-            return None, "broken"
-        candidate = cur / seg
-        try:
-            is_sym = candidate.is_symlink()
-        except OSError:
-            return None, "broken"
-
-        if is_sym:
-            symlinks_followed += 1
-            if symlinks_followed > max_symlinks:
-                return None, "broken"
-            try:
-                link_target = os.readlink(candidate)
-            except OSError:
-                return None, "broken"
-            target_requires_dir = _has_trailing_dir_syntax(link_target)
-            link_path = Path(link_target)
-            if link_path.is_absolute():
-                if link_path.is_relative_to(root_resolved):
-                    rel_parts = [p for p in link_path.relative_to(root_resolved).parts if p not in ("", "/")]
-                    cur = root_resolved
-                elif link_path.is_relative_to(root):
-                    rel_parts = [p for p in link_path.relative_to(root).parts if p not in ("", "/")]
-                    cur = root_resolved
-                else:
-                    return None, "escape"
-            else:
-                rel_parts = [p for p in link_path.parts if p != ""]
-            if target_requires_dir:
-                rel_parts.append(".")
-            for part in reversed(rel_parts):
-                queue.appendleft(part)
-        else:
-            try:
-                exists = candidate.exists()
-            except OSError:
-                return None, "broken"
-            if not exists:
-                return None, "broken"
-            cur = candidate
-
-    if not cur.is_relative_to(root_resolved):
-        return None, "escape"
-    if require_dir and not cur.is_dir():
-        return None, "not_a_dir"
+def _read_safe_repo_text(
+    root_resolved: Path,
+    root: Path,
+    file_path: Path,
+    errors: list[str],
+    *,
+    kind_label: str,
+) -> str | None:
+    """Resolve `file_path` strictly inside `root_resolved` (component-by-component), verify regular
+    non-symlink file, and read UTF-8."""
+    rel_path = file_path.relative_to(root).as_posix()
+    resolved, err_kind = _resolve_repo_path_strict(
+        root_resolved,
+        root,
+        root_resolved,
+        rel_path,
+        require_dir=False,
+    )
+    if err_kind == "escape":
+        errors.append(f"{kind_label} escapes repository root: {rel_path}")
+        return None
+    if resolved is None:
+        errors.append(f"Unreadable or broken {kind_label.lower()} {rel_path}")
+        return None
+    if not resolved.is_file():
+        errors.append(f"{kind_label} is not a regular file: {rel_path}")
+        return None
+    cur = root
+    for part in file_path.relative_to(root).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            errors.append(f"Forbidden symlinked {kind_label.lower()}: {rel_path}")
+            return None
     try:
-        resolved = cur.resolve(strict=True)
-    except (FileNotFoundError, NotADirectoryError, RuntimeError, ValueError, OSError):
-        return None, "broken"
-    if not resolved.is_relative_to(root_resolved):
-        return None, "escape"
-    if require_dir and not resolved.is_dir():
-        return None, "not_a_dir"
-    return resolved, None
+        return resolved.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        errors.append(f"Failed to read {kind_label.lower()} {rel_path}: {exc}")
+        return None
 
 
 def _read_safe_repo_markdown(
@@ -148,35 +282,14 @@ def _read_safe_repo_markdown(
     errors: list[str],
 ) -> str | None:
     """Resolve `md_path` strictly inside `root_resolved` (component-by-component), verify regular
-    file, and read UTF-8."""
-    rel_md = md_path.relative_to(root).as_posix()
-    md_resolved, err_kind = _resolve_repo_path_strict(
+    non-symlink file, and read UTF-8."""
+    return _read_safe_repo_text(
         root_resolved,
         root,
-        root_resolved,
-        rel_md,
-        require_dir=False,
+        md_path,
+        errors,
+        kind_label="Markdown source",
     )
-    if err_kind == "escape":
-        errors.append(f"Markdown source escapes repository root: {rel_md}")
-        return None
-    if md_resolved is None:
-        errors.append(f"Unreadable or broken markdown source {rel_md}")
-        return None
-    if not md_resolved.is_file():
-        errors.append(f"Markdown source is not a regular file: {rel_md}")
-        return None
-    cur = root
-    for part in md_path.relative_to(root).parts:
-        cur = cur / part
-        if cur.is_symlink():
-            errors.append(f"Forbidden symlinked markdown source: {rel_md}")
-            return None
-    try:
-        return md_resolved.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        errors.append(f"Failed to read markdown source {rel_md}: {exc}")
-        return None
 
 
 def _resolve_safe_repo_dir(
@@ -461,31 +574,41 @@ def check_crate_boundaries(root: Path, errors: list[str], cargo_bin: str | None 
 
 
 def check_golden_fixtures(root: Path, errors: list[str]) -> None:
-    gdir = root / "fixtures" / "golden"
-    record_check(errors, gdir.is_dir(), "Missing fixtures/golden/")
-    if not gdir.is_dir():
+    root_resolved = root.resolve()
+    gdir = _resolve_safe_repo_dir(
+        root_resolved, root, "fixtures/golden", errors, "Missing fixtures/golden/"
+    )
+    if gdir is None:
         return
-    files = list(gdir.glob("*.json"))
+    files = sorted(gdir.glob("*.json"))
     record_check(errors, len(files) >= 1, "Expected >= 1 golden JSON fixture in fixtures/golden/")
     for fp in files:
         rel = fp.relative_to(root).as_posix()
+        txt = _read_safe_repo_text(root_resolved, root, fp, errors, kind_label="JSON fixture")
+        if txt is None:
+            continue
         try:
-            json.loads(fp.read_text(encoding="utf-8"))
+            json.loads(txt)
         except Exception as exc:
             record_check(errors, False, f"Invalid JSON in {rel}: {exc}")
 
 
 def check_schema_fixtures(root: Path, errors: list[str]) -> None:
-    sdir = root / "fixtures" / "schema"
-    record_check(errors, sdir.is_dir(), "Missing fixtures/schema/")
-    if not sdir.is_dir():
+    root_resolved = root.resolve()
+    sdir = _resolve_safe_repo_dir(
+        root_resolved, root, "fixtures/schema", errors, "Missing fixtures/schema/"
+    )
+    if sdir is None:
         return
     files = sorted(sdir.glob("*.json"))
     record_check(errors, len(files) >= 1, "Expected >= 1 JSON Schema file in fixtures/schema/")
     for fp in files:
         rel = fp.relative_to(root).as_posix()
+        txt = _read_safe_repo_text(root_resolved, root, fp, errors, kind_label="JSON fixture")
+        if txt is None:
+            continue
         try:
-            data = json.loads(fp.read_text(encoding="utf-8"))
+            data = json.loads(txt)
         except Exception as exc:
             record_check(errors, False, f"Invalid JSON in {rel}: {exc}")
             continue
@@ -1660,6 +1783,10 @@ def check_docs_relative_links(root: Path, errors: list[str]) -> None:
     md_files = sorted(docs_dir.rglob("*.md"))
     record_check(errors, len(md_files) >= 1, "Expected >= 1 markdown file under docs/")
 
+    symlink_cache: dict[Path, tuple[Path | None, str | None, int]] = {}
+    symlink_budget = [20_000]
+    link_resolution_cache: dict[tuple[Path, str, bool], tuple[Path | None, str | None]] = {}
+
     for md_path in md_files:
         rel_md = md_path.relative_to(root).as_posix()
         content = _read_safe_repo_markdown(root_resolved, root, md_path, errors)
@@ -1723,13 +1850,27 @@ def check_docs_relative_links(root: Path, errors: list[str]) -> None:
                 or decoded.endswith("/.")
                 or decoded.endswith("/..")
             )
-            resolved, err_kind = _resolve_repo_path_strict(
-                root_resolved,
-                root,
-                start_dir,
-                decoded,
-                require_dir=require_dir,
-            )
+            cache_key = (start_dir, decoded, require_dir)
+            cached_link = link_resolution_cache.get(cache_key)
+            if cached_link is not None:
+                resolved, err_kind = cached_link
+            else:
+                resolved, err_kind = _resolve_repo_path_strict(
+                    root_resolved,
+                    root,
+                    start_dir,
+                    decoded,
+                    require_dir=require_dir,
+                    symlink_cache=symlink_cache,
+                    symlink_budget=symlink_budget,
+                )
+                if err_kind != "symlink_budget":
+                    link_resolution_cache[cache_key] = (resolved, err_kind)
+            if err_kind == "symlink_budget":
+                errors.append(
+                    "Symlink expansion budget exceeded while validating docs relative links"
+                )
+                return
             if err_kind == "escape":
                 errors.append(
                     f"Relative link escapes repository root in {rel_md}:{lineno}: '{raw_target}'"

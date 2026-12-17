@@ -2997,33 +2997,46 @@ mod tests {
             "next_seq": 4
         });
 
-        // Case 4: Multi-panel response-wide step budget across 4 panels (~240 KB total).
-        let multi_events: Vec<serde_json::Value> = (0..4)
-            .map(|idx| {
-                serde_json::json!({
-                    "seq": 4 + idx,
-                    "timestamp_ms": 40 + idx,
-                    "event": {
-                        "event_type": "structured_panel_rendered",
-                        "panel": {
-                            "panel_id": format!("p-multi-{idx}"),
-                            "title": "<a x=".repeat(12_000),
-                            "nodes": []
+        // Case 4: Shared response-wide step budget across panels.
+        // Each panel with `"<a x=".repeat(400)` takes ~400,600 inner HTML scan steps
+        // (well below MAX_RESPONSE_HTML_SCAN_STEPS = 1,048,576):
+        //   - 1 panel  (~400,600 steps) -> Ok
+        //   - 2 panels (~801,200 steps) -> Ok
+        //   - 3 panels (~1,201,800 > 1,048,576 steps) -> Err(ClientError::Serialization)
+        // A per-panel reset bug would falsely allow the 3-panel response to pass.
+        let make_multi_panel_poll = |panel_count: u64, base_seq: u64| {
+            let events: Vec<serde_json::Value> = (0..panel_count)
+                .map(|idx| {
+                    serde_json::json!({
+                        "seq": base_seq + idx,
+                        "timestamp_ms": 40 + idx,
+                        "event": {
+                            "event_type": "structured_panel_rendered",
+                            "panel": {
+                                "panel_id": format!("p-multi-{panel_count}-{idx}"),
+                                "title": "<a x=".repeat(400),
+                                "nodes": []
+                            }
                         }
-                    }
+                    })
                 })
+                .collect();
+            serde_json::json!({
+                "events": events,
+                "next_seq": base_seq + panel_count
             })
-            .collect();
-        let multi_panel_poll = serde_json::json!({
-            "events": multi_events,
-            "next_seq": 8
-        });
+        };
+        let one_panel_poll = make_multi_panel_poll(1, 4);
+        let two_panel_poll = make_multi_panel_poll(2, 5);
+        let three_panel_poll = make_multi_panel_poll(3, 7);
 
         let wire_payloads = vec![
             poc_eq_poll.clone(),
             poc_name_poll,
             valid_autolinks_poll,
-            multi_panel_poll,
+            one_panel_poll,
+            two_panel_poll,
+            three_panel_poll,
             poc_eq_poll,
         ];
         let (addr, handle) = spawn_scripted_tcp_server(move |stream| {
@@ -3081,6 +3094,18 @@ mod tests {
         assert_eq!(ok_resp.events.len(), 1);
         assert!(client.is_open());
 
+        let one_resp = client
+            .poll_agui_events(&req)
+            .expect("single 400-rep panel (~400.6k steps) must pass shared budget");
+        assert_eq!(one_resp.events.len(), 1);
+        assert!(client.is_open());
+
+        let two_resp = client
+            .poll_agui_events(&req)
+            .expect("two 400-rep panels (~801.2k steps) must pass shared budget");
+        assert_eq!(two_resp.events.len(), 2);
+        assert!(client.is_open());
+
         let t4 = Instant::now();
         assert!(matches!(
             client.poll_agui_events(&req),
@@ -3088,7 +3113,7 @@ mod tests {
         ));
         assert!(
             t4.elapsed() < Duration::from_millis(500),
-            "Multi-panel PoC exceeded 500ms budget: {:?}",
+            "Three-panel shared-budget PoC exceeded 500ms budget: {:?}",
             t4.elapsed()
         );
         assert!(client.is_open());
