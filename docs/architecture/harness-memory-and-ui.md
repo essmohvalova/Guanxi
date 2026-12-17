@@ -1,6 +1,6 @@
 # Оркестрация Gen-1, KV-Cache, Память Dendrem и Control UI
 
-> **Статус:** `Запланировано (v3.1 Freeze-Ready)` · Владельцы: **Екатерина (`area:orchestration`)** + **Матвей (`crates/guanxi-dendrem`)**.
+> **Статус:** `Запланировано (v3.1 Freeze-Ready + ADR-0004)` · Владельцы: **Екатерина (`area:orchestration`)** + **Матвей (`crates/guanxi-dendrem`)**.
 
 ## 1. Unified Gen-1 Цикл и KV-Cache (`BP1=1h + BP2=5m`)
 - **Цикл Planner → Executor → Verifier:** планировщик формирует атомарные подзадачи и критерии приёмки (Anti-Framing, см. [task-decomposition.md](../process/task-decomposition.md)); исполнители работают в стерильном контексте; проверяющий выносит `VerifierVerdict` (pass / retry / escalate).
@@ -23,7 +23,12 @@
   - `Procedural`: $d = 0.20, \mu = -0.8, s = 0.8$ (медленное);
   - `PINNED_HARD`: `0` затухания.
 
-## 3. Control & Monitoring UI (`Tauri 2 + React 19 + AG-UI StructuredPanel`)
+## 3. Control & Monitoring UI (`Tauri 2 + React 19 + AG-UI StructuredPanel` · путь миграции `Zed GPUI`)
 - **`[P0]` Обязательный экран мониторинга и управления (`PROJECT_CONTEXT.md`):** состояние и DAG задач, живой поток действий агентов, вердикты Verifier, расход токенов/USD и VRAM, кнопка `PAUSE ALL` и панель управления квотами/отзывом пиров.
-- **`[P1]` Безопасный расширяемый UI (`StructuredPanel`):** 1 AG-UI событие (`~150–300 LOC` React: `Card`, `Markdown`, `Table`, `KeyValue`, `Form`, `ActionButton` — подмножество A2UI v1.0, **`0 JS/HTML`**), плюс карточки подтверждения `T2_PROPOSED` и `CapabilityDiff`.
+- **`[P1]` Безопасный расширяемый UI (`StructuredPanel`, [ADR-0004](../adrs/ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md)):** 1 AG-UI событие (`~150–300 LOC` React: `Card`, `Markdown`, `Table`, `KeyValue`, `Form`, `ActionButton` — подмножество A2UI v1.0, **`0 JS/HTML`**), плюс карточки подтверждения `T2_PROPOSED`, `CapabilityDiff` и TOFU-фолбэк.
+  - **Структурный DoS-бюджет (в контракте и UI):** `MAX_PANEL_DEPTH = 32` (1-индексация), `MAX_PANEL_NODES = 512`, `MAX_TABLE_ROWS = 200`, `MAX_TABLE_COLS = 32`, `MAX_TABLE_CELLS = 2_000` (вкл. заголовки), `MAX_FORM_FIELDS = 64`, `MAX_FIELD_OPTIONS = 128`, `MAX_KV_ITEMS = 128`, `MAX_MARKDOWN_BYTES = 65_536`, `MAX_MARKDOWN_LINES = 1_024`, `MAX_PANEL_TEXT_BYTES = 262_144`, `MAX_DOM_UNITS = 4_096`, линейная `O(N)` десериализация `StructuredPanelNode` без `serde::Content` амплификации + rehype HAST-лимитер Markdown (`<= 2 048` узлов, глубина `<= 32`).
+  - **3-слойная защита `0 JS/HTML`:** целевой санитайзер в `guanxi-contract` (без ложных срабатываний на `Vec<String>`, `a < b`, `version=0.9.0`, `online=true`, `config=prod`) + `react-markdown` без `rehype-raw`, строгий `new URL()` без `base`, `WebviewWindowBuilder::on_navigation`, запрет внешних `<img>`, ESLint `react/no-danger` + жёсткий CSP (`base-uri 'none'; form-action 'none'`).
+- **Плавный рендер 120/144 Гц в `Tauri 2` и путь миграции на `Zed GPUI`:**
+  - `Tauri 2 + React 19` сохранён для MVP (RAM `80–120 MiB` против `300–500+ MiB` у Electron на 16 GiB Mac при лимите `10.67 GiB` VRAM); обязательны `"transparent": false` (`tauri#15471`), батчинг AG-UI стрима (`16–32 мс` + `React.startTransition`), `@tanstack/react-virtual`, GPU-only анимации (`transform`/`opacity`) и эмпирический замер FPS (при необходимости на macOS 13–15 вне App Store — opt-in runtime-guarded SPI-фикс `tauri-plugin-macos-fps`; Electron остаётся Планом Б).
+  - **Поддерживаемый путь миграции (`v2+`):** так как `crates/guanxi-contract` (JSON-RPC 2.0 + AG-UI) полностью агностичен к UI-фреймворку, в `v2+` заложена бесшовная миграция на нативный Rust GPU-клиент **Zed GPUI (`gpui` + `gpui-component`)** без единой правки в ядре (`guanxid`, `guanxi-orchestrator`).
 - **Deterministic Skill-Extension Loop:** `user_plugin_install` (`L2/L3`, `worktree → tests + guanxi plugin check → CapabilityDiff → L3/L4 SecUI → BM25`) строго отделён от `harness_self_evolution` (`L4`, по умолчанию OFF).

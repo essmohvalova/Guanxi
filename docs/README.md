@@ -4,8 +4,8 @@
 
 > **Текущий статус (декабрь 2026):**
 > - **Реализовано:** каркас монорепозитория (`Cargo.toml` + 4 крейта, TS workspace, `bench/`), 6 общих скиллов (`.agents/skills/`), механический фитнес-тест (`scripts/arch_fitness.py`), генераторы RFC/ADR, CI (`unit.sh`) и расширенная `pr-policy.yml`.
-> - **Запланировано (`v3.1` MVP, до `15.03.2027`):** `guanxi-contract` v1, `guanxid` (SQLCipher + Cedar + 3-Mode Vault + Governor + 2 LLM), `guanxi-dendrem` (`<=50K`), `guanxi-orchestrator` (Gen-1 + KV-Cache + Compaction/A-MAC-Lite), `apps/guanxi-ui` (Tauri 2 + Monitoring + `StructuredPanel`), `iroh 1.7` Mesh + Placement + Групповые квоты `<500 мс` + Sleep Handoff + Chaos `C1–C6`.
-> - **Отложено (`v1.1` май 2027 / `v2+`):** `Loro v1.21`, `Kopia`, `DuckLake 1.1`, MV3, `GigaAM-v3`, `M-LG2 (N>=404)`, `Wasmtime N-2 WIT`, `petgraph`/PPR/Leiden, нативные мобильные клиенты.
+> - **Запланировано (`v3.1 + ADR-0004` MVP, до `15.03.2027`):** `guanxi-contract` v1 (9 модулей + DLP/TOFU-шов + усиленный `StructuredPanel` `depth<=32/nodes<=512`), `guanxid` (SQLCipher + Cedar + 3-Mode Vault + Tier-0 Keyed-`BLAKE3` EDM DLP & Human TOFU + Governor + 2 LLM), `guanxi-dendrem` (`<=50K`), `guanxi-orchestrator` (Gen-1 + KV-Cache + Compaction/A-MAC-Lite), `apps/guanxi-ui` (Tauri 2 + 120/144 Гц чеклист + Monitoring + `StructuredPanel`), `iroh 1.7` Mesh + Placement + Групповые квоты `<500 мс` (`OwnerLocalOnly`) + Sleep Handoff + Chaos `C1–C7`.
+> - **Отложено (`v1.1` май 2027 / `v2+`):** `Loro v1.21`, `Kopia`, `DuckLake 1.1`, MV3, `GigaAM-v3`, `M-LG2 (N>=404)`, Vault Mode D / Google AP2 / Stripe SPT / W3C SPC / Safe Browsing v5 / Advisory Web-Search Dossier / Advisory RU NER / Gmail-SMS OTP, `Wasmtime N-2 WIT`, `petgraph`/PPR/Leiden, нативный GPU-клиент **Zed GPUI** (`v2+` путь миграции), нативные мобильные клиенты.
 
 ## Карта разделов
 
@@ -18,18 +18,18 @@
 
 ### 2. Архитектура `Guanxi v3.1` (Запланировано · Freeze-Ready)
 - [Обзор архитектуры v3.1 (7 блоков, 4 флоу, 7 швов)](architecture/guanxi-v3.1-overview.md) — единая карта системы + ссылка на доску UniDraw.
-- [Спецификация `crates/guanxi-contract` v1](architecture/contract-v1-spec.md) — 8 портов + `TaskSpec`/`HandoffEnvelope`/`VerifierVerdict`, JSON Schema/TS и `N-1`.
-- [OS, Tier-0 TCB, Cedar, 3-Mode Vault и Governor](architecture/os-security-vault-governor.md) — безопасность, нативный SecUI, SLA `<50ms/<200ms/<=2s`, отказ от `05-ebpf-jev`.
-- [Оркестрация Gen-1, KV-Cache, Память Dendrem и UI](architecture/harness-memory-and-ui.md) — `BP1=1h+BP2=5m`, `guanxi cap run`, `Dendrem <=50K`, `A-MAC-Lite`/ACT-R, Tauri 2 + `StructuredPanel`.
+- [Спецификация `crates/guanxi-contract` v1](architecture/contract-v1-spec.md) — 9 модулей + DLP/TOFU-шов, 3 POSIX-хелпера, `StructuredPanel` (`depth<=32/nodes<=512`), `&self` порты, JSON Schema/TS и `N-1`.
+- [OS, Tier-0 TCB, Cedar, 3-Mode Vault, DLP/TOFU и Governor](architecture/os-security-vault-governor.md) — безопасность, Keyed-`BLAKE3` EDM, Human TOFU, нативный SecUI, SLA `<50ms/<200ms/<=2s`, отказ от `05-ebpf-jev`.
+- [Оркестрация Gen-1, KV-Cache, Память Dendrem и UI](architecture/harness-memory-and-ui.md) — `BP1=1h+BP2=5m`, `guanxi cap run`, `Dendrem <=50K`, `A-MAC-Lite`/ACT-R, Tauri 2 (120/144 Гц чеклист + путь миграции Zed GPUI) и `StructuredPanel`.
 - [Сеть `iroh`, Placement, Групповые квоты, Sleep Handoff и Апгрейд](architecture/mesh-sync-and-upgrades.md) — `WSS 443`/`X25519`, квоты и отзыв `<500 мс`, `LocalSingleNode`/`FleetLinearizable`, `Staged Swap`.
 - [Обзор и переиспользование (ранний baseline)](architecture/overview-and-reuse.md) — исходный документ принципов переиспользования.
 
 ### 3. RFC, ADR и реестр внешней документации
-- [RFC (исследования и предложения)](rfcs/README.md) — включая [RFC-0001: Архитектура Guanxi v3.1](rfcs/RFC-0001-guanxi-v3.1-architecture.md).
-- [ADR (архитектурные решения и отклонённые гипотезы)](adrs/README.md) — [ADR-0001](adrs/ADR-0001-monorepo-stack-and-agent-harness.md), [ADR-0002](adrs/ADR-0002-tier0-tcb-cedar-and-drop-ebpf-ml.md), [ADR-0003](adrs/ADR-0003-guanxi-v3.1-frozen-contract-and-scope.md).
+- [RFC (исследования и предложения)](rfcs/README.md) — [RFC-0001: Архитектура Guanxi v3.1](rfcs/RFC-0001-guanxi-v3.1-architecture.md), [RFC-0002: Tier-0 DLP/TOFU, усиленный StructuredPanel и путь миграции UI](rfcs/RFC-0002-tier0-dlp-tofu-panel-bounds-and-ui-path.md).
+- [ADR (архитектурные решения и отклонённые гипотезы)](adrs/README.md) — [ADR-0001](adrs/ADR-0001-monorepo-stack-and-agent-harness.md), [ADR-0002](adrs/ADR-0002-tier0-tcb-cedar-and-drop-ebpf-ml.md), [ADR-0003](adrs/ADR-0003-guanxi-v3.1-frozen-contract-and-scope.md), [ADR-0004](adrs/ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md).
 - [Реестр внешней документации](external/README.md) — официальные ссылки, версии и грабли всех используемых технологий.
 
 ### 4. Эксперименты и предпроектные исследования
-- [Методология evals, статистика и честный бюджет](experiments/evals-methodology-and-budget.md) — Вариант A (`$155–220`) vs B (`$450–650`), `N=80`, `T3-TTC`, `LongMemEval`, `Chaos C1–C6`, DuckDB Replication Package.
+- [Методология evals, статистика и честный бюджет](experiments/evals-methodology-and-budget.md) — Вариант A (`$155–220`) vs B (`$450–650`), `N=80`, `T3-TTC`, `LongMemEval`, `Chaos C1–C7`, DuckDB Replication Package.
 - [Лог 3-раундового ревью v2 → v3 → v3.1](research/v3.1-architecture-review-log.md) — сводка 9 исправленных расчётов, 7 разблокированных швов и 6 закрытых P0/P1 багов.
 - [Валидация пользовательских болей](research/user-pains-validation.md) · [Тренды 2024–2026](research/industry-trends-2024-2026.md) · [Кандидаты микроядра](research/microkernel-candidates.md) · [Анализ харнессов](research/coding-agent-harnesses/README.md).

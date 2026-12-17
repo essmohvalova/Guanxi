@@ -5,7 +5,7 @@
 - **Status:** `Accepted`
 - **Author:** `@MattoYuzuru`
 - **Area:** `area:runtime`
-- **Related RFC / Issue:** [RFC-0001](../rfcs/RFC-0001-guanxi-v3.1-architecture.md)
+- **Related RFC / Issue:** [RFC-0001](../rfcs/RFC-0001-guanxi-v3.1-architecture.md), [RFC-0002](../rfcs/RFC-0002-tier0-dlp-tofu-panel-bounds-and-ui-path.md), [ADR-0004](ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md)
 
 ## Context
 
@@ -15,7 +15,7 @@
 
 1. **Движок политик Tier-0 — `AWS Cedar` (in-process Rust):** медиана `4–11 мкс` (`<0.1 мс` p95), строгая нормализация `realpath` в Rust до `like`, монотонное делегирование `mint_subgrant(parent, narrower_scope)` и передача динамических скоупов через `Request::context`.
 2. **Отказ от ML-классификатора `05-ebpf-jev` как блокера Tier-0 (`Rejected`):** полностью удалён из обязательного контура безопасности; заменён на детерминированные песочницы ОС (`bwrap` + Landlock + Seccomp / Firecracker, `apple/container` / `libkrun` / Seatbelt, Windows AppContainer без `internetClient`) + Blind Egress Proxy + AWS Cedar.
-3. **3-режимный Vault Broker:** Envelope-шифрование на диске (мастер-ключ в системном Keychain), Mode A (Reverse Proxy + OAuth2 refresh), Mode B (`ssh-agent` sidecar, P2), Mode C (allowlisted MCP `stdio` env); жёсткий запрет `BANK_CARD_DENY` (`0` карт в CDP).
+3. **3-режимный Vault Broker, `0 карт в CDP` и Tier-0 DLP/TOFU ([ADR-0004](ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md)):** Envelope-шифрование на диске (мастер-ключ в системном Keychain), Mode A (Reverse Proxy + OAuth2 refresh + запрет `3xx` replay + Anti-SSRF DNS-pinning), Mode B (`ssh-agent` sidecar, P2), Mode C (allowlisted MCP `stdio` env); жёсткий запрет `BANK_CARD_DENY` (`0` карт в LLM/CDP), дополненный обобщённым детерминированным Tier-0 DLP (Keyed-`BLAKE3` EDM `<= 15 MiB` / `< 1 мс` + Human TOFU `DestinationTrustStore` с `OwnerLocalOnly` без ML-блокеров в Tier-0; `Presidio`/`GLiNER-PII`/архивированный `llm-guard` отклонены в [ADR-0004](ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md)).
 4. **Кросс-ОС IPC Auth и Anti-Clickjacking:** macOS `LOCAL_PEERTOKEN` (`audit_token_t`) + `SecCodeCheckValidity` + резюме и SHA-256 `L4`-действия прямо в системном `LAContext.localizedReason` (`NSPanel`, `0 JS`); Linux `SO_PEERCRED`; Windows Named Pipe DACL + `ImpersonateNamedPipeClient` + `TaskDialog` (P2).
 5. **Resource Governor VRAM `<= 2 с`:** управление локальными серверами моделей (`mlx_lm.server`, `llama-server`) как sidecar-процессами через `SIGTERM → 1 500 мс → SIGKILL` (без опоры на отсутствующий HTTP `/unload`).
 

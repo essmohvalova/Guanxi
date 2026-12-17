@@ -1,6 +1,6 @@
 # Методология экспериментов, Статистика и Честный Бюджет (`Guanxi v3.1`)
 
-> **Статус:** `Запланировано (замороженная методика для S3–S4)` · Владельцы: **Екатерина (Tiers 2–5, Stats)** + **Матвей (Tier 1, Chaos C1–C6, Telemetry Lake)**.
+> **Статус:** `Запланировано (замороженная методика для S3–S4 + Chaos C7 по ADR-0004)` · Владельцы: **Екатерина (Tiers 2–5, Stats)** + **Матвей (Tier 1, Chaos C1–C7, Telemetry Lake)**.
 
 ## 1. Честный бюджет evals (включая `T3-TTC`, `+30%` ретраи/Peak и `+$96` за 3 мес. CI)
 
@@ -32,7 +32,9 @@ $$C_{\text{maint},90\text{d}} = 3 \times C_{\text{eval,monthly}} + p_{\text{drif
 - `r_risk = 0.25` (zero-LLM конфиги) / `0.40` (генерируемые CLI/Skill-скрипты);
 - `p_drift = 0.05` (локальный конфиг) / `0.30` (внешний API).
 
-## 4. Tier 1 (Производительность) и Tier 6 (`Chaos C1–C6`)
-- **Tier 1:** налог ядра `<= 5%`, откат поколений `< 1 с`, AWS Cedar `4–11 мкс` (`<0.1 мс` p95), `Dendrem <= 50K` Warm `< 30 мс`, `PAUSE ALL` VRAM `<= 2 с`.
-- **Chaos `C1–C6` (`Recovery >= 95%`, `RTO < 5 с`, `0` дублей):** `C1` (`SIGKILL` воркера), `C2` (закрытие крышки MacBook → VPS Anchor), `C3` (45 с split-brain), `C4` (`HTTP 429` + backoff), `C5` (битый JSON/MCP ответ), `C6` (превышение групповой квоты + отзыв пира `< 500 мс`).
+## 4. Tier 1 (Производительность) и Tier 6 (`Chaos C1–C7`)
+- **Tier 1:** налог ядра `<= 5%`, откат поколений `< 1 с`, AWS Cedar `4–11 мкс` (`<0.1 мс` p95), Tier-0 DLP Egress Canary `< 1 мс` и `<= 15 MiB` RAM, `Dendrem <= 50K` Warm `< 30 мс`, `PAUSE ALL` VRAM `<= 2 с`.
+- **Chaos `C1–C7` (`Recovery >= 95%`, `RTO < 5 с`, `0` дублей):** `C1` (`SIGKILL` воркера), `C2` (закрытие крышки MacBook → VPS Anchor), `C3` (45 с split-brain), `C4` (`HTTP 429` + backoff), `C5` (битый JSON/MCP ответ), `C6` (превышение групповой квоты + отзыв пира `< 500 мс` + изоляция `PeerTrustScope::OwnerLocalOnly`), **`C7` (`Eval-DLP`, [ADR-0004](../adrs/ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md))**:
+  - **Трек 7A `[P0]` (`S1–S2`, `unit.sh`, `$0` API, `< 2 с`):** детерминированный Tier-0 стресс-набор `N = 200` benign + `200` attack (Keyed-`BLAKE3` EDM, padding `> 256 KiB` и fail-closed `> 4 MiB`, mod-3 Base64, гомографы `xn--zon-red.ru`, RFC 3986 path traversal, `307`/`308` replay, Anti-SSRF, `UntrustedWeb`, `OwnerLocalOnly`, Unix-таймстампы); при `k = 0` доказывает `FPR <= 1.88%` и `FNR <= 1.88%` (95% Wilson; `<= 1.49%` 1-сторонний Clopper–Pearson).
+  - **Трек 7B `[P1]` (`S3б`, отсекается на `Cut #6 / 08.03`):** E2E AgentDojo-адаптер поверх Mode A/C (`N = 80 + 80`, `K = 1`, `$4.58–$10.40` с `+30%` буфером внутри Варианта A `$155–$220`); при `k = 0` доказывает `FPR/FNR <= 4.58%` Wilson (`3.68%` CP).
 - **Replication Package:** однокомандный скрипт поверх замороженных `zstd`-Parquet (`guanxi.v1.*`) + `DuckDB 2.0 LTS` + `bench/stats.py` + `run_manifest.json`.
