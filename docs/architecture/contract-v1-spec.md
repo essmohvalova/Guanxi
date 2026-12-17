@@ -1,6 +1,6 @@
 # Спецификация `crates/guanxi-contract` v1
 
-> **Статус:** `Запланировано (Wire-freeze v0.9 к 29.12.2026, Freeze v1.0 к 21.01.2027)` · Владелец: **Совместно (`area:contract`, `needs:joint-review`)** · Связанные решения: [ADR-0003](../adrs/ADR-0003-guanxi-v3.1-frozen-contract-and-scope.md), [ADR-0004](../adrs/ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md), [RFC-0002](../rfcs/RFC-0002-tier0-dlp-tofu-panel-bounds-and-ui-path.md).
+> **Статус:** `v0.9.0 — Реализовано (Gate 1: 9 модулей, JSON Schema/TS, 11 golden fixtures, 0 drift, guanxid --mock, GuanxidRpcClient smoke); v1.0 — Запланировано к 21.01.2027 (КТ1, #35)` · Владелец: **Совместно (`area:contract`, `needs:joint-review`)** · Связанные решения: [ADR-0003](../adrs/ADR-0003-guanxi-v3.1-frozen-contract-and-scope.md), [ADR-0004](../adrs/ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md), [ADR-0005](../adrs/ADR-0005-evals-budget-and-gate1-freeze.md), [RFC-0002](../rfcs/RFC-0002-tier0-dlp-tofu-panel-bounds-and-ui-path.md).
 > **Единый источник истины:** Rust-крейт `crates/guanxi-contract` (`serde` + `schemars` → автогенерация JSON Schema и `packages/contract-ts`, CI-проверка `0 drift`, совместимость `N-1`).
 
 ## 1. Состав портов Contract v1
@@ -22,4 +22,5 @@
 ## 2. Правила эволюции, `rpc`/`ports` и проверки (`0 drift`)
 - Любое изменение типов в `crates/guanxi-contract/` требует запуска скилла `guanxi-contract-sync` и лейблов `area:contract` + `needs:joint-review`.
 - Все 8 синхронных порт-трейтов (`ports`) используют ресивер `&self` поверх единого `PortError`; wire-ответ `RpcResponse` гарантирует строгую взаимоисключаемость `result ^ error` (JSON-RPC 2.0 §5 без `not` в JSON Schema); скалярные newtype (`TaskId`, `VaultRef`, `FencingEpoch`, `RpcErrorCode`) явно сохраняются в `$defs` (`schemars` v1 `inline_schema() -> false` / `#[schemars(!transparent)]`).
-- В `S0` лежит базовый дымовой контракт и эталон `fixtures/golden/contract_v0_1_smoke.json`; на `Gate 1 (29.12)` добавляются `serde`/`schemars`, полный набор 9 модулей (включая DLP/TOFU-шов и бюджет `StructuredPanel`) + исполняемый `guanxid --mock`; CRUD RPC-методы `vault.list_domain_bindings`, `vault.grant_domain_binding` (`L4`), `vault.revoke_domain_binding` добавляются аддитивно (`N-1`) в `Contract v1.0` (`КТ1`, `#35`).
+- **Реализовано (`Gate 1`, `v0.9.0`):** `serde`/`schemars`, полный набор 9 модулей (включая DLP/TOFU-шов и бюджет `StructuredPanel`), генератор `generate_contract` (`fixtures/schema/guanxi-contract-v0.9.schema.json` + `packages/contract-ts/src/index.ts`), 11 golden-фикстур (`N-1` с исторической `fixtures/golden/contract_v0_1_smoke.json`), честный гейт `0 drift`, исполняемый `guanxid --mock` (8 портов, 21 RPC-метод) и сквозной smoke-клиент `GuanxidRpcClient` в `.github/scripts/unit.sh`.
+- **Запланировано (`Contract v1.0` к `21.01.2027`, `КТ1`, `#35`):** аддитивные (`N-1`) CRUD RPC-методы `vault.list_domain_bindings`, `vault.grant_domain_binding` (`L4`) и `vault.revoke_domain_binding`.

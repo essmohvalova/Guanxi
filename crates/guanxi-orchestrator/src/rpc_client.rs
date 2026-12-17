@@ -1,0 +1,1031 @@
+//! Thin synchronous NDJSON JSON-RPC 2.0 client for `guanxid` (`Contract v0.9.0`).
+//!
+//! Strictly depends only on `guanxi-contract` and `serde_json` (zero `guanxid` or async runtime
+//! dependencies), enforces bounded `<= 1 MiB` streaming frame reads, maps `WouldBlock`/`TimedOut`
+//! consistently across macOS and Linux `SO_RCVTIMEO`/`SO_SNDTIMEO`, and poisons the connection on
+//! unrecoverable transport or protocol desynchronization while keeping it reusable after
+//! application-level [`ClientError::Rpc`] responses.
+
+use std::fmt;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use guanxi_contract::agui::{PanelActionAck, PanelActionCallback};
+use guanxi_contract::capability::{CapabilityInvocation, CapabilityInvocationResult};
+use guanxi_contract::governor::{PauseAck, PauseCommand, ResourceSnapshot, ResumeAck};
+use guanxi_contract::memory_otel::MemoryEntry;
+use guanxi_contract::mesh_ops::{PeerRevokeAck, PeerRevokeCommand};
+use guanxi_contract::policy::{ActionEnvelope, GrantToken, PolicyDecision};
+use guanxi_contract::rpc::{
+    AcquireLeaseRequest, AppendJournalAck, CapabilityListResponse, ConfirmT2Request,
+    HealthResponse, LeaseGrant, MemoryPutAck, MemoryQueryRequest, MemoryQueryResponse,
+    MintSubgrantParams, PollEventsRequest, PollEventsResponse, RpcErrorObject, RpcId, RpcMethod,
+    RpcRequest, RpcRequestId, RpcResponse, ShutdownAck, ShutdownRequest, TaskIdParams, TaskRecord,
+    VersionResponse, JSONRPC_VERSION, MAX_FRAME_BYTES,
+};
+use guanxi_contract::task_handoff::{HandoffEnvelope, TaskId, TaskJournalEntry, TaskSpec};
+use guanxi_contract::vault_ipc::{VaultResolveRequest, VaultResolveResult};
+
+/// Error returned by [`GuanxidRpcClient`] operations.
+///
+/// Protocol error messages never echo raw wire payload bytes so untrusted or sensitive data
+/// cannot leak into diagnostic logs.
+#[derive(Debug)]
+pub enum ClientError {
+    /// Invalid client configuration or call argument (e.g., zero timeout or non-loopback address).
+    InvalidConfig(String),
+    /// Connect, read, or write timed out (`TimedOut` or `WouldBlock`).
+    Timeout,
+    /// Peer closed or reset the connection before completing the exchange.
+    Disconnected(String),
+    /// Other transport-level I/O error.
+    Io(io::Error),
+    /// Framing, UTF-8, JSON-RPC 2.0 envelope, XOR `result`/`error`, or `id` mismatch error.
+    Protocol(String),
+    /// Application-level JSON-RPC 2.0 error returned by `guanxid` (connection remains usable).
+    Rpc(RpcErrorObject),
+    /// Failed to serialize request parameters or deserialize a typed response DTO.
+    Serialization(String),
+    /// Connection was closed via [`GuanxidRpcClient::shutdown`] or poisoned by a prior fatal error.
+    Closed(String),
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig(msg) => write!(f, "invalid RPC client configuration: {msg}"),
+            Self::Timeout => f.write_str("RPC transport operation timed out"),
+            Self::Disconnected(msg) => write!(f, "RPC peer disconnected: {msg}"),
+            Self::Io(err) => write!(f, "RPC transport I/O error: {err}"),
+            Self::Protocol(msg) => write!(f, "JSON-RPC protocol error: {msg}"),
+            Self::Rpc(err) => write!(f, "JSON-RPC error [{}]: {}", err.code, err.message),
+            Self::Serialization(msg) => write!(f, "RPC DTO serialization error: {msg}"),
+            Self::Closed(msg) => write!(f, "RPC client connection is closed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientState {
+    Open,
+    Closed,
+    Poisoned,
+}
+
+enum TransportStream {
+    #[cfg(unix)]
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl TransportStream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_read_timeout(timeout),
+            Self::Tcp(s) => s.set_read_timeout(timeout),
+        }
+    }
+
+    fn shutdown_both(&self) {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+            Self::Tcp(s) => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+    }
+}
+
+impl Read for TransportStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.read(buf),
+            Self::Tcp(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for TransportStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.write(buf),
+            Self::Tcp(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.flush(),
+            Self::Tcp(s) => s.flush(),
+        }
+    }
+}
+
+/// Typed synchronous NDJSON JSON-RPC 2.0 client for `guanxid`.
+pub struct GuanxidRpcClient {
+    reader: BufReader<TransportStream>,
+    writer: TransportStream,
+    next_id: u64,
+    timeout: Duration,
+    state: ClientState,
+}
+
+impl fmt::Debug for GuanxidRpcClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuanxidRpcClient")
+            .field("next_id", &self.next_id)
+            .field("timeout", &self.timeout)
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
+macro_rules! call_typed_no_params {
+    ($self:expr, $method:expr, $resp_ty:ty) => {{
+        let raw = $self.call_method($method, None)?;
+        serde_json::from_value::<$resp_ty>(raw)
+            .map_err(|_| ClientError::Serialization(concat!("failed to decode ", stringify!($resp_ty)).into()))
+    }};
+}
+
+macro_rules! call_typed_with_params {
+    ($self:expr, $method:expr, $params:expr, $resp_ty:ty) => {{
+        let params_val = serde_json::to_value($params)
+            .map_err(|_| ClientError::Serialization(concat!("failed to encode params for ", stringify!($method)).into()))?;
+        let raw = $self.call_method($method, Some(params_val))?;
+        serde_json::from_value::<$resp_ty>(raw)
+            .map_err(|_| ClientError::Serialization(concat!("failed to decode ", stringify!($resp_ty)).into()))
+    }};
+}
+
+impl GuanxidRpcClient {
+    /// Connects to a local `guanxid` Unix domain socket (`#[cfg(unix)]`).
+    ///
+    /// Rejects `timeout.is_zero()` strictly before opening any socket.
+    #[cfg(unix)]
+    pub fn connect_unix(path: impl AsRef<Path>, timeout: Duration) -> Result<Self, ClientError> {
+        validate_timeout(timeout)?;
+        let stream = UnixStream::connect(path).map_err(map_connect_io_error)?;
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(ClientError::Io)?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(ClientError::Io)?;
+        let writer = stream.try_clone().map_err(ClientError::Io)?;
+        Ok(Self {
+            reader: BufReader::new(TransportStream::Unix(stream)),
+            writer: TransportStream::Unix(writer),
+            next_id: 1,
+            timeout,
+            state: ClientState::Open,
+        })
+    }
+
+    /// Connects to a local loopback `guanxid` TCP endpoint (e.g. `127.0.0.1:<port>` or `[::1]:<port>`).
+    ///
+    /// Rejects `timeout.is_zero()` and any non-loopback IP strictly before opening any socket.
+    pub fn connect_tcp(addr: SocketAddr, timeout: Duration) -> Result<Self, ClientError> {
+        validate_timeout(timeout)?;
+        if !addr.ip().is_loopback() {
+            return Err(ClientError::InvalidConfig(format!(
+                "refusing non-loopback TCP address {addr}: only loopback addresses are permitted"
+            )));
+        }
+        let stream = TcpStream::connect_timeout(&addr, timeout).map_err(map_connect_io_error)?;
+        stream.set_nodelay(true).map_err(ClientError::Io)?;
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(ClientError::Io)?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(ClientError::Io)?;
+        let writer = stream.try_clone().map_err(ClientError::Io)?;
+        Ok(Self {
+            reader: BufReader::new(TransportStream::Tcp(stream)),
+            writer: TransportStream::Tcp(writer),
+            next_id: 1,
+            timeout,
+            state: ClientState::Open,
+        })
+    }
+
+    /// Returns `true` when the underlying connection is still open and usable.
+    pub fn is_open(&self) -> bool {
+        self.state == ClientState::Open
+    }
+
+    /// Sends a raw JSON-RPC 2.0 request for `method` with optional `params` and returns the
+    /// decoded `result` value.
+    ///
+    /// Useful for negative wire-protocol tests (such as bypassing client-side `VaultRef::parse`).
+    pub fn call_raw(
+        &mut self,
+        method: &str,
+        params: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, ClientError> {
+        if method.is_empty() || method.trim() != method {
+            return Err(ClientError::InvalidConfig(
+                "RPC method name must be non-empty and trimmed".into(),
+            ));
+        }
+        self.send_request(method, params)
+    }
+
+    fn call_method(
+        &mut self,
+        method: RpcMethod,
+        params: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, ClientError> {
+        self.send_request(method.as_str(), params)
+    }
+
+    fn poison(&mut self) {
+        self.state = ClientState::Poisoned;
+        self.writer.shutdown_both();
+    }
+
+    fn send_request(
+        &mut self,
+        method: &str,
+        params: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, ClientError> {
+        match self.state {
+            ClientState::Open => {}
+            ClientState::Closed => {
+                return Err(ClientError::Closed("connection was closed by shutdown".into()));
+            }
+            ClientState::Poisoned => {
+                return Err(ClientError::Closed(
+                    "connection was poisoned after an earlier transport or protocol error".into(),
+                ));
+            }
+        }
+
+        let request_id_num = self.next_id;
+        let next_id = request_id_num.checked_add(1).ok_or_else(|| {
+            ClientError::Closed("JSON-RPC request id sequence exhausted".into())
+        })?;
+
+        let expected_id = RpcId::Number(request_id_num);
+        let req = RpcRequest {
+            jsonrpc: JSONRPC_VERSION.to_owned(),
+            id: RpcRequestId::Value(expected_id.clone()),
+            method: method.to_owned(),
+            params,
+        };
+
+        let mut wire = serde_json::to_vec(&req)
+            .map_err(|_| ClientError::Serialization("failed to serialize JSON-RPC request".into()))?;
+        wire.push(b'\n');
+        if wire.len() > MAX_FRAME_BYTES {
+            return Err(ClientError::Protocol(format!(
+                "outgoing JSON-RPC request exceeds {MAX_FRAME_BYTES} byte frame limit"
+            )));
+        }
+
+        self.next_id = next_id;
+
+        if let Err(err) = self.writer.write_all(&wire).and_then(|()| self.writer.flush()) {
+            self.poison();
+            return Err(map_transport_io_error(err));
+        }
+
+        let raw_frame = self.read_bounded_frame()?;
+        let line = strip_crlf(&raw_frame);
+
+        let text = match std::str::from_utf8(line) {
+            Ok(s) => s,
+            Err(_) => {
+                self.poison();
+                return Err(ClientError::Protocol(
+                    "invalid UTF-8 sequence in JSON-RPC response frame".into(),
+                ));
+            }
+        };
+
+        if text.trim().is_empty() {
+            self.poison();
+            return Err(ClientError::Protocol("empty JSON-RPC response frame".into()));
+        }
+
+        let response: RpcResponse = match serde_json::from_str(text) {
+            Ok(resp) => resp,
+            Err(_) => {
+                self.poison();
+                return Err(ClientError::Protocol(
+                    "invalid JSON-RPC 2.0 response envelope".into(),
+                ));
+            }
+        };
+
+        let (resp_version, resp_id) = match &response {
+            RpcResponse::Ok(ok) => (ok.jsonrpc.as_str(), &ok.id),
+            RpcResponse::Err(err) => (err.jsonrpc.as_str(), &err.id),
+        };
+
+        if resp_version != JSONRPC_VERSION {
+            self.poison();
+            return Err(ClientError::Protocol(
+                "JSON-RPC response has invalid jsonrpc version (expected \"2.0\")".into(),
+            ));
+        }
+
+        if resp_id.as_ref() != Some(&expected_id) {
+            self.poison();
+            return Err(ClientError::Protocol(
+                "JSON-RPC response id does not match request id".into(),
+            ));
+        }
+
+        match response {
+            RpcResponse::Ok(ok) => Ok(ok.result),
+            RpcResponse::Err(err) => Err(ClientError::Rpc(err.error)),
+        }
+    }
+
+    fn read_bounded_frame(&mut self) -> Result<Vec<u8>, ClientError> {
+        let mut buf = Vec::new();
+        let deadline = Instant::now() + self.timeout;
+        let mut timeout_narrowed = false;
+
+        loop {
+            let remaining_budget = (MAX_FRAME_BYTES + 1).saturating_sub(buf.len());
+            if remaining_budget == 0 {
+                self.poison();
+                return Err(ClientError::Protocol(format!(
+                    "JSON-RPC response frame exceeds {MAX_FRAME_BYTES} byte limit"
+                )));
+            }
+
+            let read_res = (&mut self.reader)
+                .take(remaining_budget as u64)
+                .read_until(b'\n', &mut buf);
+
+            match read_res {
+                Ok(0) => {
+                    self.poison();
+                    if buf.is_empty() {
+                        return Err(ClientError::Disconnected(
+                            "peer closed connection before sending JSON-RPC response".into(),
+                        ));
+                    }
+                    return Err(ClientError::Protocol(
+                        "unexpected EOF before trailing newline in JSON-RPC response".into(),
+                    ));
+                }
+                Ok(_) => {
+                    if buf.len() > MAX_FRAME_BYTES {
+                        self.poison();
+                        return Err(ClientError::Protocol(format!(
+                            "JSON-RPC response frame exceeds {MAX_FRAME_BYTES} byte limit"
+                        )));
+                    }
+                    if buf.ends_with(b"\n") {
+                        break;
+                    }
+                    // `read_until` returned without `\n` and below `MAX_FRAME_BYTES + 1`,
+                    // which occurs strictly on mid-frame EOF.
+                    self.poison();
+                    return Err(ClientError::Protocol(
+                        "unexpected EOF before trailing newline in JSON-RPC response".into(),
+                    ));
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                    let remaining_time = deadline.saturating_duration_since(Instant::now());
+                    if remaining_time.is_zero() {
+                        self.poison();
+                        return Err(ClientError::Timeout);
+                    }
+                    let _ = self.reader.get_ref().set_read_timeout(Some(remaining_time));
+                    timeout_narrowed = true;
+                }
+                Err(err) => {
+                    self.poison();
+                    return Err(map_transport_io_error(err));
+                }
+            }
+        }
+
+        if timeout_narrowed {
+            let _ = self.reader.get_ref().set_read_timeout(Some(self.timeout));
+        }
+
+        Ok(buf)
+    }
+
+    // -------------------------------------------------------------------------
+    // System introspection & lifecycle (3 methods)
+    // -------------------------------------------------------------------------
+
+    /// Calls `system.health`.
+    pub fn health(&mut self) -> Result<HealthResponse, ClientError> {
+        call_typed_no_params!(self, RpcMethod::SystemHealth, HealthResponse)
+    }
+
+    /// Calls `system.version`.
+    pub fn version(&mut self) -> Result<VersionResponse, ClientError> {
+        call_typed_no_params!(self, RpcMethod::SystemVersion, VersionResponse)
+    }
+
+    /// Calls `system.shutdown`, then best-effort closes the socket and marks the client closed.
+    pub fn shutdown(&mut self, req: &ShutdownRequest) -> Result<ShutdownAck, ClientError> {
+        let ack: ShutdownAck =
+            call_typed_with_params!(self, RpcMethod::SystemShutdown, req, ShutdownAck)?;
+        self.writer.shutdown_both();
+        self.state = ClientState::Closed;
+        Ok(ack)
+    }
+
+    // -------------------------------------------------------------------------
+    // Policy port (2 methods)
+    // -------------------------------------------------------------------------
+
+    /// Calls `policy.evaluate`.
+    pub fn evaluate_policy(
+        &mut self,
+        envelope: &ActionEnvelope,
+    ) -> Result<PolicyDecision, ClientError> {
+        call_typed_with_params!(self, RpcMethod::PolicyEvaluate, envelope, PolicyDecision)
+    }
+
+    /// Calls `policy.mint_subgrant`.
+    pub fn mint_subgrant(
+        &mut self,
+        params: &MintSubgrantParams,
+    ) -> Result<GrantToken, ClientError> {
+        call_typed_with_params!(self, RpcMethod::PolicyMintSubgrant, params, GrantToken)
+    }
+
+    // -------------------------------------------------------------------------
+    // Vault port (1 method)
+    // -------------------------------------------------------------------------
+
+    /// Calls `vault.resolve_ref`.
+    pub fn resolve_vault_ref(
+        &mut self,
+        req: &VaultResolveRequest,
+    ) -> Result<VaultResolveResult, ClientError> {
+        call_typed_with_params!(self, RpcMethod::VaultResolveRef, req, VaultResolveResult)
+    }
+
+    // -------------------------------------------------------------------------
+    // Task & Handoff port (4 methods)
+    // -------------------------------------------------------------------------
+
+    /// Calls `task.create`.
+    pub fn create_task(&mut self, spec: &TaskSpec) -> Result<TaskRecord, ClientError> {
+        call_typed_with_params!(self, RpcMethod::TaskCreate, spec, TaskRecord)
+    }
+
+    /// Calls `task.append_journal`.
+    pub fn append_journal(
+        &mut self,
+        entry: &TaskJournalEntry,
+    ) -> Result<AppendJournalAck, ClientError> {
+        call_typed_with_params!(self, RpcMethod::TaskAppendJournal, entry, AppendJournalAck)
+    }
+
+    /// Calls `task.get_handoff`.
+    pub fn get_handoff(&mut self, task_id: &TaskId) -> Result<HandoffEnvelope, ClientError> {
+        let params = TaskIdParams {
+            task_id: task_id.clone(),
+        };
+        call_typed_with_params!(self, RpcMethod::TaskGetHandoff, &params, HandoffEnvelope)
+    }
+
+    /// Calls `task.acquire_lease`.
+    pub fn acquire_lease(
+        &mut self,
+        req: &AcquireLeaseRequest,
+    ) -> Result<LeaseGrant, ClientError> {
+        call_typed_with_params!(self, RpcMethod::TaskAcquireLease, req, LeaseGrant)
+    }
+
+    // -------------------------------------------------------------------------
+    // Memory port (3 methods)
+    // -------------------------------------------------------------------------
+
+    /// Calls `memory.put`.
+    pub fn put_memory(&mut self, entry: &MemoryEntry) -> Result<MemoryPutAck, ClientError> {
+        call_typed_with_params!(self, RpcMethod::MemoryPut, entry, MemoryPutAck)
+    }
+
+    /// Calls `memory.query_prompt`.
+    pub fn query_prompt_memory(
+        &mut self,
+        req: &MemoryQueryRequest,
+    ) -> Result<MemoryQueryResponse, ClientError> {
+        call_typed_with_params!(
+            self,
+            RpcMethod::MemoryQueryPrompt,
+            req,
+            MemoryQueryResponse
+        )
+    }
+
+    /// Calls `memory.confirm_t2`.
+    pub fn confirm_t2_memory(
+        &mut self,
+        req: &ConfirmT2Request,
+    ) -> Result<MemoryEntry, ClientError> {
+        call_typed_with_params!(self, RpcMethod::MemoryConfirmT2, req, MemoryEntry)
+    }
+
+    // -------------------------------------------------------------------------
+    // Governor port (3 methods)
+    // -------------------------------------------------------------------------
+
+    /// Calls `governor.pause_all`.
+    pub fn pause_all(&mut self, cmd: &PauseCommand) -> Result<PauseAck, ClientError> {
+        call_typed_with_params!(self, RpcMethod::GovernorPauseAll, cmd, PauseAck)
+    }
+
+    /// Calls `governor.resume`.
+    pub fn resume(&mut self) -> Result<ResumeAck, ClientError> {
+        call_typed_no_params!(self, RpcMethod::GovernorResume, ResumeAck)
+    }
+
+    /// Calls `governor.snapshot`.
+    pub fn resource_snapshot(&mut self) -> Result<ResourceSnapshot, ClientError> {
+        call_typed_no_params!(self, RpcMethod::GovernorSnapshot, ResourceSnapshot)
+    }
+
+    // -------------------------------------------------------------------------
+    // Capability port (2 methods)
+    // -------------------------------------------------------------------------
+
+    /// Calls `capability.list`.
+    pub fn list_capabilities(&mut self) -> Result<CapabilityListResponse, ClientError> {
+        call_typed_no_params!(self, RpcMethod::CapabilityList, CapabilityListResponse)
+    }
+
+    /// Calls `capability.invoke`.
+    pub fn invoke_capability(
+        &mut self,
+        invocation: &CapabilityInvocation,
+    ) -> Result<CapabilityInvocationResult, ClientError> {
+        call_typed_with_params!(
+            self,
+            RpcMethod::CapabilityInvoke,
+            invocation,
+            CapabilityInvocationResult
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Mesh port (1 method)
+    // -------------------------------------------------------------------------
+
+    /// Calls `mesh.revoke_peer`.
+    pub fn revoke_peer(&mut self, cmd: &PeerRevokeCommand) -> Result<PeerRevokeAck, ClientError> {
+        call_typed_with_params!(self, RpcMethod::MeshRevokePeer, cmd, PeerRevokeAck)
+    }
+
+    // -------------------------------------------------------------------------
+    // AG-UI port (2 methods)
+    // -------------------------------------------------------------------------
+
+    /// Calls `agui.poll_events`.
+    pub fn poll_agui_events(
+        &mut self,
+        req: &PollEventsRequest,
+    ) -> Result<PollEventsResponse, ClientError> {
+        call_typed_with_params!(self, RpcMethod::AgUiPollEvents, req, PollEventsResponse)
+    }
+
+    /// Calls `agui.submit_panel_action`.
+    pub fn submit_panel_action(
+        &mut self,
+        callback: &PanelActionCallback,
+    ) -> Result<PanelActionAck, ClientError> {
+        call_typed_with_params!(
+            self,
+            RpcMethod::AgUiSubmitPanelAction,
+            callback,
+            PanelActionAck
+        )
+    }
+}
+
+fn validate_timeout(timeout: Duration) -> Result<(), ClientError> {
+    if timeout.is_zero() {
+        return Err(ClientError::InvalidConfig(
+            "timeout must be non-zero".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn map_connect_io_error(err: io::Error) -> ClientError {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        ClientError::Timeout
+    } else {
+        ClientError::Io(err)
+    }
+}
+
+fn map_transport_io_error(err: io::Error) -> ClientError {
+    match err.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => ClientError::Timeout,
+        io::ErrorKind::BrokenPipe
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::UnexpectedEof => ClientError::Disconnected(err.to_string()),
+        _ => ClientError::Io(err),
+    }
+}
+
+fn strip_crlf(raw: &[u8]) -> &[u8] {
+    let without_lf = raw.strip_suffix(b"\n").unwrap_or(raw);
+    without_lf.strip_suffix(b"\r").unwrap_or(without_lf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use guanxi_contract::rpc::RpcErrorCode;
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn spawn_scripted_tcp_server<F>(handler: F) -> (SocketAddr, thread::JoinHandle<()>)
+    where
+        F: FnOnce(TcpStream) + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener local_addr");
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept client");
+            handler(stream);
+        });
+        (addr, handle)
+    }
+
+    fn read_one_line(stream: &mut TcpStream) -> String {
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read request line");
+        line
+    }
+
+    #[test]
+    fn rejects_non_loopback_tcp_before_opening_socket() {
+        for raw in ["0.0.0.0:9000", "192.0.2.1:9000", "[::]:9000"] {
+            let addr: SocketAddr = raw.parse().expect("valid SocketAddr");
+            let err = GuanxidRpcClient::connect_tcp(addr, Duration::from_millis(200))
+                .expect_err("non-loopback address must be rejected");
+            assert!(
+                matches!(err, ClientError::InvalidConfig(_)),
+                "expected InvalidConfig for {raw}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_zero_timeout_before_opening_socket() {
+        let addr: SocketAddr = "127.0.0.1:9".parse().expect("valid loopback addr");
+        let err = GuanxidRpcClient::connect_tcp(addr, Duration::ZERO)
+            .expect_err("zero TCP timeout must be rejected");
+        assert!(matches!(err, ClientError::InvalidConfig(_)));
+
+        #[cfg(unix)]
+        {
+            let err_unix = GuanxidRpcClient::connect_unix("/tmp/nonexistent-gx.sock", Duration::ZERO)
+                .expect_err("zero Unix timeout must be rejected");
+            assert!(matches!(err_unix, ClientError::InvalidConfig(_)));
+        }
+    }
+
+    #[test]
+    fn maps_socket_timeout_to_client_timeout_and_poisons_connection() {
+        let (addr, handle) = spawn_scripted_tcp_server(|mut stream| {
+            let _ = read_one_line(&mut stream);
+            // Intentionally hold connection open past client timeout without replying.
+            thread::sleep(Duration::from_millis(300));
+        });
+
+        let mut client =
+            GuanxidRpcClient::connect_tcp(addr, Duration::from_millis(80)).expect("connect tcp");
+        let err = client
+            .call_raw("system.health", None)
+            .expect_err("must time out");
+        assert!(
+            matches!(err, ClientError::Timeout),
+            "expected Timeout, got {err:?}"
+        );
+        assert!(!client.is_open());
+
+        let second = client
+            .call_raw("system.health", None)
+            .expect_err("poisoned client must fail closed");
+        assert!(matches!(second, ClientError::Closed(_)));
+
+        handle.join().expect("server thread join");
+    }
+
+    #[test]
+    fn rejects_wrong_jsonrpc_version_and_poisons() {
+        let (addr, handle) = spawn_scripted_tcp_server(|mut stream| {
+            let _ = read_one_line(&mut stream);
+            stream
+                .write_all(br#"{"jsonrpc":"1.0","id":1,"result":{"ok":true}}"#)
+                .expect("write");
+            stream.write_all(b"\n").expect("write nl");
+            stream.flush().expect("flush");
+        });
+
+        let mut client =
+            GuanxidRpcClient::connect_tcp(addr, Duration::from_secs(2)).expect("connect");
+        let err = client
+            .call_raw("system.health", None)
+            .expect_err("wrong jsonrpc version must fail");
+        assert!(matches!(err, ClientError::Protocol(_)));
+        assert!(!client.is_open());
+        assert!(matches!(
+            client.call_raw("system.health", None),
+            Err(ClientError::Closed(_))
+        ));
+
+        handle.join().expect("server thread join");
+    }
+
+    #[test]
+    fn rejects_mismatched_or_null_response_id_and_poisons() {
+        for bad_resp in [
+            r#"{"jsonrpc":"2.0","id":99,"result":{"ok":true}}"#,
+            r#"{"jsonrpc":"2.0","id":"1","result":{"ok":true}}"#,
+            r#"{"jsonrpc":"2.0","id":null,"result":{"ok":true}}"#,
+        ] {
+            let payload = format!("{bad_resp}\n");
+            let (addr, handle) = spawn_scripted_tcp_server(move |mut stream| {
+                let _ = read_one_line(&mut stream);
+                stream.write_all(payload.as_bytes()).expect("write");
+                stream.flush().expect("flush");
+            });
+
+            let mut client =
+                GuanxidRpcClient::connect_tcp(addr, Duration::from_secs(2)).expect("connect");
+            let err = client
+                .call_raw("system.health", None)
+                .expect_err("mismatched id must fail");
+            assert!(
+                matches!(err, ClientError::Protocol(_)),
+                "expected Protocol for {bad_resp}, got {err:?}"
+            );
+            assert!(!client.is_open());
+            assert!(matches!(
+                client.call_raw("system.health", None),
+                Err(ClientError::Closed(_))
+            ));
+            handle.join().expect("server thread join");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_utf8_as_protocol_error_not_io_and_poisons() {
+        let (addr, handle) = spawn_scripted_tcp_server(|mut stream| {
+            let _ = read_one_line(&mut stream);
+            stream.write_all(&[0xff, 0xfe, 0xfd, b'\n']).expect("write");
+            stream.flush().expect("flush");
+        });
+
+        let mut client =
+            GuanxidRpcClient::connect_tcp(addr, Duration::from_secs(2)).expect("connect");
+        let err = client
+            .call_raw("system.health", None)
+            .expect_err("invalid UTF-8 must fail");
+        assert!(
+            matches!(err, ClientError::Protocol(_)),
+            "invalid UTF-8 must map to ClientError::Protocol, got {err:?}"
+        );
+        assert!(!client.is_open());
+        assert!(matches!(
+            client.call_raw("system.health", None),
+            Err(ClientError::Closed(_))
+        ));
+        handle.join().expect("server thread join");
+    }
+
+    #[test]
+    fn rejects_non_xor_result_and_error_envelopes_and_redacts_canary() {
+        let canary = "SECRET_WIRE_CANARY_DO_NOT_ECHO_42";
+        let cases = [
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":{{"leak":"{canary}"}},"error":{{"code":-32603,"message":"boom"}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":{{"leak":"{canary}"}},"error":null}}"#
+            ),
+            format!(r#"{{"jsonrpc":"2.0","id":1,"extra":"{canary}"}}"#),
+        ];
+
+        for bad in cases {
+            let payload = format!("{bad}\n");
+            let (addr, handle) = spawn_scripted_tcp_server(move |mut stream| {
+                let _ = read_one_line(&mut stream);
+                stream.write_all(payload.as_bytes()).expect("write");
+                stream.flush().expect("flush");
+            });
+
+            let mut client =
+                GuanxidRpcClient::connect_tcp(addr, Duration::from_secs(2)).expect("connect");
+            let err = client
+                .call_raw("system.health", None)
+                .expect_err("non-XOR response must fail");
+            assert!(matches!(err, ClientError::Protocol(_)));
+            assert!(!format!("{err:?}").contains(canary));
+            assert!(!format!("{err}").contains(canary));
+            assert!(!client.is_open());
+            handle.join().expect("server thread join");
+        }
+    }
+
+    #[test]
+    fn enforces_max_frame_bytes_limit_and_poisons_on_oversize() {
+        // 1. Oversize frame (> MAX_FRAME_BYTES) without newline -> Protocol + poison.
+        let (addr, handle) = spawn_scripted_tcp_server(|mut stream| {
+            let _ = read_one_line(&mut stream);
+            let chunk = vec![b'a'; 8192];
+            let mut written = 0;
+            while written <= MAX_FRAME_BYTES + 16 {
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+                written += chunk.len();
+            }
+        });
+
+        let mut client =
+            GuanxidRpcClient::connect_tcp(addr, Duration::from_secs(2)).expect("connect");
+        let err = client
+            .call_raw("system.health", None)
+            .expect_err("oversize frame must fail");
+        assert!(matches!(err, ClientError::Protocol(_)));
+        assert!(!client.is_open());
+        assert!(matches!(
+            client.call_raw("system.health", None),
+            Err(ClientError::Closed(_))
+        ));
+        handle.join().expect("server thread join");
+
+        // 2. Exact MAX_FRAME_BYTES frame (including '\n') succeeds.
+        let prefix = r#"{"jsonrpc":"2.0","id":1,"result":""#;
+        let suffix = "\"}\n";
+        let pad_len = MAX_FRAME_BYTES - prefix.len() - suffix.len();
+        let exact_frame = format!("{prefix}{}{suffix}", "x".repeat(pad_len));
+        assert_eq!(exact_frame.len(), MAX_FRAME_BYTES);
+
+        let (addr2, handle2) = spawn_scripted_tcp_server(move |mut stream| {
+            let _ = read_one_line(&mut stream);
+            stream.write_all(exact_frame.as_bytes()).expect("write exact");
+            stream.flush().expect("flush");
+        });
+
+        let mut client2 =
+            GuanxidRpcClient::connect_tcp(addr2, Duration::from_secs(2)).expect("connect");
+        let val = client2
+            .call_raw("system.health", None)
+            .expect("exact MAX_FRAME_BYTES frame must succeed");
+        assert_eq!(val.as_str().map(str::len), Some(pad_len));
+        assert!(client2.is_open());
+        handle2.join().expect("server thread join");
+    }
+
+    #[test]
+    fn distinguishes_clean_eof_from_partial_frame_eof_and_poisons() {
+        // 1. Clean EOF (0 bytes) -> Disconnected + poison.
+        let (addr, handle) = spawn_scripted_tcp_server(|mut stream| {
+            let _ = read_one_line(&mut stream);
+            // Drop stream immediately without sending anything.
+        });
+        let mut client =
+            GuanxidRpcClient::connect_tcp(addr, Duration::from_secs(2)).expect("connect");
+        let err = client
+            .call_raw("system.health", None)
+            .expect_err("clean EOF must fail");
+        assert!(matches!(err, ClientError::Disconnected(_)));
+        assert!(!client.is_open());
+        handle.join().expect("server thread join");
+
+        // 2. Partial frame EOF without trailing '\n' -> Protocol + poison.
+        let (addr2, handle2) = spawn_scripted_tcp_server(|mut stream| {
+            let _ = read_one_line(&mut stream);
+            stream
+                .write_all(br#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#)
+                .expect("write without newline");
+            stream.flush().expect("flush");
+        });
+        let mut client2 =
+            GuanxidRpcClient::connect_tcp(addr2, Duration::from_secs(2)).expect("connect");
+        let err2 = client2
+            .call_raw("system.health", None)
+            .expect_err("missing newline before EOF must fail");
+        assert!(matches!(err2, ClientError::Protocol(_)));
+        assert!(!client2.is_open());
+        handle2.join().expect("server thread join");
+    }
+
+    #[test]
+    fn preserves_connection_after_rpc_error_and_retains_buffered_bytes() {
+        let (addr, handle) = spawn_scripted_tcp_server(|stream| {
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut writer = stream;
+
+            // Request 1 -> application-level RpcError (-32002)
+            let mut line1 = String::new();
+            reader.read_line(&mut line1).expect("read req 1");
+            // Coalesce response 1 and response 2 in one write to prove persistent BufReader
+            // does not drop buffered bytes across sequential calls.
+            writer
+                .write_all(
+                    concat!(
+                        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32002,"message":"paused"}}"#,
+                        "\n",
+                        r#"{"jsonrpc":"2.0","id":2,"result":{"step":2}}"#,
+                        "\n"
+                    )
+                    .as_bytes(),
+                )
+                .expect("write coalesced responses");
+            writer.flush().expect("flush");
+
+            // Request 2 (already buffered on client side) + Request 3 (shutdown)
+            let mut line2 = String::new();
+            reader.read_line(&mut line2).expect("read req 2");
+
+            let mut line3 = String::new();
+            reader.read_line(&mut line3).expect("read req 3");
+            writer
+                .write_all(
+                    concat!(
+                        r#"{"jsonrpc":"2.0","id":3,"result":{"shutting_down":true}}"#,
+                        "\n"
+                    )
+                    .as_bytes(),
+                )
+                .expect("write shutdown ack");
+            writer.flush().expect("flush");
+        });
+
+        let mut client =
+            GuanxidRpcClient::connect_tcp(addr, Duration::from_secs(2)).expect("connect");
+
+        // Call 1 returns application-level Rpc error; connection stays open.
+        let err = client
+            .call_raw("task.create", None)
+            .expect_err("expected RPC error");
+        match err {
+            ClientError::Rpc(rpc_err) => {
+                assert_eq!(rpc_err.code, RpcErrorCode::GOVERNOR_PAUSED);
+            }
+            other => panic!("expected ClientError::Rpc, got {other:?}"),
+        }
+        assert!(client.is_open());
+
+        // Call 2 reads the second frame already sitting in BufReader's internal buffer.
+        let res2 = client
+            .call_raw("system.health", None)
+            .expect("connection must remain reusable and keep buffered bytes");
+        assert_eq!(res2["step"], 2);
+        assert!(client.is_open());
+
+        // Call 3 shuts down cleanly and marks client closed.
+        let ack = client
+            .shutdown(&ShutdownRequest {
+                reason: Some("unit-test".into()),
+            })
+            .expect("shutdown ack");
+        assert!(ack.shutting_down);
+        assert!(!client.is_open());
+        assert!(matches!(
+            client.call_raw("system.health", None),
+            Err(ClientError::Closed(_))
+        ));
+
+        handle.join().expect("server thread join");
+    }
+}

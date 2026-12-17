@@ -234,5 +234,79 @@ class TestArchFitnessSchemaFixtures(unittest.TestCase):
             self.assertIn("Expected >= 1 JSON Schema file", "\n".join(errors_empty))
 
 
+class TestArchFitnessDocsLinks(unittest.TestCase):
+    def test_repo_docs_relative_links_pass(self) -> None:
+        errors: list[str] = []
+        arch_fitness.check_docs_relative_links(ROOT, errors)
+        self.assertEqual(errors, [])
+
+    def test_valid_links_external_anchors_and_code_blocks_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            (ws / "README.md").write_text("# Root\n", encoding="utf-8")
+            sub = ws / "docs" / "sub"
+            sub.mkdir(parents=True)
+            (sub / "target.md").write_text("# Target\n", encoding="utf-8")
+            (ws / "docs" / "guide.md").write_text(
+                "\n".join(
+                    [
+                        "# Guide",
+                        "[root](../README.md)",
+                        "[sub](./sub/target.md#section-1)",
+                        '[titled](sub/target.md "Title")',
+                        "[angled](<sub/target.md#frag>)",
+                        "[ext-https](https://example.com/nonexistent)",
+                        "[ext-http](http://example.com/nonexistent)",
+                        "[mail](mailto:test@example.com)",
+                        "[anchor](#local-heading)",
+                        "Inline code `[broken](missing.md)` and ``[broken2](missing2.md)`` ignored.",
+                        "```markdown",
+                        "[broken-fence](missing-fence.md)",
+                        "```",
+                        "~~~text",
+                        "[broken-tilde](missing-tilde.md)",
+                        "~~~",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            arch_fitness.check_docs_relative_links(ws, errors)
+            self.assertEqual(errors, [])
+
+    def test_broken_relative_link_fails_with_location(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            (ws / "docs").mkdir(parents=True)
+            (ws / "docs" / "broken.md").write_text(
+                "# Broken\nSee [missing](no-such-file.md#top).\n",
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            arch_fitness.check_docs_relative_links(ws, errors)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("docs/broken.md:2", errors[0])
+            self.assertIn("no-such-file.md#top", errors[0])
+
+    def test_link_escaping_repo_root_fails_even_if_target_exists(self) -> None:
+        with tempfile.TemporaryDirectory() as outer:
+            outer_path = pathlib.Path(outer)
+            outside_file = outer_path / "secret.md"
+            outside_file.write_text("# Outside\n", encoding="utf-8")
+            ws = outer_path / "repo"
+            (ws / "docs").mkdir(parents=True)
+            (ws / "docs" / "escape.md").write_text(
+                "[escape](../../secret.md)\n[abs](/etc/hosts)\n",
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            arch_fitness.check_docs_relative_links(ws, errors)
+            joined = "\n".join(errors)
+            self.assertEqual(len(errors), 2)
+            self.assertIn("escapes repository root", joined)
+            self.assertIn("Forbidden non-relative link", joined)
+
+
 if __name__ == "__main__":
     unittest.main()

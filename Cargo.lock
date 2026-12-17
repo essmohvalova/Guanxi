@@ -45,6 +45,7 @@ name = "guanxi-orchestrator"
 version = "0.1.0"
 dependencies = [
  "guanxi-contract",
+ "serde_json",
 ]
 
 [[package]]

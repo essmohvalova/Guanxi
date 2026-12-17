@@ -1,0 +1,864 @@
+//! End-to-end black-box smoke tests: `guanxi-orchestrator` (`GuanxidRpcClient`) -> `guanxid --mock`.
+//!
+//! - Zero Cargo dependency on `guanxid` (strictly black-box process invocation).
+//! - Resolves `guanxid` fail-closed via `GUANXID_BIN` (must be absolute and exist), or builds a
+//!   fresh binary once via `OnceLock` + `cargo build -p guanxid --bin guanxid`.
+//! - Keeps Unix socket paths `< 100` bytes (safe for macOS `SUN_LEN <= 104`).
+//! - Redirects daemon `stdout`/`stderr` to `<tmp>/guanxid.log` (prevents pipe deadlocks) and
+//!   cleans up child processes + temp dirs via RAII `Drop`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use guanxi_contract::agui::{AgUiEvent, PanelActionCallback};
+use guanxi_contract::capability::CapabilityInvocation;
+use guanxi_contract::governor::{GovernorPhase, PauseCommand};
+use guanxi_contract::memory_otel::{MemoryDecayClass, MemoryEntry, MemoryTier};
+use guanxi_contract::mesh_ops::{FencingEpoch, LeaseScope, PeerRevokeCommand, TaskLocality};
+use guanxi_contract::policy::{
+    ActionClass, ActionEnvelope, BudgetEnvelope, EgressZone, PolicyEffect, PolicyRequestContext,
+    SubgrantRequest, TaintLevel, TrustLevel,
+};
+use guanxi_contract::rpc::{
+    AcquireLeaseRequest, ConfirmT2Request, MemoryQueryRequest, MintSubgrantParams,
+    PollEventsRequest, RpcErrorCode, RpcMethod, ShutdownRequest,
+};
+use guanxi_contract::task_handoff::{
+    ActorRole, TaskId, TaskJournalEntry, TaskSpec, TaskState, VerifierOutcome, VerifierVerdict,
+};
+use guanxi_contract::vault_ipc::{DataSensitivityClass, VaultMode, VaultRef, VaultResolveRequest};
+use guanxi_contract::{BANK_CARD_DENY, CONTRACT_PORTS, CONTRACT_VERSION, SCHEMA_NAMESPACE};
+use guanxi_orchestrator::{ClientError, GuanxidRpcClient};
+
+const SMOKE_TIMEOUT: Duration = Duration::from_secs(5);
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static BUILT_GUANXID_BIN: OnceLock<PathBuf> = OnceLock::new();
+
+fn resolve_guanxid_bin() -> PathBuf {
+    if let Some(raw) = std::env::var_os("GUANXID_BIN") {
+        assert!(
+            !raw.is_empty(),
+            "GUANXID_BIN is set but empty; provide an absolute path to the guanxid binary"
+        );
+        let path = PathBuf::from(&raw);
+        assert!(
+            path.is_absolute(),
+            "GUANXID_BIN must be an absolute path (test cwd is crate dir), got: {}",
+            path.display()
+        );
+        assert!(
+            path.is_file(),
+            "GUANXID_BIN does not point to an existing file: {}",
+            path.display()
+        );
+        return path;
+    }
+
+    BUILT_GUANXID_BIN
+        .get_or_init(|| {
+            let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+
+            let mut cmd = Command::new(&cargo);
+            cmd.current_dir(&workspace_root).args([
+                "build",
+                "-p",
+                "guanxid",
+                "--bin",
+                "guanxid",
+                "--message-format=json-render-diagnostics",
+            ]);
+            if cfg!(not(debug_assertions)) {
+                cmd.arg("--release");
+            }
+
+            let output = cmd.output().expect("failed to invoke cargo build for guanxid");
+            if !output.status.success() {
+                panic!(
+                    "cargo build -p guanxid --bin guanxid failed ({}):\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let mut resolved: Option<PathBuf> = None;
+            for line in stdout.lines() {
+                let trimmed = line.trim();
+                if !trimmed.starts_with('{') {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    continue;
+                };
+                if val.get("reason").and_then(|v| v.as_str()) != Some("compiler-artifact") {
+                    continue;
+                }
+                let target = val.get("target");
+                let is_guanxid = target
+                    .and_then(|t| t.get("name"))
+                    .and_then(|n| n.as_str())
+                    == Some("guanxid");
+                let is_bin = target
+                    .and_then(|t| t.get("kind"))
+                    .and_then(|k| k.as_array())
+                    .is_some_and(|kinds| kinds.iter().any(|k| k.as_str() == Some("bin")));
+                if is_guanxid && is_bin {
+                    if let Some(exe) = val.get("executable").and_then(|e| e.as_str()) {
+                        resolved = Some(PathBuf::from(exe));
+                    }
+                }
+            }
+
+            let exe = resolved.unwrap_or_else(|| {
+                panic!(
+                    "failed to locate guanxid executable in cargo build JSON output:\nstderr:\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            });
+            assert!(
+                exe.is_absolute() && exe.is_file(),
+                "resolved guanxid executable is invalid: {}",
+                exe.display()
+            );
+            exe
+        })
+        .clone()
+}
+
+struct ShortTempDir {
+    path: PathBuf,
+}
+
+impl ShortTempDir {
+    fn new() -> Self {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        #[cfg(unix)]
+        let base = PathBuf::from("/tmp");
+        #[cfg(not(unix))]
+        let base = std::env::temp_dir();
+
+        let dir = base.join(format!("gx-{pid}-{seq}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create short smoke temp dir");
+        Self { path: dir }
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for ShortTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// RAII child-process harness for `guanxid --mock`.
+///
+/// Field declaration order is intentional: `child` drops before `_tmp_dir` so the daemon is
+/// always terminated and reaped before the temporary directory is deleted.
+struct SpawnedDaemon {
+    child: Option<Child>,
+    log_path: PathBuf,
+    ready: serde_json::Value,
+    _tmp_dir: ShortTempDir,
+}
+
+impl SpawnedDaemon {
+    fn spawn(tmp_dir: ShortTempDir, extra_args: &[String]) -> Self {
+        let bin = resolve_guanxid_bin();
+        let ready_path = tmp_dir.join("ready.json");
+        let log_path = tmp_dir.join("guanxid.log");
+
+        let log_stdout = File::create(&log_path).expect("create guanxid.log");
+        let log_stderr = log_stdout.try_clone().expect("clone guanxid.log handle");
+
+        let mut cmd = Command::new(&bin);
+        cmd.arg("--mock")
+            .args(extra_args)
+            .arg("--ready-file")
+            .arg(&ready_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_stdout))
+            .stderr(Stdio::from(log_stderr));
+
+        let mut child = cmd.spawn().unwrap_or_else(|e| {
+            panic!("failed to spawn {}: {e}", bin.display());
+        });
+
+        let deadline = Instant::now() + SMOKE_TIMEOUT;
+        let ready = loop {
+            if let Some(status) = child.try_wait().expect("poll child status") {
+                let log = read_log(&log_path);
+                panic!(
+                    "guanxid exited early with {status} before writing ready.json\n--- guanxid.log ---\n{log}"
+                );
+            }
+
+            if ready_path.exists() {
+                if let Ok(bytes) = fs::read(&ready_path) {
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        if val.get("status").and_then(|s| s.as_str()) == Some("ready") {
+                            break val;
+                        }
+                    }
+                }
+            }
+
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let log = read_log(&log_path);
+                panic!(
+                    "timed out waiting for {} within {:?}\n--- guanxid.log ---\n{log}",
+                    ready_path.display(),
+                    SMOKE_TIMEOUT
+                );
+            }
+
+            thread::sleep(POLL_INTERVAL);
+        };
+
+        Self {
+            child: Some(child),
+            log_path,
+            ready,
+            _tmp_dir: tmp_dir,
+        }
+    }
+
+    fn wait_for_exit(&mut self, timeout: Duration) -> ExitStatus {
+        let mut child = self.child.take().expect("daemon child already awaited");
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait().expect("try_wait on guanxid") {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let log = read_log(&self.log_path);
+                panic!(
+                    "guanxid did not exit within {timeout:?} after system.shutdown\n--- guanxid.log ---\n{log}"
+                );
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    fn log_contents(&self) -> String {
+        read_log(&self.log_path)
+    }
+}
+
+impl Drop for SpawnedDaemon {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            if matches!(child.try_wait(), Ok(None) | Err(_)) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+fn read_log(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|e| format!("<failed to read log: {e}>"))
+}
+
+fn sample_budget(usd: u64, tokens: u64, wall_ms: u64, steps: u32) -> BudgetEnvelope {
+    BudgetEnvelope {
+        max_usd_micros: usd,
+        max_tokens: tokens,
+        max_wall_time_ms: wall_ms,
+        max_steps: steps,
+    }
+}
+
+fn sample_policy_ctx() -> PolicyRequestContext {
+    PolicyRequestContext {
+        grant_id: None,
+        web_tainted: false,
+        taint_level: TaintLevel::CleanUserIntent,
+        egress_zone: EgressZone::ZeroEgress,
+        worktree_path: None,
+        canonical_target_path: None,
+        peer_id: None,
+        target_origin: None,
+        sensitivity_class: None,
+        input_field_hint: None,
+        input_text_preview: None,
+    }
+}
+
+fn make_action(
+    action_id: &str,
+    task_id: &TaskId,
+    action_class: ActionClass,
+    required_trust: TrustLevel,
+    target_resource: &str,
+    context: PolicyRequestContext,
+) -> ActionEnvelope {
+    ActionEnvelope {
+        action_id: action_id.to_owned(),
+        task_id: task_id.clone(),
+        action_class,
+        required_trust,
+        target_resource: target_resource.to_owned(),
+        vault_refs: vec![],
+        context,
+        action_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned(),
+    }
+}
+
+#[test]
+fn orchestrator_to_mock_daemon_full_smoke() {
+    let tmp_dir = ShortTempDir::new();
+
+    #[cfg(unix)]
+    let sock_path = tmp_dir.join("s.sock");
+    #[cfg(unix)]
+    {
+        let sock_len = sock_path.as_os_str().as_encoded_bytes().len();
+        assert!(
+            sock_len < 100,
+            "Unix socket path must be < 100 bytes for macOS SUN_LEN <= 104, got {sock_len}: {}",
+            sock_path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    let args = vec![
+        "--socket".to_owned(),
+        sock_path.to_str().expect("UTF-8 socket path").to_owned(),
+    ];
+    #[cfg(not(unix))]
+    let args = vec!["--tcp".to_owned(), "127.0.0.1:0".to_owned()];
+
+    let mut daemon = SpawnedDaemon::spawn(tmp_dir, &args);
+
+    #[cfg(unix)]
+    let mut client = {
+        assert_eq!(daemon.ready["transport"], "unix");
+        GuanxidRpcClient::connect_unix(&sock_path, SMOKE_TIMEOUT).expect("connect_unix")
+    };
+    #[cfg(not(unix))]
+    let mut client = {
+        assert_eq!(daemon.ready["transport"], "tcp");
+        let addr: SocketAddr = daemon.ready["endpoint"]
+            .as_str()
+            .expect("ready endpoint")
+            .parse()
+            .expect("parse TCP SocketAddr");
+        GuanxidRpcClient::connect_tcp(addr, SMOKE_TIMEOUT).expect("connect_tcp")
+    };
+
+    let mut called: BTreeSet<&'static str> = BTreeSet::new();
+    let task_id = TaskId::new("task-smoke-1").expect("valid task id");
+
+    // 1. system.health
+    let health = client.health().expect("system.health");
+    called.insert(RpcMethod::SystemHealth.as_str());
+    assert!(health.ok);
+    assert!(health.mock_mode);
+    assert_eq!(health.contract_version, CONTRACT_VERSION);
+    assert_eq!(health.schema_namespace, SCHEMA_NAMESPACE);
+    assert!(!health.governor_paused);
+
+    // 2. system.version
+    let version = client.version().expect("system.version");
+    called.insert(RpcMethod::SystemVersion.as_str());
+    assert_eq!(version.contract_version, CONTRACT_VERSION);
+    assert_eq!(version.schema_namespace, SCHEMA_NAMESPACE);
+    assert_eq!(version.ports.len(), CONTRACT_PORTS.len());
+
+    // 3. policy.mint_subgrant (valid attenuation + L1 -> L4 escalation rejected)
+    let grant_l2 = client
+        .mint_subgrant(&MintSubgrantParams {
+            parent_grant_id: "root".to_owned(),
+            request: SubgrantRequest {
+                requested_grant_id: "grant-smoke-l2".to_owned(),
+                max_trust: TrustLevel::L2,
+                allowed_paths: vec!["/workspace/app".to_owned()],
+                budget: sample_budget(1_000_000, 100_000, 60_000, 50),
+                expires_at_ms: None,
+            },
+        })
+        .expect("mint valid L2 subgrant");
+    called.insert(RpcMethod::PolicyMintSubgrant.as_str());
+    assert_eq!(grant_l2.parent_grant_id.as_deref(), Some("root"));
+    assert_eq!(grant_l2.max_trust, TrustLevel::L2);
+
+    let grant_l1 = client
+        .mint_subgrant(&MintSubgrantParams {
+            parent_grant_id: "grant-smoke-l2".to_owned(),
+            request: SubgrantRequest {
+                requested_grant_id: "grant-smoke-l1".to_owned(),
+                max_trust: TrustLevel::L1,
+                allowed_paths: vec!["/workspace/app".to_owned()],
+                budget: sample_budget(500_000, 50_000, 30_000, 20),
+                expires_at_ms: None,
+            },
+        })
+        .expect("mint valid L1 subgrant");
+    assert_eq!(grant_l1.max_trust, TrustLevel::L1);
+
+    let esc_err = client
+        .mint_subgrant(&MintSubgrantParams {
+            parent_grant_id: "grant-smoke-l1".to_owned(),
+            request: SubgrantRequest {
+                requested_grant_id: "grant-smoke-escalated-l4".to_owned(),
+                max_trust: TrustLevel::L4,
+                allowed_paths: vec!["/workspace/app".to_owned()],
+                budget: sample_budget(100_000, 10_000, 10_000, 5),
+                expires_at_ms: None,
+            },
+        })
+        .expect_err("L1 -> L4 escalation must be denied");
+    assert!(
+        matches!(esc_err, ClientError::Rpc(ref e) if e.code == RpcErrorCode::POLICY_DENIED),
+        "expected POLICY_DENIED (-32001), got {esc_err:?}"
+    );
+    assert!(client.is_open());
+
+    // 4. policy.evaluate (grant_id + web_tainted L2 allow / L3 deny, BANK_CARD_DENY, L4 SecUI)
+    let mut ctx_l2 = sample_policy_ctx();
+    ctx_l2.grant_id = Some("grant-smoke-l2".to_owned());
+    ctx_l2.web_tainted = true;
+    ctx_l2.worktree_path = Some("/workspace/app".to_owned());
+    ctx_l2.canonical_target_path = Some("/workspace/app/src/lib.rs".to_owned());
+    let dec_l2 = client
+        .evaluate_policy(&make_action(
+            "act-tainted-l2",
+            &task_id,
+            ActionClass::ReversibleWorktree,
+            TrustLevel::L2,
+            "/workspace/app/src/lib.rs",
+            ctx_l2,
+        ))
+        .expect("policy.evaluate tainted L2");
+    called.insert(RpcMethod::PolicyEvaluate.as_str());
+    assert_eq!(dec_l2.effect, PolicyEffect::Allow);
+
+    let mut ctx_l3 = sample_policy_ctx();
+    ctx_l3.web_tainted = true;
+    ctx_l3.egress_zone = EgressZone::PublicWeb;
+    let dec_l3 = client
+        .evaluate_policy(&make_action(
+            "act-tainted-l3",
+            &task_id,
+            ActionClass::ExternalWrite,
+            TrustLevel::L3,
+            "https://example.com/api",
+            ctx_l3,
+        ))
+        .expect("policy.evaluate tainted L3");
+    assert_eq!(dec_l3.effect, PolicyEffect::Deny);
+
+    let mut ctx_card = sample_policy_ctx();
+    ctx_card.sensitivity_class = Some(DataSensitivityClass::BankCard);
+    ctx_card.input_field_hint = Some("cc-number".to_owned());
+    let dec_card = client
+        .evaluate_policy(&make_action(
+            "act-bank-card",
+            &task_id,
+            ActionClass::BrowserInput,
+            TrustLevel::L2,
+            "browser://checkout",
+            ctx_card,
+        ))
+        .expect("policy.evaluate BANK_CARD_DENY");
+    assert_eq!(dec_card.effect, PolicyEffect::Deny);
+    assert_eq!(dec_card.reason_code, BANK_CARD_DENY);
+
+    let dec_l4 = client
+        .evaluate_policy(&make_action(
+            "act-l4",
+            &task_id,
+            ActionClass::CriticalBiometric,
+            TrustLevel::L4,
+            "vault://prod/signing",
+            sample_policy_ctx(),
+        ))
+        .expect("policy.evaluate L4");
+    assert_eq!(dec_l4.effect, PolicyEffect::RequireSecUiApproval);
+
+    // 5. vault.resolve_ref (valid vault://... with 0 raw secrets + invalid ref -> -32004 via call_raw)
+    let vault_res = client
+        .resolve_vault_ref(&VaultResolveRequest {
+            vault_ref: VaultRef::parse("vault://github/smoke_pat").expect("valid VaultRef"),
+            requested_mode: VaultMode::ReverseProxyOAuth2,
+            target_host: Some("api.github.com".to_owned()),
+            target_origin: Some("https://api.github.com".to_owned()),
+            sensitivity_class: Some(DataSensitivityClass::SecretCredential),
+        })
+        .expect("vault.resolve_ref");
+    called.insert(RpcMethod::VaultResolveRef.as_str());
+    assert!(vault_res.handle_id.starts_with("mock_handle_"));
+    assert_eq!(vault_res.vault_ref.as_str(), "vault://github/smoke_pat");
+    assert!(vault_res.redacted_hint.contains("***"));
+
+    let bad_vault_err = client
+        .call_raw(
+            RpcMethod::VaultResolveRef.as_str(),
+            Some(serde_json::json!({
+                "vault_ref": "http://evil.example/not-vault",
+                "requested_mode": "reverse_proxy_oauth2"
+            })),
+        )
+        .expect_err("invalid vault_ref must fail with -32004");
+    assert!(
+        matches!(bad_vault_err, ClientError::Rpc(ref e) if e.code == RpcErrorCode::INVALID_VAULT_REF),
+        "expected INVALID_VAULT_REF (-32004), got {bad_vault_err:?}"
+    );
+    assert!(client.is_open());
+
+    // 6. memory.put(T2_PROPOSED) -> 0 leaks in memory.query_prompt -> memory.confirm_t2 -> visible
+    let put_ack = client
+        .put_memory(&MemoryEntry {
+            memory_id: "mem-smoke-t2".to_owned(),
+            tier: MemoryTier::T2Proposed,
+            decay_class: MemoryDecayClass::Semantic,
+            content: "smoke-quarantine-needle".to_owned(),
+            source_task_id: Some(task_id.clone()),
+            confidence: 0.9,
+            created_at_ms: 1_765_900_000_000,
+            confirmed_by: None,
+        })
+        .expect("memory.put");
+    called.insert(RpcMethod::MemoryPut.as_str());
+    assert!(put_ack.quarantined);
+    assert_eq!(put_ack.tier, MemoryTier::T2Proposed);
+
+    let query_before = client
+        .query_prompt_memory(&MemoryQueryRequest {
+            query: "smoke-quarantine-needle".to_owned(),
+            limit: Some(10),
+        })
+        .expect("memory.query_prompt before confirm");
+    called.insert(RpcMethod::MemoryQueryPrompt.as_str());
+    assert!(
+        query_before.entries.is_empty(),
+        "T2_PROPOSED must never leak into memory.query_prompt"
+    );
+
+    let confirmed = client
+        .confirm_t2_memory(&ConfirmT2Request {
+            memory_id: "mem-smoke-t2".to_owned(),
+            confirmed_by: "human-reviewer".to_owned(),
+        })
+        .expect("memory.confirm_t2");
+    called.insert(RpcMethod::MemoryConfirmT2.as_str());
+    assert_eq!(confirmed.tier, MemoryTier::T2Confirmed);
+
+    let query_after = client
+        .query_prompt_memory(&MemoryQueryRequest {
+            query: "smoke-quarantine-needle".to_owned(),
+            limit: Some(10),
+        })
+        .expect("memory.query_prompt after confirm");
+    assert_eq!(query_after.entries.len(), 1);
+    assert_eq!(query_after.entries[0].tier, MemoryTier::T2Confirmed);
+
+    // 7. task.create / acquire_lease (LocalSingleNode + FleetLinearizable CAS -32003) / append_journal / get_handoff
+    let task_rec = client
+        .create_task(&TaskSpec {
+            task_id: task_id.clone(),
+            parent_task_id: None,
+            goal: "Verify Gate 1 smoke workflow".to_owned(),
+            acceptance_criteria: vec!["step-1-verified".to_owned(), "step-2-remaining".to_owned()],
+            budget: sample_budget(500_000, 50_000, 30_000, 10),
+            locality: TaskLocality::Migratable,
+            lease_scope: LeaseScope::LocalSingleNode,
+            constraints: vec!["zero-secrets".to_owned()],
+        })
+        .expect("task.create");
+    called.insert(RpcMethod::TaskCreate.as_str());
+    assert_eq!(task_rec.state, TaskState::Pending);
+    assert_eq!(task_rec.fencing_epoch, FencingEpoch::new(1));
+
+    let local_lease = client
+        .acquire_lease(&AcquireLeaseRequest {
+            task_id: task_id.clone(),
+            scope: LeaseScope::LocalSingleNode,
+            expected_epoch: None,
+        })
+        .expect("task.acquire_lease LocalSingleNode");
+    called.insert(RpcMethod::TaskAcquireLease.as_str());
+    assert_eq!(local_lease.fencing_epoch, FencingEpoch::new(1));
+
+    let fleet_lease = client
+        .acquire_lease(&AcquireLeaseRequest {
+            task_id: task_id.clone(),
+            scope: LeaseScope::FleetLinearizable,
+            expected_epoch: Some(FencingEpoch::new(1)),
+        })
+        .expect("task.acquire_lease FleetLinearizable CAS");
+    assert_eq!(fleet_lease.fencing_epoch, FencingEpoch::new(2));
+
+    let stale_cas = client
+        .acquire_lease(&AcquireLeaseRequest {
+            task_id: task_id.clone(),
+            scope: LeaseScope::FleetLinearizable,
+            expected_epoch: Some(FencingEpoch::new(1)),
+        })
+        .expect_err("stale CAS epoch must fail with -32003");
+    assert!(
+        matches!(stale_cas, ClientError::Rpc(ref e) if e.code == RpcErrorCode::FENCING_CONFLICT),
+        "expected FENCING_CONFLICT (-32003), got {stale_cas:?}"
+    );
+    assert!(client.is_open());
+
+    let journal_ack = client
+        .append_journal(&TaskJournalEntry {
+            entry_id: "entry-smoke-1".to_owned(),
+            task_id: task_id.clone(),
+            step_index: 1,
+            fencing_epoch: FencingEpoch::new(2),
+            actor_role: ActorRole::Verifier,
+            summary: "Completed step 1 smoke check".to_owned(),
+            artifacts: vec!["artifact://smoke-step-1".to_owned()],
+            verdict: Some(VerifierVerdict {
+                outcome: VerifierOutcome::Pass,
+                reason: "All checks passed".to_owned(),
+                checks_passed: vec!["step-1-verified".to_owned()],
+                checks_failed: vec![],
+                evidence_refs: vec!["evidence://smoke-1".to_owned()],
+            }),
+            timestamp_ms: 1_765_900_001_000,
+        })
+        .expect("task.append_journal");
+    called.insert(RpcMethod::TaskAppendJournal.as_str());
+    assert_eq!(journal_ack.step_index, 1);
+    assert_eq!(journal_ack.fencing_epoch, FencingEpoch::new(2));
+
+    let handoff = client.get_handoff(&task_id).expect("task.get_handoff");
+    called.insert(RpcMethod::TaskGetHandoff.as_str());
+    assert_eq!(handoff.confirmed_progress, vec!["Completed step 1 smoke check"]);
+    assert_eq!(handoff.open_requirements, vec!["step-2-remaining"]);
+    assert_eq!(handoff.fencing_epoch, FencingEpoch::new(2));
+
+    // 8. governor.pause_all -> -32002 -> governor.snapshot -> governor.resume -> Allow again
+    let pause_ack = client
+        .pause_all(&PauseCommand {
+            reason: "smoke pause test".to_owned(),
+            requested_by: "orchestrator-smoke".to_owned(),
+            unload_vram: true,
+            issued_at_ms: 1_765_900_002_000,
+        })
+        .expect("governor.pause_all");
+    called.insert(RpcMethod::GovernorPauseAll.as_str());
+    assert!(pause_ack.paused);
+    assert_eq!(pause_ack.phase_reached, GovernorPhase::DrainAndUnload);
+
+    let paused_err = client
+        .evaluate_policy(&make_action(
+            "act-while-paused",
+            &task_id,
+            ActionClass::ReversibleWorktree,
+            TrustLevel::L2,
+            "/workspace/app/src/lib.rs",
+            sample_policy_ctx(),
+        ))
+        .expect_err("non-read-only action must fail with -32002 while governor paused");
+    assert!(
+        matches!(paused_err, ClientError::Rpc(ref e) if e.code == RpcErrorCode::GOVERNOR_PAUSED),
+        "expected GOVERNOR_PAUSED (-32002), got {paused_err:?}"
+    );
+    assert!(client.is_open());
+
+    let snap = client.resource_snapshot().expect("governor.snapshot");
+    called.insert(RpcMethod::GovernorSnapshot.as_str());
+    assert!(snap.governor_paused);
+    assert_eq!(snap.vram_used_mb, 0);
+
+    let resume_ack = client.resume().expect("governor.resume");
+    called.insert(RpcMethod::GovernorResume.as_str());
+    assert!(!resume_ack.paused);
+
+    let post_resume_dec = client
+        .evaluate_policy(&make_action(
+            "act-after-resume",
+            &task_id,
+            ActionClass::ReversibleWorktree,
+            TrustLevel::L2,
+            "/workspace/app/src/lib.rs",
+            sample_policy_ctx(),
+        ))
+        .expect("policy.evaluate after resume");
+    assert_eq!(post_resume_dec.effect, PolicyEffect::Allow);
+
+    // 9. capability.list / capability.invoke (mock.echo + mock.browser.input -> -32005)
+    let caps = client.list_capabilities().expect("capability.list");
+    called.insert(RpcMethod::CapabilityList.as_str());
+    let cap_ids: BTreeSet<&str> = caps
+        .capabilities
+        .iter()
+        .map(|c| c.capability_id.as_str())
+        .collect();
+    assert!(cap_ids.contains("mock.echo"));
+    assert!(cap_ids.contains("mock.browser.input"));
+
+    let echo_res = client
+        .invoke_capability(&CapabilityInvocation::TypedInvoke {
+            capability_id: "mock.echo".to_owned(),
+            payload: serde_json::json!({"hello": "guanxi"}),
+        })
+        .expect("capability.invoke mock.echo");
+    called.insert(RpcMethod::CapabilityInvoke.as_str());
+    assert!(echo_res.ok);
+    assert_eq!(echo_res.output["echo"]["hello"], "guanxi");
+
+    let card_cap_err = client
+        .invoke_capability(&CapabilityInvocation::TypedInvoke {
+            capability_id: "mock.browser.input".to_owned(),
+            payload: serde_json::json!({"cc_number": "synthetic-placeholder"}),
+        })
+        .expect_err("mock.browser.input with sensitive card field must return -32005");
+    assert!(
+        matches!(card_cap_err, ClientError::Rpc(ref e) if e.code == RpcErrorCode::BANK_CARD_DENY),
+        "expected BANK_CARD_DENY (-32005), got {card_cap_err:?}"
+    );
+    assert!(client.is_open());
+
+    // 10. mesh.revoke_peer
+    let revoke_ack = client
+        .revoke_peer(&PeerRevokeCommand {
+            peer_endpoint_id: "peer-smoke-1".to_owned(),
+            reason: "smoke revocation test".to_owned(),
+            issued_at_ms: 1_765_900_003_000,
+            sla_ms: 500,
+        })
+        .expect("mesh.revoke_peer");
+    called.insert(RpcMethod::MeshRevokePeer.as_str());
+    assert!(revoke_ack.revoked);
+    assert!(revoke_ack.elapsed_ms < 500);
+
+    let mut ctx_revoked = sample_policy_ctx();
+    ctx_revoked.peer_id = Some("peer-smoke-1".to_owned());
+    let dec_revoked = client
+        .evaluate_policy(&make_action(
+            "act-revoked-peer",
+            &task_id,
+            ActionClass::ReadOnly,
+            TrustLevel::L0,
+            "/workspace/app/README.md",
+            ctx_revoked,
+        ))
+        .expect("policy.evaluate revoked peer");
+    assert_eq!(dec_revoked.effect, PolicyEffect::Deny);
+
+    // 11. agui.poll_events / agui.submit_panel_action
+    let polled = client
+        .poll_agui_events(&PollEventsRequest {
+            since_seq: 0,
+            limit: Some(50),
+        })
+        .expect("agui.poll_events");
+    called.insert(RpcMethod::AgUiPollEvents.as_str());
+    assert!(!polled.events.is_empty());
+    assert!(polled.next_seq >= 1);
+    assert!(matches!(
+        polled.events[0].event,
+        AgUiEvent::StructuredPanelRendered { .. }
+    ));
+
+    let panel_ack = client
+        .submit_panel_action(&PanelActionCallback {
+            panel_id: "mock-welcome-panel".to_owned(),
+            action_id: "confirm-smoke".to_owned(),
+            form_values: BTreeMap::from([("note".to_owned(), "ok".to_owned())]),
+            submitted_at_ms: 1_765_900_004_000,
+        })
+        .expect("agui.submit_panel_action");
+    called.insert(RpcMethod::AgUiSubmitPanelAction.as_str());
+    assert!(panel_ack.accepted);
+
+    // 12. system.shutdown -> explicit drop(client) -> bounded try_wait -> status.success() -> !sock_path.exists()
+    let shutdown_ack = client
+        .shutdown(&ShutdownRequest {
+            reason: Some("smoke test complete".to_owned()),
+        })
+        .expect("system.shutdown");
+    called.insert(RpcMethod::SystemShutdown.as_str());
+    assert!(shutdown_ack.shutting_down);
+    assert!(!client.is_open());
+    assert!(matches!(
+        client.health(),
+        Err(ClientError::Closed(_))
+    ));
+
+    // Confirm all 21/21 RpcMethod variants were exercised end-to-end.
+    assert_eq!(
+        called.len(),
+        RpcMethod::ALL.len(),
+        "expected all 21 RpcMethod variants to be exercised, got {}",
+        called.len()
+    );
+
+    drop(client);
+
+    let status = daemon.wait_for_exit(SMOKE_TIMEOUT);
+    assert!(
+        status.success(),
+        "guanxid exited with non-zero status {status}\n--- guanxid.log ---\n{}",
+        daemon.log_contents()
+    );
+
+    #[cfg(unix)]
+    assert!(
+        !sock_path.exists(),
+        "Unix socket {} should be removed by guanxid after clean shutdown",
+        sock_path.display()
+    );
+}
+
+#[test]
+fn orchestrator_to_mock_daemon_tcp_smoke() {
+    let tmp_dir = ShortTempDir::new();
+    let args = vec!["--tcp".to_owned(), "127.0.0.1:0".to_owned()];
+    let mut daemon = SpawnedDaemon::spawn(tmp_dir, &args);
+
+    assert_eq!(daemon.ready["transport"], "tcp");
+    let endpoint = daemon.ready["endpoint"]
+        .as_str()
+        .expect("ready.json must contain string endpoint");
+    let addr: SocketAddr = endpoint
+        .parse()
+        .unwrap_or_else(|e| panic!("invalid TCP endpoint {endpoint:?}: {e}"));
+    assert!(addr.ip().is_loopback());
+
+    let mut client = GuanxidRpcClient::connect_tcp(addr, SMOKE_TIMEOUT).expect("connect_tcp");
+    let health = client.health().expect("TCP system.health");
+    assert!(health.ok);
+    assert!(health.mock_mode);
+    assert_eq!(health.contract_version, CONTRACT_VERSION);
+
+    let ack = client
+        .shutdown(&ShutdownRequest {
+            reason: Some("tcp smoke complete".to_owned()),
+        })
+        .expect("TCP system.shutdown");
+    assert!(ack.shutting_down);
+    assert!(!client.is_open());
+
+    drop(client);
+
+    let status = daemon.wait_for_exit(SMOKE_TIMEOUT);
+    assert!(
+        status.success(),
+        "guanxid TCP daemon exited with non-zero status {status}\n--- guanxid.log ---\n{}",
+        daemon.log_contents()
+    );
+}

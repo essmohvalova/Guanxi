@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -276,6 +277,171 @@ def check_schema_fixtures(root: Path, errors: list[str]) -> None:
         )
 
 
+def _strip_inline_code_spans(line: str) -> str:
+    """Remove CommonMark inline code spans (`...`, ``...``) without swallowing unclosed backticks."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if line[i] != "`":
+            out.append(line[i])
+            i += 1
+            continue
+        run_end = i
+        while run_end < n and line[run_end] == "`":
+            run_end += 1
+        tick_len = run_end - i
+        # Find the next exact run of `tick_len` backticks.
+        j = run_end
+        closed = False
+        while j < n:
+            if line[j] == "`":
+                close_end = j
+                while close_end < n and line[close_end] == "`":
+                    close_end += 1
+                if close_end - j == tick_len:
+                    i = close_end
+                    closed = True
+                    break
+                j = close_end
+            else:
+                j += 1
+        if not closed:
+            out.append(line[i:run_end])
+            i = run_end
+    return "".join(out)
+
+
+def _extract_markdown_link_targets(line: str) -> list[str]:
+    """Extract link destinations from inline `[...](target)` / `![...](target)` and `[ref]: target`."""
+    targets: list[str] = []
+
+    ref_match = re.match(r"^\s{0,3}\[[^\]]+\]:\s*(<[^>]+>|\S+)", line)
+    if ref_match:
+        raw = ref_match.group(1).strip()
+        if raw.startswith("<") and raw.endswith(">"):
+            raw = raw[1:-1].strip()
+        if raw:
+            targets.append(raw)
+
+    i = 0
+    n = len(line)
+    while i < n:
+        idx = line.find("](", i)
+        if idx == -1:
+            break
+        pos = idx + 2
+        while pos < n and line[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        if line[pos] == "<":
+            end_angle = line.find(">", pos + 1)
+            if end_angle == -1:
+                i = pos + 1
+                continue
+            dest = line[pos + 1 : end_angle].strip()
+            if dest:
+                targets.append(dest)
+            i = end_angle + 1
+            continue
+
+        start = pos
+        depth = 0
+        while pos < n:
+            ch = line[pos]
+            if ch == "\\" and pos + 1 < n:
+                pos += 2
+                continue
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif ch.isspace() and depth == 0:
+                break
+            pos += 1
+        dest = line[start:pos].strip()
+        if dest:
+            targets.append(dest)
+        i = pos + 1
+
+    return targets
+
+
+def check_docs_relative_links(root: Path, errors: list[str]) -> None:
+    """Verify all relative markdown links in docs/**/*.md resolve inside the repository root."""
+    docs_dir = root / "docs"
+    record_check(errors, docs_dir.is_dir(), "Missing docs/ directory")
+    if not docs_dir.is_dir():
+        return
+
+    root_resolved = root.resolve()
+    md_files = sorted(docs_dir.rglob("*.md"))
+    record_check(errors, len(md_files) >= 1, "Expected >= 1 markdown file under docs/")
+
+    for md_path in md_files:
+        rel_md = md_path.relative_to(root).as_posix()
+        fence_char: str | None = None
+        fence_len = 0
+
+        for lineno, line in enumerate(md_path.read_text(encoding="utf-8").splitlines(), 1):
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+
+            if fence_char is None:
+                if indent <= 3 and (stripped.startswith("```") or stripped.startswith("~~~")):
+                    ch = stripped[0]
+                    run = 0
+                    while run < len(stripped) and stripped[run] == ch:
+                        run += 1
+                    if run >= 3:
+                        fence_char = ch
+                        fence_len = run
+                        continue
+            else:
+                if indent <= 3 and stripped.startswith(fence_char * fence_len):
+                    rest = stripped.lstrip(fence_char)
+                    if not rest.strip():
+                        fence_char = None
+                        fence_len = 0
+                        continue
+                continue
+
+            cleaned = _strip_inline_code_spans(line)
+            for raw_target in _extract_markdown_link_targets(cleaned):
+                lower = raw_target.lower()
+                if (
+                    lower.startswith(("http://", "https://", "mailto:"))
+                    or raw_target.startswith("#")
+                ):
+                    continue
+
+                path_part = raw_target.split("#", 1)[0].split("?", 1)[0]
+                if not path_part:
+                    continue
+
+                decoded = unquote(path_part)
+                if decoded.startswith("/") or lower.startswith("file:"):
+                    errors.append(
+                        f"Forbidden non-relative link in {rel_md}:{lineno}: '{raw_target}' (use a repo-relative path)"
+                    )
+                    continue
+
+                resolved = (md_path.parent / decoded).resolve()
+                if not resolved.is_relative_to(root_resolved):
+                    errors.append(
+                        f"Relative link escapes repository root in {rel_md}:{lineno}: '{raw_target}'"
+                    )
+                    continue
+
+                if not resolved.exists():
+                    errors.append(
+                        f"Broken relative link in {rel_md}:{lineno}: '{raw_target}' -> target not found"
+                    )
+
+
 def run_all_checks(root: Path = ROOT) -> list[str]:
     errors: list[str] = []
     check_root_maps(root, errors)
@@ -285,6 +451,7 @@ def run_all_checks(root: Path = ROOT) -> list[str]:
     check_crate_boundaries(root, errors)
     check_golden_fixtures(root, errors)
     check_schema_fixtures(root, errors)
+    check_docs_relative_links(root, errors)
     return errors
 
 
@@ -296,7 +463,7 @@ def main() -> int:
             print(f"  - {err}")
         return 1
     print(
-        "ARCH FITNESS PASSED (maps, 6 skills, RFC/ADR templates, external docs index, cargo metadata crate boundaries, golden JSON syntax, schema JSON syntax)"
+        "ARCH FITNESS PASSED (maps, 6 skills, RFC/ADR templates, external docs index, cargo metadata crate boundaries, golden JSON syntax, schema JSON syntax, docs relative links)"
     )
     return 0
 

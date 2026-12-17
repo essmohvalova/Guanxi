@@ -22,7 +22,34 @@ python3 -m unittest discover -s bench/tests -v
 echo "=== 5. TypeScript contract-ts & golden schema tests ==="
 node --test packages/contract-ts/test/*.mjs
 
-echo "=== 6. Rust workspace unit tests ==="
+echo "=== 6. Build guanxid binary & run Rust workspace unit + smoke tests ==="
+GUANXID_BIN="$(
+  cargo build -p guanxid --bin guanxid --message-format=json-render-diagnostics \
+    | python3 -c '
+import json, os, sys
+
+exe = None
+for line in sys.stdin:
+    line = line.strip()
+    if not line.startswith("{"):
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if msg.get("reason") != "compiler-artifact":
+        continue
+    target = msg.get("target") or {}
+    if target.get("name") == "guanxid" and "bin" in (target.get("kind") or []) and msg.get("executable"):
+        exe = msg["executable"]
+
+if not exe:
+    sys.exit("ERROR: failed to resolve guanxid executable from cargo build JSON output")
+print(os.path.abspath(exe))
+'
+)"
+test -x "${GUANXID_BIN}"
+export GUANXID_BIN
 cargo test --workspace
 
 echo "=== 7. Contract 0-drift check (JSON Schema + contract-ts) ==="
