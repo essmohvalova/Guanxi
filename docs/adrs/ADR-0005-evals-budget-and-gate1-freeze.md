@@ -14,7 +14,7 @@
 2. `#56` (PR `#61`): оффлайн-генератор `generate_contract` (`fixtures/schema/guanxi-contract-v0.9.schema.json` и `packages/contract-ts/src/index.ts`), 11 golden-фикстур, трёхсторонняя валидация (Rust/Node/Python) и честный гейт `0 drift`.
 3. `#57` (PR `#62`): исполняемый демон `guanxid --mock` (все 8 портов, 21 метод `RpcMethod`, UDS/loopback TCP/stdio).
 
-Финальный PR 4/4 (`#58`) добавляет тонкий синхронный JSON-RPC 2.0 клиент `GuanxidRpcClient` в `crates/guanxi-orchestrator` (без зависимости от `guanxid` в `Cargo.toml`), сквозные `$0` smoke-тесты UDS + loopback TCP в `.github/scripts/unit.sh`, механическую проверку относительных ссылок `docs/**/*.md` в `scripts/arch_fitness.py` и оформляет **Human Decision Gate** по бюджету экспериментальных прогонов `S3–S4` ([evals-methodology-and-budget.md](../experiments/evals-methodology-and-budget.md)).
+Финальный PR 4/4 (`#58`, PR `#63`) добавляет тонкий синхронный JSON-RPC 2.0 клиент `GuanxidRpcClient` в `crates/guanxi-orchestrator` (без зависимости от `guanxid` в `Cargo.toml`), сквозные `$0` smoke-тесты UDS + loopback TCP в `.github/scripts/unit.sh`, механическую проверку относительных ссылок `docs/**/*.md` в `scripts/arch_fitness.py` и оформляет **Human Decision Gate** по бюджету экспериментальных прогонов `S3–S4` ([evals-methodology-and-budget.md](../experiments/evals-methodology-and-budget.md)).
 
 ## Decision
 
@@ -26,7 +26,7 @@
    - **Вариант B (`$450–$650` all-in, резерв / `Cut #5`):** Вариант A + `K=1` frontier spot-check (`M0/M2/M5` + `F0/F1` на `N=80`).
 3. **Двухступенчатый Human Decision Gate (НФТ-8):**
    - Никакого одностороннего утверждения бюджета ИИ-агентом: перевод `ADR-0005` из `Status: Proposed` в `Status: Accepted` и фиксация окончательного выбора в [docs/experiments/evals-methodology-and-budget.md](../experiments/evals-methodology-and-budget.md) выполняются **только** после явного подтверждения бюджета обоими участниками (`@MattoYuzuru` и `@essmohvalova`).
-   - Мёрж PR `#58` и закрытие `#30` выполняются строго после зелёного CI и актуального аппрува партнёра (`@essmohvalova` ↔ `@MattoYuzuru` с учётом `dismiss_stale_reviews_on_push: true` в активном Ruleset `main-protection`).
+   - Мёрж PR `#63` (Issue `#58`) и закрытие `#30` выполняются строго после зелёного CI и актуального аппрува партнёра (`@essmohvalova` ↔ `@MattoYuzuru` с учётом `dismiss_stale_reviews_on_push: true` в активном Ruleset `main-protection`).
 
 ## Rejected Alternatives
 
@@ -47,8 +47,8 @@
 - [x] В `scripts/arch_fitness.py` добавлена проверка относительных markdown-ссылок `docs/**/*.md` (`0` битых ссылок) + unit-тесты в `scripts/tests/test_arch_fitness.py`, актуализированы `docs/README.md`, `docs/architecture/contract-v1-spec.md`, `docs/process/skills-and-workflow.md`, `docs/external/serde-schemars.md` и `docs/adrs/README.md`.
 - [x] `bash .github/scripts/unit.sh`, `env -u GUANXID_BIN cargo test -p guanxi-orchestrator -- --nocapture`, `cargo clippy --workspace --all-targets -- -D warnings` и `git diff --check main HEAD` проходят с кодом `0`.
 - [ ] Пройдены независимые fresh-context ревью (`Gemini 4 Neon Extra High` и `GPT-6.3 Astra high effort`) с закрытием всех подтверждённых замечаний.
-- [ ] **Human Decision Gate (НФТ-8):** `@MattoYuzuru` и `@essmohvalova` явно подтвердили выбор бюджета evals (Вариант A `$155–$220` vs Вариант B `$450–$650`), `ADR-0005` переведён в `Status: Accepted`, выбор зафиксирован в `docs/experiments/evals-methodology-and-budget.md`, и получен актуальный аппрув партнёра на PR `#58`.
+- [ ] **Human Decision Gate (НФТ-8):** `@MattoYuzuru` и `@essmohvalova` явно подтвердили выбор бюджета evals (Вариант A `$155–$220` vs Вариант B `$450–$650`), `ADR-0005` переведён в `Status: Accepted`, выбор зафиксирован в `docs/experiments/evals-methodology-and-budget.md`, и получен актуальный аппрув партнёра на PR `#63` (Issue `#58`).
 
 ## Independent Subagent Review
 
-- **Date:** `2026-12-17` · **Status:** `Pending fresh-context review loops (Phase A: Gemini 4 Neon Extra High; Phase B: GPT-6.3 Astra high effort)`
+- **Phase A · Round 1 (`2026-12-17`, `Gemini 4 Neon Extra High`, fresh context):** `NO-GO` — найдены `4 P1 + 4 P2` (обход дедлайна при slow-drip и недостижимый `EINTR` в `read_until`, переполнение `Instant::now() + Duration::MAX`, CommonMark §4.5 тройные бэктики и escape-and-reenter / `dir/..` / Windows-пути в `arch_fitness.py`, дедлайн-цикл `write`, `[P0]:`/экранированные бэктики, атомарное создание `0o700` в `/tmp` + ранняя RAII-обёртка в `mock_daemon_smoke.rs`, ссылка `PR #58` → `PR #63`). Все 8 замечаний закрыты с регрессионными тестами; запущен Round 2.

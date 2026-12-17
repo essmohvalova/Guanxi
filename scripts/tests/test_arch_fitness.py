@@ -296,16 +296,58 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             outside_file.write_text("# Outside\n", encoding="utf-8")
             ws = outer_path / "repo"
             (ws / "docs").mkdir(parents=True)
+            (ws / "README.md").write_text("# Root\n", encoding="utf-8")
+            symlink_escape = ws / "docs" / "sym.md"
+            symlink_escape.symlink_to(outside_file)
             (ws / "docs" / "escape.md").write_text(
-                "[escape](../../secret.md)\n[abs](/etc/hosts)\n",
+                "\n".join(
+                    [
+                        "[escape](../../secret.md)",
+                        "[reenter](../../repo/README.md)",
+                        "[phantom](does-not-exist/../../README.md)",
+                        "[sym](sym.md)",
+                        "[abs](/etc/hosts)",
+                        "[win-drive](C:/repo/README.md)",
+                        r"[win-slash](sub\target.md)",
+                    ]
+                )
+                + "\n",
                 encoding="utf-8",
             )
             errors: list[str] = []
             arch_fitness.check_docs_relative_links(ws, errors)
             joined = "\n".join(errors)
-            self.assertEqual(len(errors), 2)
-            self.assertIn("escapes repository root", joined)
-            self.assertIn("Forbidden non-relative link", joined)
+            self.assertEqual(len(errors), 7, f"Unexpected errors: {errors}")
+            self.assertIn("../../secret.md", joined)
+            self.assertIn("../../repo/README.md", joined)
+            self.assertIn("does-not-exist/../../README.md", joined)
+            self.assertIn("sym.md", joined)
+            self.assertIn("/etc/hosts", joined)
+            self.assertIn("C:/repo/README.md", joined)
+            self.assertIn(r"sub\target.md", joined)
+
+    def test_inline_triple_backticks_escaped_backticks_and_non_links_handled_accurately(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            (ws / "docs").mkdir(parents=True)
+            (ws / "docs" / "edge.md").write_text(
+                "\n".join(
+                    [
+                        "```inline``` [broken-after-triple](missing1.md)",
+                        r"Use \` ticks [broken-after-escaped](missing2.md) \` end",
+                        "[P0]: critical blocker note with multiple words",
+                        "unmatched foo](not-a-link.md) and [unclosed](still-not-closed",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            arch_fitness.check_docs_relative_links(ws, errors)
+            joined = "\n".join(errors)
+            self.assertEqual(len(errors), 2, f"Expected exactly 2 broken links, got: {errors}")
+            self.assertIn("missing1.md", joined)
+            self.assertIn("missing2.md", joined)
 
 
 if __name__ == "__main__":

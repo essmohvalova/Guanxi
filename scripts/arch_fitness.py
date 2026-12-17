@@ -278,11 +278,15 @@ def check_schema_fixtures(root: Path, errors: list[str]) -> None:
 
 
 def _strip_inline_code_spans(line: str) -> str:
-    """Remove CommonMark inline code spans (`...`, ``...``) without swallowing unclosed backticks."""
+    """Remove CommonMark inline code spans (`...`, ``...``) while respecting backslash escapes."""
     out: list[str] = []
     i = 0
     n = len(line)
     while i < n:
+        if line[i] == "\\" and i + 1 < n and line[i + 1] == "`":
+            out.append("\\`")
+            i += 2
+            continue
         if line[i] != "`":
             out.append(line[i])
             i += 1
@@ -291,7 +295,7 @@ def _strip_inline_code_spans(line: str) -> str:
         while run_end < n and line[run_end] == "`":
             run_end += 1
         tick_len = run_end - i
-        # Find the next exact run of `tick_len` backticks.
+        # Find the next exact run of `tick_len` backticks (CommonMark §6.1: backslashes are literal inside code spans).
         j = run_end
         closed = False
         while j < n:
@@ -312,11 +316,47 @@ def _strip_inline_code_spans(line: str) -> str:
     return "".join(out)
 
 
+def _has_matching_unescaped_open_bracket(line: str, close_idx: int) -> bool:
+    """Return True if `]` at `close_idx` is unescaped and has a matching unescaped `[` before it."""
+    bs = 0
+    k = close_idx - 1
+    while k >= 0 and line[k] == "\\":
+        bs += 1
+        k -= 1
+    if bs % 2 == 1:
+        return False
+
+    depth = 0
+    pos = close_idx - 1
+    while pos >= 0:
+        ch = line[pos]
+        if ch in ("[", "]"):
+            esc = 0
+            p = pos - 1
+            while p >= 0 and line[p] == "\\":
+                esc += 1
+                p -= 1
+            if esc % 2 == 0:
+                if ch == "]":
+                    depth += 1
+                elif depth == 0:
+                    return True
+                else:
+                    depth -= 1
+        pos -= 1
+    return False
+
+
+_REF_DEF_RE = re.compile(
+    r'^\s{0,3}\[[^\]]+\]:\s*(<[^>]+>|[^\s<>]+)(?:\s+(?:"[^"]*"|\'[^\']*\'|\([^)]*\)))?\s*$'
+)
+
+
 def _extract_markdown_link_targets(line: str) -> list[str]:
-    """Extract link destinations from inline `[...](target)` / `![...](target)` and `[ref]: target`."""
+    """Extract link destinations from inline `[...](target)` / `![...](target)` and CommonMark `[ref]: target`."""
     targets: list[str] = []
 
-    ref_match = re.match(r"^\s{0,3}\[[^\]]+\]:\s*(<[^>]+>|\S+)", line)
+    ref_match = _REF_DEF_RE.match(line)
     if ref_match:
         raw = ref_match.group(1).strip()
         if raw.startswith("<") and raw.endswith(">"):
@@ -330,6 +370,9 @@ def _extract_markdown_link_targets(line: str) -> list[str]:
         idx = line.find("](", i)
         if idx == -1:
             break
+        if not _has_matching_unescaped_open_bracket(line, idx):
+            i = idx + 2
+            continue
         pos = idx + 2
         while pos < n and line[pos].isspace():
             pos += 1
@@ -340,10 +383,14 @@ def _extract_markdown_link_targets(line: str) -> list[str]:
             if end_angle == -1:
                 i = pos + 1
                 continue
+            close_paren = line.find(")", end_angle + 1)
+            if close_paren == -1:
+                i = end_angle + 1
+                continue
             dest = line[pos + 1 : end_angle].strip()
             if dest:
                 targets.append(dest)
-            i = end_angle + 1
+            i = close_paren + 1
             continue
 
         start = pos
@@ -363,11 +410,36 @@ def _extract_markdown_link_targets(line: str) -> list[str]:
                 break
             pos += 1
         dest = line[start:pos].strip()
+        # Require a matching closing `)` on the same line (after optional title).
+        close_pos = pos
+        while close_pos < n and line[close_pos] != ")":
+            if line[close_pos] == "\\" and close_pos + 1 < n:
+                close_pos += 2
+                continue
+            close_pos += 1
+        if close_pos >= n:
+            i = idx + 2
+            continue
         if dest:
             targets.append(dest)
-        i = pos + 1
+        i = close_pos + 1
 
     return targets
+
+
+def _lexically_escapes_repo_root(rel_parent: Path, rel_target: str) -> bool:
+    """Return True if walking `rel_target` from `rel_parent` ever traverses above repo root depth 0."""
+    depth = len([p for p in rel_parent.parts if p not in ("", ".")])
+    for seg in rel_target.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            depth -= 1
+            if depth < 0:
+                return True
+        else:
+            depth += 1
+    return False
 
 
 def check_docs_relative_links(root: Path, errors: list[str]) -> None:
@@ -383,6 +455,7 @@ def check_docs_relative_links(root: Path, errors: list[str]) -> None:
 
     for md_path in md_files:
         rel_md = md_path.relative_to(root).as_posix()
+        rel_parent = md_path.relative_to(root).parent
         fence_char: str | None = None
         fence_len = 0
 
@@ -396,7 +469,8 @@ def check_docs_relative_links(root: Path, errors: list[str]) -> None:
                     run = 0
                     while run < len(stripped) and stripped[run] == ch:
                         run += 1
-                    if run >= 3:
+                    # CommonMark §4.5: backtick code fence info strings cannot contain backticks.
+                    if run >= 3 and (ch != "`" or "`" not in stripped[run:]):
                         fence_char = ch
                         fence_len = run
                         continue
@@ -423,23 +497,37 @@ def check_docs_relative_links(root: Path, errors: list[str]) -> None:
                     continue
 
                 decoded = unquote(path_part)
-                if decoded.startswith("/") or lower.startswith("file:"):
+                if (
+                    decoded.startswith("/")
+                    or "\\" in decoded
+                    or re.match(r"^[a-zA-Z]:", decoded) is not None
+                    or Path(decoded).is_absolute()
+                    or lower.startswith("file:")
+                ):
                     errors.append(
-                        f"Forbidden non-relative link in {rel_md}:{lineno}: '{raw_target}' (use a repo-relative path)"
+                        f"Forbidden non-relative link in {rel_md}:{lineno}: '{raw_target}' (use a POSIX repo-relative path)"
                     )
                     continue
 
-                resolved = (md_path.parent / decoded).resolve()
-                if not resolved.is_relative_to(root_resolved):
+                if _lexically_escapes_repo_root(rel_parent, decoded):
                     errors.append(
                         f"Relative link escapes repository root in {rel_md}:{lineno}: '{raw_target}'"
                     )
                     continue
 
-                if not resolved.exists():
+                try:
+                    resolved = (md_path.parent / decoded).resolve(strict=True)
+                except (FileNotFoundError, NotADirectoryError, RuntimeError, OSError):
                     errors.append(
                         f"Broken relative link in {rel_md}:{lineno}: '{raw_target}' -> target not found"
                     )
+                    continue
+
+                if not resolved.is_relative_to(root_resolved):
+                    errors.append(
+                        f"Relative link escapes repository root in {rel_md}:{lineno}: '{raw_target}'"
+                    )
+                    continue
 
 
 def run_all_checks(root: Path = ROOT) -> list[str]:

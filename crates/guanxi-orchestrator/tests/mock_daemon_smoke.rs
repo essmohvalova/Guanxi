@@ -8,8 +8,11 @@
 //!   cleans up child processes + temp dirs via RAII `Drop`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, DirBuilder, File};
+use std::io;
 use std::net::SocketAddr;
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -140,17 +143,25 @@ struct ShortTempDir {
 
 impl ShortTempDir {
     fn new() -> Self {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         #[cfg(unix)]
         let base = PathBuf::from("/tmp");
         #[cfg(not(unix))]
         let base = std::env::temp_dir();
 
-        let dir = base.join(format!("gx-{pid}-{seq}"));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create short smoke temp dir");
-        Self { path: dir }
+        for _ in 0..64 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("gx-{pid}-{seq}"));
+            let mut builder = DirBuilder::new();
+            #[cfg(unix)]
+            builder.mode(0o700);
+            match builder.create(&dir) {
+                Ok(()) => return Self { path: dir },
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("failed to create short smoke temp dir {}: {err}", dir.display()),
+            }
+        }
+        panic!("exhausted unique /tmp directory attempts for guanxid smoke test");
     }
 
     fn join(&self, name: &str) -> PathBuf {
@@ -193,14 +204,30 @@ impl SpawnedDaemon {
             .stdout(Stdio::from(log_stdout))
             .stderr(Stdio::from(log_stderr));
 
-        let mut child = cmd.spawn().unwrap_or_else(|e| {
+        let child = cmd.spawn().unwrap_or_else(|e| {
             panic!("failed to spawn {}: {e}", bin.display());
         });
 
+        // Attach child to RAII Drop guard immediately so any panic during ready.json polling
+        // still kills & reaps the daemon before deleting `_tmp_dir`.
+        let mut daemon = Self {
+            child: Some(child),
+            log_path,
+            ready: serde_json::Value::Null,
+            _tmp_dir: tmp_dir,
+        };
+
         let deadline = Instant::now() + SMOKE_TIMEOUT;
         let ready = loop {
-            if let Some(status) = child.try_wait().expect("poll child status") {
-                let log = read_log(&log_path);
+            if let Some(status) = daemon
+                .child
+                .as_mut()
+                .expect("child present during startup")
+                .try_wait()
+                .expect("poll child status")
+            {
+                daemon.child = None;
+                let log = read_log(&daemon.log_path);
                 panic!(
                     "guanxid exited early with {status} before writing ready.json\n--- guanxid.log ---\n{log}"
                 );
@@ -217,9 +244,7 @@ impl SpawnedDaemon {
             }
 
             if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                let log = read_log(&log_path);
+                let log = read_log(&daemon.log_path);
                 panic!(
                     "timed out waiting for {} within {:?}\n--- guanxid.log ---\n{log}",
                     ready_path.display(),
@@ -230,12 +255,8 @@ impl SpawnedDaemon {
             thread::sleep(POLL_INTERVAL);
         };
 
-        Self {
-            child: Some(child),
-            log_path,
-            ready,
-            _tmp_dir: tmp_dir,
-        }
+        daemon.ready = ready;
+        daemon
     }
 
     fn wait_for_exit(&mut self, timeout: Duration) -> ExitStatus {

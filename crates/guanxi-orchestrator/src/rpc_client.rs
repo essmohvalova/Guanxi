@@ -1,10 +1,10 @@
 //! Thin synchronous NDJSON JSON-RPC 2.0 client for `guanxid` (`Contract v0.9.0`).
 //!
 //! Strictly depends only on `guanxi-contract` and `serde_json` (zero `guanxid` or async runtime
-//! dependencies), enforces bounded `<= 1 MiB` streaming frame reads, maps `WouldBlock`/`TimedOut`
-//! consistently across macOS and Linux `SO_RCVTIMEO`/`SO_SNDTIMEO`, and poisons the connection on
-//! unrecoverable transport or protocol desynchronization while keeping it reusable after
-//! application-level [`ClientError::Rpc`] responses.
+//! dependencies), enforces bounded `<= 1 MiB` streaming frame reads and deadline-bounded writes,
+//! maps `WouldBlock`/`TimedOut` consistently across macOS and Linux `SO_RCVTIMEO`/`SO_SNDTIMEO`,
+//! and poisons the connection on unrecoverable transport or protocol desynchronization while
+//! keeping it reusable after application-level [`ClientError::Rpc`] responses.
 
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -37,7 +37,7 @@ use guanxi_contract::vault_ipc::{VaultResolveRequest, VaultResolveResult};
 /// cannot leak into diagnostic logs.
 #[derive(Debug)]
 pub enum ClientError {
-    /// Invalid client configuration or call argument (e.g., zero timeout or non-loopback address).
+    /// Invalid client configuration or call argument (e.g., zero/overflowing timeout or non-loopback address).
     InvalidConfig(String),
     /// Connect, read, or write timed out (`TimedOut` or `WouldBlock`).
     Timeout,
@@ -98,6 +98,14 @@ impl TransportStream {
             #[cfg(unix)]
             Self::Unix(s) => s.set_read_timeout(timeout),
             Self::Tcp(s) => s.set_read_timeout(timeout),
+        }
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_write_timeout(timeout),
+            Self::Tcp(s) => s.set_write_timeout(timeout),
         }
     }
 
@@ -182,7 +190,7 @@ macro_rules! call_typed_with_params {
 impl GuanxidRpcClient {
     /// Connects to a local `guanxid` Unix domain socket (`#[cfg(unix)]`).
     ///
-    /// Rejects `timeout.is_zero()` strictly before opening any socket.
+    /// Rejects `timeout.is_zero()` and overflowing durations strictly before opening any socket.
     #[cfg(unix)]
     pub fn connect_unix(path: impl AsRef<Path>, timeout: Duration) -> Result<Self, ClientError> {
         validate_timeout(timeout)?;
@@ -205,7 +213,8 @@ impl GuanxidRpcClient {
 
     /// Connects to a local loopback `guanxid` TCP endpoint (e.g. `127.0.0.1:<port>` or `[::1]:<port>`).
     ///
-    /// Rejects `timeout.is_zero()` and any non-loopback IP strictly before opening any socket.
+    /// Rejects `timeout.is_zero()`, overflowing durations, and any non-loopback IP strictly before
+    /// opening any socket.
     pub fn connect_tcp(addr: SocketAddr, timeout: Duration) -> Result<Self, ClientError> {
         validate_timeout(timeout)?;
         if !addr.ip().is_loopback() {
@@ -266,6 +275,12 @@ impl GuanxidRpcClient {
         self.writer.shutdown_both();
     }
 
+    fn compute_deadline(&self) -> Result<Instant, ClientError> {
+        Instant::now()
+            .checked_add(self.timeout)
+            .ok_or_else(|| ClientError::InvalidConfig("timeout overflows monotonic clock".into()))
+    }
+
     fn send_request(
         &mut self,
         method: &str,
@@ -305,14 +320,12 @@ impl GuanxidRpcClient {
             )));
         }
 
+        let deadline = self.compute_deadline()?;
         self.next_id = next_id;
 
-        if let Err(err) = self.writer.write_all(&wire).and_then(|()| self.writer.flush()) {
-            self.poison();
-            return Err(map_transport_io_error(err));
-        }
+        self.write_bounded_frame(&wire, deadline)?;
 
-        let raw_frame = self.read_bounded_frame()?;
+        let raw_frame = self.read_bounded_frame(deadline)?;
         let line = strip_crlf(&raw_frame);
 
         let text = match std::str::from_utf8(line) {
@@ -365,60 +378,56 @@ impl GuanxidRpcClient {
         }
     }
 
-    fn read_bounded_frame(&mut self) -> Result<Vec<u8>, ClientError> {
-        let mut buf = Vec::new();
-        let deadline = Instant::now() + self.timeout;
+    fn write_bounded_frame(&mut self, mut remaining: &[u8], deadline: Instant) -> Result<(), ClientError> {
         let mut timeout_narrowed = false;
+        let mut first_attempt = true;
 
-        loop {
-            let remaining_budget = (MAX_FRAME_BYTES + 1).saturating_sub(buf.len());
-            if remaining_budget == 0 {
-                self.poison();
-                return Err(ClientError::Protocol(format!(
-                    "JSON-RPC response frame exceeds {MAX_FRAME_BYTES} byte limit"
-                )));
+        while !remaining.is_empty() {
+            if !first_attempt {
+                let rem_time = deadline.saturating_duration_since(Instant::now());
+                if rem_time.is_zero() {
+                    self.poison();
+                    return Err(ClientError::Timeout);
+                }
+                if let Err(err) = self.writer.set_write_timeout(Some(rem_time)) {
+                    self.poison();
+                    return Err(ClientError::Io(err));
+                }
+                timeout_narrowed = true;
             }
+            first_attempt = false;
 
-            let read_res = (&mut self.reader)
-                .take(remaining_budget as u64)
-                .read_until(b'\n', &mut buf);
-
-            match read_res {
+            match self.writer.write(remaining) {
                 Ok(0) => {
                     self.poison();
-                    if buf.is_empty() {
-                        return Err(ClientError::Disconnected(
-                            "peer closed connection before sending JSON-RPC response".into(),
-                        ));
-                    }
-                    return Err(ClientError::Protocol(
-                        "unexpected EOF before trailing newline in JSON-RPC response".into(),
+                    return Err(ClientError::Disconnected(
+                        "socket closed while writing JSON-RPC request".into(),
                     ));
                 }
-                Ok(_) => {
-                    if buf.len() > MAX_FRAME_BYTES {
-                        self.poison();
-                        return Err(ClientError::Protocol(format!(
-                            "JSON-RPC response frame exceeds {MAX_FRAME_BYTES} byte limit"
-                        )));
-                    }
-                    if buf.ends_with(b"\n") {
-                        break;
-                    }
-                    // `read_until` returned without `\n` and below `MAX_FRAME_BYTES + 1`,
-                    // which occurs strictly on mid-frame EOF.
+                Ok(n) => {
+                    remaining = &remaining[n..];
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
                     self.poison();
-                    return Err(ClientError::Protocol(
-                        "unexpected EOF before trailing newline in JSON-RPC response".into(),
-                    ));
+                    return Err(map_transport_io_error(err));
                 }
+            }
+        }
+
+        loop {
+            match self.writer.flush() {
+                Ok(()) => break,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {
-                    let remaining_time = deadline.saturating_duration_since(Instant::now());
-                    if remaining_time.is_zero() {
+                    let rem_time = deadline.saturating_duration_since(Instant::now());
+                    if rem_time.is_zero() {
                         self.poison();
                         return Err(ClientError::Timeout);
                     }
-                    let _ = self.reader.get_ref().set_read_timeout(Some(remaining_time));
+                    if let Err(set_err) = self.writer.set_write_timeout(Some(rem_time)) {
+                        self.poison();
+                        return Err(ClientError::Io(set_err));
+                    }
                     timeout_narrowed = true;
                 }
                 Err(err) => {
@@ -429,7 +438,99 @@ impl GuanxidRpcClient {
         }
 
         if timeout_narrowed {
-            let _ = self.reader.get_ref().set_read_timeout(Some(self.timeout));
+            if let Err(err) = self.writer.set_write_timeout(Some(self.timeout)) {
+                self.poison();
+                return Err(ClientError::Io(err));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn read_bounded_frame(&mut self, deadline: Instant) -> Result<Vec<u8>, ClientError> {
+        let mut buf = Vec::new();
+        let mut timeout_narrowed = false;
+        let mut first_fill = true;
+
+        loop {
+            let remaining_budget = (MAX_FRAME_BYTES + 1).saturating_sub(buf.len());
+            if remaining_budget == 0 {
+                self.poison();
+                return Err(ClientError::Protocol(format!(
+                    "JSON-RPC response frame exceeds {MAX_FRAME_BYTES} byte limit"
+                )));
+            }
+
+            if self.reader.buffer().is_empty() {
+                let rem_time = deadline.saturating_duration_since(Instant::now());
+                if rem_time.is_zero() {
+                    self.poison();
+                    return Err(ClientError::Timeout);
+                }
+                if !first_fill {
+                    if let Err(err) = self.reader.get_ref().set_read_timeout(Some(rem_time)) {
+                        self.poison();
+                        return Err(ClientError::Io(err));
+                    }
+                    timeout_narrowed = true;
+                }
+                first_fill = false;
+            }
+
+            let available = match self.reader.fill_buf() {
+                Ok(chunk) => chunk,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                    first_fill = false;
+                    continue;
+                }
+                Err(err) => {
+                    self.poison();
+                    return Err(map_transport_io_error(err));
+                }
+            };
+
+            if available.is_empty() {
+                self.poison();
+                if buf.is_empty() {
+                    return Err(ClientError::Disconnected(
+                        "peer closed connection before sending JSON-RPC response".into(),
+                    ));
+                }
+                return Err(ClientError::Protocol(
+                    "unexpected EOF before trailing newline in JSON-RPC response".into(),
+                ));
+            }
+
+            let window = &available[..available.len().min(remaining_budget)];
+            if let Some(nl_pos) = window.iter().position(|&b| b == b'\n') {
+                let used = nl_pos + 1;
+                buf.extend_from_slice(&window[..used]);
+                self.reader.consume(used);
+                if buf.len() > MAX_FRAME_BYTES {
+                    self.poison();
+                    return Err(ClientError::Protocol(format!(
+                        "JSON-RPC response frame exceeds {MAX_FRAME_BYTES} byte limit"
+                    )));
+                }
+                break;
+            }
+
+            let used = window.len();
+            buf.extend_from_slice(window);
+            self.reader.consume(used);
+            if buf.len() > MAX_FRAME_BYTES {
+                self.poison();
+                return Err(ClientError::Protocol(format!(
+                    "JSON-RPC response frame exceeds {MAX_FRAME_BYTES} byte limit"
+                )));
+            }
+        }
+
+        if timeout_narrowed {
+            if let Err(err) = self.reader.get_ref().set_read_timeout(Some(self.timeout)) {
+                self.poison();
+                return Err(ClientError::Io(err));
+            }
         }
 
         Ok(buf)
@@ -635,6 +736,11 @@ fn validate_timeout(timeout: Duration) -> Result<(), ClientError> {
             "timeout must be non-zero".into(),
         ));
     }
+    if Instant::now().checked_add(timeout).is_none() {
+        return Err(ClientError::InvalidConfig(
+            "timeout is too large and overflows monotonic clock".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -706,17 +812,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_zero_timeout_before_opening_socket() {
+    fn rejects_zero_and_overflowing_timeout_before_opening_socket() {
         let addr: SocketAddr = "127.0.0.1:9".parse().expect("valid loopback addr");
-        let err = GuanxidRpcClient::connect_tcp(addr, Duration::ZERO)
-            .expect_err("zero TCP timeout must be rejected");
-        assert!(matches!(err, ClientError::InvalidConfig(_)));
+        for bad_timeout in [Duration::ZERO, Duration::MAX] {
+            let err = GuanxidRpcClient::connect_tcp(addr, bad_timeout)
+                .expect_err("invalid TCP timeout must be rejected");
+            assert!(matches!(err, ClientError::InvalidConfig(_)));
 
-        #[cfg(unix)]
-        {
-            let err_unix = GuanxidRpcClient::connect_unix("/tmp/nonexistent-gx.sock", Duration::ZERO)
-                .expect_err("zero Unix timeout must be rejected");
-            assert!(matches!(err_unix, ClientError::InvalidConfig(_)));
+            #[cfg(unix)]
+            {
+                let err_unix =
+                    GuanxidRpcClient::connect_unix("/tmp/nonexistent-gx.sock", bad_timeout)
+                        .expect_err("invalid Unix timeout must be rejected");
+                assert!(matches!(err_unix, ClientError::InvalidConfig(_)));
+            }
         }
     }
 
@@ -745,6 +854,76 @@ mod tests {
         assert!(matches!(second, ClientError::Closed(_)));
 
         handle.join().expect("server thread join");
+    }
+
+    #[test]
+    fn enforces_overall_deadline_against_slow_drip_peer_and_poisons() {
+        let (addr, handle) = spawn_scripted_tcp_server(|mut stream| {
+            let _ = read_one_line(&mut stream);
+            // Dribble 1 byte every 35 ms (well below the 100 ms per-call timeout) so a naive
+            // SO_RCVTIMEO-only loop would reset on every chunk and never time out.
+            for _ in 0..20 {
+                if stream.write_all(b"{").is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                thread::sleep(Duration::from_millis(35));
+            }
+        });
+
+        let start = Instant::now();
+        let mut client =
+            GuanxidRpcClient::connect_tcp(addr, Duration::from_millis(100)).expect("connect tcp");
+        let err = client
+            .call_raw("system.health", None)
+            .expect_err("slow-drip peer must time out within overall deadline");
+        assert!(
+            matches!(err, ClientError::Timeout),
+            "expected Timeout on slow-drip peer, got {err:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "slow-drip timeout took too long: {:?}",
+            start.elapsed()
+        );
+        assert!(!client.is_open());
+        assert!(matches!(
+            client.call_raw("system.health", None),
+            Err(ClientError::Closed(_))
+        ));
+
+        handle.join().expect("server thread join");
+    }
+
+    #[test]
+    fn poisons_connection_on_write_failure() {
+        let (addr, handle) = spawn_scripted_tcp_server(|stream| {
+            // Immediately drop accepted socket so the client encounters a write/broken-pipe or
+            // reset failure when pushing a large payload.
+            let _ = stream.shutdown(Shutdown::Both);
+            drop(stream);
+        });
+
+        let mut client =
+            GuanxidRpcClient::connect_tcp(addr, Duration::from_millis(200)).expect("connect tcp");
+        handle.join().expect("server thread join");
+
+        // Give the kernel loopback stack a brief moment to process FIN/RST before writing a
+        // payload large enough to trigger BrokenPipe/ConnectionReset on write_bounded_frame.
+        thread::sleep(Duration::from_millis(20));
+        let big_payload = serde_json::json!({ "pad": "x".repeat(512 * 1024) });
+        let err = client
+            .call_raw("system.health", Some(big_payload))
+            .expect_err("write to closed peer must fail");
+        assert!(
+            matches!(err, ClientError::Disconnected(_) | ClientError::Io(_)),
+            "expected Disconnected or Io on write failure, got {err:?}"
+        );
+        assert!(!client.is_open());
+        assert!(matches!(
+            client.call_raw("system.health", None),
+            Err(ClientError::Closed(_))
+        ));
     }
 
     #[test]
@@ -892,9 +1071,29 @@ mod tests {
         ));
         handle.join().expect("server thread join");
 
-        // 2. Exact MAX_FRAME_BYTES frame (including '\n') succeeds.
+        // 2. Exact MAX_FRAME_BYTES + 1 frame WITH trailing '\n' -> Protocol + poison.
         let prefix = r#"{"jsonrpc":"2.0","id":1,"result":""#;
         let suffix = "\"}\n";
+        let over_pad_len = MAX_FRAME_BYTES + 1 - prefix.len() - suffix.len();
+        let over_frame = format!("{prefix}{}{suffix}", "x".repeat(over_pad_len));
+        assert_eq!(over_frame.len(), MAX_FRAME_BYTES + 1);
+
+        let (addr_over, handle_over) = spawn_scripted_tcp_server(move |mut stream| {
+            let _ = read_one_line(&mut stream);
+            let _ = stream.write_all(over_frame.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let mut client_over =
+            GuanxidRpcClient::connect_tcp(addr_over, Duration::from_secs(2)).expect("connect");
+        let err_over = client_over
+            .call_raw("system.health", None)
+            .expect_err("MAX_FRAME_BYTES + 1 frame with newline must fail");
+        assert!(matches!(err_over, ClientError::Protocol(_)));
+        assert!(!client_over.is_open());
+        handle_over.join().expect("server thread join");
+
+        // 3. Exact MAX_FRAME_BYTES frame (including '\n') succeeds.
         let pad_len = MAX_FRAME_BYTES - prefix.len() - suffix.len();
         let exact_frame = format!("{prefix}{}{suffix}", "x".repeat(pad_len));
         assert_eq!(exact_frame.len(), MAX_FRAME_BYTES);
