@@ -8,6 +8,7 @@
 |---|---|---|---|---|
 | AWS Cedar | MVP (`P0`) | `cedar-policy` (Rust) | [aws-cedar.md](aws-cedar.md) | https://www.cedarpolicy.com |
 | `serde` + `serde_json` + `schemars` | MVP (`P0`) | `serde 1.0.x` + `schemars 1.2.x` (Draft 2020-12) | [serde-schemars.md](serde-schemars.md) | https://serde.rs · https://graham.cool/schemars |
+| `tokio` + `libc` (IPC runtime) | MVP (`P0`) | `tokio 1.x` (без `io-std`) + `libc 0.2.x` (Unix) | [tokio-libc.md](tokio-libc.md) | https://docs.rs/tokio · https://docs.rs/libc |
 | `iroh` P2P Mesh | MVP (`P0`) | `v1.7.x` (Rust) | [iroh.md](iroh.md) | https://www.iroh.computer |
 | SQLCipher + `sqlite-vec` | MVP (`P0`) | `sqlite-vec v0.1.9` | [sqlcipher-sqlite-vec.md](sqlcipher-sqlite-vec.md) | https://github.com/asg017/sqlite-vec |
 | DuckDB + Parquet | MVP (`P0`) | `DuckDB 2.0 LTS` | [duckdb-parquet.md](duckdb-parquet.md) | https://duckdb.org |

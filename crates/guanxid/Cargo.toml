@@ -4,5 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Guanxi Tier-0 TCB microkernel daemon (Cedar, Vault, Governor, Mesh)"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dependencies]
 guanxi-contract = { path = "../guanxi-contract" }
+serde_json = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "signal", "sync", "time", "macros"] }

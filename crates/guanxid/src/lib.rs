@@ -1,4 +1,9 @@
-//! Guanxi Tier-0 microkernel daemon (`guanxid`) — S0 workspace foundation.
+//! Guanxi Tier-0 microkernel daemon (`guanxid`) — Gate 1 mock daemon foundation.
+
+pub mod cli;
+pub mod engine;
+pub mod rpc;
+pub mod transport;
 
 use guanxi_contract::{LeaseScope, TrustLevel};
 
