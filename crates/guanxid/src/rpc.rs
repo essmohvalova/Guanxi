@@ -40,30 +40,8 @@ pub struct DispatchOutcome {
 
 impl DispatchOutcome {
     fn error(id: Option<RpcId>, code: RpcErrorCode, message: impl Into<String>) -> Self {
-        let resp = RpcResponse::err(
-            id,
-            RpcErrorObject {
-                code,
-                message: message.into(),
-                data: None,
-            },
-        );
-        let bounded = if serialized_wire_len(&resp).is_ok_and(|len| len <= MAX_FRAME_BYTES) {
-            resp
-        } else {
-            RpcResponse::err(
-                None,
-                RpcErrorObject {
-                    code,
-                    message: format!(
-                        "serialized RPC response exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES}) limit"
-                    ),
-                    data: None,
-                },
-            )
-        };
         Self {
-            response: Some(bounded),
+            response: Some(fit_error_response(id, code, message.into(), None)),
             shutdown_requested: false,
         }
     }
@@ -504,34 +482,73 @@ fn decimal_digits(mut n: u64) -> usize {
     digits
 }
 
+fn compact_error_message(code: RpcErrorCode) -> &'static str {
+    match code {
+        RpcErrorCode::PARSE_ERROR => "parse error",
+        RpcErrorCode::INVALID_REQUEST => "invalid request",
+        RpcErrorCode::METHOD_NOT_FOUND => "method not found",
+        RpcErrorCode::INVALID_PARAMS => "invalid params",
+        RpcErrorCode::CAPACITY_LIMIT_EXCEEDED => "response exceeds MAX_FRAME_BYTES",
+        _ => "error response exceeds MAX_FRAME_BYTES",
+    }
+}
+
+fn fit_error_response(
+    id: Option<RpcId>,
+    code: RpcErrorCode,
+    message: String,
+    data: Option<serde_json::Value>,
+) -> RpcResponse {
+    let full = RpcResponse::err(
+        id.clone(),
+        RpcErrorObject {
+            code,
+            message,
+            data,
+        },
+    );
+    if serialized_wire_len(&full).is_ok_and(|len| len <= MAX_FRAME_BYTES) {
+        return full;
+    }
+
+    let compact_msg = compact_error_message(code);
+    if id.is_some() {
+        let compact_with_id = RpcResponse::err(
+            id,
+            RpcErrorObject {
+                code,
+                message: compact_msg.to_owned(),
+                data: None,
+            },
+        );
+        if serialized_wire_len(&compact_with_id).is_ok_and(|len| len <= MAX_FRAME_BYTES) {
+            return compact_with_id;
+        }
+    }
+
+    RpcResponse::err(
+        None,
+        RpcErrorObject {
+            code,
+            message: compact_msg.to_owned(),
+            data: None,
+        },
+    )
+}
+
 fn build_oversized_response_error(
     id: Option<RpcId>,
     method: RpcMethod,
     message: String,
 ) -> RpcResponse {
-    let err_resp = RpcResponse::err(
+    fit_error_response(
         id,
-        RpcErrorObject {
-            code: RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
-            message,
-            data: Some(serde_json::json!({
-                "max_frame_bytes": MAX_FRAME_BYTES,
-                "method": method.as_str(),
-            })),
-        },
-    );
-    if serialized_wire_len(&err_resp).is_ok_and(|len| len <= MAX_FRAME_BYTES) {
-        return err_resp;
-    }
-    RpcResponse::err(
-        None,
-        RpcErrorObject {
-            code: RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
-            message: format!(
-                "serialized RPC response exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES}) limit"
-            ),
-            data: None,
-        },
+        RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
+        message,
+        Some(serde_json::json!({
+            "max_frame_bytes": MAX_FRAME_BYTES,
+            "method": method.as_str(),
+        })),
     )
 }
 
@@ -542,14 +559,22 @@ fn enforce_response_frame_limit(
 ) -> RpcResponse {
     match serialized_wire_len(&resp) {
         Ok(len) if len <= MAX_FRAME_BYTES => resp,
-        Ok(_) => build_oversized_response_error(
-            id,
-            method,
-            format!(
-                "serialized RPC response for '{}' exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES}) limit",
-                method.as_str()
+        Ok(_) => match resp {
+            RpcResponse::Err(err) => fit_error_response(
+                id,
+                err.error.code,
+                compact_error_message(err.error.code).to_owned(),
+                None,
             ),
-        ),
+            RpcResponse::Ok(_) => build_oversized_response_error(
+                id,
+                method,
+                format!(
+                    "serialized RPC response for '{}' exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES}) limit",
+                    method.as_str()
+                ),
+            ),
+        },
         Err(_) => build_oversized_response_error(
             id,
             method,
@@ -1161,6 +1186,48 @@ mod tests {
                 assert_eq!(e.error.code, RpcErrorCode::CAPACITY_LIMIT_EXCEEDED);
             }
             other => panic!("expected fallback Err with id: null, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn oversized_error_responses_preserve_recoverable_request_ids() {
+        let engine = new_engine();
+
+        // Case 1: Unknown method ~1 MiB with id: 1 must return compact -32601 preserving id: 1.
+        let huge_method = "m".repeat(MAX_FRAME_BYTES - 70);
+        let req_unknown = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"{huge_method}"}}"#
+        );
+        assert!(req_unknown.len() < MAX_FRAME_BYTES);
+        let out_unknown = dispatch_frame(&engine, req_unknown.as_bytes());
+        let resp_unknown = out_unknown.response.expect("unknown method error response");
+        assert!(serialized_wire_len(&resp_unknown).expect("serialize") <= MAX_FRAME_BYTES);
+        match resp_unknown {
+            RpcResponse::Err(e) => {
+                assert_eq!(e.id, Some(RpcId::Number(1)));
+                assert_eq!(e.error.code, RpcErrorCode::METHOD_NOT_FOUND);
+                assert!(e.error.data.is_none());
+            }
+            other => panic!("expected compact Err(-32601) preserving id 1, got {other:?}"),
+        }
+
+        // Case 2: system.version with string id of MAX_FRAME_BYTES - 150 bytes must return
+        // compact -32007 (data: None) preserving the original string id.
+        let recoverable_id = "r".repeat(MAX_FRAME_BYTES - 150);
+        let req_version = format!(
+            r#"{{"jsonrpc":"2.0","id":"{recoverable_id}","method":"system.version"}}"#
+        );
+        assert!(req_version.len() < MAX_FRAME_BYTES);
+        let out_version = dispatch_frame(&engine, req_version.as_bytes());
+        let resp_version = out_version.response.expect("version oversize error response");
+        assert!(serialized_wire_len(&resp_version).expect("serialize") <= MAX_FRAME_BYTES);
+        match resp_version {
+            RpcResponse::Err(e) => {
+                assert_eq!(e.id, Some(RpcId::String(recoverable_id)));
+                assert_eq!(e.error.code, RpcErrorCode::CAPACITY_LIMIT_EXCEEDED);
+                assert!(e.error.data.is_none());
+            }
+            other => panic!("expected compact Err(-32007) preserving recoverable id, got {other:?}"),
         }
     }
 }

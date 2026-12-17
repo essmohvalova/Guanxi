@@ -923,9 +923,7 @@ fn encode_bounded_response_frame(resp: &RpcResponse) -> io::Result<Vec<u8>> {
         orig_id,
         RpcErrorObject {
             code: RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
-            message: format!(
-                "serialized RPC response exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES}) limit"
-            ),
+            message: "response exceeds MAX_FRAME_BYTES".to_owned(),
             data: None,
         },
     );
@@ -940,9 +938,7 @@ fn encode_bounded_response_frame(resp: &RpcResponse) -> io::Result<Vec<u8>> {
         None,
         RpcErrorObject {
             code: RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
-            message: format!(
-                "serialized RPC response exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES}) limit"
-            ),
+            message: "response exceeds MAX_FRAME_BYTES".to_owned(),
             data: None,
         },
     );
