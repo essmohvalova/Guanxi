@@ -3,6 +3,7 @@ import pathlib
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -360,6 +361,38 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             arch_fitness.check_root_maps(ws, map_errors)
             self.assertIn("Markdown source escapes repository root: AGENTS.md", "\n".join(map_errors))
 
+            # Symlink escape-and-reentry (repo/docs/out -> ../.. then out/repo/README.md) must fail.
+            (ws / "README.md").write_text("# Root\n", encoding="utf-8")
+            self._create_symlink_or_skip(ws / "docs" / "out", pathlib.Path("../.."))
+            (ws / "docs" / "reentry.md").write_text("[root](out/repo/README.md)\n", encoding="utf-8")
+            reentry_errors: list[str] = []
+            arch_fitness.check_docs_relative_links(ws, reentry_errors)
+            self.assertIn("out/repo/README.md", "\n".join(reentry_errors))
+
+    def test_directory_syntax_rejects_regular_files_and_accepts_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            (ws / "docs" / "sub").mkdir(parents=True)
+            (ws / "docs" / "README.md").write_text("# Docs\n", encoding="utf-8")
+            (ws / "docs" / "dircheck.md").write_text(
+                "\n".join(
+                    [
+                        "[bad-slash](README.md/)",
+                        "[bad-dot](README.md/.)",
+                        "[ok-dir-slash](sub/)",
+                        "[ok-dir-dot](sub/.)",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            arch_fitness.check_docs_relative_links(ws, errors)
+            joined = "\n".join(errors)
+            self.assertEqual(len(errors), 2, f"Expected exactly 2 errors, got: {errors}")
+            self.assertIn("README.md/", joined)
+            self.assertIn("README.md/.", joined)
+
     def test_multiline_links_and_block_code_containers_handled_accurately(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = pathlib.Path(tmp)
@@ -412,6 +445,29 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
                         "",
                         "[ref-multi]:",
                         "  ../../outside-ref.md",
+                        "",
+                        "- ~~~",
+                        "  example",
+                        "  ~~~",
+                        "",
+                        "  [after-list-inline-fence](../../outside-list-inline-fence.md)",
+                        "",
+                        "text `",
+                        "> [bq-backtick-escape](../../outside-bq-backtick.md) `",
+                        "",
+                        "```",
+                        "> ```",
+                        "[still-in-fence](missing-still-in-fence.md)",
+                        "```",
+                        "[after-real-close](../../outside-after-real-close.md)",
+                        "",
+                        '[ref-blank-title]: ../../outside-ref-blank-target.md "',
+                        "",
+                        "[after-blank-title](../../outside-ref-blank-title.md)",
+                        "",
+                        '"',
+                        "",
+                        "- [ref-in-list]: ../../outside-ref-in-list.md",
                     ]
                 )
                 + "\n",
@@ -420,7 +476,7 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             errors: list[str] = []
             arch_fitness.check_docs_relative_links(ws, errors)
             joined = "\n".join(errors)
-            self.assertEqual(len(errors), 9, f"Expected exactly 9 errors, got: {errors}")
+            self.assertEqual(len(errors), 14, f"Expected exactly 14 errors, got: {errors}")
             self.assertIn("outside-list.md", joined)
             self.assertIn("outside-after-list-fence.md", joined)
             self.assertIn("outside-heading-backtick.md", joined)
@@ -430,10 +486,35 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             self.assertIn("outside-inline.md", joined)
             self.assertIn("outside-ref-quoted.md", joined)
             self.assertIn("outside-ref.md", joined)
+            self.assertIn("outside-list-inline-fence.md", joined)
+            self.assertIn("outside-bq-backtick.md", joined)
+            self.assertIn("outside-after-real-close.md", joined)
+            self.assertIn("outside-ref-blank-title.md", joined)
+            self.assertIn("outside-ref-in-list.md", joined)
             self.assertNotIn("missing-heading-code.md", joined)
             self.assertNotIn("missing-indented.md", joined)
             self.assertNotIn("missing-bq.md", joined)
             self.assertNotIn("missing-span.md", joined)
+            self.assertNotIn("missing-still-in-fence.md", joined)
+
+    def test_markdown_link_extraction_runs_in_linear_time(self) -> None:
+        adversarial_inputs = [
+            "foo](" * 5000,
+            "[foo]((" * 5000,
+            "` `` ``` ```` " * 2000,
+            '[foo](x "' * 5000,
+            "[foo](<bar " * 5000,
+        ]
+        start = time.monotonic()
+        for sample in adversarial_inputs:
+            masked = arch_fitness._mask_markdown_code_and_blocks(sample)
+            arch_fitness._extract_markdown_link_targets_with_lines(masked)
+        elapsed = time.monotonic() - start
+        self.assertLess(
+            elapsed,
+            1.0,
+            f"Adversarial markdown extraction took too long ({elapsed:.3f}s; expected O(n) < 1.0s)",
+        )
 
     def test_inline_triple_backticks_escaped_backticks_and_non_links_handled_accurately(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

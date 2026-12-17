@@ -12,6 +12,8 @@ use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 #[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
@@ -27,10 +29,29 @@ const MAX_CONCURRENT_UNIX_CONNECTS_PER_PATH: usize = 2;
 const MAX_CONCURRENT_UNIX_CONNECTS_TOTAL: usize = 32;
 
 #[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum UnixConnectKey {
+    Inode { dev: u64, ino: u64 },
+    RawPath(PathBuf),
+}
+
+#[cfg(unix)]
+fn resolve_unix_connect_key(path: &Path) -> UnixConnectKey {
+    match std::fs::metadata(path) {
+        Ok(meta) => UnixConnectKey::Inode {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        },
+        Err(_) => UnixConnectKey::RawPath(path.to_path_buf()),
+    }
+}
+
+#[cfg(unix)]
 #[derive(Default)]
 struct UnixConnectTracker {
     total: usize,
-    per_path: BTreeMap<PathBuf, usize>,
+    per_raw_path: BTreeMap<PathBuf, usize>,
+    per_target: BTreeMap<UnixConnectKey, usize>,
 }
 
 #[cfg(unix)]
@@ -41,12 +62,13 @@ fn unix_connect_tracker() -> &'static Mutex<UnixConnectTracker> {
 
 #[cfg(unix)]
 struct UnixConnectPermit {
-    path: PathBuf,
+    raw_path: PathBuf,
+    target: Option<UnixConnectKey>,
 }
 
 #[cfg(unix)]
 impl UnixConnectPermit {
-    fn try_acquire(path: &Path) -> Option<Self> {
+    fn try_acquire_raw(path: &Path) -> Option<Self> {
         let mut guard = match unix_connect_tracker().lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -54,17 +76,37 @@ impl UnixConnectPermit {
         if guard.total >= MAX_CONCURRENT_UNIX_CONNECTS_TOTAL {
             return None;
         }
-        let path_buf = path.to_path_buf();
-        let entry = guard.per_path.entry(path_buf.clone()).or_insert(0);
+        let raw_path = path.to_path_buf();
+        let entry = guard.per_raw_path.entry(raw_path.clone()).or_insert(0);
         if *entry >= MAX_CONCURRENT_UNIX_CONNECTS_PER_PATH {
             if *entry == 0 {
-                guard.per_path.remove(&path_buf);
+                guard.per_raw_path.remove(&raw_path);
             }
             return None;
         }
         *entry += 1;
         guard.total += 1;
-        Some(Self { path: path_buf })
+        Some(Self {
+            raw_path,
+            target: None,
+        })
+    }
+
+    fn try_claim_target(&mut self, key: UnixConnectKey) -> bool {
+        let mut guard = match unix_connect_tracker().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let entry = guard.per_target.entry(key.clone()).or_insert(0);
+        if *entry >= MAX_CONCURRENT_UNIX_CONNECTS_PER_PATH {
+            if *entry == 0 {
+                guard.per_target.remove(&key);
+            }
+            return false;
+        }
+        *entry += 1;
+        self.target = Some(key);
+        true
     }
 }
 
@@ -76,10 +118,18 @@ impl Drop for UnixConnectPermit {
             Err(poisoned) => poisoned.into_inner(),
         };
         guard.total = guard.total.saturating_sub(1);
-        if let Some(count) = guard.per_path.get_mut(&self.path) {
+        if let Some(count) = guard.per_raw_path.get_mut(&self.raw_path) {
             *count = count.saturating_sub(1);
             if *count == 0 {
-                guard.per_path.remove(&self.path);
+                guard.per_raw_path.remove(&self.raw_path);
+            }
+        }
+        if let Some(ref target) = self.target {
+            if let Some(count) = guard.per_target.get_mut(target) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    guard.per_target.remove(target);
+                }
             }
         }
     }
@@ -262,6 +312,11 @@ impl fmt::Debug for GuanxidRpcClient {
 macro_rules! call_typed_no_params {
     ($self:expr, $method:expr, $resp_ty:ty) => {{
         let raw = $self.call_method($method, None)?;
+        if !raw.is_object() {
+            return Err(ClientError::Serialization(
+                concat!("expected JSON object for ", stringify!($resp_ty)).into(),
+            ));
+        }
         serde_json::from_value::<$resp_ty>(raw)
             .map_err(|_| ClientError::Serialization(concat!("failed to decode ", stringify!($resp_ty)).into()))
     }};
@@ -272,6 +327,11 @@ macro_rules! call_typed_with_params {
         let params_val = serde_json::to_value($params)
             .map_err(|_| ClientError::Serialization(concat!("failed to encode params for ", stringify!($method)).into()))?;
         let raw = $self.call_method($method, Some(params_val))?;
+        if !raw.is_object() {
+            return Err(ClientError::Serialization(
+                concat!("expected JSON object for ", stringify!($resp_ty)).into(),
+            ));
+        }
         serde_json::from_value::<$resp_ty>(raw)
             .map_err(|_| ClientError::Serialization(concat!("failed to decode ", stringify!($resp_ty)).into()))
     }};
@@ -281,21 +341,31 @@ impl GuanxidRpcClient {
     /// Connects to a local `guanxid` Unix domain socket (`#[cfg(unix)]`).
     ///
     /// Rejects `timeout.is_zero()` and overflowing durations strictly before opening any socket,
-    /// and bounds `UnixStream::connect` to `timeout` so a saturated accept backlog cannot block
-    /// the caller indefinitely.
+    /// and bounds `UnixStream::connect` (including socket inode identity resolution) to `timeout`
+    /// so a saturated accept backlog or symlink alias cannot block the caller or starve unrelated
+    /// sockets.
     #[cfg(unix)]
     pub fn connect_unix(path: impl AsRef<Path>, timeout: Duration) -> Result<Self, ClientError> {
         validate_timeout(timeout)?;
         let path_owned = path.as_ref().to_path_buf();
-        let permit = UnixConnectPermit::try_acquire(&path_owned).ok_or(ClientError::Timeout)?;
+        let mut permit =
+            UnixConnectPermit::try_acquire_raw(&path_owned).ok_or(ClientError::Timeout)?;
         let (tx, rx) = mpsc::channel();
         thread::Builder::new()
             .name("guanxid-unix-connect".into())
             .spawn(move || {
-                let _permit = permit;
+                let target_key = resolve_unix_connect_key(&path_owned);
+                if !permit.try_claim_target(target_key) {
+                    let _ = tx.send(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "too many concurrent Unix connects to target socket",
+                    )));
+                    return;
+                }
                 let res = UnixStream::connect(&path_owned);
                 // If the caller already timed out, dropping the SendError closes the socket.
                 let _ = tx.send(res);
+                drop(permit);
             })
             .map_err(ClientError::Io)?;
         let stream = match rx.recv_timeout(timeout) {
@@ -1203,7 +1273,9 @@ mod tests {
 
         let mut held = Vec::new();
         for _ in 0..MAX_CONCURRENT_UNIX_CONNECTS_PER_PATH {
-            held.push(UnixConnectPermit::try_acquire(stalled).expect("acquire per-path permit"));
+            held.push(
+                UnixConnectPermit::try_acquire_raw(stalled).expect("acquire per-path permit"),
+            );
         }
 
         // Saturated stalled path fails closed immediately with Timeout...
@@ -1212,12 +1284,91 @@ mod tests {
         assert!(matches!(err, ClientError::Timeout));
 
         // ...while an unrelated healthy path is NOT starved by the stalled path.
-        let other_permit =
-            UnixConnectPermit::try_acquire(healthy).expect("unrelated path must remain unblocked");
+        let other_permit = UnixConnectPermit::try_acquire_raw(healthy)
+            .expect("unrelated path must remain unblocked");
         drop(other_permit);
 
         drop(held);
-        assert!(UnixConnectPermit::try_acquire(stalled).is_some());
+        assert!(UnixConnectPermit::try_acquire_raw(stalled).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_connect_permit_isolates_symlink_aliases_by_inode() {
+        use std::os::unix::fs::{symlink, DirBuilderExt};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct TempSockDir(PathBuf);
+        impl Drop for TempSockDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir_path = loop {
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate =
+                PathBuf::from(format!("/tmp/gx-rc-{}-{n}", std::process::id()));
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&candidate) {
+                Ok(()) => break candidate,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("failed to create temp socket dir: {err}"),
+            }
+        };
+        let _tmp = TempSockDir(dir_path.clone());
+
+        let stalled_sock = dir_path.join("st.sock");
+        let healthy_sock = dir_path.join("ok.sock");
+        let alias1 = dir_path.join("a1.sock");
+        let alias2 = dir_path.join("a2.sock");
+        let alias3 = dir_path.join("a3.sock");
+
+        let stalled_listener = UnixListener::bind(&stalled_sock).expect("bind stalled");
+        let healthy_listener = UnixListener::bind(&healthy_sock).expect("bind healthy");
+        symlink(&stalled_sock, &alias1).expect("symlink alias1");
+        symlink(&stalled_sock, &alias2).expect("symlink alias2");
+        symlink(&stalled_sock, &alias3).expect("symlink alias3");
+
+        // Hold per-target permits via alias1 and alias2 (distinct raw paths, same socket inode).
+        let mut p1 = UnixConnectPermit::try_acquire_raw(&alias1).expect("raw p1");
+        assert!(p1.try_claim_target(resolve_unix_connect_key(&alias1)));
+        let mut p2 = UnixConnectPermit::try_acquire_raw(&alias2).expect("raw p2");
+        assert!(p2.try_claim_target(resolve_unix_connect_key(&alias2)));
+
+        // A brand-new symlink alias to the same socket inode MUST be rejected immediately.
+        let err = GuanxidRpcClient::connect_unix(&alias3, Duration::from_millis(200))
+            .expect_err("third alias to same saturated socket inode must fail closed");
+        assert!(matches!(err, ClientError::Timeout));
+
+        // Meanwhile, an unrelated healthy socket connects cleanly.
+        let (healthy_done_tx, healthy_done_rx) = mpsc::channel();
+        let healthy_accept = thread::spawn(move || {
+            let _accepted = healthy_listener.accept();
+            let _ = healthy_done_rx.recv();
+        });
+        let healthy_client = GuanxidRpcClient::connect_unix(&healthy_sock, Duration::from_secs(1))
+            .expect("unrelated healthy socket must not be starved by saturated aliases");
+        drop(healthy_client);
+        let _ = healthy_done_tx.send(());
+        healthy_accept.join().expect("healthy accept join");
+
+        // Releasing held permits allows alias3 to connect again.
+        drop(p1);
+        drop(p2);
+        let (stalled_done_tx, stalled_done_rx) = mpsc::channel();
+        let stalled_accept = thread::spawn(move || {
+            let _accepted = stalled_listener.accept();
+            let _ = stalled_done_rx.recv();
+        });
+        let recovered_client = GuanxidRpcClient::connect_unix(&alias3, Duration::from_secs(1))
+            .expect("alias3 must succeed once permits are released");
+        drop(recovered_client);
+        let _ = stalled_done_tx.send(());
+        stalled_accept.join().expect("stalled accept join");
     }
 
     #[test]
@@ -1505,6 +1656,96 @@ mod tests {
             client.call_raw("system.health", None),
             Err(ClientError::Closed(_))
         ));
+
+        handle.join().expect("server thread join");
+    }
+
+    #[test]
+    fn rejects_array_shaped_typed_dto_responses_but_allows_call_raw() {
+        use guanxi_contract::policy::{
+            ActionClass, EgressZone, PolicyRequestContext, TaintLevel, TrustLevel,
+        };
+
+        let (addr, handle) = spawn_scripted_tcp_server(|stream| {
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut writer = stream;
+            let responses = [
+                r#"{"jsonrpc":"2.0","id":1,"result":["allow","OK","accepted",null]}"#,
+                r#"{"jsonrpc":"2.0","id":2,"result":[true]}"#,
+                r#"{"jsonrpc":"2.0","id":3,"result":[true,true,"0.9.0","guanxi.v0_9",false,1]}"#,
+                r#"{"jsonrpc":"2.0","id":4,"result":[1,2,3]}"#,
+            ];
+            for resp in responses {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read req");
+                writer.write_all(resp.as_bytes()).expect("write resp");
+                writer.write_all(b"\n").expect("write nl");
+                writer.flush().expect("flush");
+            }
+        });
+
+        let mut client =
+            GuanxidRpcClient::connect_tcp(addr, Duration::from_secs(2)).expect("connect");
+
+        let envelope = ActionEnvelope {
+            action_id: "act-arr-1".into(),
+            task_id: TaskId::new("task-arr-1").expect("task id"),
+            action_class: ActionClass::ReversibleWorktree,
+            required_trust: TrustLevel::L2,
+            target_resource: "/workspace/README.md".into(),
+            vault_refs: vec![],
+            context: PolicyRequestContext {
+                grant_id: None,
+                web_tainted: false,
+                taint_level: TaintLevel::CleanUserIntent,
+                egress_zone: EgressZone::ZeroEgress,
+                worktree_path: None,
+                canonical_target_path: None,
+                peer_id: None,
+                target_origin: None,
+                sensitivity_class: None,
+                input_field_hint: None,
+                input_text_preview: None,
+            },
+            action_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                .into(),
+        };
+        let err1 = client
+            .evaluate_policy(&envelope)
+            .expect_err("array-shaped PolicyDecision must be rejected");
+        assert!(
+            matches!(err1, ClientError::Serialization(_)),
+            "expected Serialization, got {err1:?}"
+        );
+        assert!(client.is_open());
+
+        let err2 = client
+            .shutdown(&ShutdownRequest {
+                reason: Some("test".into()),
+            })
+            .expect_err("array-shaped ShutdownAck must be rejected");
+        assert!(
+            matches!(err2, ClientError::Serialization(_)),
+            "expected Serialization, got {err2:?}"
+        );
+        assert!(
+            client.is_open(),
+            "failed shutdown deserialization must not close the client"
+        );
+
+        let err3 = client
+            .health()
+            .expect_err("array-shaped HealthResponse must be rejected");
+        assert!(
+            matches!(err3, ClientError::Serialization(_)),
+            "expected Serialization, got {err3:?}"
+        );
+        assert!(client.is_open());
+
+        let raw = client
+            .call_raw("custom.array", None)
+            .expect("call_raw must remain unrestricted for non-object results");
+        assert_eq!(raw, serde_json::json!([1, 2, 3]));
 
         handle.join().expect("server thread join");
     }

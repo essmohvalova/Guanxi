@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -38,21 +39,117 @@ def find_cargo() -> str | None:
     return None
 
 
+def _resolve_repo_path_strict(
+    root_resolved: Path,
+    root: Path,
+    start_dir: Path,
+    rel_posix: str,
+    *,
+    require_dir: bool = False,
+) -> tuple[Path | None, str | None]:
+    """Walk `rel_posix` component-by-component from `start_dir`, validating that every intermediate
+    step and symlink target stays strictly within `root_resolved` (preventing escape-and-reentry)
+    and enforcing `require_dir` for trailing directory syntax (`/` or `/.`)."""
+    cur = start_dir
+    queue: deque[str] = deque(seg for seg in rel_posix.split("/") if seg != "")
+    symlinks_followed = 0
+    max_symlinks = 40
+
+    while queue:
+        seg = queue.popleft()
+        if seg == ".":
+            if not cur.is_dir():
+                return None, "broken"
+            continue
+        if seg == "..":
+            if not cur.is_dir():
+                return None, "broken"
+            if cur == root_resolved:
+                return None, "escape"
+            cur = cur.parent
+            if not cur.is_relative_to(root_resolved):
+                return None, "escape"
+            continue
+
+        if not cur.is_dir():
+            return None, "broken"
+        candidate = cur / seg
+        try:
+            is_sym = candidate.is_symlink()
+        except OSError:
+            return None, "broken"
+
+        if is_sym:
+            symlinks_followed += 1
+            if symlinks_followed > max_symlinks:
+                return None, "broken"
+            try:
+                link_target = os.readlink(candidate)
+            except OSError:
+                return None, "broken"
+            link_path = Path(link_target)
+            if link_path.is_absolute():
+                if link_path.is_relative_to(root_resolved):
+                    rel_parts = [p for p in link_path.relative_to(root_resolved).parts if p not in ("", "/")]
+                    cur = root_resolved
+                    for part in reversed(rel_parts):
+                        queue.appendleft(part)
+                elif link_path.is_relative_to(root):
+                    rel_parts = [p for p in link_path.relative_to(root).parts if p not in ("", "/")]
+                    cur = root_resolved
+                    for part in reversed(rel_parts):
+                        queue.appendleft(part)
+                else:
+                    return None, "escape"
+            else:
+                rel_parts = [p for p in link_path.parts if p != ""]
+                for part in reversed(rel_parts):
+                    queue.appendleft(part)
+        else:
+            try:
+                exists = candidate.exists()
+            except OSError:
+                return None, "broken"
+            if not exists:
+                return None, "broken"
+            cur = candidate
+
+    if not cur.is_relative_to(root_resolved):
+        return None, "escape"
+    if require_dir and not cur.is_dir():
+        return None, "not_a_dir"
+    try:
+        resolved = cur.resolve(strict=True)
+    except (FileNotFoundError, NotADirectoryError, RuntimeError, ValueError, OSError):
+        return None, "broken"
+    if not resolved.is_relative_to(root_resolved):
+        return None, "escape"
+    if require_dir and not resolved.is_dir():
+        return None, "not_a_dir"
+    return resolved, None
+
+
 def _read_safe_repo_markdown(
     root_resolved: Path,
     root: Path,
     md_path: Path,
     errors: list[str],
 ) -> str | None:
-    """Resolve `md_path` strictly inside `root_resolved`, verify regular file, and read UTF-8."""
+    """Resolve `md_path` strictly inside `root_resolved` (component-by-component), verify regular
+    file, and read UTF-8."""
     rel_md = md_path.relative_to(root).as_posix()
-    try:
-        md_resolved = md_path.resolve(strict=True)
-    except (FileNotFoundError, NotADirectoryError, RuntimeError, OSError) as exc:
-        errors.append(f"Unreadable or broken markdown source {rel_md}: {exc}")
-        return None
-    if not md_resolved.is_relative_to(root_resolved):
+    md_resolved, err_kind = _resolve_repo_path_strict(
+        root_resolved,
+        root,
+        root_resolved,
+        rel_md,
+        require_dir=False,
+    )
+    if err_kind == "escape":
         errors.append(f"Markdown source escapes repository root: {rel_md}")
+        return None
+    if md_resolved is None:
+        errors.append(f"Unreadable or broken markdown source {rel_md}")
         return None
     if not md_resolved.is_file():
         errors.append(f"Markdown source is not a regular file: {rel_md}")
@@ -330,179 +427,287 @@ def check_schema_fixtures(root: Path, errors: list[str]) -> None:
         )
 
 
-def _strip_blockquote_prefix(line: str) -> tuple[int, str]:
-    """Strip leading CommonMark blockquote markers (`>`), returning `(bq_depth, inner_line)`."""
-    pos = 0
-    depth = 0
-    n = len(line)
-    while True:
-        spaces = 0
-        while pos + spaces < n and spaces < 3 and line[pos + spaces] == " ":
-            spaces += 1
-        if pos + spaces < n and line[pos + spaces] == ">":
-            depth += 1
-            pos += spaces + 1
-            if pos < n and line[pos] == " ":
-                pos += 1
-        else:
-            break
-    return depth, line[pos:]
-
-
-_LIST_MARKER_RE = re.compile(r"^([ ]{0,3})([-+*]|\d{1,9}[.)])([ \t]+|$)")
+_LIST_MARKER_RE = re.compile(r"^([ ]{0,3})([-+*]|\d{1,9}[.)])(?:([ \t]+)|$)")
 _ATX_HEADING_RE = re.compile(r"^[ ]{0,3}#{1,6}(?:[ \t]|$)")
-
-
+_THEMATIC_BREAK_RE = re.compile(r"^[ ]{0,3}(?:(\*[ \t]*){3,}|(-[ \t]*){3,}|(_[ \t]*){3,})$")
 _BLOCK_SEP = "\x1f"
 
 
+def _consume_indent_cols(rem: str, req_cols: int, start_col: int = 0) -> tuple[str, int] | None:
+    """Consume `req_cols` leading indentation columns (4-space tab stops) from `rem`.
+    Returns `(remaining_text, new_col)` or `None` if fewer than `req_cols` columns are available."""
+    pos = 0
+    col = start_col
+    target = start_col + req_cols
+    n = len(rem)
+    while pos < n and col < target:
+        ch = rem[pos]
+        if ch == " ":
+            col += 1
+            pos += 1
+        elif ch == "\t":
+            tab_w = 4 - (col % 4)
+            if col + tab_w > target:
+                leftover = (col + tab_w) - target
+                return (" " * leftover) + rem[pos + 1 :], target
+            col += tab_w
+            pos += 1
+        else:
+            return None
+    if col < target:
+        return None
+    return rem[pos:], col
+
+
+def _consume_blockquote_marker(rem: str, col: int = 0) -> tuple[str, int] | None:
+    """Consume 0..3 leading spaces + `>` + optional single space (or 1 col of a tab)."""
+    pos = 0
+    spaces = 0
+    n = len(rem)
+    while pos < n and spaces < 3 and rem[pos] == " ":
+        pos += 1
+        spaces += 1
+        col += 1
+    if pos >= n or rem[pos] != ">":
+        return None
+    pos += 1
+    col += 1
+    if pos < n:
+        if rem[pos] == " ":
+            pos += 1
+            col += 1
+        elif rem[pos] == "\t":
+            tab_w = 4 - (col % 4)
+            leftover = tab_w - 1
+            return (" " * leftover) + rem[pos + 1 :], col + 1
+    return rem[pos:], col
+
+
+def _leading_indent_cols(rem: str, start_col: int = 0) -> tuple[int, str]:
+    """Return `(indent_cols, lstripped_text)` counting 4-space tab stops."""
+    pos = 0
+    col = start_col
+    n = len(rem)
+    while pos < n and rem[pos] in (" ", "\t"):
+        if rem[pos] == " ":
+            col += 1
+        else:
+            col += 4 - (col % 4)
+        pos += 1
+    return col - start_col, rem[pos:]
+
+
 def _mask_markdown_code_and_blocks(text: str) -> str:
-    """Replace fenced/indented code blocks and (single/multiline) inline code spans with spaces,
-    preserving exact newlines so 1-based line numbers remain intact for link extraction."""
-    lines = text.splitlines()
+    """Replace fenced/indented code blocks and (single/multiline) inline code spans with spaces
+    while preserving exact newlines and `_BLOCK_SEP` block boundaries for O(n) link extraction."""
+    sanitized = text.replace(_BLOCK_SEP, " ")
+    lines = sanitized.splitlines()
     masked_lines: list[str] = []
+    containers: list[tuple[str, int]] = []
     fence_char: str | None = None
     fence_len = 0
-    fence_bq_depth = 0
-    fence_min_indent = 0
+    fence_owner_depth = 0
     can_start_indented_code = True
-    list_content_indent: int | None = None
 
     for raw_line in lines:
-        bq_depth, inner = _strip_blockquote_prefix(raw_line)
+        rem = raw_line
+        col = 0
+        matched = 0
 
-        # CommonMark §5.1: leaving a blockquote implicitly closes any fenced code block opened inside it.
-        if fence_char is not None and bq_depth < fence_bq_depth:
-            fence_char = None
-            fence_len = 0
-            fence_bq_depth = 0
-            fence_min_indent = 0
+        while matched < len(containers):
+            kind, req = containers[matched]
+            if kind == "bq":
+                bq_res = _consume_blockquote_marker(rem, col)
+                if bq_res is None:
+                    break
+                rem, col = bq_res
+                matched += 1
+            else:
+                if not rem.strip():
+                    matched += 1
+                    continue
+                ind_res = _consume_indent_cols(rem, req, col)
+                if ind_res is None:
+                    break
+                rem, col = ind_res
+                matched += 1
 
-        if not inner.strip():
-            masked_lines.append("")
-            if fence_char is None:
-                can_start_indented_code = True
-            continue
-
-        stripped = inner.lstrip(" ")
-        indent = len(inner) - len(stripped)
-
-        # Leaving a list container implicitly closes any fenced code block opened inside it.
-        if fence_char is not None and fence_min_indent > 0 and indent < fence_min_indent:
-            fence_char = None
-            fence_len = 0
-            fence_bq_depth = 0
-            fence_min_indent = 0
-            list_content_indent = None
-
+        # Active fenced code block check BEFORE peeling any new container prefixes so lines like
+        # ``> ``` `` inside a top-level fence cannot close it prematurely.
         if fence_char is not None:
-            rel_indent = indent - fence_min_indent
-            if rel_indent <= 3 and stripped.startswith(fence_char * fence_len):
-                rest = stripped.lstrip(fence_char)
-                if not rest.strip():
-                    fence_char = None
-                    fence_len = 0
-                    fence_bq_depth = 0
-                    fence_min_indent = 0
-                    can_start_indented_code = True
-            masked_lines.append("")
-            continue
-
-        # Update list container tracking: indented continuation stays inside the list item;
-        # a non-indented non-list line exits the list container.
-        if list_content_indent is not None and indent < list_content_indent:
-            list_content_indent = None
-
-        list_match = _LIST_MARKER_RE.match(inner)
-        if list_match:
-            marker_end = list_match.end()
-            list_content_indent = (
-                marker_end
-                if marker_end > len(list_match.group(1)) + len(list_match.group(2))
-                else len(list_match.group(1)) + len(list_match.group(2)) + 1
-            )
-            masked_lines.append(_BLOCK_SEP + inner)
-            can_start_indented_code = False
-            continue
-
-        fence_base = list_content_indent if list_content_indent is not None else 0
-        if (indent - fence_base) <= 3 and (stripped.startswith("```") or stripped.startswith("~~~")):
-            ch = stripped[0]
-            run = 0
-            while run < len(stripped) and stripped[run] == ch:
-                run += 1
-            # CommonMark §4.5: backtick code fence info strings cannot contain backticks.
-            if run >= 3 and (ch != "`" or "`" not in stripped[run:]):
-                fence_char = ch
-                fence_len = run
-                fence_bq_depth = bq_depth
-                fence_min_indent = fence_base
-                masked_lines.append("")
-                can_start_indented_code = False
+            if matched < fence_owner_depth:
+                fence_char = None
+                fence_len = 0
+                fence_owner_depth = 0
+                containers = containers[:matched]
+            else:
+                if rem.strip():
+                    indent_cols, stripped = _leading_indent_cols(rem, col)
+                    if indent_cols <= 3 and stripped.startswith(fence_char * fence_len):
+                        if not stripped.lstrip(fence_char).strip():
+                            fence_char = None
+                            fence_len = 0
+                            fence_owner_depth = 0
+                            can_start_indented_code = True
+                masked_lines.append(_BLOCK_SEP)
                 continue
 
-        # CommonMark §4.4: indented code block (4+ spaces relative to active container; cannot interrupt a paragraph).
-        code_indent_threshold = (list_content_indent + 4) if list_content_indent is not None else 4
-        if can_start_indented_code and (
-            indent >= code_indent_threshold or (list_content_indent is None and inner.startswith("\t"))
-        ):
+        if matched < len(containers):
+            containers = containers[:matched]
+
+        if not rem.strip():
             masked_lines.append("")
             can_start_indented_code = True
             continue
 
-        is_heading = _ATX_HEADING_RE.match(inner) is not None
+        # Peel new container prefixes (`>` and list markers) on the current line.
+        new_container_opened = False
+        while rem.strip():
+            if _THEMATIC_BREAK_RE.match(rem):
+                break
+            bq_res = _consume_blockquote_marker(rem, col)
+            if bq_res is not None:
+                rem, col = bq_res
+                containers.append(("bq", 0))
+                new_container_opened = True
+                can_start_indented_code = True
+                continue
+            list_match = _LIST_MARKER_RE.match(rem)
+            if list_match is not None:
+                lead = list_match.group(1)
+                marker = list_match.group(2)
+                ws = list_match.group(3) or ""
+                marker_width = len(lead) + len(marker)
+                after_marker_col = col + marker_width
+                after_ws = rem[list_match.end() :]
+                if not after_ws.strip():
+                    content_indent = marker_width + 1
+                    rem = ""
+                    col = after_marker_col + 1
+                else:
+                    ws_cols = 0
+                    c = after_marker_col
+                    for wch in ws:
+                        if wch == " ":
+                            ws_cols += 1
+                            c += 1
+                        else:
+                            tw = 4 - (c % 4)
+                            ws_cols += tw
+                            c += tw
+                    if ws_cols <= 4:
+                        content_indent = marker_width + ws_cols
+                        rem = after_ws
+                        col = c
+                    else:
+                        content_indent = marker_width + 1
+                        extra = ws_cols - 1
+                        rem = (" " * extra) + after_ws
+                        col = after_marker_col + 1
+                containers.append(("list", content_indent))
+                new_container_opened = True
+                can_start_indented_code = True
+                continue
+            break
+
+        if not rem.strip():
+            masked_lines.append(_BLOCK_SEP)
+            can_start_indented_code = True
+            continue
+
+        if _THEMATIC_BREAK_RE.match(rem):
+            masked_lines.append(_BLOCK_SEP)
+            can_start_indented_code = True
+            continue
+
+        indent_cols, stripped = _leading_indent_cols(rem, col)
+
+        # CommonMark §4.5: fenced code block (including right after a list marker like `- ~~~`).
+        if indent_cols <= 3 and (stripped.startswith("```") or stripped.startswith("~~~")):
+            ch = stripped[0]
+            run = 0
+            while run < len(stripped) and stripped[run] == ch:
+                run += 1
+            if run >= 3 and (ch != "`" or "`" not in stripped[run:]):
+                fence_char = ch
+                fence_len = run
+                fence_owner_depth = len(containers)
+                masked_lines.append(_BLOCK_SEP)
+                can_start_indented_code = False
+                continue
+
+        # CommonMark §4.4: indented code block (4+ columns relative to active container;
+        # cannot interrupt a paragraph).
+        if can_start_indented_code and indent_cols >= 4:
+            masked_lines.append(_BLOCK_SEP)
+            can_start_indented_code = True
+            continue
+
+        is_heading = _ATX_HEADING_RE.match(rem) is not None
         if is_heading:
-            masked_lines.append(_BLOCK_SEP + inner + _BLOCK_SEP)
+            masked_lines.append(_BLOCK_SEP + rem + _BLOCK_SEP)
+        elif new_container_opened:
+            masked_lines.append(_BLOCK_SEP + rem)
         else:
-            masked_lines.append(inner)
-        # ATX headings do not form paragraphs, so an indented code block may immediately follow one.
+            masked_lines.append(rem)
         can_start_indented_code = is_heading
 
-    # Mask single-line and multiline inline code spans (CommonMark §6.1) strictly within paragraph
-    # boundaries (bounded by blank lines `\n\n` or block-boundary sentinels `_BLOCK_SEP`),
-    # preserving '\n' characters.
+    # O(n) single-line and multiline inline code span masking (CommonMark §6.1) strictly within
+    # paragraph/block boundaries (`\n\n` or `_BLOCK_SEP`), preserving `\n` and `_BLOCK_SEP`.
     joined = "\n".join(masked_lines)
     out: list[str] = []
     i = 0
     n = len(joined)
+    cur_para_limit = -1
+    unmatched_tick_end: dict[int, int] = {}
+
     while i < n:
-        if joined[i] == _BLOCK_SEP:
+        ch = joined[i]
+        if ch == _BLOCK_SEP:
+            out.append(_BLOCK_SEP)
             i += 1
             continue
-        if joined[i] == "\\" and i + 1 < n and joined[i + 1] in ("\\", "`"):
+        if ch == "\\" and i + 1 < n and joined[i + 1] in ("\\", "`"):
             out.append(joined[i : i + 2])
             i += 2
             continue
-        if joined[i] != "`":
-            out.append(joined[i])
+        if ch != "`":
+            out.append(ch)
             i += 1
             continue
+
         run_end = i
         while run_end < n and joined[run_end] == "`":
             run_end += 1
         tick_len = run_end - i
 
-        para_end = joined.find("\n\n", run_end)
-        sep_end = joined.find(_BLOCK_SEP, run_end)
-        candidates = [c for c in (para_end, sep_end) if c != -1]
-        limit = min(candidates) if candidates else n
-        j = run_end
+        if run_end >= cur_para_limit:
+            para_end = joined.find("\n\n", run_end)
+            sep_end = joined.find(_BLOCK_SEP, run_end)
+            candidates = [c for c in (para_end, sep_end) if c != -1]
+            cur_para_limit = min(candidates) if candidates else n
+        limit = cur_para_limit
+
         closed_end = -1
-        while j < limit:
-            if joined[j] == "`":
-                close_end = j
-                while close_end < limit and joined[close_end] == "`":
-                    close_end += 1
-                if close_end - j == tick_len:
-                    closed_end = close_end
-                    break
-                j = close_end
-            else:
-                j += 1
+        if unmatched_tick_end.get(tick_len, -1) < limit:
+            j = run_end
+            while j < limit:
+                if joined[j] == "`":
+                    close_end = j
+                    while close_end < limit and joined[close_end] == "`":
+                        close_end += 1
+                    if close_end - j == tick_len:
+                        closed_end = close_end
+                        break
+                    j = close_end
+                else:
+                    j += 1
+            if closed_end == -1:
+                unmatched_tick_end[tick_len] = limit
 
         if closed_end != -1:
-            for ch in joined[i:closed_end]:
-                out.append("\n" if ch == "\n" else " ")
+            for c in joined[i:closed_end]:
+                out.append("\n" if c == "\n" else " ")
             i = closed_end
         else:
             out.append(joined[i:run_end])
@@ -511,166 +716,333 @@ def _mask_markdown_code_and_blocks(text: str) -> str:
     return "".join(out)
 
 
-def _has_matching_unescaped_open_bracket(text: str, close_idx: int) -> bool:
-    """Return True if `]` at `close_idx` is unescaped and has a matching unescaped `[` before it."""
-    bs = 0
-    k = close_idx - 1
-    while k >= 0 and text[k] == "\\":
-        bs += 1
-        k -= 1
-    if bs % 2 == 1:
-        return False
+_MAX_LINK_PAREN_DEPTH = 32
 
+
+def _parse_link_destination(
+    text: str,
+    pos: int,
+    n: int,
+    no_angle_until: int,
+) -> tuple[str | None, int, int]:
+    """Parse a CommonMark link destination at `pos`.
+    Returns `(dest_or_none, next_pos, updated_no_angle_until)`."""
+    if pos >= n or text[pos] == _BLOCK_SEP:
+        return None, pos, no_angle_until
+
+    if text[pos] == "<":
+        if pos < no_angle_until:
+            return None, pos, no_angle_until
+        cur = pos + 1
+        while cur < n:
+            ch = text[cur]
+            if ch in ("\n", _BLOCK_SEP, "<"):
+                line_end = text.find("\n", pos + 1)
+                sep_end = text.find(_BLOCK_SEP, pos + 1)
+                cands = [c for c in (line_end, sep_end) if c != -1]
+                return None, pos, max(no_angle_until, min(cands) if cands else n)
+            if ch == "\\" and cur + 1 < n and text[cur + 1] not in ("\n", _BLOCK_SEP):
+                cur += 2
+                continue
+            if ch == ">":
+                return text[pos + 1 : cur].strip(), cur + 1, no_angle_until
+            cur += 1
+        return None, pos, n
+
+    start = pos
     depth = 0
-    pos = close_idx - 1
-    while pos >= 0:
-        if text[pos] == "\n" and pos > 0 and text[pos - 1] == "\n":
-            return False
+    while pos < n:
         ch = text[pos]
-        if ch in ("[", "]"):
-            esc = 0
-            p = pos - 1
-            while p >= 0 and text[p] == "\\":
-                esc += 1
-                p -= 1
-            if esc % 2 == 0:
+        if ch == "\\" and pos + 1 < n and text[pos + 1] not in ("\n", _BLOCK_SEP):
+            pos += 2
+            continue
+        if ch in (" ", "\t", "\n", _BLOCK_SEP):
+            break
+        if ch == "(":
+            depth += 1
+            if depth > _MAX_LINK_PAREN_DEPTH:
+                return None, pos, no_angle_until
+        elif ch == ")":
+            if depth == 0:
+                break
+            depth -= 1
+        pos += 1
+    if depth != 0 or pos == start:
+        return None, pos, no_angle_until
+    return text[start:pos].strip(), pos, no_angle_until
+
+
+def _is_blank_line_ahead(text: str, nl_pos: int, n: int) -> bool:
+    """Return True if the line immediately following `nl_pos` (where `text[nl_pos] == '\\n'`) is blank."""
+    p = nl_pos + 1
+    while p < n and text[p] in (" ", "\t"):
+        p += 1
+    return p >= n or text[p] in ("\n", _BLOCK_SEP)
+
+
+def _parse_ref_defs(masked: str) -> tuple[list[tuple[int, str]], list[tuple[int, int]]]:
+    """Linear-time CommonMark link reference definition parser.
+    Supports container-prefixed (`_BLOCK_SEP`) definitions, forbids blank lines inside labels and
+    titles, and never swallows unrelated links into invalid multiline titles."""
+    results: list[tuple[int, str]] = []
+    ref_spans: list[tuple[int, int]] = []
+    n = len(masked)
+    pos = 0
+    lineno = 1
+
+    while pos < n:
+        line_start = pos
+        line_no = lineno
+        p = pos
+        while p < n and masked[p] == _BLOCK_SEP:
+            p += 1
+        spaces = 0
+        while p < n and spaces < 3 and masked[p] == " ":
+            p += 1
+            spaces += 1
+
+        if p < n and masked[p] == "[":
+            # Parse link label `[...]` (max 999 chars, no unescaped `[`/`]`, no blank line or `_BLOCK_SEP`).
+            lbl_start = p + 1
+            q = lbl_start
+            has_non_ws = False
+            label_ok = False
+            while q < n and (q - lbl_start) <= 999:
+                ch = masked[q]
+                if ch == _BLOCK_SEP or ch == "[":
+                    break
+                if ch == "\n":
+                    if _is_blank_line_ahead(masked, q, n):
+                        break
+                    q += 1
+                    continue
+                if ch == "\\" and q + 1 < n and masked[q + 1] not in ("\n", _BLOCK_SEP):
+                    has_non_ws = True
+                    q += 2
+                    continue
                 if ch == "]":
-                    depth += 1
-                elif depth == 0:
-                    return True
-                else:
-                    depth -= 1
-        pos -= 1
-    return False
+                    label_ok = has_non_ws and q + 1 < n and masked[q + 1] == ":"
+                    break
+                if ch not in (" ", "\t"):
+                    has_non_ws = True
+                q += 1
 
+            if label_ok:
+                cur = q + 2  # past `]:`
+                nl_seen = 0
+                ws_ok = True
+                while cur < n and masked[cur] in (" ", "\t", "\n"):
+                    if masked[cur] == "\n":
+                        nl_seen += 1
+                        if nl_seen > 1 or _is_blank_line_ahead(masked, cur, n):
+                            ws_ok = False
+                            break
+                    cur += 1
 
-_REF_DEF_MULTILINE_RE = re.compile(
-    r'(?m)^[ ]{0,3}\[[^\]]+\]:[ \t]*(?:\n[ \t]*)?(<[^>\n]+>|[^\s<>]+)'
-    r'(?:[ \t]*(?:\n[ \t]*)?(?:"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|\((?:\\.|[^()\\])*\)))?[ \t]*$'
-)
+                if ws_ok and cur < n and masked[cur] != _BLOCK_SEP:
+                    dest_start = cur
+                    dest, after_dest, _ = _parse_link_destination(masked, cur, n, -1)
+                    if dest:
+                        # Check whether the destination alone ends its line cleanly.
+                        eol = after_dest
+                        while eol < n and masked[eol] in (" ", "\t"):
+                            eol += 1
+                        valid_without_title_end: int | None = None
+                        if eol >= n or masked[eol] in ("\n", _BLOCK_SEP):
+                            valid_without_title_end = eol
+
+                        # Attempt optional title (requires whitespace after destination, at most 1 newline).
+                        tcur = after_dest
+                        t_nl = 0
+                        t_ws_ok = True
+                        while tcur < n and masked[tcur] in (" ", "\t", "\n"):
+                            if masked[tcur] == "\n":
+                                t_nl += 1
+                                if t_nl > 1 or _is_blank_line_ahead(masked, tcur, n):
+                                    t_ws_ok = False
+                                    break
+                            tcur += 1
+
+                        title_end: int | None = None
+                        if t_ws_ok and tcur > after_dest and tcur < n and masked[tcur] in ('"', "'", "("):
+                            open_d = masked[tcur]
+                            close_d = ")" if open_d == "(" else open_d
+                            tp = tcur + 1
+                            while tp < n:
+                                tch = masked[tp]
+                                if tch == _BLOCK_SEP:
+                                    break
+                                if tch == "\n":
+                                    if _is_blank_line_ahead(masked, tp, n):
+                                        break
+                                    tp += 1
+                                    continue
+                                if tch == "\\" and tp + 1 < n and masked[tp + 1] not in ("\n", _BLOCK_SEP):
+                                    tp += 2
+                                    continue
+                                if open_d == "(" and tch == "(":
+                                    break
+                                if tch == close_d:
+                                    after_t = tp + 1
+                                    while after_t < n and masked[after_t] in (" ", "\t"):
+                                        after_t += 1
+                                    if after_t >= n or masked[after_t] in ("\n", _BLOCK_SEP):
+                                        title_end = after_t
+                                    break
+                                tp += 1
+
+                        span_end = title_end if title_end is not None else valid_without_title_end
+                        if span_end is not None:
+                            dest_lineno = line_no + masked.count("\n", line_start, dest_start)
+                            results.append((dest_lineno, dest))
+                            ref_spans.append((line_start, span_end))
+                            next_nl = masked.find("\n", span_end)
+                            next_pos = (next_nl + 1) if next_nl != -1 else n
+                            lineno += masked.count("\n", pos, next_pos)
+                            pos = next_pos
+                            continue
+
+        next_nl = masked.find("\n", pos)
+        if next_nl == -1:
+            break
+        lineno += 1
+        pos = next_nl + 1
+
+    return results, ref_spans
 
 
 def _extract_markdown_link_targets_with_lines(masked: str) -> list[tuple[int, str]]:
-    """Extract `(lineno, target)` pairs from CommonMark reference definitions and inline links,
-    supporting multiline destinations and reference definitions."""
-    results: list[tuple[int, str]] = []
-    ref_spans: list[tuple[int, int]] = []
-
-    for m in _REF_DEF_MULTILINE_RE.finditer(masked):
-        ref_spans.append((m.start(), m.end()))
-        raw = m.group(1).strip()
-        if raw.startswith("<") and raw.endswith(">"):
-            raw = raw[1:-1].strip()
-        if raw:
-            lineno = masked.count("\n", 0, m.start(1)) + 1
-            results.append((lineno, raw))
-
-    def _in_ref_span(offset: int) -> bool:
-        return any(s <= offset < e for s, e in ref_spans)
-
-    i = 0
+    """Extract `(lineno, target)` pairs from CommonMark reference definitions and inline links
+    in strict O(n) time, supporting multiline destinations and container-scoped definitions."""
+    results, ref_spans = _parse_ref_defs(masked)
     n = len(masked)
+    i = 0
+    lineno = 1
+    ref_idx = 0
+    num_refs = len(ref_spans)
+    open_brackets: list[int] = []
+    no_angle_until = -1
+    cur_para_limit = -1
+    unmatched_title_end: dict[str, int] = {}
+
+    def _skip_opt_ws_and_one_nl(cursor: int) -> int | None:
+        nl = 0
+        while cursor < n and masked[cursor] in (" ", "\t", "\n"):
+            if masked[cursor] == "\n":
+                nl += 1
+                if nl > 1 or _is_blank_line_ahead(masked, cursor, n):
+                    return None
+            cursor += 1
+        if cursor < n and masked[cursor] == _BLOCK_SEP:
+            return None
+        return cursor
+
     while i < n:
-        idx = masked.find("](", i)
-        if idx == -1:
-            break
-        if _in_ref_span(idx) or not _has_matching_unescaped_open_bracket(masked, idx):
-            i = idx + 2
+        while ref_idx < num_refs and ref_spans[ref_idx][1] <= i:
+            ref_idx += 1
+        if ref_idx < num_refs and ref_spans[ref_idx][0] <= i < ref_spans[ref_idx][1]:
+            ref_end = ref_spans[ref_idx][1]
+            lineno += masked.count("\n", i, ref_end)
+            i = ref_end
+            open_brackets.clear()
+            ref_idx += 1
             continue
 
-        pos = idx + 2
-        newlines_seen = 0
-        while pos < n and masked[pos] in (" ", "\t", "\n"):
-            if masked[pos] == "\n":
-                newlines_seen += 1
-                if newlines_seen > 1:
-                    break
-            pos += 1
-        if pos >= n or newlines_seen > 1:
-            i = idx + 2
+        ch = masked[i]
+        if ch == _BLOCK_SEP:
+            open_brackets.clear()
+            i += 1
+            continue
+        if ch == "\n":
+            lineno += 1
+            if _is_blank_line_ahead(masked, i, n):
+                open_brackets.clear()
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n and masked[i + 1] not in ("\n", _BLOCK_SEP):
+            i += 2
+            continue
+        if ch == "[":
+            open_brackets.append(i)
+            i += 1
+            continue
+        if ch == "]":
+            if not open_brackets:
+                i += 1
+                continue
+            open_brackets.pop()
+            if i + 1 >= n or masked[i + 1] != "(":
+                i += 1
+                continue
+
+            dest_start = _skip_opt_ws_and_one_nl(i + 2)
+            if dest_start is None or dest_start >= n:
+                i += 2
+                continue
+
+            dest, after_dest, no_angle_until = _parse_link_destination(
+                masked, dest_start, n, no_angle_until
+            )
+            if dest is None:
+                i += 2
+                continue
+
+            after_ws = _skip_opt_ws_and_one_nl(after_dest)
+            if after_ws is None or after_ws >= n:
+                i += 2
+                continue
+
+            close_pos = -1
+            if masked[after_ws] == ")":
+                close_pos = after_ws
+            elif after_ws > after_dest and masked[after_ws] in ('"', "'", "("):
+                open_delim = masked[after_ws]
+                close_delim = ")" if open_delim == "(" else open_delim
+                if after_ws >= cur_para_limit:
+                    p_end = masked.find("\n\n", after_ws)
+                    s_end = masked.find(_BLOCK_SEP, after_ws)
+                    cands = [c for c in (p_end, s_end) if c != -1]
+                    cur_para_limit = min(cands) if cands else n
+                para_limit = cur_para_limit
+                if unmatched_title_end.get(close_delim, -1) < para_limit:
+                    tpos = after_ws + 1
+                    title_ok = False
+                    while tpos < para_limit:
+                        tch = masked[tpos]
+                        if tch == _BLOCK_SEP:
+                            break
+                        if tch == "\n" and _is_blank_line_ahead(masked, tpos, n):
+                            break
+                        if tch == "\\" and tpos + 1 < para_limit and masked[tpos + 1] not in ("\n", _BLOCK_SEP):
+                            tpos += 2
+                            continue
+                        if open_delim == "(" and tch == "(":
+                            break
+                        if tch == close_delim:
+                            tpos += 1
+                            title_ok = True
+                            break
+                        tpos += 1
+                    if title_ok:
+                        after_title = _skip_opt_ws_and_one_nl(tpos)
+                        if after_title is not None and after_title < n and masked[after_title] == ")":
+                            close_pos = after_title
+                    elif tpos >= para_limit:
+                        unmatched_title_end[close_delim] = para_limit
+
+            if close_pos == -1:
+                i += 2
+                continue
+
+            if dest:
+                dest_lineno = lineno + masked.count("\n", i, dest_start)
+                results.append((dest_lineno, dest))
+            next_i = close_pos + 1
+            lineno += masked.count("\n", i, next_i)
+            i = next_i
             continue
 
-        dest_start = pos
-        if masked[pos] == "<":
-            end_angle = masked.find(">", pos + 1)
-            if end_angle == -1 or "\n" in masked[pos + 1 : end_angle]:
-                i = pos + 1
-                continue
-            dest = masked[pos + 1 : end_angle].strip()
-            close_pos = end_angle + 1
-        else:
-            depth = 0
-            while pos < n:
-                ch = masked[pos]
-                if ch == "\\" and pos + 1 < n:
-                    pos += 2
-                    continue
-                if ch in (" ", "\t", "\n"):
-                    break
-                if ch == "(":
-                    depth += 1
-                elif ch == ")":
-                    if depth == 0:
-                        break
-                    depth -= 1
-                pos += 1
-            if depth != 0:
-                i = idx + 2
-                continue
-            dest = masked[dest_start:pos].strip()
-            close_pos = pos
-
-        # Strictly validate optional CommonMark link title + whitespace before closing `)`.
-        # Never swallow arbitrary malformed text across lines into a fake title.
-        def _skip_opt_ws_and_one_nl(cursor: int) -> int | None:
-            nl = 0
-            while cursor < n and masked[cursor] in (" ", "\t", "\n"):
-                if masked[cursor] == "\n":
-                    nl += 1
-                    if nl > 1:
-                        return None
-                cursor += 1
-            return cursor
-
-        after_dest = _skip_opt_ws_and_one_nl(close_pos)
-        if after_dest is None or after_dest >= n:
-            i = idx + 2
-            continue
-
-        if masked[after_dest] == ")":
-            close_pos = after_dest
-        elif after_dest > close_pos and masked[after_dest] in ('"', "'", "("):
-            open_delim = masked[after_dest]
-            close_delim = ")" if open_delim == "(" else open_delim
-            tpos = after_dest + 1
-            title_ok = False
-            while tpos < n:
-                if masked[tpos] == "\n" and tpos + 1 < n and masked[tpos + 1] == "\n":
-                    break
-                if masked[tpos] == "\\" and tpos + 1 < n:
-                    tpos += 2
-                    continue
-                if masked[tpos] == close_delim:
-                    tpos += 1
-                    title_ok = True
-                    break
-                tpos += 1
-            if not title_ok:
-                i = idx + 2
-                continue
-            after_title = _skip_opt_ws_and_one_nl(tpos)
-            if after_title is None or after_title >= n or masked[after_title] != ")":
-                i = idx + 2
-                continue
-            close_pos = after_title
-        else:
-            i = idx + 2
-            continue
-
-        if dest:
-            lineno = masked.count("\n", 0, dest_start) + 1
-            results.append((lineno, dest))
-        i = close_pos + 1
+        i += 1
 
     return results
 
@@ -708,6 +1080,22 @@ def check_docs_relative_links(root: Path, errors: list[str]) -> None:
             continue
 
         rel_parent = md_path.relative_to(root).parent
+        if rel_parent == Path("."):
+            start_dir = root_resolved
+        else:
+            start_dir, parent_err = _resolve_repo_path_strict(
+                root_resolved,
+                root,
+                root_resolved,
+                rel_parent.as_posix(),
+                require_dir=True,
+            )
+            if start_dir is None:
+                errors.append(
+                    f"Markdown source parent invalid ({parent_err}) for {rel_md}"
+                )
+                continue
+
         masked = _mask_markdown_code_and_blocks(content)
         for lineno, raw_target in _extract_markdown_link_targets_with_lines(masked):
             lower = raw_target.lower()
@@ -741,37 +1129,32 @@ def check_docs_relative_links(root: Path, errors: list[str]) -> None:
                 )
                 continue
 
-            # Validate intermediate directories before `..` explicitly so Windows path
-            # normalization cannot silently collapse nonexistent segments like `no-dir/../../README.md`.
-            cur = md_path.parent
-            missing_intermediate = False
-            for seg in decoded.split("/"):
-                if seg in ("", "."):
-                    continue
-                if seg == "..":
-                    if not cur.is_dir():
-                        missing_intermediate = True
-                        break
-                    cur = cur.parent
-                else:
-                    cur = cur / seg
-            if missing_intermediate:
-                errors.append(
-                    f"Broken relative link in {rel_md}:{lineno}: '{raw_target}' -> target not found"
-                )
-                continue
-
-            try:
-                resolved = (md_path.parent / decoded).resolve(strict=True)
-            except (FileNotFoundError, NotADirectoryError, RuntimeError, ValueError, OSError):
-                errors.append(
-                    f"Broken relative link in {rel_md}:{lineno}: '{raw_target}' -> target not found"
-                )
-                continue
-
-            if not resolved.is_relative_to(root_resolved):
+            require_dir = (
+                decoded.endswith("/")
+                or decoded in (".", "..")
+                or decoded.endswith("/.")
+                or decoded.endswith("/..")
+            )
+            resolved, err_kind = _resolve_repo_path_strict(
+                root_resolved,
+                root,
+                start_dir,
+                decoded,
+                require_dir=require_dir,
+            )
+            if err_kind == "escape":
                 errors.append(
                     f"Relative link escapes repository root in {rel_md}:{lineno}: '{raw_target}'"
+                )
+                continue
+            if err_kind == "not_a_dir":
+                errors.append(
+                    f"Broken relative link in {rel_md}:{lineno}: '{raw_target}' -> target is not a directory"
+                )
+                continue
+            if resolved is None:
+                errors.append(
+                    f"Broken relative link in {rel_md}:{lineno}: '{raw_target}' -> target not found"
                 )
                 continue
 
