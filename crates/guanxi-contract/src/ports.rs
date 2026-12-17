@@ -15,13 +15,28 @@ use crate::rpc::{
 };
 use crate::task_handoff::{HandoffEnvelope, TaskId, TaskJournalEntry, TaskSpec};
 use crate::vault_ipc::{VaultResolveRequest, VaultResolveResult};
+use crate::REDACTED_DEBUG;
 
 /// Unified error returned by all synchronous port traits and converted into [`RpcErrorObject`].
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Callers must never place raw secrets or PAN/CVV inputs in `data`; only structured diagnostic
+/// metadata (such as `{"current_epoch": 3}`) belongs there. The custom [`fmt::Debug`]
+/// implementation redacts `data` consistently with [`RpcErrorObject`].
+#[derive(Clone, PartialEq)]
 pub struct PortError {
     pub code: RpcErrorCode,
     pub message: String,
     pub data: Option<serde_json::Value>,
+}
+
+impl fmt::Debug for PortError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PortError")
+            .field("code", &self.code)
+            .field("message", &self.message)
+            .field("data", &self.data.as_ref().map(|_| REDACTED_DEBUG))
+            .finish()
+    }
 }
 
 impl PortError {
@@ -146,5 +161,14 @@ mod tests {
         let rpc_err: RpcErrorObject = port_err.into();
         assert_eq!(rpc_err.code, RpcErrorCode::POLICY_DENIED);
         assert!(rpc_err.data.is_none());
+
+        let with_data = PortError::with_data(
+            RpcErrorCode::FENCING_CONFLICT,
+            "stale epoch",
+            serde_json::json!({"detail": "PORT_DATA_CANARY"}),
+        );
+        assert!(!format!("{with_data:?}").contains("PORT_DATA_CANARY"));
+        assert!(!format!("{with_data:#?}").contains("PORT_DATA_CANARY"));
+        assert!(format!("{with_data:?}").contains("<redacted>"));
     }
 }

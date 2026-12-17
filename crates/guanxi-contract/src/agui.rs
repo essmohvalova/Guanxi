@@ -13,6 +13,7 @@ use crate::memory_otel::MemoryEntry;
 use crate::mesh_ops::{FencingEpoch, PeerQuotaLedgerEntry};
 use crate::policy::TrustLevel;
 use crate::task_handoff::{TaskId, TaskJournalEntry, TaskState, VerifierVerdict};
+use crate::REDACTED_DEBUG;
 
 /// Maximum 1-indexed nesting depth of [`StructuredPanelNode`] trees (`<= 32` valid, `33` rejected).
 pub const MAX_PANEL_DEPTH: usize = 32;
@@ -952,13 +953,27 @@ fn is_ident_byte(b: u8) -> bool {
 }
 
 /// Callback submitted when the user clicks an `ActionButton` or submits a `Form`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+///
+/// The custom [`fmt::Debug`] implementation redacts raw `form_values` so user-submitted form
+/// inputs never leak into diagnostic logs or panic output.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PanelActionCallback {
     pub panel_id: String,
     pub action_id: String,
     #[serde(default)]
     pub form_values: BTreeMap<String, String>,
     pub submitted_at_ms: u64,
+}
+
+impl fmt::Debug for PanelActionCallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PanelActionCallback")
+            .field("panel_id", &self.panel_id)
+            .field("action_id", &self.action_id)
+            .field("form_values", &REDACTED_DEBUG)
+            .field("submitted_at_ms", &self.submitted_at_ms)
+            .finish()
+    }
 }
 
 /// Acknowledgement returned by `agui.submit_panel_action`.
@@ -1332,14 +1347,15 @@ mod tests {
         let cb = PanelActionCallback {
             panel_id: "panel-all-6".into(),
             action_id: "confirm-form".into(),
-            form_values: BTreeMap::from([("mode".into(), "safe".into())]),
+            form_values: BTreeMap::from([("mode".into(), "FORM_SECRET_DO_NOT_LOG".into())]),
             submitted_at_ms: 1_734_437_202_000,
         };
-        assert_eq!(
-            serde_json::from_str::<PanelActionCallback>(&serde_json::to_string(&cb).unwrap())
-                .unwrap(),
-            cb
-        );
+        assert!(!format!("{cb:?}").contains("FORM_SECRET_DO_NOT_LOG"));
+        assert!(!format!("{cb:#?}").contains("FORM_SECRET_DO_NOT_LOG"));
+        assert!(format!("{cb:?}").contains("<redacted>"));
+        let cb_json = serde_json::to_string(&cb).unwrap();
+        assert!(cb_json.contains("FORM_SECRET_DO_NOT_LOG"));
+        assert_eq!(serde_json::from_str::<PanelActionCallback>(&cb_json).unwrap(), cb);
         let ack = PanelActionAck {
             accepted: true,
             message: Some("queued".into()),

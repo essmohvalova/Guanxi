@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::de;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::agui::AgUiEnvelope;
 use crate::capability::CapabilityManifest;
@@ -14,6 +14,7 @@ use crate::memory_otel::{MemoryEntry, MemoryTier};
 use crate::mesh_ops::{FencingEpoch, LeaseScope};
 use crate::policy::SubgrantRequest;
 use crate::task_handoff::{TaskId, TaskSpec, TaskState};
+use crate::REDACTED_DEBUG;
 
 /// JSON-RPC protocol version literal (`"2.0"`).
 pub const JSONRPC_VERSION: &str = "2.0";
@@ -28,13 +29,97 @@ pub enum RpcId {
     String(String),
 }
 
+/// Tri-state JSON-RPC 2.0 request `id` preserving the protocol distinction between:
+/// - [`RpcRequestId::Missing`] — `"id"` key omitted (Notification: server MUST NOT reply);
+/// - [`RpcRequestId::Null`] — explicit `"id": null` (Request: server MUST reply with `"id": null`);
+/// - [`RpcRequestId::Value`] — explicit integer or string [`RpcId`] (Request: server echoes `id`).
+///
+/// Struct fields of type `RpcRequestId` must carry
+/// `#[serde(default, skip_serializing_if = "RpcRequestId::is_missing")]`; serializing
+/// [`RpcRequestId::Missing`] standalone returns an error rather than silently coercing to `null`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum RpcRequestId {
+    #[default]
+    Missing,
+    Null,
+    Value(RpcId),
+}
+
+impl RpcRequestId {
+    /// Returns `true` when the `"id"` key was absent (JSON-RPC 2.0 Notification).
+    pub fn is_missing(&self) -> bool {
+        matches!(self, Self::Missing)
+    }
+
+    /// Converts this request `id` into the response `Option<RpcId>`:
+    /// `Value(id) -> Some(id)`, `Null -> None`, and `Missing -> None`.
+    ///
+    /// Dispatchers must check [`Self::is_missing`] (or [`RpcRequest::is_notification`]) before
+    /// calling this method so Notifications never receive a response.
+    pub fn as_response_id(&self) -> Option<RpcId> {
+        match self {
+            Self::Value(id) => Some(id.clone()),
+            Self::Missing | Self::Null => None,
+        }
+    }
+}
+
+impl From<RpcId> for RpcRequestId {
+    fn from(id: RpcId) -> Self {
+        Self::Value(id)
+    }
+}
+
+impl Serialize for RpcRequestId {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Missing => Err(serde::ser::Error::custom(
+                "RpcRequestId::Missing must be omitted via skip_serializing_if",
+            )),
+            Self::Null => serializer.serialize_none(),
+            Self::Value(id) => id.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RpcRequestId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match Option::<RpcId>::deserialize(deserializer)? {
+            None => Ok(Self::Null),
+            Some(id) => Ok(Self::Value(id)),
+        }
+    }
+}
+
+impl JsonSchema for RpcRequestId {
+    fn schema_name() -> Cow<'static, str> {
+        Cow::Borrowed("RpcRequestId")
+    }
+
+    fn schema_id() -> Cow<'static, str> {
+        Cow::Borrowed(concat!(module_path!(), "::RpcRequestId"))
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        Option::<RpcId>::json_schema(generator)
+    }
+}
+
 /// JSON-RPC 2.0 and Guanxi domain error code (`i32`).
 ///
 /// Serializes transparently as an `i32` while preserving a named `$defs/RpcErrorCode` entry in
 /// generated JSON Schemas.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct RpcErrorCode(pub i32);
 
@@ -96,12 +181,26 @@ impl JsonSchema for RpcErrorCode {
 }
 
 /// JSON-RPC 2.0 error payload object (§5.1).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+///
+/// Callers must never place raw secrets or PAN/CVV inputs in `data`; only structured diagnostic
+/// metadata (such as `{"current_epoch": 3}`) belongs there. Because wire `error.data` may come
+/// from untrusted peers, the custom [`fmt::Debug`] implementation redacts `data`.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RpcErrorObject {
     pub code: RpcErrorCode,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
+}
+
+impl fmt::Debug for RpcErrorObject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RpcErrorObject")
+            .field("code", &self.code)
+            .field("message", &self.message)
+            .field("data", &self.data.as_ref().map(|_| REDACTED_DEBUG))
+            .finish()
+    }
 }
 
 /// Validation error returned by [`RpcRequest::validate`].
@@ -124,33 +223,80 @@ impl fmt::Display for RpcValidationError {
 
 impl std::error::Error for RpcValidationError {}
 
+fn jsonrpc_v2_const_schema(_generator: &mut SchemaGenerator) -> Schema {
+    schemars::json_schema!({
+        "type": "string",
+        "const": JSONRPC_VERSION
+    })
+}
+
+fn nullable_rpc_id_schema(generator: &mut SchemaGenerator) -> Schema {
+    Option::<RpcId>::json_schema(generator)
+}
+
 /// JSON-RPC 2.0 request envelope.
 ///
-/// `method` is intentionally a `String` (not a closed enum) so unknown future methods preserve
-/// `id` during parsing and can receive a standard `-32601 METHOD_NOT_FOUND` response.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+/// - `jsonrpc` carries `"const": "2.0"` in the generated JSON Schema for valid wire requests,
+///   while `Deserialize` intentionally accepts arbitrary strings so dispatchers can inspect `id`
+///   and reject invalid versions via [`Self::validate`] with `-32600 INVALID_REQUEST`.
+/// - `method` is intentionally a `String` (not a closed enum) so unknown future methods preserve
+///   `id` during parsing and can receive a standard `-32601 METHOD_NOT_FOUND` response.
+/// - `id` uses [`RpcRequestId`] so missing `"id"` (Notification, no response) and explicit
+///   `"id": null` (Request requiring a response with `"id": null`) remain distinct across parse
+///   and serialization.
+/// - The custom [`fmt::Debug`] implementation redacts `params` so raw untrusted arguments (such
+///   as `policy.evaluate` `input_text_preview`, capability payloads, or form values) never leak
+///   into diagnostic logs or panic output.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RpcRequest {
+    #[schemars(schema_with = "jsonrpc_v2_const_schema")]
     pub jsonrpc: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<RpcId>,
+    #[serde(default, skip_serializing_if = "RpcRequestId::is_missing")]
+    pub id: RpcRequestId,
     pub method: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<serde_json::Value>,
 }
 
+impl fmt::Debug for RpcRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RpcRequest")
+            .field("jsonrpc", &self.jsonrpc)
+            .field("id", &self.id)
+            .field("method", &self.method)
+            .field("params", &self.params.as_ref().map(|_| REDACTED_DEBUG))
+            .finish()
+    }
+}
+
 impl RpcRequest {
     /// Builds a JSON-RPC 2.0 request for a known [`RpcMethod`].
     pub fn from_method(
-        id: Option<RpcId>,
+        id: impl Into<RpcRequestId>,
         method: RpcMethod,
         params: Option<serde_json::Value>,
     ) -> Self {
         Self {
             jsonrpc: JSONRPC_VERSION.to_owned(),
-            id,
+            id: id.into(),
             method: method.as_str().to_owned(),
             params,
         }
+    }
+
+    /// Builds a JSON-RPC 2.0 Notification (`id: RpcRequestId::Missing`, no response expected).
+    pub fn notification(method: RpcMethod, params: Option<serde_json::Value>) -> Self {
+        Self::from_method(RpcRequestId::Missing, method, params)
+    }
+
+    /// Returns `true` when this request is a JSON-RPC 2.0 Notification (no `"id"` key).
+    pub fn is_notification(&self) -> bool {
+        self.id.is_missing()
+    }
+
+    /// Returns the correlation `Option<RpcId>` to echo in a JSON-RPC 2.0 response.
+    pub fn response_id(&self) -> Option<RpcId> {
+        self.id.as_response_id()
     }
 
     /// Parses `self.method` into a known v0.9 [`RpcMethod`], returning `None` for unknown methods.
@@ -172,33 +318,110 @@ impl RpcRequest {
     }
 }
 
-fn nullable_rpc_id_schema(generator: &mut SchemaGenerator) -> Schema {
-    Option::<RpcId>::json_schema(generator)
-}
-
-/// JSON-RPC 2.0 success response (`"id"` always serialized and required in JSON Schema;
-/// `"result"` required without default).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+/// JSON-RPC 2.0 success response (`"jsonrpc": "2.0"`, `"id"` always present and required in JSON
+/// Schema, `"result"` required without default).
+///
+/// The custom [`fmt::Debug`] implementation redacts `result` so raw tool/memory outputs never
+/// leak into diagnostic logs.
+#[derive(Clone, PartialEq, Serialize, JsonSchema)]
 pub struct RpcSuccessResponse {
+    #[schemars(schema_with = "jsonrpc_v2_const_schema")]
     pub jsonrpc: String,
     #[schemars(schema_with = "nullable_rpc_id_schema")]
     pub id: Option<RpcId>,
     pub result: serde_json::Value,
 }
 
-/// JSON-RPC 2.0 error response (`"id"` always serialized and required in JSON Schema, including
-/// `"id": null` on parse errors).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+impl fmt::Debug for RpcSuccessResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RpcSuccessResponse")
+            .field("jsonrpc", &self.jsonrpc)
+            .field("id", &self.id)
+            .field("result", &REDACTED_DEBUG)
+            .finish()
+    }
+}
+
+impl<'de> Deserialize<'de> for RpcSuccessResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        parse_success_from_map(map).map_err(de::Error::custom)
+    }
+}
+
+/// JSON-RPC 2.0 error response (`"jsonrpc": "2.0"`, `"id"` always present and required in JSON
+/// Schema, including `"id": null` on parse errors).
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct RpcErrorResponse {
+    #[schemars(schema_with = "jsonrpc_v2_const_schema")]
     pub jsonrpc: String,
     #[schemars(schema_with = "nullable_rpc_id_schema")]
     pub id: Option<RpcId>,
     pub error: RpcErrorObject,
 }
 
-/// JSON-RPC 2.0 response envelope enforcing strict XOR (`result ^ error`, §5) on deserialization
-/// while emitting a clean `anyOf` schema without `"not"` for downstream TypeScript generation.
-#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+impl<'de> Deserialize<'de> for RpcErrorResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        parse_error_from_map(map).map_err(de::Error::custom)
+    }
+}
+
+fn take_validated_jsonrpc_and_id(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<(String, Option<RpcId>), String> {
+    let jsonrpc = match map.remove("jsonrpc") {
+        Some(serde_json::Value::String(v)) if v == JSONRPC_VERSION => v,
+        Some(other) => {
+            return Err(format!("invalid jsonrpc version in RpcResponse: {other}"));
+        }
+        None => return Err("missing field `jsonrpc`".into()),
+    };
+    let id_val = map
+        .remove("id")
+        .ok_or_else(|| "missing field `id`".to_string())?;
+    let id: Option<RpcId> =
+        serde_json::from_value(id_val).map_err(|e| format!("invalid field `id`: {e}"))?;
+    Ok((jsonrpc, id))
+}
+
+fn parse_success_from_map(
+    mut map: serde_json::Map<String, serde_json::Value>,
+) -> Result<RpcSuccessResponse, String> {
+    let (jsonrpc, id) = take_validated_jsonrpc_and_id(&mut map)?;
+    let result = map
+        .remove("result")
+        .ok_or_else(|| "missing field `result`".to_string())?;
+    Ok(RpcSuccessResponse {
+        jsonrpc,
+        id,
+        result,
+    })
+}
+
+fn parse_error_from_map(
+    mut map: serde_json::Map<String, serde_json::Value>,
+) -> Result<RpcErrorResponse, String> {
+    let (jsonrpc, id) = take_validated_jsonrpc_and_id(&mut map)?;
+    let err_val = map
+        .remove("error")
+        .ok_or_else(|| "missing field `error`".to_string())?;
+    let error: RpcErrorObject =
+        serde_json::from_value(err_val).map_err(|e| format!("invalid field `error`: {e}"))?;
+    Ok(RpcErrorResponse { jsonrpc, id, error })
+}
+
+/// JSON-RPC 2.0 response envelope enforcing strict XOR (`result ^ error`, §5) in **both** Rust
+/// deserialization and the generated Draft 2020-12 JSON Schema (via `oneOf` branches forbidding
+/// the opposite sibling key with boolean schema `false` — zero `"not"`, full `N-1` compatibility,
+/// and strict TypeScript `(RpcSuccessResponse & { error?: never }) | (RpcErrorResponse & { result?: never })`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum RpcResponse {
     Ok(RpcSuccessResponse),
@@ -231,30 +454,13 @@ impl<'de> Deserialize<'de> for RpcResponse {
         D: Deserializer<'de>,
     {
         let map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
-
-        match map.get("jsonrpc") {
-            Some(serde_json::Value::String(v)) if v == JSONRPC_VERSION => {}
-            Some(other) => {
-                return Err(de::Error::custom(format!(
-                    "invalid jsonrpc version in RpcResponse: {other}"
-                )));
-            }
-            None => {
-                return Err(de::Error::missing_field("jsonrpc"));
-            }
-        }
-
-        if !map.contains_key("id") {
-            return Err(de::Error::missing_field("id"));
-        }
-
         let has_result = map.contains_key("result");
         let has_error = map.contains_key("error");
         match (has_result, has_error) {
-            (true, false) => serde_json::from_value::<RpcSuccessResponse>(serde_json::Value::Object(map))
+            (true, false) => parse_success_from_map(map)
                 .map(RpcResponse::Ok)
                 .map_err(de::Error::custom),
-            (false, true) => serde_json::from_value::<RpcErrorResponse>(serde_json::Value::Object(map))
+            (false, true) => parse_error_from_map(map)
                 .map(RpcResponse::Err)
                 .map_err(de::Error::custom),
             (true, true) => Err(de::Error::custom(
@@ -264,6 +470,51 @@ impl<'de> Deserialize<'de> for RpcResponse {
                 "JSON-RPC 2.0 response must contain either `result` or `error`",
             )),
         }
+    }
+}
+
+impl JsonSchema for RpcResponse {
+    fn schema_name() -> Cow<'static, str> {
+        Cow::Borrowed("RpcResponse")
+    }
+
+    fn schema_id() -> Cow<'static, str> {
+        Cow::Borrowed(concat!(module_path!(), "::RpcResponse"))
+    }
+
+    fn inline_schema() -> bool {
+        false
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let ok_schema = generator.subschema_for::<RpcSuccessResponse>();
+        let err_schema = generator.subschema_for::<RpcErrorResponse>();
+        schemars::json_schema!({
+            "oneOf": [
+                {
+                    "allOf": [
+                        ok_schema,
+                        {
+                            "type": "object",
+                            "properties": {
+                                "error": false
+                            }
+                        }
+                    ]
+                },
+                {
+                    "allOf": [
+                        err_schema,
+                        {
+                            "type": "object",
+                            "properties": {
+                                "result": false
+                            }
+                        }
+                    ]
+                }
+            ]
+        })
     }
 }
 
@@ -558,15 +809,114 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rpc_request_debug_redacts_params_and_preserves_serialization() {
+        let canary = "SENSITIVE_PREVIEW_CANARY_987654";
+        let req = RpcRequest::from_method(
+            RpcId::String("req-policy-1".into()),
+            RpcMethod::PolicyEvaluate,
+            Some(serde_json::json!({
+                "action_id": "act-1",
+                "context": {
+                    "egress_zone": "zero_egress",
+                    "input_text_preview": canary
+                }
+            })),
+        );
+
+        let dbg_compact = format!("{req:?}");
+        let dbg_pretty = format!("{req:#?}");
+        assert!(!dbg_compact.contains(canary));
+        assert!(!dbg_pretty.contains(canary));
+        assert!(dbg_compact.contains("<redacted>"));
+        assert!(dbg_compact.contains("policy.evaluate"));
+        assert!(dbg_compact.contains("req-policy-1"));
+        assert!(dbg_compact.contains("2.0"));
+
+        // Normal JSON serialization must remain completely lossless
+        let serialized = serde_json::to_string(&req).unwrap();
+        assert!(serialized.contains(canary));
+        let round_trip: RpcRequest = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(round_trip, req);
+
+        // RpcSuccessResponse, RpcResponse::Ok, and RpcErrorObject also redact Value fields in Debug
+        let ok_resp = RpcResponse::ok(
+            Some(RpcId::Number(1)),
+            serde_json::json!({"secret_output": canary}),
+        );
+        assert!(!format!("{ok_resp:?}").contains(canary));
+        assert!(!format!("{ok_resp:#?}").contains(canary));
+        assert!(format!("{ok_resp:?}").contains("<redacted>"));
+        let ok_json = serde_json::to_string(&ok_resp).unwrap();
+        assert!(ok_json.contains(canary));
+
+        let err_resp = RpcResponse::err(
+            Some(RpcId::Number(2)),
+            RpcErrorObject {
+                code: RpcErrorCode::INTERNAL_ERROR,
+                message: "failed".into(),
+                data: Some(serde_json::json!({"leaked": canary})),
+            },
+        );
+        assert!(!format!("{err_resp:?}").contains(canary));
+        assert!(!format!("{err_resp:#?}").contains(canary));
+        assert!(format!("{err_resp:?}").contains("<redacted>"));
+        assert!(serde_json::to_string(&err_resp).unwrap().contains(canary));
+    }
+
+    #[test]
+    fn rpc_request_distinguishes_missing_null_and_value_id() {
+        // 1. Missing "id" -> Notification
+        let notif_raw = r#"{"jsonrpc":"2.0","method":"system.health"}"#;
+        let notif: RpcRequest = serde_json::from_str(notif_raw).unwrap();
+        assert_eq!(notif.id, RpcRequestId::Missing);
+        assert!(notif.is_notification());
+        assert_eq!(notif.response_id(), None);
+        let notif_val = serde_json::to_value(&notif).unwrap();
+        assert!(notif_val.get("id").is_none());
+
+        // 2. Explicit "id": null -> Request requiring a response with "id": null
+        let null_raw = r#"{"jsonrpc":"2.0","id":null,"method":"system.health"}"#;
+        let null_req: RpcRequest = serde_json::from_str(null_raw).unwrap();
+        assert_eq!(null_req.id, RpcRequestId::Null);
+        assert!(!null_req.is_notification());
+        assert_eq!(null_req.response_id(), None);
+        let null_val = serde_json::to_value(&null_req).unwrap();
+        assert_eq!(null_val.get("id"), Some(&serde_json::Value::Null));
+
+        // 3. Explicit integer / string "id" -> Request echoing value
+        let num_raw = r#"{"jsonrpc":"2.0","id":42,"method":"system.health"}"#;
+        let num_req: RpcRequest = serde_json::from_str(num_raw).unwrap();
+        assert_eq!(num_req.id, RpcRequestId::Value(RpcId::Number(42)));
+        assert!(!num_req.is_notification());
+        assert_eq!(num_req.response_id(), Some(RpcId::Number(42)));
+        assert_eq!(serde_json::to_value(&num_req).unwrap()["id"], 42);
+
+        // 4. Non-integer id still rejected
+        let bad_id = r#"{"jsonrpc":"2.0","id":1.5,"method":"system.health"}"#;
+        assert!(serde_json::from_str::<RpcRequest>(bad_id).is_err());
+
+        // 5. Constructors & standalone RpcRequestId invariants
+        let built_notif = RpcRequest::notification(RpcMethod::SystemHealth, None);
+        assert!(built_notif.is_notification());
+        assert!(serde_json::to_value(&built_notif).unwrap().get("id").is_none());
+        assert!(serde_json::to_string(&RpcRequestId::Missing).is_err());
+        assert_eq!(serde_json::to_string(&RpcRequestId::Null).unwrap(), "null");
+        assert_eq!(
+            serde_json::from_str::<RpcRequestId>("null").unwrap(),
+            RpcRequestId::Null
+        );
+    }
+
+    #[test]
     fn rpc_request_preserves_id_for_unknown_method() {
         let raw = r#"{"jsonrpc":"2.0","id":"req-99","method":"future.v2_method","params":{"x":1}}"#;
         let req: RpcRequest = serde_json::from_str(raw).unwrap();
         assert!(req.validate().is_ok());
-        assert_eq!(req.id, Some(RpcId::String("req-99".into())));
+        assert_eq!(req.id, RpcRequestId::Value(RpcId::String("req-99".into())));
         assert_eq!(req.known_method(), None);
 
         let err_resp = RpcResponse::err(
-            req.id.clone(),
+            req.response_id(),
             RpcErrorObject {
                 code: RpcErrorCode::METHOD_NOT_FOUND,
                 message: "method not found".into(),
@@ -602,17 +952,23 @@ mod tests {
         let parsed: RpcResponse = serde_json::from_str(ok_null).unwrap();
         assert!(matches!(parsed, RpcResponse::Ok(r) if r.result.is_null()));
 
-        // Simultaneous "result" and "error" MUST fail
-        let both = r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-32603,"message":"boom"}}"#;
+        // Simultaneous "result" and "error" (including "error": null) MUST fail
+        let both =
+            r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-32603,"message":"boom"}}"#;
         assert!(serde_json::from_str::<RpcResponse>(both).is_err());
+        let both_null_error = r#"{"jsonrpc":"2.0","id":1,"result":{},"error":null}"#;
+        assert!(serde_json::from_str::<RpcResponse>(both_null_error).is_err());
 
         // Missing both "result" and "error" MUST fail
         let neither = r#"{"jsonrpc":"2.0","id":1}"#;
         assert!(serde_json::from_str::<RpcResponse>(neither).is_err());
 
-        // Missing "id" key MUST fail
+        // Missing "id" key MUST fail on RpcResponse AND direct RpcSuccessResponse / RpcErrorResponse
         let missing_id = r#"{"jsonrpc":"2.0","result":{"ok":true}}"#;
         assert!(serde_json::from_str::<RpcResponse>(missing_id).is_err());
+        assert!(serde_json::from_str::<RpcSuccessResponse>(missing_id).is_err());
+        let missing_id_err = r#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"x"}}"#;
+        assert!(serde_json::from_str::<RpcErrorResponse>(missing_id_err).is_err());
 
         // Unknown extra fields on valid Ok/Err response remain N-1 compatible
         let extra = r#"{"jsonrpc":"2.0","id":2,"result":{"ok":true},"future_meta":"ignored"}"#;
@@ -621,24 +977,26 @@ mod tests {
             Ok(RpcResponse::Ok(_))
         ));
 
-        // Wrong jsonrpc version or non-object JSON MUST fail
-        assert!(serde_json::from_str::<RpcResponse>(r#"{"jsonrpc":"1.0","id":1,"result":true}"#).is_err());
+        // Wrong jsonrpc version or non-object JSON MUST fail on all response types
+        let bad_ver = r#"{"jsonrpc":"1.0","id":1,"result":true}"#;
+        assert!(serde_json::from_str::<RpcResponse>(bad_ver).is_err());
+        assert!(serde_json::from_str::<RpcSuccessResponse>(bad_ver).is_err());
         assert!(serde_json::from_str::<RpcResponse>(r#"[]"#).is_err());
 
         // RpcRequest::validate rejects bad version and empty/untrimmed method
-        let bad_ver = RpcRequest {
+        let bad_req_ver = RpcRequest {
             jsonrpc: "1.0".into(),
-            id: Some(RpcId::Number(1)),
+            id: RpcRequestId::Value(RpcId::Number(1)),
             method: "system.health".into(),
             params: None,
         };
         assert!(matches!(
-            bad_ver.validate(),
+            bad_req_ver.validate(),
             Err(RpcValidationError::InvalidJsonRpcVersion(_))
         ));
         let bad_method = RpcRequest {
             jsonrpc: "2.0".into(),
-            id: Some(RpcId::Number(1)),
+            id: RpcRequestId::Value(RpcId::Number(1)),
             method: " system.health ".into(),
             params: None,
         };

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::task_handoff::TaskId;
 use crate::vault_ipc::{DataSensitivityClass, VaultRef};
-use crate::MAX_SAFE_JS_INT;
+use crate::{MAX_SAFE_JS_INT, REDACTED_DEBUG};
 
 /// Monotonic action trust levels (`L0` read-only .. `L4` biometric approval).
 ///
@@ -157,7 +157,7 @@ impl fmt::Debug for PolicyRequestContext {
             .field("input_field_hint", &self.input_field_hint)
             .field(
                 "input_text_preview",
-                &self.input_text_preview.as_ref().map(|_| "<redacted>"),
+                &self.input_text_preview.as_ref().map(|_| REDACTED_DEBUG),
             )
             .finish()
     }
@@ -507,7 +507,9 @@ mod tests {
             input_text_preview: Some("SECRET_PREVIEW_TOKEN_DO_NOT_LOG".into()),
         };
         let dbg = format!("{ctx:?}");
+        let dbg_pretty = format!("{ctx:#?}");
         assert!(!dbg.contains("SECRET_PREVIEW_TOKEN_DO_NOT_LOG"));
+        assert!(!dbg_pretty.contains("SECRET_PREVIEW_TOKEN_DO_NOT_LOG"));
         assert!(dbg.contains("<redacted>"));
     }
 

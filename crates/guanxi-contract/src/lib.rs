@@ -44,6 +44,9 @@ pub const BANK_CARD_DENY: &str = "BANK_CARD_DENY";
 /// Maximum safe integer representable losslessly in JavaScript/TypeScript (`2^53 - 1`).
 pub const MAX_SAFE_JS_INT: u64 = 9_007_199_254_740_991;
 
+/// Unified redaction marker used by custom `Debug` implementations on raw payload carriers.
+pub(crate) const REDACTED_DEBUG: &str = "<redacted>";
+
 /// Umbrella schema root referenced by `schemars::schema_for!(ContractSchemaRoot)` to emit the
 /// complete `$defs` graph for all 9 domain modules and JSON-RPC 2.0 wire types (`#56`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -199,6 +202,177 @@ mod tests {
         }
     }
 
+    /// Fail-closed Draft 2020-12 subset validator (matching the keywords emitted by `schemars` v1)
+    /// used to prove 1-to-1 equivalence between Rust `Deserialize` and the generated JSON Schema.
+    ///
+    /// Panics on any dangling `$ref` or unhandled schema keyword so test regressions can never
+    /// silently pass.
+    fn validates_against_schema(
+        root: &serde_json::Value,
+        schema: &serde_json::Value,
+        instance: &serde_json::Value,
+    ) -> bool {
+        if let Some(b) = schema.as_bool() {
+            return b;
+        }
+        let Some(obj) = schema.as_object() else {
+            panic!("invalid JSON Schema node (expected object or bool): {schema}");
+        };
+
+        // Fail closed on any keyword not explicitly handled or recognized as an annotation.
+        const ALLOWED_KEYS: &[&str] = &[
+            "$schema",
+            "$id",
+            "$defs",
+            "$ref",
+            "title",
+            "description",
+            "default",
+            "format",
+            "type",
+            "const",
+            "enum",
+            "minimum",
+            "maximum",
+            "allOf",
+            "anyOf",
+            "oneOf",
+            "required",
+            "properties",
+            "additionalProperties",
+        ];
+        for key in obj.keys() {
+            assert!(
+                ALLOWED_KEYS.contains(&key.as_str()),
+                "unhandled JSON Schema keyword `{key}` in test validator: {schema}"
+            );
+        }
+
+        if let Some(ref_str) = obj.get("$ref").and_then(|v| v.as_str()) {
+            let def_name = ref_str
+                .strip_prefix("#/$defs/")
+                .expect("only local #/$defs/ refs expected");
+            let target = root["$defs"]
+                .get(def_name)
+                .unwrap_or_else(|| panic!("dangling $ref to missing $defs/{def_name}"));
+            if !validates_against_schema(root, target, instance) {
+                return false;
+            }
+        }
+
+        if let Some(const_val) = obj.get("const") {
+            if instance != const_val {
+                return false;
+            }
+        }
+
+        if let Some(enum_vals) = obj.get("enum").and_then(|v| v.as_array()) {
+            if !enum_vals.iter().any(|v| v == instance) {
+                return false;
+            }
+        }
+
+        if let Some(ty) = obj.get("type") {
+            let matches_single_type = |t: &str| -> bool {
+                match t {
+                    "null" => instance.is_null(),
+                    "boolean" => instance.is_boolean(),
+                    "string" => instance.is_string(),
+                    "array" => instance.is_array(),
+                    "object" => instance.is_object(),
+                    "number" => instance.is_number(),
+                    "integer" => instance.is_i64() || instance.is_u64(),
+                    _ => panic!("unsupported JSON Schema type `{t}`"),
+                }
+            };
+            let ok = match ty {
+                serde_json::Value::String(s) => matches_single_type(s),
+                serde_json::Value::Array(arr) => arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .any(matches_single_type),
+                _ => panic!("invalid `type` keyword: {ty}"),
+            };
+            if !ok {
+                return false;
+            }
+        }
+
+        if let Some(min) = obj.get("minimum").and_then(|v| v.as_f64()) {
+            if let Some(n) = instance.as_f64() {
+                if n < min {
+                    return false;
+                }
+            }
+        }
+
+        if let Some(max) = obj.get("maximum").and_then(|v| v.as_f64()) {
+            if let Some(n) = instance.as_f64() {
+                if n > max {
+                    return false;
+                }
+            }
+        }
+
+        if let Some(all_of) = obj.get("allOf").and_then(|v| v.as_array()) {
+            if !all_of
+                .iter()
+                .all(|sub| validates_against_schema(root, sub, instance))
+            {
+                return false;
+            }
+        }
+
+        if let Some(any_of) = obj.get("anyOf").and_then(|v| v.as_array()) {
+            if !any_of
+                .iter()
+                .any(|sub| validates_against_schema(root, sub, instance))
+            {
+                return false;
+            }
+        }
+
+        if let Some(one_of) = obj.get("oneOf").and_then(|v| v.as_array()) {
+            let count = one_of
+                .iter()
+                .filter(|sub| validates_against_schema(root, sub, instance))
+                .count();
+            if count != 1 {
+                return false;
+            }
+        }
+
+        if let Some(inst_obj) = instance.as_object() {
+            if let Some(req) = obj.get("required").and_then(|v| v.as_array()) {
+                for key in req.iter().filter_map(|v| v.as_str()) {
+                    if !inst_obj.contains_key(key) {
+                        return false;
+                    }
+                }
+            }
+            let props = obj.get("properties").and_then(|v| v.as_object());
+            if let Some(props_map) = props {
+                for (key, prop_schema) in props_map {
+                    if let Some(val) = inst_obj.get(key) {
+                        if !validates_against_schema(root, prop_schema, val) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if let Some(addl) = obj.get("additionalProperties") {
+                for (key, val) in inst_obj {
+                    let declared = props.is_some_and(|p| p.contains_key(key));
+                    if !declared && !validates_against_schema(root, addl, val) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        true
+    }
+
     #[test]
     fn trust_delegation_is_monotonic() {
         assert!(TrustLevel::L3.can_delegate_to(TrustLevel::L2));
@@ -298,15 +472,36 @@ mod tests {
         assert_eq!(defs["FencingEpoch"]["type"], "integer");
         assert_eq!(defs["RpcErrorCode"]["type"], "integer");
 
-        // RpcSuccessResponse and RpcErrorResponse must require "id" (and allow null)
-        for resp_def in ["RpcSuccessResponse", "RpcErrorResponse"] {
+        // RpcRequest must allow missing "id" (Notification), "id": null, or RpcId, without default: null
+        let rpc_req = &defs["RpcRequest"];
+        let req_required = rpc_req["required"].as_array().unwrap();
+        assert!(req_required.iter().any(|v| v == "jsonrpc"));
+        assert!(req_required.iter().any(|v| v == "method"));
+        assert!(
+            !req_required.iter().any(|v| v == "id"),
+            "RpcRequest.id must be optional so Notifications omit `id`"
+        );
+        assert!(
+            rpc_req["properties"]["id"].get("default").is_none(),
+            "RpcRequest.id must not emit default: null (Missing != Null)"
+        );
+        assert_eq!(rpc_req["properties"]["jsonrpc"]["const"], "2.0");
+
+        // RpcSuccessResponse and RpcErrorResponse must require "id", "jsonrpc"=="2.0", and payload key
+        for (resp_def, payload_key) in [
+            ("RpcSuccessResponse", "result"),
+            ("RpcErrorResponse", "error"),
+        ] {
             let req_fields = defs[resp_def]["required"]
                 .as_array()
                 .unwrap_or_else(|| panic!("{resp_def} missing `required` array"));
-            assert!(
-                req_fields.iter().any(|v| v == "id"),
-                "{resp_def} must include `id` in `required` (JSON-RPC 2.0 §5)"
-            );
+            for expected_req in ["jsonrpc", "id", payload_key] {
+                assert!(
+                    req_fields.iter().any(|v| v == expected_req),
+                    "{resp_def} must include `{expected_req}` in `required` (JSON-RPC 2.0 §5)"
+                );
+            }
+            assert_eq!(defs[resp_def]["properties"]["jsonrpc"]["const"], "2.0");
             let id_prop = &defs[resp_def]["properties"]["id"];
             let id_any_of = id_prop["anyOf"]
                 .as_array()
@@ -317,16 +512,185 @@ mod tests {
             );
         }
 
-        // RpcResponse must NOT contain "not" (and must use anyOf for #56 TS emitter)
+        // RpcResponse must NOT contain "not" and must enforce XOR via oneOf + forbidden sibling `false`
         let rpc_resp = &defs["RpcResponse"];
         assert!(
             !contains_key_recursively(rpc_resp, "not"),
             "RpcResponse schema must not contain `not`"
         );
-        assert!(
-            rpc_resp.get("anyOf").is_some(),
-            "RpcResponse schema should use anyOf"
-        );
+        let resp_branches = rpc_resp["oneOf"]
+            .as_array()
+            .expect("RpcResponse schema must use oneOf with forbidden sibling boolean schema");
+        assert_eq!(resp_branches.len(), 2);
+        assert_eq!(resp_branches[0]["allOf"][1]["properties"]["error"], false);
+        assert_eq!(resp_branches[1]["allOf"][1]["properties"]["result"], false);
+
+        // Prove 1-to-1 equivalence between Rust RpcResponse::deserialize and generated JSON Schema
+        let response_cases: &[(&str, serde_json::Value, bool)] = &[
+            (
+                "ok object result + numeric id",
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"ok": true}}),
+                true,
+            ),
+            (
+                "ok null result + string id",
+                serde_json::json!({"jsonrpc": "2.0", "id": "req-1", "result": null}),
+                true,
+            ),
+            (
+                "ok null result + null id",
+                serde_json::json!({"jsonrpc": "2.0", "id": null, "result": null}),
+                true,
+            ),
+            (
+                "ok with N-1 unknown extra field",
+                serde_json::json!({"jsonrpc": "2.0", "id": 2, "result": "ok", "future_v2": 42}),
+                true,
+            ),
+            (
+                "err with null id",
+                serde_json::json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse"}}),
+                true,
+            ),
+            (
+                "err with N-1 unknown extra field",
+                serde_json::json!({"jsonrpc": "2.0", "id": 3, "error": {"code": -32601, "message": "missing"}, "trace": "x"}),
+                true,
+            ),
+            (
+                "both result and error object MUST fail",
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {}, "error": {"code": -32603, "message": "boom"}}),
+                false,
+            ),
+            (
+                "both result and error: null MUST fail",
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {}, "error": null}),
+                false,
+            ),
+            (
+                "both result: null and error object MUST fail",
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": null, "error": {"code": -32603, "message": "boom"}}),
+                false,
+            ),
+            (
+                "both result: null and error: null MUST fail",
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": null, "error": null}),
+                false,
+            ),
+            (
+                "only error: null MUST fail",
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": null}),
+                false,
+            ),
+            (
+                "both result and invalid error scalar MUST fail",
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": "x", "error": 123}),
+                false,
+            ),
+            (
+                "malformed error code string MUST fail",
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {"code": "bad", "message": "x"}}),
+                false,
+            ),
+            (
+                "malformed error missing message MUST fail",
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32603}}),
+                false,
+            ),
+            (
+                "neither result nor error MUST fail",
+                serde_json::json!({"jsonrpc": "2.0", "id": 1}),
+                false,
+            ),
+            (
+                "missing id key MUST fail",
+                serde_json::json!({"jsonrpc": "2.0", "result": true}),
+                false,
+            ),
+            (
+                "missing jsonrpc key MUST fail",
+                serde_json::json!({"id": 1, "result": true}),
+                false,
+            ),
+            (
+                "wrong jsonrpc version MUST fail",
+                serde_json::json!({"jsonrpc": "1.0", "id": 1, "result": true}),
+                false,
+            ),
+            (
+                "negative integer id MUST fail",
+                serde_json::json!({"jsonrpc": "2.0", "id": -1, "result": true}),
+                false,
+            ),
+            (
+                "non-integer float id MUST fail",
+                serde_json::json!({"jsonrpc": "2.0", "id": 1.5, "result": true}),
+                false,
+            ),
+            (
+                "non-object array MUST fail",
+                serde_json::json!([]),
+                false,
+            ),
+        ];
+
+        for (label, payload, expected) in response_cases {
+            let rust_ok = serde_json::from_value::<rpc::RpcResponse>(payload.clone()).is_ok();
+            let schema_ok = validates_against_schema(&root, rpc_resp, payload);
+            assert_eq!(
+                rust_ok, *expected,
+                "Rust RpcResponse::deserialize mismatch on case `{label}`: payload={payload}"
+            );
+            assert_eq!(
+                schema_ok, *expected,
+                "JSON Schema RpcResponse mismatch on case `{label}`: payload={payload}"
+            );
+        }
+
+        // Also verify RpcRequest Rust <-> Schema equivalence for Missing, Null, Value, and invalid ids
+        let request_cases: &[(&str, serde_json::Value, bool)] = &[
+            (
+                "notification without id",
+                serde_json::json!({"jsonrpc": "2.0", "method": "system.health"}),
+                true,
+            ),
+            (
+                "request with explicit null id",
+                serde_json::json!({"jsonrpc": "2.0", "id": null, "method": "system.health"}),
+                true,
+            ),
+            (
+                "request with numeric id",
+                serde_json::json!({"jsonrpc": "2.0", "id": 9, "method": "system.health"}),
+                true,
+            ),
+            (
+                "request with string id",
+                serde_json::json!({"jsonrpc": "2.0", "id": "req-9", "method": "system.health"}),
+                true,
+            ),
+            (
+                "request with negative integer id MUST fail",
+                serde_json::json!({"jsonrpc": "2.0", "id": -1, "method": "system.health"}),
+                false,
+            ),
+            (
+                "request with boolean id MUST fail",
+                serde_json::json!({"jsonrpc": "2.0", "id": true, "method": "system.health"}),
+                false,
+            ),
+            (
+                "request with float id MUST fail",
+                serde_json::json!({"jsonrpc": "2.0", "id": 1.5, "method": "system.health"}),
+                false,
+            ),
+        ];
+        for (label, payload, expected) in request_cases {
+            let rust_ok = serde_json::from_value::<rpc::RpcRequest>(payload.clone()).is_ok();
+            let schema_ok = validates_against_schema(&root, rpc_req, payload);
+            assert_eq!(rust_ok, *expected, "Rust RpcRequest mismatch on `{label}`");
+            assert_eq!(schema_ok, *expected, "Schema RpcRequest mismatch on `{label}`");
+        }
 
         // No unsupported structural keywords anywhere in the root schema (#56 fail-closed emitter)
         for unsupported in [

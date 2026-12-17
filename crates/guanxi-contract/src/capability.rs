@@ -1,9 +1,12 @@
 //! Capability discovery, `guanxi cap run` invocation, and Deterministic Skill-Extension Loop.
 
+use std::fmt;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::policy::{EgressZone, TrustLevel};
+use crate::REDACTED_DEBUG;
 
 /// Installation provenance separating user plugins from `L4` harness self-evolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -50,7 +53,10 @@ pub struct CapabilityManifest {
 }
 
 /// Invocation envelope supporting both CLI `guanxi cap run <id> --json` and typed RPC fallback.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+///
+/// The custom [`fmt::Debug`] implementation redacts raw `args_json` and `payload` contents so
+/// untrusted tool arguments (including potential PAN/CVV inputs) never leak into logs or panics.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CapabilityInvocation {
     CapCliRun {
@@ -63,8 +69,27 @@ pub enum CapabilityInvocation {
     },
 }
 
+impl fmt::Debug for CapabilityInvocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CapCliRun { capability_id, .. } => f
+                .debug_struct("CapCliRun")
+                .field("capability_id", capability_id)
+                .field("args_json", &REDACTED_DEBUG)
+                .finish(),
+            Self::TypedInvoke { capability_id, .. } => f
+                .debug_struct("TypedInvoke")
+                .field("capability_id", capability_id)
+                .field("payload", &REDACTED_DEBUG)
+                .finish(),
+        }
+    }
+}
+
 /// Result returned by executing a capability through Tier-0.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+///
+/// The custom [`fmt::Debug`] implementation redacts raw `output` and `stderr` payloads.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CapabilityInvocationResult {
     pub capability_id: String,
     pub ok: bool,
@@ -72,6 +97,18 @@ pub struct CapabilityInvocationResult {
     #[serde(default)]
     pub stderr: Option<String>,
     pub duration_ms: u64,
+}
+
+impl fmt::Debug for CapabilityInvocationResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CapabilityInvocationResult")
+            .field("capability_id", &self.capability_id)
+            .field("ok", &self.ok)
+            .field("output", &REDACTED_DEBUG)
+            .field("stderr", &self.stderr.as_ref().map(|_| REDACTED_DEBUG))
+            .field("duration_ms", &self.duration_ms)
+            .finish()
+    }
 }
 
 /// Security permission delta computed by `guanxi plugin check` prior to human approval.
@@ -115,13 +152,46 @@ mod tests {
 
         let typed = CapabilityInvocation::TypedInvoke {
             capability_id: "mock.echo".into(),
-            payload: serde_json::json!({"ok": true}),
+            payload: serde_json::json!({"ok": true, "secret_canary": "CAP_SECRET_DO_NOT_LOG"}),
         };
+        let dbg_compact = format!("{typed:?}");
+        let dbg_pretty = format!("{typed:#?}");
+        assert!(!dbg_compact.contains("CAP_SECRET_DO_NOT_LOG"));
+        assert!(!dbg_pretty.contains("CAP_SECRET_DO_NOT_LOG"));
+        assert!(dbg_compact.contains("<redacted>"));
+        assert!(dbg_compact.contains("mock.echo"));
+
         let val = serde_json::to_value(&typed).unwrap();
         assert_eq!(val["kind"], "typed_invoke");
+        assert_eq!(val["payload"]["secret_canary"], "CAP_SECRET_DO_NOT_LOG");
         assert_eq!(
             serde_json::from_value::<CapabilityInvocation>(val).unwrap(),
             typed
+        );
+
+        let cli_canary = CapabilityInvocation::CapCliRun {
+            capability_id: "mock.browser.input".into(),
+            args_json: r#"{"field":"CLI_SECRET_DO_NOT_LOG"}"#.into(),
+        };
+        assert!(!format!("{cli_canary:?}").contains("CLI_SECRET_DO_NOT_LOG"));
+        assert!(!format!("{cli_canary:#?}").contains("CLI_SECRET_DO_NOT_LOG"));
+
+        let res = CapabilityInvocationResult {
+            capability_id: "mock.echo".into(),
+            ok: true,
+            output: serde_json::json!({"body": "OUT_SECRET_DO_NOT_LOG"}),
+            stderr: Some("ERR_SECRET_DO_NOT_LOG".into()),
+            duration_ms: 4,
+        };
+        assert!(!format!("{res:?}").contains("OUT_SECRET_DO_NOT_LOG"));
+        assert!(!format!("{res:#?}").contains("ERR_SECRET_DO_NOT_LOG"));
+        assert!(format!("{res:?}").contains("<redacted>"));
+        assert_eq!(
+            serde_json::from_str::<CapabilityInvocationResult>(
+                &serde_json::to_string(&res).unwrap()
+            )
+            .unwrap(),
+            res
         );
 
         assert_eq!(
