@@ -166,6 +166,12 @@ def _read_safe_repo_markdown(
     if not md_resolved.is_file():
         errors.append(f"Markdown source is not a regular file: {rel_md}")
         return None
+    cur = root
+    for part in md_path.relative_to(root).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            errors.append(f"Forbidden symlinked markdown source: {rel_md}")
+            return None
     try:
         return md_resolved.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:

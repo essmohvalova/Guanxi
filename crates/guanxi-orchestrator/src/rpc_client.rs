@@ -142,7 +142,11 @@ impl Drop for UnixConnectPermit {
     }
 }
 
-use guanxi_contract::agui::{AgUiEvent, PanelActionAck, PanelActionCallback};
+use guanxi_contract::agui::{
+    AgUiEvent, PanelActionAck, PanelActionCallback, StructuredPanel, StructuredPanelNode,
+    MAX_FIELD_OPTIONS, MAX_FORM_FIELDS, MAX_KV_ITEMS, MAX_MARKDOWN_BYTES, MAX_PANEL_DEPTH,
+    MAX_PANEL_NODES, MAX_PANEL_TEXT_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLS, MAX_TABLE_ROWS,
+};
 use guanxi_contract::capability::{CapabilityInvocation, CapabilityInvocationResult};
 use guanxi_contract::governor::{PauseAck, PauseCommand, ResourceSnapshot, ResumeAck};
 use guanxi_contract::memory_otel::MemoryEntry;
@@ -1228,16 +1232,19 @@ impl GuanxidRpcClient {
     // AG-UI port (2 methods)
     // -------------------------------------------------------------------------
 
-    /// Calls `agui.poll_events` and enforces [`guanxi_contract::agui::StructuredPanel::validate`]
-    /// on all decoded `StructuredPanelRendered` events (ADR-0004 node-count/depth safety bounds).
+    /// Calls `agui.poll_events` and enforces a linear-time HTML scan budget precheck followed by
+    /// [`guanxi_contract::agui::StructuredPanel::validate`] on all decoded
+    /// `StructuredPanelRendered` events (ADR-0004 node-count/depth/text safety bounds).
     pub fn poll_agui_events(
         &mut self,
         req: &PollEventsRequest,
     ) -> Result<PollEventsResponse, ClientError> {
         let resp: PollEventsResponse =
             call_typed_with_params!(self, RpcMethod::AgUiPollEvents, req, PollEventsResponse)?;
+        let mut remaining_html_scan_steps = MAX_RESPONSE_HTML_SCAN_STEPS;
         for env in &resp.events {
             if let AgUiEvent::StructuredPanelRendered { panel } = &env.event {
+                precheck_panel_html_scan_budget(panel, &mut remaining_html_scan_steps)?;
                 panel.validate().map_err(|_| {
                     ClientError::Serialization(
                         "StructuredPanel failed contract safety validation".into(),
@@ -1301,6 +1308,297 @@ fn map_transport_io_error(err: io::Error) -> ClientError {
 fn strip_crlf(raw: &[u8]) -> &[u8] {
     let without_lf = raw.strip_suffix(b"\n").unwrap_or(raw);
     without_lf.strip_suffix(b"\r").unwrap_or(without_lf)
+}
+
+const MAX_RESPONSE_HTML_SCAN_STEPS: usize = MAX_FRAME_BYTES;
+
+fn consume_html_scan_step(remaining: &mut usize) -> Result<(), ClientError> {
+    if *remaining == 0 {
+        return Err(ClientError::Serialization(
+            "StructuredPanel text exceeds safe HTML scan budget".into(),
+        ));
+    }
+    *remaining -= 1;
+    Ok(())
+}
+
+fn precheck_text_html_scan_budget(
+    text: &str,
+    total_text_bytes: &mut usize,
+    remaining_steps: &mut usize,
+) -> Result<(), ClientError> {
+    *total_text_bytes = total_text_bytes.saturating_add(text.len());
+    if *total_text_bytes > MAX_PANEL_TEXT_BYTES {
+        return Err(ClientError::Serialization(
+            "StructuredPanel failed contract safety validation".into(),
+        ));
+    }
+
+    // Mirror the exact cursor state machine of `guanxi_contract::agui`'s HTML tag event-handler
+    // scanner (which operates on `text.to_ascii_lowercase()`, preserving byte length and ASCII
+    // character classes) with a response-wide inner-loop step ceiling so unclosed/malformed tag
+    // sequences cannot trigger quadratic backtracking inside `StructuredPanel::validate()`.
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic() {
+            let mut pos = i + 2;
+            while pos < bytes.len()
+                && (bytes[pos].is_ascii_alphanumeric()
+                    || bytes[pos] == b'-'
+                    || bytes[pos] == b':')
+            {
+                pos += 1;
+            }
+            if pos >= bytes.len() || (!bytes[pos].is_ascii_whitespace() && bytes[pos] != b'/') {
+                i += 1;
+                continue;
+            }
+
+            let mut cursor = pos;
+            while cursor < bytes.len() {
+                while cursor < bytes.len()
+                    && (bytes[cursor].is_ascii_whitespace() || bytes[cursor] == b'/')
+                {
+                    consume_html_scan_step(remaining_steps)?;
+                    cursor += 1;
+                }
+                if cursor >= bytes.len() || bytes[cursor] == b'>' {
+                    consume_html_scan_step(remaining_steps)?;
+                    break;
+                }
+                if bytes[cursor] == b'<'
+                    && cursor + 1 < bytes.len()
+                    && (bytes[cursor + 1].is_ascii_alphabetic() || bytes[cursor + 1] == b'/')
+                {
+                    consume_html_scan_step(remaining_steps)?;
+                    break;
+                }
+
+                while cursor < bytes.len()
+                    && !bytes[cursor].is_ascii_whitespace()
+                    && !matches!(bytes[cursor], b'/' | b'=' | b'>')
+                {
+                    consume_html_scan_step(remaining_steps)?;
+                    cursor += 1;
+                }
+
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    consume_html_scan_step(remaining_steps)?;
+                    cursor += 1;
+                }
+                if cursor < bytes.len() && bytes[cursor] == b'=' {
+                    consume_html_scan_step(remaining_steps)?;
+                    cursor += 1;
+                    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                        consume_html_scan_step(remaining_steps)?;
+                        cursor += 1;
+                    }
+                    if cursor < bytes.len() && matches!(bytes[cursor], b'"' | b'\'') {
+                        let quote = bytes[cursor];
+                        consume_html_scan_step(remaining_steps)?;
+                        cursor += 1;
+                        while cursor < bytes.len() && bytes[cursor] != quote {
+                            consume_html_scan_step(remaining_steps)?;
+                            cursor += 1;
+                        }
+                        if cursor < bytes.len() {
+                            consume_html_scan_step(remaining_steps)?;
+                            cursor += 1;
+                        }
+                    } else {
+                        while cursor < bytes.len()
+                            && !bytes[cursor].is_ascii_whitespace()
+                            && bytes[cursor] != b'>'
+                        {
+                            consume_html_scan_step(remaining_steps)?;
+                            cursor += 1;
+                        }
+                    }
+                }
+            }
+
+            i = if cursor < bytes.len() && bytes[cursor] == b'>' {
+                cursor + 1
+            } else {
+                pos
+            };
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn precheck_panel_html_scan_budget(
+    panel: &StructuredPanel,
+    remaining_steps: &mut usize,
+) -> Result<(), ClientError> {
+    let mut total_nodes = 0usize;
+    let mut total_text_bytes = 0usize;
+
+    precheck_text_html_scan_budget(&panel.panel_id, &mut total_text_bytes, remaining_steps)?;
+    precheck_text_html_scan_budget(&panel.title, &mut total_text_bytes, remaining_steps)?;
+
+    if panel.nodes.len() > MAX_PANEL_NODES {
+        return Err(ClientError::Serialization(
+            "StructuredPanel failed contract safety validation".into(),
+        ));
+    }
+
+    let mut stack: Vec<(&StructuredPanelNode, usize)> = Vec::with_capacity(panel.nodes.len());
+    for node in panel.nodes.iter().rev() {
+        stack.push((node, 1));
+    }
+
+    while let Some((node, depth)) = stack.pop() {
+        if depth > MAX_PANEL_DEPTH {
+            return Err(ClientError::Serialization(
+                "StructuredPanel failed contract safety validation".into(),
+            ));
+        }
+        total_nodes = total_nodes.saturating_add(1);
+        if total_nodes > MAX_PANEL_NODES {
+            return Err(ClientError::Serialization(
+                "StructuredPanel failed contract safety validation".into(),
+            ));
+        }
+
+        match node {
+            StructuredPanelNode::Card { title, children } => {
+                precheck_text_html_scan_budget(title, &mut total_text_bytes, remaining_steps)?;
+                if children.len() > MAX_PANEL_NODES {
+                    return Err(ClientError::Serialization(
+                        "StructuredPanel failed contract safety validation".into(),
+                    ));
+                }
+                for child in children.iter().rev() {
+                    stack.push((child, depth + 1));
+                }
+            }
+            StructuredPanelNode::Markdown { text } => {
+                if text.len() > MAX_MARKDOWN_BYTES {
+                    return Err(ClientError::Serialization(
+                        "StructuredPanel failed contract safety validation".into(),
+                    ));
+                }
+                precheck_text_html_scan_budget(text, &mut total_text_bytes, remaining_steps)?;
+            }
+            StructuredPanelNode::Table { columns, rows } => {
+                if columns.len() > MAX_TABLE_COLS || rows.len() > MAX_TABLE_ROWS {
+                    return Err(ClientError::Serialization(
+                        "StructuredPanel failed contract safety validation".into(),
+                    ));
+                }
+                let mut cells = columns.len();
+                for col in columns {
+                    precheck_text_html_scan_budget(col, &mut total_text_bytes, remaining_steps)?;
+                }
+                for row in rows {
+                    if row.len() > MAX_TABLE_COLS {
+                        return Err(ClientError::Serialization(
+                            "StructuredPanel failed contract safety validation".into(),
+                        ));
+                    }
+                    cells = cells.saturating_add(row.len());
+                    if cells > MAX_TABLE_CELLS {
+                        return Err(ClientError::Serialization(
+                            "StructuredPanel failed contract safety validation".into(),
+                        ));
+                    }
+                    for cell in row {
+                        precheck_text_html_scan_budget(
+                            cell,
+                            &mut total_text_bytes,
+                            remaining_steps,
+                        )?;
+                    }
+                }
+            }
+            StructuredPanelNode::KeyValue { items } => {
+                if items.len() > MAX_KV_ITEMS {
+                    return Err(ClientError::Serialization(
+                        "StructuredPanel failed contract safety validation".into(),
+                    ));
+                }
+                for item in items {
+                    precheck_text_html_scan_budget(
+                        &item.key,
+                        &mut total_text_bytes,
+                        remaining_steps,
+                    )?;
+                    precheck_text_html_scan_budget(
+                        &item.value,
+                        &mut total_text_bytes,
+                        remaining_steps,
+                    )?;
+                }
+            }
+            StructuredPanelNode::Form {
+                form_id,
+                fields,
+                submit_label,
+            } => {
+                if fields.len() > MAX_FORM_FIELDS {
+                    return Err(ClientError::Serialization(
+                        "StructuredPanel failed contract safety validation".into(),
+                    ));
+                }
+                precheck_text_html_scan_budget(form_id, &mut total_text_bytes, remaining_steps)?;
+                precheck_text_html_scan_budget(
+                    submit_label,
+                    &mut total_text_bytes,
+                    remaining_steps,
+                )?;
+                for field in fields {
+                    if field.options.len() > MAX_FIELD_OPTIONS {
+                        return Err(ClientError::Serialization(
+                            "StructuredPanel failed contract safety validation".into(),
+                        ));
+                    }
+                    precheck_text_html_scan_budget(
+                        &field.name,
+                        &mut total_text_bytes,
+                        remaining_steps,
+                    )?;
+                    precheck_text_html_scan_budget(
+                        &field.label,
+                        &mut total_text_bytes,
+                        remaining_steps,
+                    )?;
+                    if let Some(ref ph) = field.placeholder {
+                        precheck_text_html_scan_budget(
+                            ph,
+                            &mut total_text_bytes,
+                            remaining_steps,
+                        )?;
+                    }
+                    if let Some(ref dv) = field.default_value {
+                        precheck_text_html_scan_budget(
+                            dv,
+                            &mut total_text_bytes,
+                            remaining_steps,
+                        )?;
+                    }
+                    for opt in &field.options {
+                        precheck_text_html_scan_budget(
+                            opt,
+                            &mut total_text_bytes,
+                            remaining_steps,
+                        )?;
+                    }
+                }
+            }
+            StructuredPanelNode::ActionButton {
+                action_id, label, ..
+            } => {
+                precheck_text_html_scan_budget(action_id, &mut total_text_bytes, remaining_steps)?;
+                precheck_text_html_scan_budget(label, &mut total_text_bytes, remaining_steps)?;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2638,6 +2936,170 @@ mod tests {
                 .as_array()
                 .map(Vec::len),
             Some(513)
+        );
+
+        handle.join().expect("server thread join");
+    }
+
+    #[test]
+    fn poll_agui_events_rejects_quadratic_html_panel_payloads_in_linear_time() {
+        // Case 1: Astra R9 PoC — unquoted attribute value swallowing `<a` (250 KB <= 256 KiB).
+        let poc_eq_poll = serde_json::json!({
+            "events": [{
+                "seq": 1,
+                "timestamp_ms": 10,
+                "event": {
+                    "event_type": "structured_panel_rendered",
+                    "panel": {
+                        "panel_id": "p-quad-eq",
+                        "title": "<a x=".repeat(50_000),
+                        "nodes": []
+                    }
+                }
+            }],
+            "next_seq": 2
+        });
+
+        // Case 2: No-`=` attribute name swallowing `<a` (200 KB <= 256 KiB).
+        let poc_name_poll = serde_json::json!({
+            "events": [{
+                "seq": 2,
+                "timestamp_ms": 20,
+                "event": {
+                    "event_type": "structured_panel_rendered",
+                    "panel": {
+                        "panel_id": "p-quad-name",
+                        "title": "<a b".repeat(50_000),
+                        "nodes": []
+                    }
+                }
+            }],
+            "next_seq": 3
+        });
+
+        // Case 3: Valid Markdown autolinks must not false-positive (52 KB <= 64 KiB).
+        let valid_autolinks_poll = serde_json::json!({
+            "events": [{
+                "seq": 3,
+                "timestamp_ms": 30,
+                "event": {
+                    "event_type": "structured_panel_rendered",
+                    "panel": {
+                        "panel_id": "p-autolinks",
+                        "title": "Docs",
+                        "nodes": [{
+                            "node_type": "markdown",
+                            "text": "<https://example.com/doc> ".repeat(2_000)
+                        }]
+                    }
+                }
+            }],
+            "next_seq": 4
+        });
+
+        // Case 4: Multi-panel response-wide step budget across 4 panels (~240 KB total).
+        let multi_events: Vec<serde_json::Value> = (0..4)
+            .map(|idx| {
+                serde_json::json!({
+                    "seq": 4 + idx,
+                    "timestamp_ms": 40 + idx,
+                    "event": {
+                        "event_type": "structured_panel_rendered",
+                        "panel": {
+                            "panel_id": format!("p-multi-{idx}"),
+                            "title": "<a x=".repeat(12_000),
+                            "nodes": []
+                        }
+                    }
+                })
+            })
+            .collect();
+        let multi_panel_poll = serde_json::json!({
+            "events": multi_events,
+            "next_seq": 8
+        });
+
+        let wire_payloads = vec![
+            poc_eq_poll.clone(),
+            poc_name_poll,
+            valid_autolinks_poll,
+            multi_panel_poll,
+            poc_eq_poll,
+        ];
+        let (addr, handle) = spawn_scripted_tcp_server(move |stream| {
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut writer = stream;
+            for (idx, result_val) in wire_payloads.into_iter().enumerate() {
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("read req");
+                let env = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": (idx as u64) + 1,
+                    "result": result_val,
+                });
+                let encoded = serde_json::to_string(&env).expect("encode resp");
+                writer.write_all(encoded.as_bytes()).expect("write resp");
+                writer.write_all(b"\n").expect("write nl");
+                writer.flush().expect("flush");
+            }
+        });
+
+        let mut client =
+            GuanxidRpcClient::connect_tcp(addr, Duration::from_secs(2)).expect("connect");
+        let req = PollEventsRequest {
+            since_seq: 0,
+            limit: Some(10),
+        };
+
+        let t1 = Instant::now();
+        assert!(matches!(
+            client.poll_agui_events(&req),
+            Err(ClientError::Serialization(_))
+        ));
+        assert!(
+            t1.elapsed() < Duration::from_millis(500),
+            "PoC case 1 exceeded 500ms budget: {:?}",
+            t1.elapsed()
+        );
+        assert!(client.is_open());
+
+        let t2 = Instant::now();
+        assert!(matches!(
+            client.poll_agui_events(&req),
+            Err(ClientError::Serialization(_))
+        ));
+        assert!(
+            t2.elapsed() < Duration::from_millis(500),
+            "PoC case 2 exceeded 500ms budget: {:?}",
+            t2.elapsed()
+        );
+        assert!(client.is_open());
+
+        let ok_resp = client
+            .poll_agui_events(&req)
+            .expect("valid markdown autolinks must pass precheck and validate");
+        assert_eq!(ok_resp.events.len(), 1);
+        assert!(client.is_open());
+
+        let t4 = Instant::now();
+        assert!(matches!(
+            client.poll_agui_events(&req),
+            Err(ClientError::Serialization(_))
+        ));
+        assert!(
+            t4.elapsed() < Duration::from_millis(500),
+            "Multi-panel PoC exceeded 500ms budget: {:?}",
+            t4.elapsed()
+        );
+        assert!(client.is_open());
+
+        // Raw API stays unrestricted.
+        let raw = client
+            .call_raw("agui.poll_events", Some(serde_json::json!({"since_seq": 0})))
+            .expect("call_raw must remain unrestricted");
+        assert_eq!(
+            raw["events"][0]["event"]["panel"]["panel_id"].as_str(),
+            Some("p-quad-eq")
         );
 
         handle.join().expect("server thread join");

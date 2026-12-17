@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 MODULE_PATH = ROOT / "scripts" / "arch_fitness.py"
@@ -690,6 +691,68 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             self.assertNotIn("ignored-in-title.md", joined)
             self.assertNotIn(r"real\.md", joined)
             self.assertNotIn("real&period;md", joined)
+
+    def test_internal_markdown_symlink_aliases_are_rejected_without_amplification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            docs = ws / "docs"
+            docs.mkdir(parents=True)
+            links = []
+            for idx in range(32):
+                target_name = f"t{idx}.md"
+                (docs / target_name).write_text(f"# T{idx}\n", encoding="utf-8")
+                links.append(f"[t{idx}]({target_name})")
+            (docs / "README.md").write_text("# Index\n" + "\n".join(links) + "\n", encoding="utf-8")
+
+            # 32 same-directory aliases + 32 cross-directory aliases pointing to docs/README.md.
+            for idx in range(32):
+                self._create_symlink_or_skip(docs / f"alias-{idx}.md", pathlib.Path("README.md"))
+                sub = docs / f"sub-{idx}"
+                sub.mkdir(parents=True)
+                self._create_symlink_or_skip(sub / "alias.md", pathlib.Path("../README.md"))
+
+            real_resolve = arch_fitness._resolve_repo_path_strict
+            total_calls = 0
+            target_link_calls = 0
+
+            def counting_resolve(*args, **kwargs):
+                nonlocal total_calls, target_link_calls
+                total_calls += 1
+                rel_target = args[3] if len(args) > 3 else kwargs.get("rel_target", "")
+                if isinstance(rel_target, str) and rel_target.startswith("t") and rel_target.endswith(".md"):
+                    target_link_calls += 1
+                return real_resolve(*args, **kwargs)
+
+            errors: list[str] = []
+            with mock.patch.object(arch_fitness, "_resolve_repo_path_strict", side_effect=counting_resolve):
+                arch_fitness.check_docs_relative_links(ws, errors)
+
+            self.assertEqual(len(errors), 64, f"Expected 64 symlink-source errors, got: {errors[:5]}")
+            for err in errors:
+                self.assertTrue(
+                    err.startswith("Forbidden symlinked markdown source: "),
+                    f"Unexpected diagnostic: {err}",
+                )
+            self.assertEqual(
+                target_link_calls,
+                32,
+                f"Expected exactly 32 link target resolutions (no alias amplification), got {target_link_calls}",
+            )
+            self.assertLessEqual(
+                total_calls,
+                200,
+                f"Expected linear total path resolutions, got {total_calls}",
+            )
+
+            # A broken link in docs/README.md must still emit only 1 broken-link error (not 65).
+            (docs / "README.md").write_text(
+                (docs / "README.md").read_text(encoding="utf-8") + "[missing](nope.md)\n",
+                encoding="utf-8",
+            )
+            broken_errors: list[str] = []
+            arch_fitness.check_docs_relative_links(ws, broken_errors)
+            broken_link_diags = [e for e in broken_errors if "nope.md" in e]
+            self.assertEqual(len(broken_link_diags), 1, f"Expected 1 broken-link diagnostic, got: {broken_link_diags}")
 
 
 if __name__ == "__main__":
