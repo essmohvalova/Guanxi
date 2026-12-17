@@ -124,6 +124,11 @@ def _resolve_repo_path_strict_counted(
             if len(active_symlinks) >= max_symlinks:
                 return None, "broken", max_symlinks + 1, None, True
 
+            if symlink_budget is not None:
+                symlink_budget[0] -= 1
+                if symlink_budget[0] < 0:
+                    return None, "symlink_budget", max_symlinks + 1, None, True
+
             try:
                 link_target = os.readlink(candidate)
             except OSError:

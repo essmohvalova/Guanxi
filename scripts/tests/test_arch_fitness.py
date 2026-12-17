@@ -987,6 +987,37 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
                 f"Expected early abort on symlink budget exhaustion, got {len(budget_errors)} errors: {budget_errors}",
             )
 
+        # 3. Symlinks targeting "." (empty segment queue) must still charge symlink_budget per uncached readlink.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            docs = ws / "docs"
+            docs.mkdir(parents=True)
+            for idx in range(3):
+                self._create_symlink_or_skip(docs / f"dot{idx}", pathlib.Path("."))
+            (docs / "README.md").write_text(
+                "# Dots\n[a](dot0/README.md)\n[b](dot1/README.md)\n[c](dot2/README.md)\n",
+                encoding="utf-8",
+            )
+
+            ws_resolved_str = str(ws.resolve())
+            dot_readlinks = 0
+
+            def counting_dot_readlink(path):
+                nonlocal dot_readlinks
+                if str(path).startswith(ws_resolved_str):
+                    dot_readlinks += 1
+                return real_readlink(path)
+
+            dot_errors: list[str] = []
+            with (
+                mock.patch.object(arch_fitness, "_DEFAULT_SYMLINK_BUDGET", 2),
+                mock.patch.object(arch_fitness.os, "readlink", side_effect=counting_dot_readlink),
+            ):
+                arch_fitness.check_docs_relative_links(ws, dot_errors)
+
+            self.assertIn("Symlink expansion budget exceeded", "\n".join(dot_errors))
+            self.assertLessEqual(dot_readlinks, 2, f"Expected <= 2 readlinks under budget=2, got {dot_readlinks}")
+
 
 if __name__ == "__main__":
     unittest.main()
