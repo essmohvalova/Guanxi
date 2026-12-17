@@ -261,15 +261,19 @@ impl SpawnedDaemon {
     }
 
     fn wait_for_exit(&mut self, timeout: Duration) -> ExitStatus {
-        let mut child = self.child.take().expect("daemon child already awaited");
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(status) = child.try_wait().expect("try_wait on guanxid") {
+            let status_opt = self
+                .child
+                .as_mut()
+                .expect("daemon child already awaited")
+                .try_wait()
+                .expect("try_wait on guanxid");
+            if let Some(status) = status_opt {
+                self.child = None;
                 return status;
             }
             if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
                 let log = read_log(&self.log_path);
                 panic!(
                     "guanxid did not exit within {timeout:?} after system.shutdown\n--- guanxid.log ---\n{log}"
@@ -517,19 +521,52 @@ fn orchestrator_to_mock_daemon_full_smoke() {
     assert_eq!(dec_l4.effect, PolicyEffect::RequireSecUiApproval);
 
     // 5. vault.resolve_ref (valid vault://... with 0 raw secrets + invalid ref -> -32004 via call_raw)
+    let vault_req = VaultResolveRequest {
+        vault_ref: VaultRef::parse("vault://github/smoke_pat").expect("valid VaultRef"),
+        requested_mode: VaultMode::ReverseProxyOAuth2,
+        target_host: Some("api.github.com".to_owned()),
+        target_origin: Some("https://api.github.com".to_owned()),
+        sensitivity_class: Some(DataSensitivityClass::SecretCredential),
+    };
     let vault_res = client
-        .resolve_vault_ref(&VaultResolveRequest {
-            vault_ref: VaultRef::parse("vault://github/smoke_pat").expect("valid VaultRef"),
-            requested_mode: VaultMode::ReverseProxyOAuth2,
-            target_host: Some("api.github.com".to_owned()),
-            target_origin: Some("https://api.github.com".to_owned()),
-            sensitivity_class: Some(DataSensitivityClass::SecretCredential),
-        })
+        .resolve_vault_ref(&vault_req)
         .expect("vault.resolve_ref");
     called.insert(RpcMethod::VaultResolveRef.as_str());
     assert!(vault_res.handle_id.starts_with("mock_handle_"));
     assert_eq!(vault_res.vault_ref.as_str(), "vault://github/smoke_pat");
-    assert!(vault_res.redacted_hint.contains("***"));
+    assert_eq!(vault_res.mode, VaultMode::ReverseProxyOAuth2);
+    assert_eq!(
+        vault_res.egress_allowlist,
+        vec![
+            "api.github.com".to_owned(),
+            "https://api.github.com".to_owned(),
+        ]
+    );
+    assert_eq!(vault_res.redacted_hint, "vault-mock:***");
+
+    // Verify raw wire response contains strictly the 5 opaque handle fields (0 raw secret keys).
+    let raw_vault_res = client
+        .call_raw(
+            RpcMethod::VaultResolveRef.as_str(),
+            Some(serde_json::to_value(&vault_req).expect("serialize vault_req")),
+        )
+        .expect("raw vault.resolve_ref");
+    let raw_vault_obj = raw_vault_res
+        .as_object()
+        .expect("vault.resolve_ref result must be JSON object");
+    let raw_keys: BTreeSet<&str> = raw_vault_obj.keys().map(String::as_str).collect();
+    let expected_keys: BTreeSet<&str> = BTreeSet::from([
+        "handle_id",
+        "vault_ref",
+        "mode",
+        "egress_allowlist",
+        "redacted_hint",
+    ]);
+    assert_eq!(
+        raw_keys, expected_keys,
+        "vault.resolve_ref must expose only opaque handle fields"
+    );
+    assert_eq!(raw_vault_obj["redacted_hint"], "vault-mock:***");
 
     let bad_vault_err = client
         .call_raw(
