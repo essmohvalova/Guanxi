@@ -1,0 +1,66 @@
+{
+  "contract_version": "0.9.0",
+  "cases": [
+    {
+      "name": "trigger_kind_cron",
+      "def": "TriggerKind",
+      "payload": {
+        "kind": "cron",
+        "expression": "17 21 * * *"
+      }
+    },
+    {
+      "name": "trigger_kind_file_watch",
+      "def": "TriggerKind",
+      "payload": {
+        "kind": "file_watch",
+        "path_glob": "docs/**/*.md"
+      }
+    },
+    {
+      "name": "trigger_kind_webhook",
+      "def": "TriggerKind",
+      "payload": {
+        "kind": "webhook",
+        "route_id": "demo-ci-hook"
+      }
+    },
+    {
+      "name": "trigger_kind_local_event",
+      "def": "TriggerKind",
+      "payload": {
+        "kind": "local_event",
+        "topic": "guanxi.local.idle"
+      }
+    },
+    {
+      "name": "trigger_spec_file_watch_bounded",
+      "def": "TriggerSpec",
+      "payload": {
+        "trigger_id": "trig-demo-docs",
+        "kind": {
+          "kind": "file_watch",
+          "path_glob": "docs/**/*.md"
+        },
+        "max_budget": {
+          "max_usd_micros": 15000,
+          "max_tokens": 8000,
+          "max_wall_time_ms": 20000,
+          "max_steps": 4
+        },
+        "zero_token_filter": "*.md",
+        "enabled": true
+      }
+    },
+    {
+      "name": "connector_manifest_within_100k_cap",
+      "def": "ConnectorManifest",
+      "payload": {
+        "connector_id": "local.docs_watcher",
+        "display_name": "Local Docs Watcher",
+        "daily_token_subquota": 50000,
+        "egress_allowlist": []
+      }
+    }
+  ]
+}

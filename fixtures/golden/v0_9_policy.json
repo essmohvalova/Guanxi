@@ -1,0 +1,149 @@
+{
+  "contract_version": "0.9.0",
+  "cases": [
+    {
+      "name": "trust_level_l4",
+      "def": "TrustLevel",
+      "payload": "L4"
+    },
+    {
+      "name": "action_class_browser_input",
+      "def": "ActionClass",
+      "payload": "browser_input"
+    },
+    {
+      "name": "egress_zone_allowlisted_external",
+      "def": "EgressZone",
+      "payload": "allowlisted_external"
+    },
+    {
+      "name": "budget_envelope_standard",
+      "def": "BudgetEnvelope",
+      "payload": {
+        "max_usd_micros": 250000,
+        "max_tokens": 60000,
+        "max_wall_time_ms": 90000,
+        "max_steps": 12
+      }
+    },
+    {
+      "name": "taint_level_untrusted_web",
+      "def": "TaintLevel",
+      "payload": "untrusted_web"
+    },
+    {
+      "name": "policy_request_context_tainted_with_origin_and_class",
+      "def": "PolicyRequestContext",
+      "payload": {
+        "grant_id": "grant-demo-child-1",
+        "web_tainted": true,
+        "taint_level": "untrusted_web",
+        "egress_zone": "allowlisted_external",
+        "worktree_path": "/workspace/guanxi-worktree",
+        "canonical_target_path": "/workspace/guanxi-worktree/README.md",
+        "peer_id": null,
+        "target_origin": "https://api.example.com",
+        "sensitivity_class": "secret_credential",
+        "input_field_hint": null,
+        "input_text_preview": null
+      }
+    },
+    {
+      "name": "policy_request_context_bank_card_field_policy_check",
+      "def": "PolicyRequestContext",
+      "payload": {
+        "grant_id": "grant-demo-browser",
+        "web_tainted": true,
+        "taint_level": "untrusted_web",
+        "egress_zone": "public_web",
+        "worktree_path": null,
+        "canonical_target_path": null,
+        "peer_id": null,
+        "target_origin": "https://checkout.example.com",
+        "sensitivity_class": "bank_card",
+        "input_field_hint": "cc-number",
+        "input_text_preview": null
+      }
+    },
+    {
+      "name": "action_envelope_worktree_write",
+      "def": "ActionEnvelope",
+      "payload": {
+        "action_id": "act-demo-001",
+        "task_id": "task-demo-001",
+        "action_class": "reversible_worktree",
+        "required_trust": "L2",
+        "target_resource": "/workspace/guanxi-worktree/crates/guanxi-contract/src/lib.rs",
+        "vault_refs": [
+          "vault://demo/github_pat"
+        ],
+        "context": {
+          "grant_id": "grant-demo-parent",
+          "web_tainted": false,
+          "taint_level": "clean_user_intent",
+          "egress_zone": "zero_egress",
+          "worktree_path": "/workspace/guanxi-worktree",
+          "canonical_target_path": "/workspace/guanxi-worktree/crates/guanxi-contract/src/lib.rs",
+          "peer_id": null,
+          "target_origin": null,
+          "sensitivity_class": null,
+          "input_field_hint": null,
+          "input_text_preview": null
+        },
+        "action_sha256": "deadbeefcafe0123456789abcdef0123456789abcdef0123456789abcdef0123"
+      }
+    },
+    {
+      "name": "grant_token_l3_parent",
+      "def": "GrantToken",
+      "payload": {
+        "grant_id": "grant-demo-parent",
+        "parent_grant_id": null,
+        "max_trust": "L3",
+        "allowed_paths": [
+          "/workspace/guanxi-worktree"
+        ],
+        "budget": {
+          "max_usd_micros": 500000,
+          "max_tokens": 100000,
+          "max_wall_time_ms": 120000,
+          "max_steps": 20
+        },
+        "expires_at_ms": 1734500000000
+      }
+    },
+    {
+      "name": "subgrant_request_l2_narrowed",
+      "def": "SubgrantRequest",
+      "payload": {
+        "requested_grant_id": "grant-demo-child-1",
+        "max_trust": "L2",
+        "allowed_paths": [
+          "/workspace/guanxi-worktree/crates"
+        ],
+        "budget": {
+          "max_usd_micros": 100000,
+          "max_tokens": 25000,
+          "max_wall_time_ms": 45000,
+          "max_steps": 8
+        },
+        "expires_at_ms": 1734490000000
+      }
+    },
+    {
+      "name": "policy_effect_require_sec_ui_approval",
+      "def": "PolicyEffect",
+      "payload": "require_sec_ui_approval"
+    },
+    {
+      "name": "policy_decision_bank_card_deny",
+      "def": "PolicyDecision",
+      "payload": {
+        "effect": "deny",
+        "reason_code": "BANK_CARD_DENY",
+        "explanation": "Raw payment card entry is unconditionally forbidden in LLM and CDP flows",
+        "matched_rule": "BANK_CARD_DENY"
+      }
+    }
+  ]
+}

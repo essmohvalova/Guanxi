@@ -1,0 +1,118 @@
+{
+  "contract_version": "0.9.0",
+  "cases": [
+    {
+      "name": "install_scope_harness_self_evolution",
+      "def": "InstallScope",
+      "payload": "harness_self_evolution"
+    },
+    {
+      "name": "resource_requirements_local_llm",
+      "def": "ResourceRequirements",
+      "payload": {
+        "min_vram_mb": 8192,
+        "min_ram_mb": 16384,
+        "required_models": [
+          "qwen-2.5-coder-14b-4bit"
+        ]
+      }
+    },
+    {
+      "name": "capability_selector_prefer_local",
+      "def": "CapabilitySelector",
+      "payload": {
+        "labels": [
+          "apple-silicon",
+          "mlx"
+        ],
+        "resources": {
+          "min_vram_mb": 8192,
+          "min_ram_mb": 16384,
+          "required_models": [
+            "qwen-2.5-coder-14b-4bit"
+          ]
+        },
+        "egress_zone": "local_only",
+        "prefer_local": true
+      }
+    },
+    {
+      "name": "capability_manifest_mock_echo",
+      "def": "CapabilityManifest",
+      "payload": {
+        "capability_id": "mock.echo",
+        "version": "0.9.0",
+        "description": "Deterministic echo capability for Gate 1 testing",
+        "scope": "user_plugin",
+        "required_trust": "L0",
+        "egress_allowlist": [],
+        "entrypoint": "guanxi cap run mock.echo --json"
+      }
+    },
+    {
+      "name": "capability_invocation_cap_cli_run",
+      "def": "CapabilityInvocation",
+      "payload": {
+        "kind": "cap_cli_run",
+        "capability_id": "mock.echo",
+        "args_json": "{\"message\":\"hello\"}"
+      }
+    },
+    {
+      "name": "capability_invocation_typed_invoke",
+      "def": "CapabilityInvocation",
+      "payload": {
+        "kind": "typed_invoke",
+        "capability_id": "mock.echo",
+        "payload": {
+          "message": "hello",
+          "repeat": 2
+        }
+      }
+    },
+    {
+      "name": "capability_invocation_result_ok",
+      "def": "CapabilityInvocationResult",
+      "payload": {
+        "capability_id": "mock.echo",
+        "ok": true,
+        "output": {
+          "echoed": "hello"
+        },
+        "stderr": null,
+        "duration_ms": 5
+      }
+    },
+    {
+      "name": "capability_diff_l4_egress",
+      "def": "CapabilityDiff",
+      "payload": {
+        "added_permissions": [
+          "egress:https://api.example.com"
+        ],
+        "removed_permissions": [],
+        "changed_egress": [
+          "zero_egress -> allowlisted_external"
+        ],
+        "requires_l4": true
+      }
+    },
+    {
+      "name": "skill_check_report_passed",
+      "def": "SkillCheckReport",
+      "payload": {
+        "capability_id": "mock.echo",
+        "passed": true,
+        "diff": {
+          "added_permissions": [
+            "read_only"
+          ],
+          "removed_permissions": [],
+          "changed_egress": [],
+          "requires_l4": false
+        },
+        "findings": []
+      }
+    }
+  ]
+}

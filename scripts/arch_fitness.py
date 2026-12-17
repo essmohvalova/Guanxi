@@ -253,6 +253,26 @@ def check_golden_fixtures(root: Path, errors: list[str]) -> None:
             record_check(errors, False, f"Invalid JSON in {fp.relative_to(root)}: {exc}")
 
 
+def check_schema_fixtures(root: Path, errors: list[str]) -> None:
+    sdir = root / "fixtures" / "schema"
+    record_check(errors, sdir.is_dir(), "Missing fixtures/schema/")
+    if not sdir.is_dir():
+        return
+    files = sorted(sdir.glob("*.json"))
+    record_check(errors, len(files) >= 1, "Expected >= 1 JSON Schema file in fixtures/schema/")
+    for fp in files:
+        try:
+            data = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception as exc:
+            record_check(errors, False, f"Invalid JSON in {fp.relative_to(root)}: {exc}")
+            continue
+        record_check(
+            errors,
+            isinstance(data, dict),
+            f"Expected JSON object in schema file {fp.relative_to(root)}",
+        )
+
+
 def run_all_checks(root: Path = ROOT) -> list[str]:
     errors: list[str] = []
     check_root_maps(root, errors)
@@ -261,6 +281,7 @@ def run_all_checks(root: Path = ROOT) -> list[str]:
     check_external_docs_index(root, errors)
     check_crate_boundaries(root, errors)
     check_golden_fixtures(root, errors)
+    check_schema_fixtures(root, errors)
     return errors
 
 
@@ -272,7 +293,7 @@ def main() -> int:
             print(f"  - {err}")
         return 1
     print(
-        "ARCH FITNESS PASSED (maps, 6 skills, RFC/ADR templates, external docs index, cargo metadata crate boundaries, golden JSON syntax)"
+        "ARCH FITNESS PASSED (maps, 6 skills, RFC/ADR templates, external docs index, cargo metadata crate boundaries, golden JSON syntax, schema JSON syntax)"
     )
     return 0
 

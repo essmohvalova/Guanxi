@@ -1,0 +1,3314 @@
+{
+  "$defs": {
+    "AcquireLeaseRequest": {
+      "description": "Params DTO for `task.acquire_lease`.",
+      "properties": {
+        "expected_epoch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FencingEpoch"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "scope": {
+          "$ref": "#/$defs/LeaseScope"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        }
+      },
+      "required": [
+        "task_id",
+        "scope"
+      ],
+      "type": "object"
+    },
+    "ActionButtonStyle": {
+      "description": "Visual emphasis for a declarative `ActionButton`.",
+      "enum": [
+        "primary",
+        "secondary",
+        "danger"
+      ],
+      "type": "string"
+    },
+    "ActionClass": {
+      "description": "High-level action category evaluated by Tier-0 policy.",
+      "enum": [
+        "read_only",
+        "draft_local",
+        "reversible_worktree",
+        "external_write",
+        "critical_biometric",
+        "browser_input"
+      ],
+      "type": "string"
+    },
+    "ActionEnvelope": {
+      "description": "Action evaluation envelope submitted to Tier-0 `policy.evaluate`.",
+      "properties": {
+        "action_class": {
+          "$ref": "#/$defs/ActionClass"
+        },
+        "action_id": {
+          "type": "string"
+        },
+        "action_sha256": {
+          "type": "string"
+        },
+        "context": {
+          "$ref": "#/$defs/PolicyRequestContext"
+        },
+        "required_trust": {
+          "$ref": "#/$defs/TrustLevel"
+        },
+        "target_resource": {
+          "type": "string"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "vault_refs": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/VaultRef"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "action_id",
+        "task_id",
+        "action_class",
+        "required_trust",
+        "target_resource",
+        "context",
+        "action_sha256"
+      ],
+      "type": "object"
+    },
+    "ActorRole": {
+      "description": "Role of the actor that emitted a [`TaskJournalEntry`].",
+      "enum": [
+        "planner",
+        "executor",
+        "verifier",
+        "system",
+        "human"
+      ],
+      "type": "string"
+    },
+    "ActrDecayParams": {
+      "description": "Frozen sigmoid ACT-R decay parameters (`d`, `mu`, `s`).",
+      "properties": {
+        "d": {
+          "format": "double",
+          "type": "number"
+        },
+        "mu": {
+          "format": "double",
+          "type": "number"
+        },
+        "s": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "d",
+        "mu",
+        "s"
+      ],
+      "type": "object"
+    },
+    "AgUiEnvelope": {
+      "description": "Sequenced envelope delivered by `agui.poll_events`.",
+      "properties": {
+        "event": {
+          "$ref": "#/$defs/AgUiEvent"
+        },
+        "seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "timestamp_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "seq",
+        "timestamp_ms",
+        "event"
+      ],
+      "type": "object"
+    },
+    "AgUiEvent": {
+      "description": "Typed AG-UI monitoring and interactive panel event stream (`8` tagged struct variants).",
+      "oneOf": [
+        {
+          "properties": {
+            "event_type": {
+              "const": "task_status_updated",
+              "type": "string"
+            },
+            "fencing_epoch": {
+              "$ref": "#/$defs/FencingEpoch"
+            },
+            "state": {
+              "$ref": "#/$defs/TaskState"
+            },
+            "task_id": {
+              "$ref": "#/$defs/TaskId"
+            }
+          },
+          "required": [
+            "event_type",
+            "task_id",
+            "state",
+            "fencing_epoch"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "entry": {
+              "$ref": "#/$defs/TaskJournalEntry"
+            },
+            "event_type": {
+              "const": "agent_action_logged",
+              "type": "string"
+            },
+            "task_id": {
+              "$ref": "#/$defs/TaskId"
+            }
+          },
+          "required": [
+            "event_type",
+            "task_id",
+            "entry"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "event_type": {
+              "const": "verifier_verdict_emitted",
+              "type": "string"
+            },
+            "task_id": {
+              "$ref": "#/$defs/TaskId"
+            },
+            "verdict": {
+              "$ref": "#/$defs/VerifierVerdict"
+            }
+          },
+          "required": [
+            "event_type",
+            "task_id",
+            "verdict"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "event_type": {
+              "const": "resource_snapshot_updated",
+              "type": "string"
+            },
+            "snapshot": {
+              "$ref": "#/$defs/ResourceSnapshot"
+            }
+          },
+          "required": [
+            "event_type",
+            "snapshot"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "event_type": {
+              "const": "structured_panel_rendered",
+              "type": "string"
+            },
+            "panel": {
+              "$ref": "#/$defs/StructuredPanel"
+            }
+          },
+          "required": [
+            "event_type",
+            "panel"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "action_sha256": {
+              "type": "string"
+            },
+            "approval_id": {
+              "type": "string"
+            },
+            "event_type": {
+              "const": "approval_requested",
+              "type": "string"
+            },
+            "localized_reason": {
+              "type": "string"
+            },
+            "task_id": {
+              "$ref": "#/$defs/TaskId"
+            },
+            "trust_level": {
+              "$ref": "#/$defs/TrustLevel"
+            }
+          },
+          "required": [
+            "event_type",
+            "approval_id",
+            "task_id",
+            "action_sha256",
+            "localized_reason",
+            "trust_level"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "entry": {
+              "$ref": "#/$defs/MemoryEntry"
+            },
+            "event_type": {
+              "const": "t2_proposal_queued",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event_type",
+            "entry"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "entry": {
+              "$ref": "#/$defs/PeerQuotaLedgerEntry"
+            },
+            "event_type": {
+              "const": "peer_quota_updated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "event_type",
+            "entry"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AppendJournalAck": {
+      "description": "Result DTO for `task.append_journal`.",
+      "properties": {
+        "fencing_epoch": {
+          "$ref": "#/$defs/FencingEpoch"
+        },
+        "step_index": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        }
+      },
+      "required": [
+        "task_id",
+        "step_index",
+        "fencing_epoch"
+      ],
+      "type": "object"
+    },
+    "BackupPreHook": {
+      "description": "Declarative hook executed prior to potentially breaking staged upgrades.",
+      "properties": {
+        "hook_id": {
+          "type": "string"
+        },
+        "target_store": {
+          "type": "string"
+        },
+        "timeout_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "hook_id",
+        "target_store",
+        "timeout_ms"
+      ],
+      "type": "object"
+    },
+    "BudgetEnvelope": {
+      "description": "Integer-exact execution budget envelope (no `f64` drift).",
+      "properties": {
+        "max_steps": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_usd_micros": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_wall_time_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_usd_micros",
+        "max_tokens",
+        "max_wall_time_ms",
+        "max_steps"
+      ],
+      "type": "object"
+    },
+    "CapabilityDiff": {
+      "description": "Security permission delta computed by `guanxi plugin check` prior to human approval.",
+      "properties": {
+        "added_permissions": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "changed_egress": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "removed_permissions": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "requires_l4": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "requires_l4"
+      ],
+      "type": "object"
+    },
+    "CapabilityInvocation": {
+      "description": "Invocation envelope supporting both CLI `guanxi cap run <id> --json` and typed RPC fallback.\n\nThe custom [`fmt::Debug`] implementation redacts raw `args_json` and `payload` contents so\nuntrusted tool arguments (including potential PAN/CVV inputs) never leak into logs or panics.",
+      "oneOf": [
+        {
+          "properties": {
+            "args_json": {
+              "type": "string"
+            },
+            "capability_id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "cap_cli_run",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "capability_id",
+            "args_json"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "capability_id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "typed_invoke",
+              "type": "string"
+            },
+            "payload": true
+          },
+          "required": [
+            "kind",
+            "capability_id",
+            "payload"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "CapabilityInvocationResult": {
+      "description": "Result returned by executing a capability through Tier-0.\n\nThe custom [`fmt::Debug`] implementation redacts raw `output` and `stderr` payloads.",
+      "properties": {
+        "capability_id": {
+          "type": "string"
+        },
+        "duration_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "output": true,
+        "stderr": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "capability_id",
+        "ok",
+        "output",
+        "duration_ms"
+      ],
+      "type": "object"
+    },
+    "CapabilityListResponse": {
+      "description": "Result DTO for `capability.list`.",
+      "properties": {
+        "capabilities": {
+          "items": {
+            "$ref": "#/$defs/CapabilityManifest"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "capabilities"
+      ],
+      "type": "object"
+    },
+    "CapabilityManifest": {
+      "description": "Static manifest describing an installed capability callable via `guanxi cap run`.",
+      "properties": {
+        "capability_id": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "egress_allowlist": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "entrypoint": {
+          "type": "string"
+        },
+        "required_trust": {
+          "$ref": "#/$defs/TrustLevel"
+        },
+        "scope": {
+          "$ref": "#/$defs/InstallScope"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "capability_id",
+        "version",
+        "description",
+        "scope",
+        "required_trust",
+        "entrypoint"
+      ],
+      "type": "object"
+    },
+    "CapabilitySelector": {
+      "description": "Abstract placement selector matching capabilities to eligible execution nodes.",
+      "properties": {
+        "egress_zone": {
+          "$ref": "#/$defs/EgressZone"
+        },
+        "labels": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "prefer_local": {
+          "default": false,
+          "type": "boolean"
+        },
+        "resources": {
+          "$ref": "#/$defs/ResourceRequirements",
+          "default": {
+            "min_ram_mb": null,
+            "min_vram_mb": null,
+            "required_models": []
+          }
+        }
+      },
+      "required": [
+        "egress_zone"
+      ],
+      "type": "object"
+    },
+    "ColdArchiveIndexEntry": {
+      "description": "Compact cold-archive index entry (`< 50 KiB` total index budget) pointing beyond warm `<= 50K`.",
+      "properties": {
+        "archive_id": {
+          "type": "string"
+        },
+        "entry_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_ts_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "min_ts_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "archive_id",
+        "summary",
+        "entry_count",
+        "min_ts_ms",
+        "max_ts_ms",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "CompactionSummary": {
+      "description": "Accounting summary produced when compacting conversation context between cycles.",
+      "properties": {
+        "compacted_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dropped_noise_notes": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "original_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "preserved_requirements_count": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "original_tokens",
+        "compacted_tokens",
+        "preserved_requirements_count"
+      ],
+      "type": "object"
+    },
+    "ConfirmT2Request": {
+      "description": "Params DTO for `memory.confirm_t2`.",
+      "properties": {
+        "confirmed_by": {
+          "type": "string"
+        },
+        "memory_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "memory_id",
+        "confirmed_by"
+      ],
+      "type": "object"
+    },
+    "ConnectorManifest": {
+      "description": "Declarative manifest of an external/local intake connector with a capped daily token budget.",
+      "properties": {
+        "connector_id": {
+          "type": "string"
+        },
+        "daily_token_subquota": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "display_name": {
+          "type": "string"
+        },
+        "egress_allowlist": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "connector_id",
+        "display_name",
+        "daily_token_subquota"
+      ],
+      "type": "object"
+    },
+    "CustomProbe": {
+      "description": "Health probe run after a staged upgrade swap before marking a build `BLESSED`.",
+      "properties": {
+        "critical": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "probe_id": {
+          "type": "string"
+        },
+        "timeout_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "probe_id",
+        "name",
+        "timeout_ms",
+        "critical"
+      ],
+      "type": "object"
+    },
+    "DataSensitivityClass": {
+      "description": "Sensitivity class of protected secrets and personal data (`ADR-0004`).",
+      "enum": [
+        "secret_credential",
+        "bank_card",
+        "gov_id_document",
+        "tax_id",
+        "social_insurance_id",
+        "financial_account",
+        "personal_pii",
+        "auth_otp_2fa"
+      ],
+      "type": "string"
+    },
+    "DlpAction": {
+      "description": "Deterministic action emitted by the Tier-0 DLP layer (`ADR-0004`).",
+      "enum": [
+        "allow",
+        "allow_blind_inject",
+        "redact",
+        "require_approval",
+        "deny"
+      ],
+      "type": "string"
+    },
+    "DlpVerdict": {
+      "description": "Auditable verdict produced by Tier-0 DLP inspection (**zero raw secret fields**).",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/DlpAction"
+        },
+        "matched_classes": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/DataSensitivityClass"
+          },
+          "type": "array"
+        },
+        "reason_code": {
+          "type": "string"
+        },
+        "redacted_evidence_hash": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rule_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "rule_id",
+        "reason_code"
+      ],
+      "type": "object"
+    },
+    "DomainTrustBinding": {
+      "description": "Human-approved TOFU destination binding stored in Tier-0 `DestinationTrustStore` (`ADR-0004`).",
+      "properties": {
+        "allowed_classes": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/DataSensitivityClass"
+          },
+          "type": "array"
+        },
+        "allowed_methods": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "approved_by": {
+          "type": "string"
+        },
+        "binding_id": {
+          "type": "string"
+        },
+        "expires_at_ms": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_budget": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BudgetEnvelope"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "origin": {
+          "type": "string"
+        },
+        "path_prefixes": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "peer_scope": {
+          "$ref": "#/$defs/PeerTrustScope",
+          "default": "owner_local_only"
+        },
+        "policy_sha256": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revoked": {
+          "default": false,
+          "type": "boolean"
+        },
+        "verified_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "binding_id",
+        "origin",
+        "approved_by",
+        "verified_at_ms"
+      ],
+      "type": "object"
+    },
+    "EgressZone": {
+      "description": "Network egress zone shared across `policy` and `capability` selectors.",
+      "enum": [
+        "zero_egress",
+        "local_only",
+        "secret_vault",
+        "allowlisted_external",
+        "public_web"
+      ],
+      "type": "string"
+    },
+    "FencingEpoch": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "FormField": {
+      "description": "Declarative form field specification inside a `Form` panel node.",
+      "properties": {
+        "default_value": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "field_type": {
+          "$ref": "#/$defs/FormFieldType"
+        },
+        "label": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "options": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "placeholder": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "required": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "label",
+        "field_type"
+      ],
+      "type": "object"
+    },
+    "FormFieldType": {
+      "description": "Supported declarative input field types for `Form` panel nodes.",
+      "enum": [
+        "text",
+        "number",
+        "checkbox",
+        "select"
+      ],
+      "type": "string"
+    },
+    "GovernorPhase": {
+      "description": "Progression phase of the 3-layer Resource Governor.",
+      "enum": [
+        "gate",
+        "os_throttle",
+        "drain_and_unload"
+      ],
+      "type": "string"
+    },
+    "GrantToken": {
+      "description": "Scoped delegation token issued for a task or subagent.\n\n`expires_at_ms == None` represents no hard TTL (no `u64::MAX` sentinel).",
+      "properties": {
+        "allowed_paths": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "budget": {
+          "$ref": "#/$defs/BudgetEnvelope"
+        },
+        "expires_at_ms": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "grant_id": {
+          "type": "string"
+        },
+        "max_trust": {
+          "$ref": "#/$defs/TrustLevel"
+        },
+        "parent_grant_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "grant_id",
+        "max_trust",
+        "budget"
+      ],
+      "type": "object"
+    },
+    "HandoffEnvelope": {
+      "description": "Verifiable handoff payload transferring confirmed progress across cycles or nodes.",
+      "properties": {
+        "artifact_refs": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "compaction": {
+          "$ref": "#/$defs/CompactionSummary"
+        },
+        "confirmed_progress": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "fencing_epoch": {
+          "$ref": "#/$defs/FencingEpoch"
+        },
+        "from_cycle": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "open_requirements": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "to_cycle": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id",
+        "from_cycle",
+        "to_cycle",
+        "compaction",
+        "fencing_epoch"
+      ],
+      "type": "object"
+    },
+    "HealthResponse": {
+      "description": "Result DTO for `system.health`.",
+      "properties": {
+        "contract_version": {
+          "type": "string"
+        },
+        "governor_paused": {
+          "type": "boolean"
+        },
+        "mock_mode": {
+          "type": "boolean"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "schema_namespace": {
+          "type": "string"
+        },
+        "uptime_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ok",
+        "mock_mode",
+        "contract_version",
+        "schema_namespace",
+        "governor_paused",
+        "uptime_ms"
+      ],
+      "type": "object"
+    },
+    "InstallScope": {
+      "description": "Installation provenance separating user plugins from `L4` harness self-evolution.",
+      "enum": [
+        "user_plugin",
+        "harness_self_evolution"
+      ],
+      "type": "string"
+    },
+    "IpcPeerIdentity": {
+      "description": "Cross-OS authenticated IPC caller identity verified by `guanxid`.",
+      "oneOf": [
+        {
+          "properties": {
+            "audit_token_sha256": {
+              "type": "string"
+            },
+            "code_signing_id": {
+              "type": "string"
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "platform": {
+              "const": "macos_audit_token",
+              "type": "string"
+            },
+            "uid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "platform",
+            "pid",
+            "uid",
+            "audit_token_sha256",
+            "code_signing_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "gid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "platform": {
+              "const": "linux_ucred",
+              "type": "string"
+            },
+            "uid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "platform",
+            "pid",
+            "uid",
+            "gid"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "boot_token_sha256": {
+              "type": "string"
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "platform": {
+              "const": "windows_pipe_dacl",
+              "type": "string"
+            },
+            "sid": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "platform",
+            "pid",
+            "sid",
+            "boot_token_sha256"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "KeyValueItem": {
+      "description": "Single key-value entry rendered inside a `KeyValue` panel node.",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "value"
+      ],
+      "type": "object"
+    },
+    "LeaseGrant": {
+      "description": "Result DTO for `task.acquire_lease`.",
+      "properties": {
+        "fencing_epoch": {
+          "$ref": "#/$defs/FencingEpoch"
+        },
+        "granted_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "scope": {
+          "$ref": "#/$defs/LeaseScope"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        }
+      },
+      "required": [
+        "task_id",
+        "scope",
+        "fencing_epoch",
+        "granted_at_ms"
+      ],
+      "type": "object"
+    },
+    "LeaseScope": {
+      "description": "Lease scope separating offline single-node execution from fleet-wide linearizable CAS.\n\nPreserves frozen S0 PascalCase wire names (`\"LocalSingleNode\" | \"FleetLinearizable\"`).",
+      "enum": [
+        "LocalSingleNode",
+        "FleetLinearizable"
+      ],
+      "type": "string"
+    },
+    "MemoryDecayClass": {
+      "description": "Decay class controlling memory retention curve in `Dendrem` (`harness-memory-and-ui.md`).",
+      "enum": [
+        "episodic",
+        "semantic",
+        "procedural",
+        "pinned_hard"
+      ],
+      "type": "string"
+    },
+    "MemoryEntry": {
+      "description": "Memory entry persisted in `guanxi-dendrem` (`A-MAC-Lite`).",
+      "properties": {
+        "confidence": {
+          "format": "double",
+          "type": "number"
+        },
+        "confirmed_by": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "content": {
+          "type": "string"
+        },
+        "created_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "decay_class": {
+          "$ref": "#/$defs/MemoryDecayClass"
+        },
+        "memory_id": {
+          "type": "string"
+        },
+        "source_task_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "tier": {
+          "$ref": "#/$defs/MemoryTier"
+        }
+      },
+      "required": [
+        "memory_id",
+        "tier",
+        "decay_class",
+        "content",
+        "confidence",
+        "created_at_ms"
+      ],
+      "type": "object"
+    },
+    "MemoryPutAck": {
+      "description": "Result DTO for `memory.put`.",
+      "properties": {
+        "memory_id": {
+          "type": "string"
+        },
+        "quarantined": {
+          "type": "boolean"
+        },
+        "tier": {
+          "$ref": "#/$defs/MemoryTier"
+        }
+      },
+      "required": [
+        "memory_id",
+        "tier",
+        "quarantined"
+      ],
+      "type": "object"
+    },
+    "MemoryQueryRequest": {
+      "description": "Params DTO for `memory.query_prompt`.",
+      "properties": {
+        "limit": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "query": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "MemoryQueryResponse": {
+      "description": "Result DTO for `memory.query_prompt`.",
+      "properties": {
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/MemoryEntry"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "entries"
+      ],
+      "type": "object"
+    },
+    "MemoryTier": {
+      "description": "Memory admission tiers (`T2Proposed` is quarantined and invisible to LLM prompts).\n\nPreserves frozen S0 `SCREAMING_SNAKE_CASE` wire names\n(`\"T0\" | \"T1\" | \"T2_PROPOSED\" | \"T2_CONFIRMED\"`).",
+      "enum": [
+        "T0",
+        "T1",
+        "T2_PROPOSED",
+        "T2_CONFIRMED"
+      ],
+      "type": "string"
+    },
+    "MintSubgrantParams": {
+      "description": "Params DTO for `policy.mint_subgrant`.",
+      "properties": {
+        "parent_grant_id": {
+          "type": "string"
+        },
+        "request": {
+          "$ref": "#/$defs/SubgrantRequest"
+        }
+      },
+      "required": [
+        "parent_grant_id",
+        "request"
+      ],
+      "type": "object"
+    },
+    "OtelRecordV1": {
+      "description": "Stable telemetry record persisted to zstd-Parquet / DuckDB under the `guanxi.v1.*` namespace.\n\nUses [`BTreeMap`] for deterministic serialization across macOS and Linux.",
+      "properties": {
+        "attributes": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "cached_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cost_usd_micros": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "event_name": {
+          "type": "string"
+        },
+        "input_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "latency_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "model_id": {
+          "type": "string"
+        },
+        "output_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_namespace": {
+          "type": "string"
+        },
+        "task_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "timestamp_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "trace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema_namespace",
+        "event_name",
+        "trace_id",
+        "model_id",
+        "input_tokens",
+        "output_tokens",
+        "cached_tokens",
+        "latency_ms",
+        "cost_usd_micros",
+        "timestamp_ms"
+      ],
+      "type": "object"
+    },
+    "PanelActionAck": {
+      "description": "Acknowledgement returned by `agui.submit_panel_action`.",
+      "properties": {
+        "accepted": {
+          "type": "boolean"
+        },
+        "message": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "accepted"
+      ],
+      "type": "object"
+    },
+    "PanelActionCallback": {
+      "description": "Callback submitted when the user clicks an `ActionButton` or submits a `Form`.\n\nThe custom [`fmt::Debug`] implementation redacts raw `form_values` so user-submitted form\ninputs never leak into diagnostic logs or panic output.",
+      "properties": {
+        "action_id": {
+          "type": "string"
+        },
+        "form_values": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "panel_id": {
+          "type": "string"
+        },
+        "submitted_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "panel_id",
+        "action_id",
+        "submitted_at_ms"
+      ],
+      "type": "object"
+    },
+    "PauseAck": {
+      "description": "Acknowledgement returned after executing `governor.pause_all`.",
+      "properties": {
+        "active_leases_parked": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "gate_latency_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "paused": {
+          "type": "boolean"
+        },
+        "phase_reached": {
+          "$ref": "#/$defs/GovernorPhase"
+        }
+      },
+      "required": [
+        "paused",
+        "phase_reached",
+        "gate_latency_ms",
+        "active_leases_parked"
+      ],
+      "type": "object"
+    },
+    "PauseCommand": {
+      "description": "Command requesting an immediate `PAUSE ALL` transition.",
+      "properties": {
+        "issued_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "requested_by": {
+          "type": "string"
+        },
+        "unload_vram": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "reason",
+        "requested_by",
+        "issued_at_ms"
+      ],
+      "type": "object"
+    },
+    "PeerQuotaLedgerEntry": {
+      "description": "Accounting entry for experimental trusted-group resource sharing.",
+      "properties": {
+        "entry_id": {
+          "type": "string"
+        },
+        "peer_endpoint_id": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/QuotaEntryState"
+        },
+        "task_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "tokens_reserved": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tokens_settled": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "updated_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "usd_micros": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "entry_id",
+        "peer_endpoint_id",
+        "state",
+        "tokens_reserved",
+        "tokens_settled",
+        "usd_micros",
+        "updated_at_ms"
+      ],
+      "type": "object"
+    },
+    "PeerRevokeAck": {
+      "description": "Acknowledgement returned after revoking a peer via Cedar + connection close + worker kill.",
+      "properties": {
+        "elapsed_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "peer_endpoint_id": {
+          "type": "string"
+        },
+        "revoked": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "peer_endpoint_id",
+        "revoked",
+        "elapsed_ms"
+      ],
+      "type": "object"
+    },
+    "PeerRevokeCommand": {
+      "description": "Command instructing Tier-0 to revoke a peer's access within the `< 500 ms` SLA.",
+      "properties": {
+        "issued_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "peer_endpoint_id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "sla_ms": {
+          "default": 500,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "peer_endpoint_id",
+        "reason",
+        "issued_at_ms"
+      ],
+      "type": "object"
+    },
+    "PeerTrustScope": {
+      "description": "Trust isolation scope for Human TOFU bindings (`Chaos C6`: guest peers never inherit host TOFU).",
+      "enum": [
+        "owner_local_only"
+      ],
+      "type": "string"
+    },
+    "PolicyDecision": {
+      "description": "Structured policy evaluation decision returned by `policy.evaluate`.",
+      "properties": {
+        "effect": {
+          "$ref": "#/$defs/PolicyEffect"
+        },
+        "explanation": {
+          "type": "string"
+        },
+        "matched_rule": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason_code": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "effect",
+        "reason_code",
+        "explanation"
+      ],
+      "type": "object"
+    },
+    "PolicyEffect": {
+      "description": "Decision effect returned by Tier-0 policy evaluation.",
+      "enum": [
+        "allow",
+        "deny",
+        "require_sec_ui_approval"
+      ],
+      "type": "string"
+    },
+    "PolicyRequestContext": {
+      "description": "Dynamic context passed to Tier-0 Cedar policy evaluation (`Request::context`).\n\nThe custom [`fmt::Debug`] implementation redacts `input_text_preview` so raw PAN/CVV\ncandidates never leak into logs or panic messages.",
+      "properties": {
+        "canonical_target_path": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "egress_zone": {
+          "$ref": "#/$defs/EgressZone"
+        },
+        "grant_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input_field_hint": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input_text_preview": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "peer_id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sensitivity_class": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DataSensitivityClass"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "taint_level": {
+          "$ref": "#/$defs/TaintLevel",
+          "default": "clean_user_intent"
+        },
+        "target_origin": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "web_tainted": {
+          "default": false,
+          "type": "boolean"
+        },
+        "worktree_path": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "egress_zone"
+      ],
+      "type": "object"
+    },
+    "PollEventsRequest": {
+      "description": "Params DTO for `agui.poll_events`.",
+      "properties": {
+        "limit": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "since_seq": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "PollEventsResponse": {
+      "description": "Result DTO for `agui.poll_events`.",
+      "properties": {
+        "events": {
+          "items": {
+            "$ref": "#/$defs/AgUiEnvelope"
+          },
+          "type": "array"
+        },
+        "next_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "events",
+        "next_seq"
+      ],
+      "type": "object"
+    },
+    "ProcessSignal": {
+      "description": "POSIX process signal used to manage local LLM sidecar processes (`mlx_lm.server`, `llama-server`).\n\nUses `UPPERCASE` wire serialization (`\"SIGTERM\" | \"SIGKILL\" | \"SIGINT\"`), never `\"SIG_TERM\"`.",
+      "enum": [
+        "SIGTERM",
+        "SIGKILL",
+        "SIGINT"
+      ],
+      "type": "string"
+    },
+    "QuotaEntryState": {
+      "description": "Lifecycle state of an entry in the group peer Quota Ledger (`Reserve -> Execute -> Settle`).",
+      "enum": [
+        "reserved",
+        "settled",
+        "released",
+        "revoked"
+      ],
+      "type": "string"
+    },
+    "ResourceRequirements": {
+      "description": "Hardware and model requirements evaluated by the Placement Scheduler.",
+      "properties": {
+        "min_ram_mb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "min_vram_mb": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "required_models": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ResourceSnapshot": {
+      "description": "Point-in-time host resource utilization snapshot reported to Placement and Monitoring UI.",
+      "properties": {
+        "active_workers": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "captured_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cpu_percent": {
+          "format": "double",
+          "type": "number"
+        },
+        "governor_paused": {
+          "type": "boolean"
+        },
+        "ram_total_mb": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ram_used_mb": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "vram_limit_mb": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "vram_used_mb": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cpu_percent",
+        "ram_used_mb",
+        "ram_total_mb",
+        "vram_used_mb",
+        "vram_limit_mb",
+        "active_workers",
+        "governor_paused",
+        "captured_at_ms"
+      ],
+      "type": "object"
+    },
+    "ResumeAck": {
+      "description": "Acknowledgement returned after executing `governor.resume`.",
+      "properties": {
+        "paused": {
+          "type": "boolean"
+        },
+        "resumed_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "paused",
+        "resumed_at_ms"
+      ],
+      "type": "object"
+    },
+    "RpcErrorCode": {
+      "format": "int32",
+      "type": "integer"
+    },
+    "RpcErrorObject": {
+      "description": "JSON-RPC 2.0 error payload object (§5.1).\n\nCallers must never place raw secrets or PAN/CVV inputs in `data`; only structured diagnostic\nmetadata (such as `{\"current_epoch\": 3}`) belongs there. Because wire `error.data` may come\nfrom untrusted peers, the custom [`fmt::Debug`] implementation redacts `data`.",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/RpcErrorCode"
+        },
+        "data": true,
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "RpcErrorResponse": {
+      "description": "JSON-RPC 2.0 error response (`\"jsonrpc\": \"2.0\"`, `\"id\"` always present and required in JSON\nSchema, including `\"id\": null` on parse errors).",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/RpcErrorObject"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RpcId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "jsonrpc": {
+          "const": "2.0",
+          "type": "string"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "error"
+      ],
+      "type": "object"
+    },
+    "RpcId": {
+      "anyOf": [
+        {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "string"
+        }
+      ],
+      "description": "JSON-RPC 2.0 request/response correlation identifier (integer or string, §4)."
+    },
+    "RpcMethod": {
+      "description": "Complete frozen set of 21 JSON-RPC 2.0 methods for `Contract v0.9.0`.",
+      "enum": [
+        "system.health",
+        "system.version",
+        "system.shutdown",
+        "policy.evaluate",
+        "policy.mint_subgrant",
+        "vault.resolve_ref",
+        "task.create",
+        "task.append_journal",
+        "task.get_handoff",
+        "task.acquire_lease",
+        "memory.put",
+        "memory.query_prompt",
+        "memory.confirm_t2",
+        "governor.pause_all",
+        "governor.resume",
+        "governor.snapshot",
+        "capability.list",
+        "capability.invoke",
+        "mesh.revoke_peer",
+        "agui.poll_events",
+        "agui.submit_panel_action"
+      ],
+      "type": "string"
+    },
+    "RpcRequest": {
+      "description": "JSON-RPC 2.0 request envelope.\n\n- `jsonrpc` carries `\"const\": \"2.0\"` in the generated JSON Schema for valid wire requests,\n  while `Deserialize` intentionally accepts arbitrary strings so dispatchers can inspect `id`\n  and reject invalid versions via [`Self::validate`] with `-32600 INVALID_REQUEST`.\n- `method` is intentionally a `String` (not a closed enum) so unknown future methods preserve\n  `id` during parsing and can receive a standard `-32601 METHOD_NOT_FOUND` response.\n- `id` uses [`RpcRequestId`] so missing `\"id\"` (Notification, no response) and explicit\n  `\"id\": null` (Request requiring a response with `\"id\": null`) remain distinct across parse\n  and serialization.\n- The custom [`fmt::Debug`] implementation redacts `params` so raw untrusted arguments (such\n  as `policy.evaluate` `input_text_preview`, capability payloads, or form values) never leak\n  into diagnostic logs or panic output.",
+      "properties": {
+        "id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RpcId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "jsonrpc": {
+          "const": "2.0",
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "params": true
+      },
+      "required": [
+        "jsonrpc",
+        "method"
+      ],
+      "type": "object"
+    },
+    "RpcResponse": {
+      "oneOf": [
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/RpcSuccessResponse"
+            },
+            {
+              "properties": {
+                "error": false
+              },
+              "type": "object"
+            }
+          ]
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/$defs/RpcErrorResponse"
+            },
+            {
+              "properties": {
+                "result": false
+              },
+              "type": "object"
+            }
+          ]
+        }
+      ]
+    },
+    "RpcSuccessResponse": {
+      "description": "JSON-RPC 2.0 success response (`\"jsonrpc\": \"2.0\"`, `\"id\"` always present and required in JSON\nSchema, `\"result\"` required without default).\n\nThe custom [`fmt::Debug`] implementation redacts `result` so raw tool/memory outputs never\nleak into diagnostic logs.",
+      "properties": {
+        "id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RpcId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "jsonrpc": {
+          "const": "2.0",
+          "type": "string"
+        },
+        "result": true
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "result"
+      ],
+      "type": "object"
+    },
+    "SecUiApproval": {
+      "description": "Native `SecUI` biometric/PIN decision record bound to an `action_sha256`.",
+      "properties": {
+        "action_sha256": {
+          "type": "string"
+        },
+        "approval_id": {
+          "type": "string"
+        },
+        "approved": {
+          "type": "boolean"
+        },
+        "decided_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "localized_reason": {
+          "type": "string"
+        },
+        "trust_level": {
+          "$ref": "#/$defs/TrustLevel"
+        }
+      },
+      "required": [
+        "approval_id",
+        "action_sha256",
+        "localized_reason",
+        "trust_level",
+        "approved",
+        "decided_at_ms"
+      ],
+      "type": "object"
+    },
+    "ShutdownAck": {
+      "description": "Result DTO for `system.shutdown`.",
+      "properties": {
+        "shutting_down": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "shutting_down"
+      ],
+      "type": "object"
+    },
+    "ShutdownRequest": {
+      "description": "Params DTO for `system.shutdown`.",
+      "properties": {
+        "reason": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SidecarStopPolicy": {
+      "description": "Policy controlling how local model sidecars are stopped during VRAM unload.",
+      "properties": {
+        "force_signal": {
+          "$ref": "#/$defs/ProcessSignal"
+        },
+        "grace_timeout_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "graceful_signal": {
+          "$ref": "#/$defs/ProcessSignal"
+        }
+      },
+      "required": [
+        "graceful_signal",
+        "grace_timeout_ms",
+        "force_signal"
+      ],
+      "type": "object"
+    },
+    "SkillCheckReport": {
+      "description": "Deterministic verification report emitted by `guanxi plugin check`.",
+      "properties": {
+        "capability_id": {
+          "type": "string"
+        },
+        "diff": {
+          "$ref": "#/$defs/CapabilityDiff"
+        },
+        "findings": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "passed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "capability_id",
+        "passed",
+        "diff"
+      ],
+      "type": "object"
+    },
+    "SleepHandoffBudget": {
+      "description": "Integer-exact budget governing `SleepHandoff` payload size and wire overhead (`1.15x`).",
+      "properties": {
+        "max_payload_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "platform_budget_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "wire_factor_bps": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_payload_bytes",
+        "wire_factor_bps",
+        "platform_budget_ms"
+      ],
+      "type": "object"
+    },
+    "StructuredPanel": {
+      "description": "Declarative, UI-agnostic `StructuredPanel` rendered by compliant Control UI clients.",
+      "properties": {
+        "nodes": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/StructuredPanelNode"
+          },
+          "type": "array"
+        },
+        "panel_id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "panel_id",
+        "title"
+      ],
+      "type": "object"
+    },
+    "StructuredPanelNode": {
+      "description": "Six declarative `StructuredPanel` UI primitives (`0 JS/HTML`, subset of A2UI v1.0).\n\nUses a manual linear `O(N)` [`Deserialize`] implementation over a single-pass\n`serde_json::Value` and an explicit heap stack, eliminating the `O(D * N)` buffering\namplification of derived `#[serde(tag = \"node_type\")]` (`serde::__private::de::Content`)\nwhile preserving `N-1` forward compatibility (unknown fields are ignored).",
+      "oneOf": [
+        {
+          "properties": {
+            "children": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/StructuredPanelNode"
+              },
+              "type": "array"
+            },
+            "node_type": {
+              "const": "card",
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "node_type",
+            "title"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "node_type": {
+              "const": "markdown",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "node_type",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "columns": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "node_type": {
+              "const": "table",
+              "type": "string"
+            },
+            "rows": {
+              "default": [],
+              "items": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "node_type",
+            "columns"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "items": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/KeyValueItem"
+              },
+              "type": "array"
+            },
+            "node_type": {
+              "const": "key_value",
+              "type": "string"
+            }
+          },
+          "required": [
+            "node_type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "fields": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/FormField"
+              },
+              "type": "array"
+            },
+            "form_id": {
+              "type": "string"
+            },
+            "node_type": {
+              "const": "form",
+              "type": "string"
+            },
+            "submit_label": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "node_type",
+            "form_id",
+            "submit_label"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "action_id": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "node_type": {
+              "const": "action_button",
+              "type": "string"
+            },
+            "style": {
+              "$ref": "#/$defs/ActionButtonStyle",
+              "default": "primary"
+            }
+          },
+          "required": [
+            "node_type",
+            "action_id",
+            "label"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SubgrantRequest": {
+      "description": "Request to mint a monotonically narrower child grant from an existing [`GrantToken`].",
+      "properties": {
+        "allowed_paths": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "budget": {
+          "$ref": "#/$defs/BudgetEnvelope"
+        },
+        "expires_at_ms": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_trust": {
+          "$ref": "#/$defs/TrustLevel"
+        },
+        "requested_grant_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "requested_grant_id",
+        "max_trust",
+        "budget"
+      ],
+      "type": "object"
+    },
+    "TaintLevel": {
+      "description": "Control/data-plane taint classification (`ADR-0002`, `ADR-0004`).",
+      "enum": [
+        "clean_user_intent",
+        "untrusted_web",
+        "untrusted_external"
+      ],
+      "type": "string"
+    },
+    "TaskId": {
+      "type": "string"
+    },
+    "TaskIdParams": {
+      "description": "Params DTO for `task.get_handoff`.",
+      "properties": {
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        }
+      },
+      "required": [
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "TaskJournalEntry": {
+      "description": "Immutable append-only journal entry recording verified progress for a task step.",
+      "properties": {
+        "actor_role": {
+          "$ref": "#/$defs/ActorRole"
+        },
+        "artifacts": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "entry_id": {
+          "type": "string"
+        },
+        "fencing_epoch": {
+          "$ref": "#/$defs/FencingEpoch"
+        },
+        "step_index": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "timestamp_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "verdict": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VerifierVerdict"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "entry_id",
+        "task_id",
+        "step_index",
+        "fencing_epoch",
+        "actor_role",
+        "summary",
+        "timestamp_ms"
+      ],
+      "type": "object"
+    },
+    "TaskLocality": {
+      "description": "Locality gate classification determining whether a task can migrate during sleep.",
+      "enum": [
+        "migratable",
+        "local_bound"
+      ],
+      "type": "string"
+    },
+    "TaskRecord": {
+      "description": "Result DTO for `task.create`.",
+      "properties": {
+        "created_at_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fencing_epoch": {
+          "$ref": "#/$defs/FencingEpoch"
+        },
+        "spec": {
+          "$ref": "#/$defs/TaskSpec"
+        },
+        "state": {
+          "$ref": "#/$defs/TaskState"
+        }
+      },
+      "required": [
+        "spec",
+        "state",
+        "fencing_epoch",
+        "created_at_ms"
+      ],
+      "type": "object"
+    },
+    "TaskSpec": {
+      "description": "Specification of a task submitted to the execution harness.",
+      "properties": {
+        "acceptance_criteria": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "budget": {
+          "$ref": "#/$defs/BudgetEnvelope"
+        },
+        "constraints": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "goal": {
+          "type": "string"
+        },
+        "lease_scope": {
+          "$ref": "#/$defs/LeaseScope"
+        },
+        "locality": {
+          "$ref": "#/$defs/TaskLocality"
+        },
+        "parent_task_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        }
+      },
+      "required": [
+        "task_id",
+        "goal",
+        "budget",
+        "locality",
+        "lease_scope"
+      ],
+      "type": "object"
+    },
+    "TaskState": {
+      "description": "Execution lifecycle state of a task tracked by `guanxid`.",
+      "enum": [
+        "pending",
+        "running",
+        "paused_on_sleep",
+        "paused_by_governor",
+        "verifying",
+        "completed",
+        "failed",
+        "cancelled"
+      ],
+      "type": "string"
+    },
+    "TriggerKind": {
+      "description": "Event source triggering a proactive workflow without hardcoding third-party services.",
+      "oneOf": [
+        {
+          "properties": {
+            "expression": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "cron",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "expression"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "file_watch",
+              "type": "string"
+            },
+            "path_glob": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path_glob"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "webhook",
+              "type": "string"
+            },
+            "route_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "route_id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "local_event",
+              "type": "string"
+            },
+            "topic": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "topic"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "TriggerSpec": {
+      "description": "Declarative specification of a proactive trigger bounded by a [`BudgetEnvelope`].",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "kind": {
+          "$ref": "#/$defs/TriggerKind"
+        },
+        "max_budget": {
+          "$ref": "#/$defs/BudgetEnvelope"
+        },
+        "trigger_id": {
+          "type": "string"
+        },
+        "zero_token_filter": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "trigger_id",
+        "kind",
+        "max_budget",
+        "enabled"
+      ],
+      "type": "object"
+    },
+    "TrustLevel": {
+      "description": "Monotonic action trust levels (`L0` read-only .. `L4` biometric approval).\n\nWire strings are frozen as `\"L0\" | \"L1\" | \"L2\" | \"L3\" | \"L4\"`.",
+      "enum": [
+        "L0",
+        "L1",
+        "L2",
+        "L3",
+        "L4"
+      ],
+      "type": "string"
+    },
+    "VaultMode": {
+      "description": "Vault secret injection mode (`Mode A`, `Mode B`, `Mode C`).",
+      "enum": [
+        "reverse_proxy_oauth2",
+        "protocol_sidecar",
+        "sandbox_mcp_env"
+      ],
+      "type": "string"
+    },
+    "VaultRef": {
+      "type": "string"
+    },
+    "VaultResolveRequest": {
+      "description": "Request to resolve an opaque [`VaultRef`] into an egress-bound handle.",
+      "properties": {
+        "requested_mode": {
+          "$ref": "#/$defs/VaultMode"
+        },
+        "sensitivity_class": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DataSensitivityClass"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "target_host": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target_origin": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "vault_ref": {
+          "$ref": "#/$defs/VaultRef"
+        }
+      },
+      "required": [
+        "vault_ref",
+        "requested_mode"
+      ],
+      "type": "object"
+    },
+    "VaultResolveResult": {
+      "description": "Resolved opaque vault handle (**zero raw secret fields** in wire payloads and `Debug` output).",
+      "properties": {
+        "egress_allowlist": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "handle_id": {
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/VaultMode"
+        },
+        "redacted_hint": {
+          "type": "string"
+        },
+        "vault_ref": {
+          "$ref": "#/$defs/VaultRef"
+        }
+      },
+      "required": [
+        "handle_id",
+        "vault_ref",
+        "mode",
+        "redacted_hint"
+      ],
+      "type": "object"
+    },
+    "VerifierOutcome": {
+      "description": "Decision emitted by the verifier stage of the Gen-1 loop.",
+      "enum": [
+        "pass",
+        "retry",
+        "escalate"
+      ],
+      "type": "string"
+    },
+    "VerifierVerdict": {
+      "description": "Structured verdict explaining whether an execution step met acceptance criteria.",
+      "properties": {
+        "checks_failed": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "checks_passed": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "evidence_refs": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "outcome": {
+          "$ref": "#/$defs/VerifierOutcome"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "outcome",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "VersionResponse": {
+      "description": "Result DTO for `system.version`.",
+      "properties": {
+        "contract_version": {
+          "type": "string"
+        },
+        "crate_version": {
+          "type": "string"
+        },
+        "ports": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "schema_namespace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "crate_version",
+        "contract_version",
+        "schema_namespace",
+        "ports"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Umbrella schema root referenced by `schemars::schema_for!(ContractSchemaRoot)` to emit the\ncomplete `$defs` graph for all 9 domain modules and JSON-RPC 2.0 wire types (`#56`).",
+  "properties": {
+    "acquire_lease_request": {
+      "$ref": "#/$defs/AcquireLeaseRequest"
+    },
+    "action_button_style": {
+      "$ref": "#/$defs/ActionButtonStyle"
+    },
+    "action_class": {
+      "$ref": "#/$defs/ActionClass"
+    },
+    "action_envelope": {
+      "$ref": "#/$defs/ActionEnvelope"
+    },
+    "actor_role": {
+      "$ref": "#/$defs/ActorRole"
+    },
+    "actr_decay_params": {
+      "$ref": "#/$defs/ActrDecayParams"
+    },
+    "agui_envelope": {
+      "$ref": "#/$defs/AgUiEnvelope"
+    },
+    "agui_event": {
+      "$ref": "#/$defs/AgUiEvent"
+    },
+    "append_journal_ack": {
+      "$ref": "#/$defs/AppendJournalAck"
+    },
+    "backup_pre_hook": {
+      "$ref": "#/$defs/BackupPreHook"
+    },
+    "budget_envelope": {
+      "$ref": "#/$defs/BudgetEnvelope"
+    },
+    "capability_diff": {
+      "$ref": "#/$defs/CapabilityDiff"
+    },
+    "capability_invocation": {
+      "$ref": "#/$defs/CapabilityInvocation"
+    },
+    "capability_invocation_result": {
+      "$ref": "#/$defs/CapabilityInvocationResult"
+    },
+    "capability_list_response": {
+      "$ref": "#/$defs/CapabilityListResponse"
+    },
+    "capability_manifest": {
+      "$ref": "#/$defs/CapabilityManifest"
+    },
+    "capability_selector": {
+      "$ref": "#/$defs/CapabilitySelector"
+    },
+    "cold_archive_index_entry": {
+      "$ref": "#/$defs/ColdArchiveIndexEntry"
+    },
+    "compaction_summary": {
+      "$ref": "#/$defs/CompactionSummary"
+    },
+    "confirm_t2_request": {
+      "$ref": "#/$defs/ConfirmT2Request"
+    },
+    "connector_manifest": {
+      "$ref": "#/$defs/ConnectorManifest"
+    },
+    "custom_probe": {
+      "$ref": "#/$defs/CustomProbe"
+    },
+    "data_sensitivity_class": {
+      "$ref": "#/$defs/DataSensitivityClass"
+    },
+    "dlp_action": {
+      "$ref": "#/$defs/DlpAction"
+    },
+    "dlp_verdict": {
+      "$ref": "#/$defs/DlpVerdict"
+    },
+    "domain_trust_binding": {
+      "$ref": "#/$defs/DomainTrustBinding"
+    },
+    "egress_zone": {
+      "$ref": "#/$defs/EgressZone"
+    },
+    "fencing_epoch": {
+      "$ref": "#/$defs/FencingEpoch"
+    },
+    "form_field": {
+      "$ref": "#/$defs/FormField"
+    },
+    "form_field_type": {
+      "$ref": "#/$defs/FormFieldType"
+    },
+    "governor_phase": {
+      "$ref": "#/$defs/GovernorPhase"
+    },
+    "grant_token": {
+      "$ref": "#/$defs/GrantToken"
+    },
+    "handoff_envelope": {
+      "$ref": "#/$defs/HandoffEnvelope"
+    },
+    "health_response": {
+      "$ref": "#/$defs/HealthResponse"
+    },
+    "install_scope": {
+      "$ref": "#/$defs/InstallScope"
+    },
+    "ipc_peer_identity": {
+      "$ref": "#/$defs/IpcPeerIdentity"
+    },
+    "key_value_item": {
+      "$ref": "#/$defs/KeyValueItem"
+    },
+    "lease_grant": {
+      "$ref": "#/$defs/LeaseGrant"
+    },
+    "lease_scope": {
+      "$ref": "#/$defs/LeaseScope"
+    },
+    "memory_decay_class": {
+      "$ref": "#/$defs/MemoryDecayClass"
+    },
+    "memory_entry": {
+      "$ref": "#/$defs/MemoryEntry"
+    },
+    "memory_put_ack": {
+      "$ref": "#/$defs/MemoryPutAck"
+    },
+    "memory_query_request": {
+      "$ref": "#/$defs/MemoryQueryRequest"
+    },
+    "memory_query_response": {
+      "$ref": "#/$defs/MemoryQueryResponse"
+    },
+    "memory_tier": {
+      "$ref": "#/$defs/MemoryTier"
+    },
+    "mint_subgrant_params": {
+      "$ref": "#/$defs/MintSubgrantParams"
+    },
+    "otel_record_v1": {
+      "$ref": "#/$defs/OtelRecordV1"
+    },
+    "panel_action_ack": {
+      "$ref": "#/$defs/PanelActionAck"
+    },
+    "panel_action_callback": {
+      "$ref": "#/$defs/PanelActionCallback"
+    },
+    "pause_ack": {
+      "$ref": "#/$defs/PauseAck"
+    },
+    "pause_command": {
+      "$ref": "#/$defs/PauseCommand"
+    },
+    "peer_quota_ledger_entry": {
+      "$ref": "#/$defs/PeerQuotaLedgerEntry"
+    },
+    "peer_revoke_ack": {
+      "$ref": "#/$defs/PeerRevokeAck"
+    },
+    "peer_revoke_command": {
+      "$ref": "#/$defs/PeerRevokeCommand"
+    },
+    "peer_trust_scope": {
+      "$ref": "#/$defs/PeerTrustScope"
+    },
+    "policy_decision": {
+      "$ref": "#/$defs/PolicyDecision"
+    },
+    "policy_effect": {
+      "$ref": "#/$defs/PolicyEffect"
+    },
+    "policy_request_context": {
+      "$ref": "#/$defs/PolicyRequestContext"
+    },
+    "poll_events_request": {
+      "$ref": "#/$defs/PollEventsRequest"
+    },
+    "poll_events_response": {
+      "$ref": "#/$defs/PollEventsResponse"
+    },
+    "process_signal": {
+      "$ref": "#/$defs/ProcessSignal"
+    },
+    "quota_entry_state": {
+      "$ref": "#/$defs/QuotaEntryState"
+    },
+    "resource_requirements": {
+      "$ref": "#/$defs/ResourceRequirements"
+    },
+    "resource_snapshot": {
+      "$ref": "#/$defs/ResourceSnapshot"
+    },
+    "resume_ack": {
+      "$ref": "#/$defs/ResumeAck"
+    },
+    "rpc_error_code": {
+      "$ref": "#/$defs/RpcErrorCode"
+    },
+    "rpc_error_object": {
+      "$ref": "#/$defs/RpcErrorObject"
+    },
+    "rpc_error_response": {
+      "$ref": "#/$defs/RpcErrorResponse"
+    },
+    "rpc_id": {
+      "$ref": "#/$defs/RpcId"
+    },
+    "rpc_method": {
+      "$ref": "#/$defs/RpcMethod"
+    },
+    "rpc_request": {
+      "$ref": "#/$defs/RpcRequest"
+    },
+    "rpc_response": {
+      "$ref": "#/$defs/RpcResponse"
+    },
+    "rpc_success_response": {
+      "$ref": "#/$defs/RpcSuccessResponse"
+    },
+    "sec_ui_approval": {
+      "$ref": "#/$defs/SecUiApproval"
+    },
+    "shutdown_ack": {
+      "$ref": "#/$defs/ShutdownAck"
+    },
+    "shutdown_request": {
+      "$ref": "#/$defs/ShutdownRequest"
+    },
+    "sidecar_stop_policy": {
+      "$ref": "#/$defs/SidecarStopPolicy"
+    },
+    "skill_check_report": {
+      "$ref": "#/$defs/SkillCheckReport"
+    },
+    "sleep_handoff_budget": {
+      "$ref": "#/$defs/SleepHandoffBudget"
+    },
+    "structured_panel": {
+      "$ref": "#/$defs/StructuredPanel"
+    },
+    "structured_panel_node": {
+      "$ref": "#/$defs/StructuredPanelNode"
+    },
+    "subgrant_request": {
+      "$ref": "#/$defs/SubgrantRequest"
+    },
+    "taint_level": {
+      "$ref": "#/$defs/TaintLevel"
+    },
+    "task_id": {
+      "$ref": "#/$defs/TaskId"
+    },
+    "task_id_params": {
+      "$ref": "#/$defs/TaskIdParams"
+    },
+    "task_journal_entry": {
+      "$ref": "#/$defs/TaskJournalEntry"
+    },
+    "task_locality": {
+      "$ref": "#/$defs/TaskLocality"
+    },
+    "task_record": {
+      "$ref": "#/$defs/TaskRecord"
+    },
+    "task_spec": {
+      "$ref": "#/$defs/TaskSpec"
+    },
+    "task_state": {
+      "$ref": "#/$defs/TaskState"
+    },
+    "trigger_kind": {
+      "$ref": "#/$defs/TriggerKind"
+    },
+    "trigger_spec": {
+      "$ref": "#/$defs/TriggerSpec"
+    },
+    "trust_level": {
+      "$ref": "#/$defs/TrustLevel"
+    },
+    "vault_mode": {
+      "$ref": "#/$defs/VaultMode"
+    },
+    "vault_ref": {
+      "$ref": "#/$defs/VaultRef"
+    },
+    "vault_resolve_request": {
+      "$ref": "#/$defs/VaultResolveRequest"
+    },
+    "vault_resolve_result": {
+      "$ref": "#/$defs/VaultResolveResult"
+    },
+    "verifier_outcome": {
+      "$ref": "#/$defs/VerifierOutcome"
+    },
+    "verifier_verdict": {
+      "$ref": "#/$defs/VerifierVerdict"
+    },
+    "version_response": {
+      "$ref": "#/$defs/VersionResponse"
+    }
+  },
+  "required": [
+    "task_id",
+    "actor_role",
+    "task_state",
+    "task_spec",
+    "verifier_outcome",
+    "verifier_verdict",
+    "compaction_summary",
+    "task_journal_entry",
+    "handoff_envelope",
+    "trust_level",
+    "action_class",
+    "egress_zone",
+    "budget_envelope",
+    "taint_level",
+    "policy_request_context",
+    "action_envelope",
+    "grant_token",
+    "subgrant_request",
+    "policy_effect",
+    "policy_decision",
+    "vault_ref",
+    "vault_mode",
+    "data_sensitivity_class",
+    "dlp_action",
+    "dlp_verdict",
+    "peer_trust_scope",
+    "vault_resolve_request",
+    "vault_resolve_result",
+    "domain_trust_binding",
+    "ipc_peer_identity",
+    "sec_ui_approval",
+    "governor_phase",
+    "process_signal",
+    "pause_command",
+    "pause_ack",
+    "resume_ack",
+    "sidecar_stop_policy",
+    "resource_snapshot",
+    "install_scope",
+    "resource_requirements",
+    "capability_selector",
+    "capability_manifest",
+    "capability_invocation",
+    "capability_invocation_result",
+    "capability_diff",
+    "skill_check_report",
+    "trigger_kind",
+    "trigger_spec",
+    "connector_manifest",
+    "fencing_epoch",
+    "lease_scope",
+    "task_locality",
+    "sleep_handoff_budget",
+    "quota_entry_state",
+    "peer_quota_ledger_entry",
+    "peer_revoke_command",
+    "peer_revoke_ack",
+    "backup_pre_hook",
+    "custom_probe",
+    "memory_tier",
+    "actr_decay_params",
+    "memory_decay_class",
+    "memory_entry",
+    "cold_archive_index_entry",
+    "otel_record_v1",
+    "key_value_item",
+    "form_field_type",
+    "form_field",
+    "action_button_style",
+    "structured_panel_node",
+    "structured_panel",
+    "panel_action_callback",
+    "panel_action_ack",
+    "agui_event",
+    "agui_envelope",
+    "rpc_id",
+    "rpc_error_code",
+    "rpc_error_object",
+    "rpc_request",
+    "rpc_success_response",
+    "rpc_error_response",
+    "rpc_response",
+    "rpc_method",
+    "health_response",
+    "version_response",
+    "shutdown_request",
+    "shutdown_ack",
+    "mint_subgrant_params",
+    "task_record",
+    "append_journal_ack",
+    "task_id_params",
+    "acquire_lease_request",
+    "lease_grant",
+    "memory_put_ack",
+    "memory_query_request",
+    "memory_query_response",
+    "confirm_t2_request",
+    "capability_list_response",
+    "poll_events_request",
+    "poll_events_response"
+  ],
+  "title": "ContractSchemaRoot",
+  "type": "object"
+}

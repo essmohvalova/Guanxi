@@ -1,0 +1,207 @@
+{
+  "contract_version": "0.9.0",
+  "cases": [
+    {
+      "name": "key_value_item_status",
+      "def": "KeyValueItem",
+      "payload": {
+        "key": "Gate 1 Status",
+        "value": "0 drift verified"
+      }
+    },
+    {
+      "name": "form_field_type_select",
+      "def": "FormFieldType",
+      "payload": "select"
+    },
+    {
+      "name": "form_field_model_selector",
+      "def": "FormField",
+      "payload": {
+        "name": "executor_profile",
+        "label": "Executor Profile",
+        "field_type": "select",
+        "required": true,
+        "placeholder": "Select model tier",
+        "default_value": "local_qwen",
+        "options": [
+          "local_qwen",
+          "cloud_deepseek"
+        ]
+      }
+    },
+    {
+      "name": "action_button_style_danger",
+      "def": "ActionButtonStyle",
+      "payload": "danger"
+    },
+    {
+      "name": "structured_panel_node_recursive_card",
+      "def": "StructuredPanelNode",
+      "payload": {
+        "node_type": "card",
+        "title": "Execution Overview",
+        "children": [
+          {
+            "node_type": "card",
+            "title": "Nested Metrics",
+            "children": [
+              {
+                "node_type": "markdown",
+                "text": "All **Gate 1** checks passed with `0 drift`."
+              },
+              {
+                "node_type": "key_value",
+                "items": [
+                  {
+                    "key": "Contract",
+                    "value": "0.9.0"
+                  },
+                  {
+                    "key": "Namespace",
+                    "value": "guanxi.v1"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "node_type": "table",
+            "columns": [
+              "Check",
+              "Status"
+            ],
+            "rows": [
+              [
+                "Schema",
+                "OK"
+              ],
+              [
+                "Golden",
+                "OK"
+              ]
+            ]
+          },
+          {
+            "node_type": "form",
+            "form_id": "form-demo-approval",
+            "fields": [
+              {
+                "name": "note",
+                "label": "Review Note",
+                "field_type": "text",
+                "required": false,
+                "placeholder": "Optional comment",
+                "default_value": null,
+                "options": []
+              }
+            ],
+            "submit_label": "Confirm"
+          },
+          {
+            "node_type": "action_button",
+            "action_id": "pause_all",
+            "label": "PAUSE ALL",
+            "style": "danger"
+          }
+        ]
+      }
+    },
+    {
+      "name": "structured_panel_monitoring_dashboard",
+      "def": "StructuredPanel",
+      "payload": {
+        "panel_id": "panel-demo-monitor",
+        "title": "Guanxi Task & Resource Monitor",
+        "nodes": [
+          {
+            "node_type": "card",
+            "title": "Active Task",
+            "children": [
+              {
+                "node_type": "key_value",
+                "items": [
+                  {
+                    "key": "Task ID",
+                    "value": "task-demo-001"
+                  },
+                  {
+                    "key": "State",
+                    "value": "verifying"
+                  }
+                ]
+              },
+              {
+                "node_type": "action_button",
+                "action_id": "approve_t2",
+                "label": "Approve T2",
+                "style": "primary"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "panel_action_callback_submit",
+      "def": "PanelActionCallback",
+      "payload": {
+        "panel_id": "panel-demo-monitor",
+        "action_id": "approve_t2",
+        "form_values": {
+          "note": "Verified against golden suite"
+        },
+        "submitted_at_ms": 1734437208000
+      }
+    },
+    {
+      "name": "panel_action_ack_accepted",
+      "def": "PanelActionAck",
+      "payload": {
+        "accepted": true,
+        "message": "Action recorded"
+      }
+    },
+    {
+      "name": "agui_event_task_status_updated",
+      "def": "AgUiEvent",
+      "payload": {
+        "event_type": "task_status_updated",
+        "task_id": "task-demo-001",
+        "state": "verifying",
+        "fencing_epoch": 3
+      }
+    },
+    {
+      "name": "agui_event_structured_panel_rendered",
+      "def": "AgUiEvent",
+      "payload": {
+        "event_type": "structured_panel_rendered",
+        "panel": {
+          "panel_id": "panel-demo-inline",
+          "title": "Summary",
+          "nodes": [
+            {
+              "node_type": "markdown",
+              "text": "Ready for review."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "agui_envelope_seq_1",
+      "def": "AgUiEnvelope",
+      "payload": {
+        "seq": 1,
+        "timestamp_ms": 1734437209000,
+        "event": {
+          "event_type": "task_status_updated",
+          "task_id": "task-demo-001",
+          "state": "running",
+          "fencing_epoch": 3
+        }
+      }
+    }
+  ]
+}

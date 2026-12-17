@@ -26,10 +26,10 @@
 
 ## GitHub Actions и правила PR / Issues / Project
 
-- **CI ([ci.yml](.github/workflows/ci.yml)):** `Repository checks` (whitespace) и обязательный `Unit tests` (`.github/scripts/unit.sh` — включает `scripts/arch_fitness.py`, Rust `cargo test --workspace`, TS и Python smoke-тесты). `E2E tests` подключается через `.github/scripts/e2e.sh` (после добавления уберите условие пропуска).
+- **CI ([ci.yml](.github/workflows/ci.yml)):** `Repository checks` (whitespace) и обязательный `Unit tests` (`.github/scripts/unit.sh` — включает `scripts/arch_fitness.py`, Python golden-тесты, `node --test packages/contract-ts/test/*.mjs`, Rust `cargo test --workspace` и гейт `0 drift` через `generate_contract --check`). `E2E tests` подключается через `.github/scripts/e2e.sh` (после добавления уберите условие пропуска).
 - **AI evals ([evals.yml](.github/workflows/evals.yml)):** ежедневно в 21:17 МСК и вручную через `.github/scripts/evals.sh`, отдельно от PR.
 - **PR Policy ([pr-policy.yml](.github/workflows/pr-policy.yml)):**
   - Новый PR всегда открывается в **Draft** (`--draft`) и переводится в *Ready for review* только после зелёных проверок CI.
   - Обязательны `assignee`, минимум один `type:*` (`type:feature|bug|docs|planning|research|chore`) и один `area:*` (`area:orchestration|runtime|contract|repo`). Не создавайте произвольные лейблы без согласования.
-  - **Защита больших и критичных PR:** при `> 400` чистых изменённых строк кода (без lockfiles, `packages/contract-ts/` и `fixtures/golden/`) ИЛИ при изменении критичных путей (`crates/guanxi-contract/`, `policy/`, `vault/`, `.github/`, `docs/adrs/`) автоматически добавляется `needs:joint-review` и запрашивается ревью партнёра (`@MattoYuzuru` ↔ `@essmohvalova`).
+  - **Защита больших и критичных PR:** при `> 400` чистых изменённых строк кода (без lockfiles, `packages/contract-ts/`, `fixtures/golden/` и `fixtures/schema/`) ИЛИ при изменении критичных путей (`crates/guanxi-contract/`, `policy/`, `vault/`, `.github/`, `docs/adrs/`) автоматически добавляется `needs:joint-review` и запрашивается ревью партнёра (`@MattoYuzuru` ↔ `@essmohvalova`).
 - **Issues и Project:** формат «Человек + Агент» ([agent-task.yml](.github/ISSUE_TEMPLATE/agent-task.yml)) с чекбоксами приёмки; привязывайте PR через `Closes #N` / `Refs #N`; ведите статусы, `Area` и `Priority` на доске `Guanxi — Course Project`.

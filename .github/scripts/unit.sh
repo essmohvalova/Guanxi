@@ -19,10 +19,13 @@ python3 scripts/new_rfc.py smoke-check "Smoke Check" --dry-run
 echo "=== 4. Bench Python unit & golden fixture tests ==="
 python3 -m unittest discover -s bench/tests -v
 
-echo "=== 5. TypeScript contract-ts smoke test ==="
-node packages/contract-ts/test/smoke.mjs
+echo "=== 5. TypeScript contract-ts & golden schema tests ==="
+node --test packages/contract-ts/test/*.mjs
 
 echo "=== 6. Rust workspace unit tests ==="
 cargo test --workspace
+
+echo "=== 7. Contract 0-drift check (JSON Schema + contract-ts) ==="
+cargo run -p guanxi-contract --bin generate_contract -- --check
 
 echo "=== ALL UNIT CHECKS PASSED ==="

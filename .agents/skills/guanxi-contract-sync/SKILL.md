@@ -15,9 +15,15 @@ description: Safely evolve crates/guanxi-contract, regenerate JSON Schema and pa
 
 ## Последовательность действий
 1. Обнови типы в `crates/guanxi-contract/` (предварительно оформив ADR, если меняется публичный порт).
-2. Обнови схемы/типы в `packages/contract-ts/` и эталоны в `fixtures/golden/` (в `S0` `packages/contract-ts/src/index.ts` — временная ручная заготовка; автогенерация и проверка `0 drift` подключаются в Gate 1, `#30`).
-3. Прогони проверки обеих сторон:
+2. Перегенерируй канонические артефакты (`fixtures/schema/guanxi-contract-v0.9.schema.json` и `packages/contract-ts/src/index.ts`) детерминированным генератором (никогда не правь их вручную):
    ```bash
+   cargo run -p guanxi-contract --bin generate_contract -- --write
+   ```
+3. Обнови или добавь эталоны в `fixtures/golden/v0_9_*.json` (строго без секретов/PII/PAN/CVV; исторический `fixtures/golden/contract_v0_1_smoke.json` не редактируется) и убедись, что трёхсторонняя проверка (Rust `golden_fixtures.rs` + Node `packages/contract-ts/test/*.mjs` + Python `bench/tests/test_golden_contract.py`) зелёная.
+4. Прогони полный контур проверок и честный гейт `0 drift` (включая негативный тест на дрейф `crates/guanxi-contract/tests/drift_check.rs`):
+   ```bash
+   cargo run -p guanxi-contract --bin generate_contract -- --check
+   cargo test -p guanxi-contract --test drift_check
    bash .github/scripts/unit.sh
    ```
-4. Убедись, что `scripts/arch_fitness.py` подтверждает чистоту границ крейтов (`cargo metadata`) и валидный JSON-синтаксис в `fixtures/golden/` (сравнение сгенерированных типов с репозиторием и отрицательный тест на дрейф подключаются в `#30`).
+5. Убедись, что `scripts/arch_fitness.py` подтверждает чистоту границ крейтов (`cargo metadata`) и валидный JSON в `fixtures/golden/` и `fixtures/schema/`, а `generate_contract --check` в `.github/scripts/unit.sh` возвращает `0` при чистом рабочем дереве (`git status --porcelain` пуст после прогона).

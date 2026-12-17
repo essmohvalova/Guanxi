@@ -1,0 +1,95 @@
+{
+  "contract_version": "0.9.0",
+  "cases": [
+    {
+      "name": "n_minus_1_task_spec_omitted_optionals_and_extra_field",
+      "def": "TaskSpec",
+      "payload": {
+        "task_id": "task-compat-001",
+        "goal": "Forward-compatible task payload",
+        "budget": {
+          "max_usd_micros": 100000,
+          "max_tokens": 25000,
+          "max_wall_time_ms": 60000,
+          "max_steps": 8
+        },
+        "locality": "migratable",
+        "lease_scope": "LocalSingleNode",
+        "future_v1_priority": "high"
+      }
+    },
+    {
+      "name": "n_minus_1_policy_context_legacy_web_tainted_without_taint_level",
+      "def": "PolicyRequestContext",
+      "payload": {
+        "web_tainted": true,
+        "egress_zone": "zero_egress",
+        "future_v1_risk_band": "elevated"
+      }
+    },
+    {
+      "name": "n_minus_1_vault_resolve_request_omitted_origin_and_class",
+      "def": "VaultResolveRequest",
+      "payload": {
+        "vault_ref": "vault://demo/legacy_key",
+        "requested_mode": "sandbox_mcp_env",
+        "future_v1_audit_id": "aud-001"
+      }
+    },
+    {
+      "name": "n_minus_1_peer_revoke_command_default_sla_500ms",
+      "def": "PeerRevokeCommand",
+      "payload": {
+        "peer_endpoint_id": "iroh-peer-compat",
+        "reason": "Legacy revoke without explicit sla_ms",
+        "issued_at_ms": 1734437205000,
+        "future_v1_initiator": "quota_guard"
+      }
+    },
+    {
+      "name": "n_minus_1_structured_panel_node_card_defaults",
+      "def": "StructuredPanelNode",
+      "payload": {
+        "node_type": "card",
+        "title": "Compat Card",
+        "future_v1_badge": "beta"
+      }
+    },
+    {
+      "name": "n_minus_1_structured_panel_node_action_button_default_style",
+      "def": "StructuredPanelNode",
+      "payload": {
+        "node_type": "action_button",
+        "action_id": "compat_confirm",
+        "label": "Continue",
+        "future_v1_tooltip": "legacy button without explicit style"
+      }
+    },
+    {
+      "name": "n_minus_1_rpc_response_ok_with_future_field",
+      "def": "RpcResponse",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 99,
+        "result": {
+          "ok": true
+        },
+        "future_v2_trace_id": "trace-compat-99"
+      }
+    },
+    {
+      "name": "n_minus_1_domain_trust_binding_default_peer_scope_and_revoked",
+      "def": "DomainTrustBinding",
+      "payload": {
+        "binding_id": "tofu-compat-001",
+        "origin": "https://compat.example.com",
+        "allowed_classes": [
+          "secret_credential"
+        ],
+        "approved_by": "owner-local",
+        "verified_at_ms": 1734437200000,
+        "future_v1_hmac_version": 2
+      }
+    }
+  ]
+}
