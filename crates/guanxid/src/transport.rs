@@ -22,7 +22,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 #[cfg(unix)]
@@ -32,7 +32,7 @@ use guanxi_contract::rpc::{RpcErrorCode, MAX_FRAME_BYTES};
 use guanxi_contract::CONTRACT_VERSION;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, watch, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::cli::TransportMode;
@@ -113,6 +113,8 @@ impl Drop for AbortOnDrop {
 struct IdleConnTracker {
     next_id: AtomicU64,
     waiters: Mutex<VecDeque<(u64, oneshot::Sender<()>)>>,
+    accept_waiting: AtomicBool,
+    wake_accept: Notify,
 }
 
 impl IdleConnTracker {
@@ -122,6 +124,9 @@ impl IdleConnTracker {
         if let Ok(mut guard) = self.waiters.lock() {
             guard.push_back((id, tx));
         }
+        // Check strictly after releasing `waiters` lock so a saturated accept loop
+        // always either observes this waiter in `evict_oldest()` or receives this wakeup.
+        self.notify_accept_if_waiting();
         (
             IdleRegistration {
                 tracker: Arc::clone(self),
@@ -129,6 +134,12 @@ impl IdleConnTracker {
             },
             rx,
         )
+    }
+
+    fn notify_accept_if_waiting(&self) {
+        if self.accept_waiting.load(Ordering::SeqCst) {
+            self.wake_accept.notify_waiters();
+        }
     }
 
     fn unregister(&self, id: u64) {
@@ -150,6 +161,35 @@ impl IdleConnTracker {
             }
         }
         false
+    }
+
+    #[cfg(test)]
+    fn waiter_count(&self) -> usize {
+        self.waiters.lock().map_or(0, |g| g.len())
+    }
+
+    #[cfg(test)]
+    fn is_accept_waiting(&self) -> bool {
+        self.accept_waiting.load(Ordering::SeqCst)
+    }
+}
+
+/// RAII guard ensuring `IdleConnTracker::accept_waiting` is cleared even if the accept
+/// loop future is cancelled or dropped mid-await.
+struct AcceptWaitingGuard<'a> {
+    tracker: &'a IdleConnTracker,
+}
+
+impl<'a> AcceptWaitingGuard<'a> {
+    fn arm(tracker: &'a IdleConnTracker) -> Self {
+        tracker.accept_waiting.store(true, Ordering::SeqCst);
+        Self { tracker }
+    }
+}
+
+impl Drop for AcceptWaitingGuard<'_> {
+    fn drop(&mut self) {
+        self.tracker.accept_waiting.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1082,10 +1122,20 @@ async fn run_accept_loop<L: AcceptListener>(
     listener: L,
     engine: Arc<MockEngine>,
     shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let idle_tracker = Arc::new(IdleConnTracker::default());
+    run_accept_loop_with_tracker(listener, engine, idle_tracker, shutdown_tx, shutdown_rx).await
+}
+
+async fn run_accept_loop_with_tracker<L: AcceptListener>(
+    listener: L,
+    engine: Arc<MockEngine>,
+    idle_tracker: Arc<IdleConnTracker>,
+    shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let semaphore = Arc::new(Semaphore::new(engine.config().max_connections));
-    let idle_tracker = Arc::new(IdleConnTracker::default());
     let mut tasks = JoinSet::new();
 
     loop {
@@ -1094,16 +1144,34 @@ async fn run_accept_loop<L: AcceptListener>(
         let permit = match Arc::clone(&semaphore).try_acquire_owned() {
             Ok(p) => p,
             Err(_) => {
-                // Evict oldest 0-byte idle connection so idle saturation cannot lock out
-                // `system.health` or `system.shutdown`.
-                let _ = idle_tracker.evict_oldest();
-                tokio::select! {
-                    biased;
-                    _ = wait_shutdown(&mut shutdown_rx) => break,
-                    res = Arc::clone(&semaphore).acquire_owned() => match res {
-                        Ok(p) => p,
-                        Err(_) => break,
+                // Evict oldest 0-byte idle connection and re-check whenever a connection
+                // registers idle or ready data beats an eviction, so saturation never stalls
+                // until idle_connection_timeout (120 s).
+                let waiting = AcceptWaitingGuard::arm(&idle_tracker);
+                let acquired = loop {
+                    if let Ok(p) = Arc::clone(&semaphore).try_acquire_owned() {
+                        break Some(p);
                     }
+                    // Register `notified` with `enable()` BEFORE `evict_oldest()` so a
+                    // `notify_waiters()` call cannot be missed and no stale permit lingers.
+                    let notified = idle_tracker.wake_accept.notified();
+                    tokio::pin!(notified);
+                    let _ = notified.as_mut().enable();
+                    let _ = idle_tracker.evict_oldest();
+                    tokio::select! {
+                        biased;
+                        _ = wait_shutdown(&mut shutdown_rx) => break None,
+                        res = Arc::clone(&semaphore).acquire_owned() => match res {
+                            Ok(p) => break Some(p),
+                            Err(_) => break None,
+                        },
+                        _ = &mut notified => continue,
+                    }
+                };
+                drop(waiting);
+                match acquired {
+                    Some(p) => p,
+                    None => break,
                 }
             }
         };
@@ -1182,15 +1250,29 @@ async fn read_next_frame<R: AsyncRead + Unpin>(
     // eviction so active connections are never spuriously dropped.
     let idle_deadline = tokio::time::Instant::now().checked_add(idle_connection_timeout);
     let first_chunk_len = if !reader.buffer().is_empty() {
-        drop(initial_idle);
+        if let Some((reg, mut evict_rx)) = initial_idle {
+            // Linearize against `evict_oldest()`: closing prevents a late send, and if a send
+            // already landed, wake the saturated accept loop so it evicts another idle slot.
+            evict_rx.close();
+            if evict_rx.try_recv().is_ok() {
+                reg.tracker.notify_accept_if_waiting();
+            }
+        }
         reader.buffer().len()
-    } else if let Some((_reg, mut evict_rx)) =
+    } else if let Some((reg, mut evict_rx)) =
         initial_idle.or_else(|| idle_tracker.map(IdleConnTracker::register_owned))
     {
         tokio::select! {
             biased;
             _ = wait_shutdown(shutdown_rx) => return Ok(FrameRead::Shutdown),
-            res = reader.fill_buf() => res?.len(),
+            res = reader.fill_buf() => {
+                let len = res?.len();
+                evict_rx.close();
+                if evict_rx.try_recv().is_ok() {
+                    reg.tracker.notify_accept_if_waiting();
+                }
+                len
+            }
             _ = &mut evict_rx => return Ok(FrameRead::Evicted),
             _ = sleep_until_opt(idle_deadline) => return Ok(FrameRead::IdleTimeout),
         }
@@ -2275,5 +2357,283 @@ mod tests {
             .expect("accept loop shuts down cleanly")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cr2_b01_accept_loop_wakes_on_ready_beat_and_busy_to_idle_transition() {
+        struct ChannelAcceptListener {
+            rx: tokio::sync::Mutex<
+                mpsc::Receiver<(
+                    tokio::io::ReadHalf<tokio::io::DuplexStream>,
+                    tokio::io::WriteHalf<tokio::io::DuplexStream>,
+                )>,
+            >,
+        }
+        impl AcceptListener for ChannelAcceptListener {
+            type ReadHalf = tokio::io::ReadHalf<tokio::io::DuplexStream>;
+            type WriteHalf = tokio::io::WriteHalf<tokio::io::DuplexStream>;
+
+            async fn accept_split(&self) -> io::Result<(Self::ReadHalf, Self::WriteHalf)> {
+                let mut rx = self.rx.lock().await;
+                rx.recv()
+                    .await
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "closed"))
+            }
+        }
+
+        // Fast-path unit check: `!reader.buffer().is_empty()` with pre-evicted `initial_idle`
+        // wakes an armed accept waiter via `wake_accept`.
+        {
+            let tracker = Arc::new(IdleConnTracker::default());
+            let _waiting = AcceptWaitingGuard::arm(&tracker);
+            let notified = tracker.wake_accept.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+
+            let (mut client, server) = tokio::io::duplex(4096);
+            client
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"system.health\"}\n")
+                .await
+                .unwrap();
+            client.flush().await.unwrap();
+            let (sr, _sw) = tokio::io::split(server);
+            let mut reader = BufReader::with_capacity(STREAM_BUF_CAPACITY, sr);
+            assert!(!reader.fill_buf().await.unwrap().is_empty());
+
+            let (reg, evict_rx) = tracker.register_owned();
+            assert!(tracker.evict_oldest());
+            let (_tx, mut shutdown_rx) = watch::channel(false);
+            let frame = read_next_frame(
+                &mut reader,
+                Duration::from_secs(120),
+                Duration::from_secs(10),
+                &mut shutdown_rx,
+                Some(&tracker),
+                Some((reg, evict_rx)),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(frame, FrameRead::Frame { .. }));
+            tokio::time::timeout(Duration::from_millis(200), notified)
+                .await
+                .expect("pre-buffered ready frame beating eviction must wake accept loop");
+        }
+
+        // Case A: #1 is a ready persistent connection (bytes pre-written), #2..=#64 are 0-byte
+        // idle connections. When #65 saturates max_connections, #1 wins over eviction and serves
+        // its request (and a follow-up request), #2 is evicted immediately, and #65 succeeds
+        // without waiting 120 s.
+        {
+            let (conn_tx, conn_rx) = mpsc::channel(128);
+            let listener = ChannelAcceptListener {
+                rx: tokio::sync::Mutex::new(conn_rx),
+            };
+            let cfg = MockServerConfig {
+                max_connections: 64,
+                idle_connection_timeout: Duration::from_secs(120),
+                mid_frame_timeout: Duration::from_secs(10),
+                ..Default::default()
+            };
+            let engine = Arc::new(MockEngine::new(cfg));
+            let tracker = Arc::new(IdleConnTracker::default());
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let server_task = tokio::spawn(run_accept_loop_with_tracker(
+                listener,
+                engine,
+                Arc::clone(&tracker),
+                shutdown_tx.clone(),
+                shutdown_rx,
+            ));
+
+            let (mut c1, s1) = tokio::io::duplex(4096);
+            c1.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"system.health\"}\n")
+                .await
+                .unwrap();
+            c1.flush().await.unwrap();
+            conn_tx.send(tokio::io::split(s1)).await.unwrap();
+
+            let mut idle_clients = Vec::with_capacity(63);
+            for _ in 2..=64 {
+                let (c, s) = tokio::io::duplex(4096);
+                conn_tx.send(tokio::io::split(s)).await.unwrap();
+                idle_clients.push(c);
+            }
+
+            let (mut c65, s65) = tokio::io::duplex(4096);
+            c65.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":65,\"method\":\"system.health\"}\n")
+                .await
+                .unwrap();
+            c65.flush().await.unwrap();
+            conn_tx.send(tokio::io::split(s65)).await.unwrap();
+
+            // #65 must succeed promptly.
+            let mut r65 = BufReader::new(c65);
+            let mut line65 = String::new();
+            let n65 = tokio::time::timeout(Duration::from_secs(2), r65.read_line(&mut line65))
+                .await
+                .expect("Case A: #65 must evict #2 immediately without waiting 120 s")
+                .unwrap();
+            assert!(n65 > 0);
+            assert!(matches!(
+                serde_json::from_str::<RpcResponse>(&line65).unwrap(),
+                RpcResponse::Ok(_)
+            ));
+
+            // #1 must NOT have been evicted and serves both request 1 and a follow-up request.
+            let mut r1 = BufReader::new(c1);
+            let mut line1 = String::new();
+            let n1 = tokio::time::timeout(Duration::from_secs(2), r1.read_line(&mut line1))
+                .await
+                .expect("Case A: #1 must serve its ready request")
+                .unwrap();
+            assert!(n1 > 0);
+            assert!(matches!(
+                serde_json::from_str::<RpcResponse>(&line1).unwrap(),
+                RpcResponse::Ok(_)
+            ));
+            let mut c1 = r1.into_inner();
+            c1.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"system.health\"}\n")
+                .await
+                .unwrap();
+            c1.flush().await.unwrap();
+            let mut r1 = BufReader::new(c1);
+            line1.clear();
+            let n1b = tokio::time::timeout(Duration::from_secs(2), r1.read_line(&mut line1))
+                .await
+                .expect("Case A: #1 must remain open as a persistent connection")
+                .unwrap();
+            assert!(n1b > 0);
+            assert!(matches!(
+                serde_json::from_str::<RpcResponse>(&line1).unwrap(),
+                RpcResponse::Ok(_)
+            ));
+
+            // #2 (oldest 0-byte idle connection) must have been evicted with clean EOF.
+            let (mut c2_read, _c2_write) = tokio::io::split(idle_clients.remove(0));
+            let mut eof_buf = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), c2_read.read_to_end(&mut eof_buf))
+                .await
+                .expect("Case A: #2 must be evicted with clean EOF")
+                .unwrap();
+            assert!(eof_buf.is_empty());
+
+            let _ = shutdown_tx.send(true);
+            drop(conn_tx);
+            drop(idle_clients);
+            drop(r1);
+            drop(r65);
+            tokio::time::timeout(Duration::from_secs(2), server_task)
+                .await
+                .expect("Case A accept loop shuts down cleanly")
+                .unwrap()
+                .unwrap();
+        }
+
+        // Case B: All 64 connections are busy in Stage 2 (partial frames received, so
+        // IdleConnTracker is empty) while #65 waits for a permit. Once all 64 finish and
+        // transition back to Stage 1 idle, #65 wakes immediately and evicts one without
+        // waiting 120 s.
+        {
+            let (conn_tx, conn_rx) = mpsc::channel(128);
+            let listener = ChannelAcceptListener {
+                rx: tokio::sync::Mutex::new(conn_rx),
+            };
+            let cfg = MockServerConfig {
+                max_connections: 64,
+                idle_connection_timeout: Duration::from_secs(120),
+                mid_frame_timeout: Duration::from_secs(10),
+                ..Default::default()
+            };
+            let engine = Arc::new(MockEngine::new(cfg));
+            let tracker = Arc::new(IdleConnTracker::default());
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let server_task = tokio::spawn(run_accept_loop_with_tracker(
+                listener,
+                engine,
+                Arc::clone(&tracker),
+                shutdown_tx.clone(),
+                shutdown_rx,
+            ));
+
+            let mut busy_clients = Vec::with_capacity(64);
+            for _ in 0..64 {
+                let (mut c, s) = tokio::io::duplex(4096);
+                c.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":")
+                    .await
+                    .unwrap();
+                c.flush().await.unwrap();
+                conn_tx.send(tokio::io::split(s)).await.unwrap();
+                busy_clients.push(c);
+            }
+
+            // Wait until all 64 are accepted, moved into Stage 2 (0 idle waiters), and accept
+            // loop is blocked inside the saturation wake-up loop with `accept_waiting == true`.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if conn_tx.is_closed()
+                        || (tracker.is_accept_waiting() && tracker.waiter_count() == 0)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("Case B: accept loop must reach saturation with 0 idle waiters");
+            assert!(tracker.is_accept_waiting());
+            assert_eq!(tracker.waiter_count(), 0);
+
+            let (mut c65, s65) = tokio::io::duplex(4096);
+            c65.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":65,\"method\":\"system.health\"}\n")
+                .await
+                .unwrap();
+            c65.flush().await.unwrap();
+            conn_tx.send(tokio::io::split(s65)).await.unwrap();
+
+            // Finish all 64 requests so they return to Stage 1 idle.
+            let mut busy_readers = Vec::with_capacity(64);
+            for mut c in busy_clients {
+                c.write_all(b"\"system.health\"}\n").await.unwrap();
+                c.flush().await.unwrap();
+                busy_readers.push(BufReader::new(c));
+            }
+            let mut kept_readers = Vec::with_capacity(64);
+            for mut r in busy_readers {
+                let mut line = String::new();
+                let n = tokio::time::timeout(Duration::from_secs(2), r.read_line(&mut line))
+                    .await
+                    .expect("Case B: busy connection must finish its request")
+                    .unwrap();
+                assert!(n > 0);
+                assert!(matches!(
+                    serde_json::from_str::<RpcResponse>(&line).unwrap(),
+                    RpcResponse::Ok(_)
+                ));
+                // Keep client alive so it transitions back to Stage 1 idle instead of EOF.
+                kept_readers.push(r);
+            }
+
+            let mut r65 = BufReader::new(c65);
+            let mut line65 = String::new();
+            let n65 = tokio::time::timeout(Duration::from_secs(2), r65.read_line(&mut line65))
+                .await
+                .expect("Case B: #65 must wake immediately once busy connections return to idle")
+                .unwrap();
+            assert!(n65 > 0);
+            assert!(matches!(
+                serde_json::from_str::<RpcResponse>(&line65).unwrap(),
+                RpcResponse::Ok(_)
+            ));
+
+            let _ = shutdown_tx.send(true);
+            drop(conn_tx);
+            drop(kept_readers);
+            drop(r65);
+            tokio::time::timeout(Duration::from_secs(2), server_task)
+                .await
+                .expect("Case B accept loop shuts down cleanly")
+                .unwrap()
+                .unwrap();
+        }
     }
 }

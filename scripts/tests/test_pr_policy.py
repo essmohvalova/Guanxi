@@ -790,9 +790,12 @@ class TestPrPolicyHardening(unittest.TestCase):
             res = pr_policy.evaluate_pr("o/r", "81", "ready_for_review", False, gh_api=api)
             self.assertEqual(res.exit_code, 0, f"Genuine self check should pass: {res.errors}")
 
-        # Completed failed 'PR policy' check OR non-github-actions spoofed check MUST fail.
+        # Completed failed 'PR policy' check, non-null conclusion, non-active status, OR spoofed app MUST fail.
         for spoof_run in (
             {"name": "PR policy", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},
+            {"name": "PR policy", "status": "in_progress", "conclusion": "failure", "app": {"slug": "github-actions"}},
+            {"name": "PR policy", "status": None, "conclusion": "failure", "app": {"slug": "github-actions"}},
+            {"name": "PR policy", "status": "waiting", "conclusion": "failure", "app": {"slug": "github-actions"}},
             {"name": "PR policy", "status": "in_progress", "conclusion": "failure", "app": {"slug": "evil-app"}},
             {"name": "PR policy", "status": "in_progress", "conclusion": "failure", "app": "evil"},
         ):
@@ -804,6 +807,50 @@ class TestPrPolicyHardening(unittest.TestCase):
             res = pr_policy.evaluate_pr("o/r", "82", "ready_for_review", False, gh_api=api)
             self.assertEqual(res.exit_code, 1, f"Spoofed/completed failed PR policy check must block: {spoof_run}")
             self.assertTrue(any("PR policy" in e for e in res.errors))
+
+    def test_non_bool_draft_fails_closed(self) -> None:
+        for bad_draft in ("false", "true", None, 0, 1):
+            pr = make_pr(changed_files=1)
+            pr["draft"] = bad_draft
+            api = MockGhApi(
+                pr_responses=[pr],
+                files_response=CommandResult(0, json.dumps([{"filename": "README.md", "additions": 1, "deletions": 0}])),
+            )
+            res = pr_policy.evaluate_pr("o/r", "84", "ready_for_review", False, gh_api=api)
+            self.assertEqual(res.exit_code, 1, f"draft={bad_draft!r} must fail closed")
+            self.assertTrue(any("draft" in e for e in res.errors), f"Expected draft metadata error: {res.errors}")
+
+    def test_milestone_and_closing_issues_error_are_sanitized(self) -> None:
+        class BadClosingRefsApi(MockGhApi):
+            def __call__(self, args: list[str], check: bool = True) -> CommandResult:
+                if args and args[0] == "graphql" and "closingIssuesReferences" in " ".join(args):
+                    return CommandResult(0, "{bad")
+                return super().__call__(args, check)
+
+        pr = make_pr(body="no issue ref", changed_files=1)
+        pr["milestone"] = {"title": "S1\n## EvilMs\n<script>alert(1)</script>`[pwn](https://evil)`"}
+        api = BadClosingRefsApi(
+            pr_responses=[pr],
+            files_response=CommandResult(0, json.dumps([{"filename": "README.md", "additions": 1, "deletions": 0}])),
+        )
+        from unittest import mock as umock
+
+        with umock.patch.object(
+            pr_policy,
+            "_parse_json_object",
+            wraps=pr_policy._parse_json_object,
+        ) as mocked_parse:
+            def side_effect(raw: str, label: str) -> dict:
+                if label == "closingIssuesReferences":
+                    raise ValueError("oops\n### EvilRefs\n<img src=x>`[bad](https://evil)`")
+                return pr_policy.json.loads(raw)
+
+            mocked_parse.side_effect = side_effect
+            res = pr_policy.evaluate_pr("o/r", "85", "ready_for_review", False, gh_api=api)
+
+        summary = "\n".join(res.summary_lines)
+        for forbidden in ("## EvilMs", "### EvilRefs", "<script>", "<img src=x>", r"`[pwn](https://evil)`", r"`[bad](https://evil)`"):
+            self.assertNotIn(forbidden, summary, f"Unsanitized string leaked into summary:\n{summary}")
 
     def test_summary_sanitizes_untrusted_notes_and_errors(self) -> None:
         sha = "23c8472cc1033e12379afc7e85bea054c6235292"

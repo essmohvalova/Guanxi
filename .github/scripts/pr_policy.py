@@ -148,7 +148,9 @@ def _is_self_pr_policy_check(run: dict) -> bool:
     """Skip only an active GitHub Actions self check-run named 'PR policy'."""
     if run.get("name") != "PR policy":
         return False
-    if run.get("status") == "completed":
+    if run.get("status") not in {"queued", "in_progress"}:
+        return False
+    if run.get("conclusion") is not None:
         return False
     app = run.get("app")
     if app is None:
@@ -399,8 +401,14 @@ def evaluate_pr(
         head_obj.get("sha") if isinstance(head_obj, dict) else None,
         "head.sha",
     )
-    field_errors = [e for e in (node_err, author_err, sha_err) if e is not None]
-    if field_errors or node_id is None or author is None or head_sha is None:
+    raw_draft = pr.get("draft")
+    draft_err = (
+        None
+        if isinstance(raw_draft, bool)
+        else f"В ответе PR отсутствует корректное булево поле `draft` ({_sanitize_untrusted_md(repr(raw_draft))})."
+    )
+    field_errors = [e for e in (node_err, author_err, sha_err, draft_err) if e is not None]
+    if field_errors or node_id is None or author is None or head_sha is None or not isinstance(raw_draft, bool):
         summary_lines = [
             "## PR Policy Summary",
             "",
@@ -417,7 +425,7 @@ def evaluate_pr(
             files_complete=False,
         )
 
-    is_draft = bool(pr.get("draft"))
+    is_draft = raw_draft
     body = pr.get("body") if isinstance(pr.get("body"), str) else ""
     assignees = _safe_login_list(pr.get("assignees"))
     labels = _safe_label_list(pr.get("labels"))
@@ -725,7 +733,7 @@ def evaluate_pr(
             try:
                 data = _parse_json_object(gql.stdout, "closingIssuesReferences")
             except (json.JSONDecodeError, ValueError) as exc:
-                notes.append(f"Не удалось разобрать ответ GraphQL closingIssuesReferences: {exc}")
+                notes.append(f"Не удалось разобрать ответ GraphQL closingIssuesReferences: {_sanitize_untrusted_md(exc)}")
             else:
                 if not data.get("errors"):
                     d_obj = data.get("data")
@@ -745,6 +753,14 @@ def evaluate_pr(
         size_status = "✅ В норме"
         size_details = f"`{net_loc}` чистых строк (порог `{PR_SIZE_THRESHOLD}`), критичных файлов: `{len(critical_hits)}`"
 
+    milestone_cell = (
+        "<br>".join(
+            _sanitize_untrusted_md(part)
+            for part in str(milestone).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        )
+        if milestone
+        else "не задан"
+    )
     summary_lines = [
         "## PR Policy Summary",
         "",
@@ -755,7 +771,7 @@ def evaluate_pr(
         f"| Лейбл `type:*` | {'✅' if matched_types else '❌'} | {_escape_md_cell(', '.join(f'`{lbl}`' for lbl in matched_types) if matched_types else 'не задан')} |",
         f"| Лейбл `area:*` | {'✅' if matched_areas else '❌'} | {_escape_md_cell(', '.join(f'`{lbl}`' for lbl in matched_areas) if matched_areas else 'не задан')} |",
         f"| Размер и критичные пути | {size_status} | {_escape_md_cell(size_details)} |",
-        f"| Milestone (рекомендуется) | {'✅' if milestone else '⚠️'} | {_escape_md_cell(str(milestone) if milestone else 'не задан')} |",
+        f"| Milestone (рекомендуется) | {'✅' if milestone else '⚠️'} | {milestone_cell} |",
         f"| Development / Issue (рекомендуется) | {'✅' if has_dev_ref else '⚠️'} | {'связан с Issue' if has_dev_ref else 'добавьте `Closes #N` / `Refs #N` или поясните в описании PR'} |",
     ]
     if notes:

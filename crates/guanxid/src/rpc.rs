@@ -1505,8 +1505,9 @@ mod tests {
         assert!(page3.events.is_empty());
         assert_eq!(page3.next_seq, page2.next_seq);
 
-        // Single event borderline under u64::MAX numeric id reserve (including worst-case 256-byte
-        // confirmed_by overhead for query_prompt), oversized when polled with a 320-byte string id.
+        // Single event borderline under u64::MAX numeric id reserve (including worst-case
+        // JSON-escaped 256-byte confirmed_by = 512 wire bytes for confirm_t2/query_prompt),
+        // oversized when polled with a 1024-byte string id.
         let engine_single = new_engine();
         let baseline_single = engine_single
             .poll_events(&PollEventsRequest {
@@ -1524,9 +1525,10 @@ mod tests {
             created_at_ms: 500,
             confirmed_by: None,
         };
+        let worst_confirmed_by = "\"".repeat(256);
         let mut confirmed_probe = base_entry.clone();
         confirmed_probe.tier = guanxi_contract::memory_otel::MemoryTier::T2Confirmed;
-        confirmed_probe.confirmed_by = Some("x".repeat(256));
+        confirmed_probe.confirmed_by = Some(worst_confirmed_by.clone());
         let query_prefix = format!(
             r#"{{"jsonrpc":"2.0","id":{},"result":{{"entries":["#,
             u64::MAX
@@ -1534,12 +1536,21 @@ mod tests {
         let query_base_wire = query_prefix.len()
             + serde_json::to_vec(&confirmed_probe).unwrap().len()
             + "]}}\n".len();
+        let mut over_by_one = base_entry.clone();
+        over_by_one.content = "z".repeat(MAX_FRAME_BYTES - query_base_wire + 1);
+        assert_eq!(
+            engine_single
+                .put(over_by_one)
+                .expect_err("borderline + 1 byte must be rejected atomically by memory.put")
+                .code,
+            RpcErrorCode::CAPACITY_LIMIT_EXCEEDED
+        );
         let mut borderline = base_entry;
         borderline.content = "z".repeat(MAX_FRAME_BYTES - query_base_wire);
         engine_single
             .put(borderline)
-            .expect("exact MAX_FRAME_BYTES under u64::MAX + 256-byte confirmed_by reserve must be accepted by put");
-        let long_str_id = "s".repeat(320);
+            .expect("exact MAX_FRAME_BYTES under u64::MAX + 512-byte escaped confirmed_by reserve must be accepted by put");
+        let long_str_id = "s".repeat(1024);
         let req_single = format!(
             r#"{{"jsonrpc":"2.0","id":"{long_str_id}","method":"agui.poll_events","params":{{"since_seq":{},"limit":10}}}}"#,
             baseline_single.next_seq
@@ -1554,6 +1565,34 @@ mod tests {
             }
             other => panic!("expected Err(CAPACITY_LIMIT_EXCEEDED), got {other:?}"),
         }
+        let confirmed_ok = engine_single
+            .confirm_t2(&guanxi_contract::rpc::ConfirmT2Request {
+                memory_id: "t2-borderline-single".to_owned(),
+                confirmed_by: worst_confirmed_by.clone(),
+            })
+            .expect("max-accepted T2_PROPOSED must confirm with 256 quotes (512 wire bytes)");
+        assert_eq!(
+            confirmed_ok.tier,
+            guanxi_contract::memory_otel::MemoryTier::T2Confirmed
+        );
+        assert_eq!(
+            confirmed_ok.confirmed_by.as_deref(),
+            Some(worst_confirmed_by.as_str())
+        );
+        let query_ok = engine_single
+            .query_prompt(&guanxi_contract::rpc::MemoryQueryRequest {
+                query: "t2-borderline-single".to_owned(),
+                limit: Some(1),
+            })
+            .expect("confirmed borderline entry must remain readable via memory.query_prompt");
+        assert_eq!(query_ok.entries.len(), 1);
+        let query_wire = dispatch_frame_encoded(
+            &engine_single,
+            br#"{"jsonrpc":"2.0","id":18446744073709551615,"method":"memory.query_prompt","params":{"query":"t2-borderline-single","limit":1}}"#,
+        )
+        .frame
+        .expect("query wire frame");
+        assert_eq!(query_wire.len(), MAX_FRAME_BYTES);
 
         // Pathologically huge string id (~1 MiB) never emits an oversized wire frame.
         let huge_id = "x".repeat(MAX_FRAME_BYTES - 60);
@@ -1683,7 +1722,7 @@ mod tests {
             probe_env.seq,
         )
         .expect("agui probe overhead");
-        let max_confirmed_by = "x".repeat(256);
+        let max_confirmed_by = "\"".repeat(256);
         let mut confirmed_probe = template.clone();
         confirmed_probe.tier = guanxi_contract::memory_otel::MemoryTier::T2Confirmed;
         confirmed_probe.confirmed_by = Some(max_confirmed_by.clone());
@@ -1692,7 +1731,8 @@ mod tests {
         let confirm_overhead = rpc_prefix_len + confirmed_json.len() + "}\n".len();
         let query_overhead =
             rpc_prefix_len + r#"{"entries":["#.len() + confirmed_json.len() + "]}}\n".len();
-        // query_prompt with a 256-byte confirmed_by is the tightest of the three wire limits.
+        // query_prompt with a worst-case JSON-escaped 256-byte confirmed_by (512 wire bytes) is
+        // the tightest of the three wire limits.
         let binding_overhead = agui_overhead.max(confirm_overhead).max(query_overhead);
         assert_eq!(binding_overhead, query_overhead);
         let max_exact_content_len = MAX_FRAME_BYTES - binding_overhead;
@@ -1738,7 +1778,7 @@ mod tests {
         exact_entry.content = "y".repeat(max_exact_content_len);
         engine_exact
             .put(exact_entry)
-            .expect("exact MAX_FRAME_BYTES T2_PROPOSED (with 256-byte confirmed_by reserve) must be accepted");
+            .expect("exact MAX_FRAME_BYTES T2_PROPOSED (with 512-byte escaped confirmed_by reserve) must be accepted");
 
         // 1. Poll queued T2_PROPOSED via agui.poll_events (must fit <= MAX_FRAME_BYTES).
         let req_exact = format!(
@@ -1760,9 +1800,10 @@ mod tests {
             other => panic!("expected Ok for exact MAX_FRAME_BYTES poll, got {other:?}"),
         }
 
-        // 2. Confirm with a full 256-byte confirmed_by (must fit <= MAX_FRAME_BYTES).
+        // 2. Confirm with a worst-case JSON-escaped 256-byte confirmed_by (512 wire bytes).
+        let max_confirmed_by_json = serde_json::to_string(&max_confirmed_by).unwrap();
         let req_confirm = format!(
-            r#"{{"jsonrpc":"2.0","id":{},"method":"memory.confirm_t2","params":{{"memory_id":"t2-boundary","confirmed_by":"{max_confirmed_by}"}}}}"#,
+            r#"{{"jsonrpc":"2.0","id":{},"method":"memory.confirm_t2","params":{{"memory_id":"t2-boundary","confirmed_by":{max_confirmed_by_json}}}}}"#,
             u64::MAX
         );
         let wire_confirm = dispatch_frame_encoded(&engine_exact, req_confirm.as_bytes())

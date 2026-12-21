@@ -1374,7 +1374,7 @@ class TestArchFitnessHardening(unittest.TestCase):
 
             errors = []
             with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", side_effect=fake_metadata):
-                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="/bin/echo")
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
             self.assertTrue(
                 any("guanxid" in e and "guanxi-dendrem" in e and "dup-shim@0.2.0" in e for e in errors),
                 f"Expected dup-shim@0.2.0 collision violation, got: {errors}",
@@ -1418,7 +1418,7 @@ class TestArchFitnessHardening(unittest.TestCase):
             side_effect=arch_fitness._crate_boundaries.subprocess.TimeoutExpired(cmd="cargo", timeout=1),
         ):
             errors: list[str] = []
-            arch_fitness.check_crate_boundaries(ROOT, errors, cargo_bin="/bin/echo", timeout=1)
+            arch_fitness.check_crate_boundaries(ROOT, errors, cargo_bin=sys.executable, timeout=1)
             self.assertTrue(any("timed out" in e for e in errors), f"Unexpected errors: {errors}")
 
         # Rust #[path] / include_str! cross-crate & Windows absolute paths (ignoring comments, raw strings, '\'').
@@ -1580,7 +1580,11 @@ class TestArchFitnessHardening(unittest.TestCase):
                 encoding="utf-8",
             )
             errors: list[str] = []
-            arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="/bin/echo")
+            with mock.patch(
+                "fitness_lib.crate_boundaries._run_cargo_metadata",
+                return_value=(None, "mocked"),
+            ):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
             joined = "\n".join(errors)
             for label in (
                 "[package].build",
@@ -1668,7 +1672,11 @@ class TestArchFitnessHardening(unittest.TestCase):
                 encoding="utf-8",
             )
             errors = []
-            arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="/bin/echo")
+            with mock.patch(
+                "fitness_lib.crate_boundaries._run_cargo_metadata",
+                return_value=(None, "mocked"),
+            ):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
             self.assertTrue(
                 any("Cargo.lock" in e and "mid-helper@0.1.0" in e and "guanxi-dendrem" in e for e in errors),
                 f"Expected non-path patch dep to traverse Cargo.lock, got: {errors}",
@@ -1725,7 +1733,11 @@ class TestArchFitnessHardening(unittest.TestCase):
                 encoding="utf-8",
             )
             errors: list[str] = []
-            arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="/bin/echo")
+            with mock.patch(
+                "fitness_lib.crate_boundaries._run_cargo_metadata",
+                return_value=(None, "mocked"),
+            ):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
             patch_errs = [e for e in errors if "[patch.crates-io]" in e and "escapes" in e]
             src_errs = [e for e in errors if "[source.vendored]" in e and "escapes" in e]
             self.assertTrue(patch_errs, f"Expected symlink-collapse escape for [patch], got: {errors}")
@@ -2043,6 +2055,196 @@ class TestArchFitnessHardening(unittest.TestCase):
             for bad in ("ADR-0001-a..b.md", "ADR-0002-.hidden.md", "ADR-0003-end..md", "ADR-0004-end-.md"):
                 self.assertIn(f"Bad ADR filename: {bad}", joined, f"Expected bad slug error for {bad}: {errors}")
             self.assertNotIn("Bad ADR filename: ADR-0005-v3.1-ok.md", joined)
+
+        # 5. External docs index catches uppercase .MD cards on case-sensitive filesystems (CR2-C-09).
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            ext_dir = ws / "docs" / "external"
+            ext_dir.mkdir(parents=True)
+            (ext_dir / "present.md").write_text("# Present\n", encoding="utf-8")
+            (ext_dir / "TOOL.MD").write_text("# Tool\n", encoding="utf-8")
+            (ext_dir / "README.md").write_text("[present](present.md)\n", encoding="utf-8")
+            errors = []
+            arch_fitness.check_external_docs_index(ws, errors)
+            self.assertTrue(
+                any("TOOL.MD is not linked" in e for e in errors),
+                f"Expected uppercase TOOL.MD to be flagged: {errors}",
+            )
+
+    def test_round2_crate_boundary_regressions(self) -> None:
+        # CR2-C-01: whitespace and comments between `#`, `!`, and `[` in inner attributes.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            bad_rs = ws / "crates" / "guanxid" / "src" / "spaced_inner.rs"
+            bad_rs.write_text(
+                "\n".join(
+                    [
+                        '# ! [ path = "../../guanxi-dendrem/src/lib.rs" ]',
+                        '# /* c */ ! /* c */ [ cfg_attr(all(), path = "../../guanxi-dendrem/src/lib.rs") ]',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            inner_errs = [e for e in errors if "spaced_inner.rs" in e]
+            self.assertEqual(len(inner_errs), 2, f"Expected 2 spaced inner attr violations: {inner_errs}")
+
+        # CR2-C-02: _validate_manifest_target_paths resolves `crate_dir` even through a symlinked repo root parent.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            real_ws = base / "real_repo"
+            real_ws.mkdir()
+            copy_minimal_workspace(real_ws)
+            link_ws = base / "link_repo"
+            self._create_symlink_or_skip(link_ws, real_ws)
+
+            self._create_symlink_or_skip(
+                real_ws / "crates" / "guanxid" / "src" / "sym_lib.rs",
+                pathlib.Path("../../guanxi-orchestrator/src/lib.rs"),
+            )
+            self._create_symlink_or_skip(
+                real_ws / "crates" / "guanxid" / "src" / "sym_dir",
+                pathlib.Path("../../guanxi-dendrem/src"),
+            )
+            orch_cargo = real_ws / "crates" / "guanxi-orchestrator" / "Cargo.toml"
+            orch_cargo.write_text(
+                orch_cargo.read_text(encoding="utf-8")
+                + '\n[lib]\npath = "../guanxid/src/sym_lib.rs"\n'
+                + '[[bin]]\nname = "sym_missing"\npath = "../guanxid/src/sym_dir/missing.rs"\n',
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(link_ws, errors, cargo_bin="mock-cargo")
+            joined = "\n".join(errors)
+            self.assertIn("Forbidden symlinked [lib].path", joined, f"Got: {errors}")
+            self.assertIn("Forbidden symlinked [[bin]][0].path", joined, f"Got: {errors}")
+
+        # CR2-C-03: .cargo/config.toml top-level `paths` and non-path `[patch.*]` / `[replace]`.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            (ws / ".cargo").mkdir()
+            (ws / ".cargo" / "config.toml").write_text(
+                'paths = ["crates/paths-shim"]\n',
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("paths" in e and ".cargo/config.toml" in e for e in errors),
+                f"Expected top-level paths override violation: {errors}",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            root_cargo = ws / "Cargo.toml"
+            root_cargo.write_text(
+                root_cargo.read_text(encoding="utf-8")
+                + '\n[patch.crates-io]\nserde_json = { git = "https://example.invalid/serde_json" }\n'
+                + '[replace]\n"serde_json:1.0.0" = { registry = "https://example.invalid/index" }\n',
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("[patch.crates-io]" in e and "git" in e for e in errors),
+                f"Expected git patch override violation: {errors}",
+            )
+            self.assertTrue(
+                any("[replace]" in e and "registry" in e for e in errors),
+                f"Expected registry replace override violation: {errors}",
+            )
+
+        # CR2-C-04: 2-hop bounce via outside_crates/bridge.rs (and .rs inside fixtures/) rejected;
+        # regular non-symlink fixture JSON include_str! remains allowed.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            outside_crates = ws / "outside_crates"
+            outside_crates.mkdir()
+            (outside_crates / "bridge.rs").write_text(
+                'include!("../crates/guanxi-dendrem/src/lib.rs");\n',
+                encoding="utf-8",
+            )
+            (ws / "fixtures" / "sneaky.rs").write_text("pub fn leak() {}\n", encoding="utf-8")
+            bounce_rs = ws / "crates" / "guanxid" / "src" / "bounce.rs"
+            bounce_rs.write_text(
+                "\n".join(
+                    [
+                        '#[path = "../../../outside_crates/bridge.rs"]',
+                        "mod bridge;",
+                        'include!("../../../outside_crates/bridge.rs");',
+                        'pub const RAW_BRIDGE: &str = include_str!("../../../outside_crates/bridge.rs");',
+                        'pub const FIX_RS: &str = include_str!("../../../fixtures/sneaky.rs");',
+                        'pub const OK_FIX: &str = include_str!("../../../fixtures/golden/contract_v0_1_smoke.json");',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            bounce_errs = [e for e in errors if "bounce.rs" in e]
+            self.assertEqual(len(bounce_errs), 4, f"Expected 4 bounce/fixtures.rs violations: {bounce_errs}")
+            self.assertFalse(
+                any("contract_v0_1_smoke.json" in e for e in bounce_errs),
+                f"Valid fixture JSON include_str! must be allowed: {bounce_errs}",
+            )
+
+        # CR2-C-05: _parse_rust_normal_string CRLF line continuation vs `\r` escape.
+        parse_rs_str = arch_fitness._crate_boundaries._parse_rust_normal_string
+        self.assertEqual(parse_rs_str('"a\\\r\n  b"', 0)[0], "ab")
+        self.assertEqual(parse_rs_str(r'"a\rb"', 0)[0], "a\rb")
+        bad_cont, _ = parse_rs_str(r'"a\r' + '\n  b"', 0)
+        self.assertNotEqual(bad_cont, "ab")
+        self.assertIsNone(parse_rs_str('"a\\\r  b"', 0)[0])
+
+        # CR2-C-10: find_cargo uses cargo.exe fallback on Windows (os.name == "nt").
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = pathlib.Path(tmp)
+            fake_cargo_exe = fake_home / ".cargo" / "bin" / "cargo.exe"
+            fake_cargo_exe.parent.mkdir(parents=True)
+            fake_cargo_exe.write_text("", encoding="utf-8")
+            with (
+                mock.patch("fitness_lib.crate_boundaries.shutil.which", return_value=None),
+                mock.patch("fitness_lib.crate_boundaries.Path.home", return_value=fake_home),
+                mock.patch("fitness_lib.crate_boundaries.os.name", "nt"),
+                mock.patch("fitness_lib.crate_boundaries.os.access", return_value=True),
+            ):
+                self.assertEqual(arch_fitness.find_cargo(), str(fake_cargo_exe))
+
+    def test_round2_checks_regressions(self) -> None:
+        # CR2-C-08: multiline comment close emits space & backslash-escaped backtick does not hide `<!--`.
+        extract_h2 = arch_fitness._checks._extract_h2_headings_outside_fences
+        md = "\n".join(
+            [
+                "<!--",
+                "-->## HiddenNoSpace",
+                r"\`<!--`",
+                "## HiddenAfterEscapedTick",
+                "-->",
+                r"\\`<!--`",
+                "## VisibleAfterEscapedBackslash",
+            ]
+        )
+        self.assertEqual(extract_h2(md), {"## VisibleAfterEscapedBackslash"})
+
+        # CR2-C-09: quoted YAML block indicators remain literal scalars.
+        parse_fm = arch_fitness._checks._parse_skill_frontmatter
+        fm_pipe = parse_fm('---\nname: s\ndescription: "|"\n---\n')
+        self.assertIsNotNone(fm_pipe)
+        self.assertEqual(fm_pipe["description"], "|")
+        fm_folded = parse_fm("---\nname: s\ndescription: '>'\n---\n")
+        self.assertIsNotNone(fm_folded)
+        self.assertEqual(fm_folded["description"], ">")
+        fm_block = parse_fm("---\nname: s\ndescription: |\n  line one\n  line two\n---\n")
+        self.assertIsNotNone(fm_block)
+        self.assertEqual(fm_block["description"], "line one line two")
 
     def test_fixture_dir_rejects_symlink_entry(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

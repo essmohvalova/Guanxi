@@ -761,21 +761,40 @@ fn contains_cvv_candidate(text: &str) -> bool {
     false
 }
 
+const MAX_CVV_ZW_SKIP: usize = 8;
+
 fn is_cvv_punct(ch: char) -> bool {
     ch.is_whitespace()
         || is_cvv_zw_char(ch)
+        || is_pan_hyphen_char(ch)
         || matches!(
             ch,
-            ':' | '=' | '-' | '#' | '(' | ')' | '[' | ']' | ',' | ';' | '"' | '\'' | '*' | '`'
+            ':' | '=' | '#' | '(' | ')' | '[' | ']' | ',' | ';' | '"' | '\'' | '*' | '`'
         )
 }
 
 fn strip_cvv_bridge_word(rest: &str) -> Option<usize> {
     for bw in ["is", "code", "код"] {
         let mut cursor = 0usize;
+        let mut zw_skipped = 0usize;
+        let mut matched_any = false;
         let mut matched = true;
         for expected in bw.chars() {
-            let Some(ch) = rest[cursor..].chars().next() else {
+            let next_ch = loop {
+                let Some(c) = rest[cursor..].chars().next() else {
+                    break None;
+                };
+                if matched_any && is_cvv_zw_char(c) {
+                    if zw_skipped >= MAX_CVV_ZW_SKIP {
+                        break None;
+                    }
+                    zw_skipped += 1;
+                    cursor += c.len_utf8();
+                    continue;
+                }
+                break Some(c);
+            };
+            let Some(ch) = next_ch else {
                 matched = false;
                 break;
             };
@@ -784,6 +803,7 @@ fn strip_cvv_bridge_word(rest: &str) -> Option<usize> {
                 break;
             }
             cursor += ch.len_utf8();
+            matched_any = true;
         }
         if matched && rest[cursor..].chars().next().is_some_and(is_cvv_punct) {
             return Some(cursor);
@@ -804,10 +824,19 @@ fn has_nearby_cvv_digits(after_kw: &str) -> bool {
         if as_normalized_ascii_digit(ch).is_some() {
             let mut end = cursor;
             let mut count = 0usize;
+            let mut zw_skipped = 0usize;
             for (rel, d_ch) in after_kw[cursor..].char_indices() {
                 if as_normalized_ascii_digit(d_ch).is_some() {
                     count += 1;
+                    if count > 4 {
+                        return false;
+                    }
                     end = cursor + rel + d_ch.len_utf8();
+                } else if is_cvv_zw_char(d_ch) {
+                    if zw_skipped >= MAX_CVV_ZW_SKIP {
+                        break;
+                    }
+                    zw_skipped += 1;
                 } else {
                     break;
                 }
@@ -847,6 +876,7 @@ fn has_preceding_cvv_digits(before_kw: &str) -> bool {
                 return false;
             }
             let mut count = 1usize;
+            let mut zw_skipped = 0usize;
             let mut left_ok = true;
             for d_ch in rev {
                 if as_normalized_ascii_digit(d_ch).is_some() {
@@ -854,6 +884,11 @@ fn has_preceding_cvv_digits(before_kw: &str) -> bool {
                     if count > 4 {
                         return false;
                     }
+                } else if is_cvv_zw_char(d_ch) {
+                    if zw_skipped >= MAX_CVV_ZW_SKIP {
+                        break;
+                    }
+                    zw_skipped += 1;
                 } else {
                     left_ok = !d_ch.is_alphanumeric();
                     break;
@@ -1115,6 +1150,13 @@ mod tests {
             ),
             "CVV: 123".into(),
             "C\u{200B}VV: 123".into(),
+            "CVV\u{2212}123".into(),
+            "CVV\u{2013}123".into(),
+            "123\u{2212}cvv".into(),
+            "CVV: 1\u{200B}23".into(),
+            "1\u{200B}23 (cvv)".into(),
+            "cvv c\u{200B}ode: 123".into(),
+            format!("CVV: 123{}", "\u{200B}".repeat(12)),
             "123/cvv".into(),
             "CVV: **123**".into(),
             "123 (CVV)".into(),
@@ -1175,7 +1217,15 @@ mod tests {
             "port 8080",
             "2026",
             "acid 123",
+            "acid\u{2212}123",
+            "CVV check passed on step 123",
+            "service code\u{200B}base 123",
             "cvv 12345",
+            "cvv 12\u{200B}345",
+            "12\u{200B}345 (cvv)",
+            "abc1\u{200B}23 (cvv)",
+            "cvv c\u{200B}ode 12345",
+            "cvv\u{2013}code\u{2013}12345",
             "500100732259",           // 12-digit RU INN
             &maestro_50_13,           // 13-digit contiguous RU OGRN starting with 50
             &maestro_5018_13,         // 13-digit contiguous RU OGRN starting with 5018

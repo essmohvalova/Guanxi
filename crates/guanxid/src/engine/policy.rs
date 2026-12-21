@@ -147,18 +147,31 @@ impl PolicyPort for MockEngine {
                     ));
                 }
             }
-            if envelope.context.canonical_target_path.is_none()
-                && envelope.target_resource.starts_with('/')
-                && !grant
-                    .allowed_paths
-                    .iter()
-                    .any(|allowed| is_path_within_allowed(&envelope.target_resource, allowed))
-            {
-                return Ok(deny(
-                    "PATH_OUTSIDE_GRANT",
-                    "target_resource path is outside grant allowed_paths",
-                    Some("PATH_OUTSIDE_GRANT"),
-                ));
+            if envelope.context.canonical_target_path.is_none() {
+                if !is_traversal_free_target(&envelope.target_resource) {
+                    let code = if envelope.target_resource.starts_with('/') {
+                        "PATH_OUTSIDE_GRANT"
+                    } else {
+                        "INVALID_PATH"
+                    };
+                    return Ok(deny(
+                        code,
+                        "target_resource contains unsafe path traversal",
+                        Some(code),
+                    ));
+                }
+                if envelope.target_resource.starts_with('/')
+                    && !grant
+                        .allowed_paths
+                        .iter()
+                        .any(|allowed| is_path_within_allowed(&envelope.target_resource, allowed))
+                {
+                    return Ok(deny(
+                        "PATH_OUTSIDE_GRANT",
+                        "target_resource path is outside grant allowed_paths",
+                        Some("PATH_OUTSIDE_GRANT"),
+                    ));
+                }
             }
         }
 
@@ -180,7 +193,10 @@ impl PolicyPort for MockEngine {
                         .context
                         .canonical_target_path
                         .as_deref()
-                        .is_none_or(is_safe_posix_path)
+                        .map_or_else(
+                            || is_traversal_free_target(&envelope.target_resource),
+                            is_safe_posix_path,
+                        )
                     && envelope
                         .context
                         .worktree_path
@@ -239,7 +255,10 @@ impl PolicyPort for MockEngine {
                 .context
                 .canonical_target_path
                 .as_deref()
-                .is_some_and(|p| !is_safe_posix_path(p))
+                .map_or_else(
+                    || !is_traversal_free_target(&envelope.target_resource),
+                    |p| !is_safe_posix_path(p),
+                )
                 || envelope
                     .context
                     .worktree_path
@@ -345,13 +364,21 @@ impl PolicyPort for MockEngine {
     }
 }
 
+fn is_traversal_free_target(target: &str) -> bool {
+    if target.starts_with('/') {
+        is_safe_posix_path(target)
+    } else {
+        !target.contains('\\') && target.split('/').all(|seg| seg != "." && seg != "..")
+    }
+}
+
 fn target_within_worktree(envelope: &ActionEnvelope, wt: &str) -> bool {
     match envelope.context.canonical_target_path.as_deref() {
         Some(target) => is_path_within_allowed(target, wt),
         None if envelope.target_resource.starts_with('/') => {
             is_path_within_allowed(&envelope.target_resource, wt)
         }
-        None => true,
+        None => is_traversal_free_target(&envelope.target_resource),
     }
 }
 

@@ -87,7 +87,7 @@ pub(crate) fn strip_ts_comments_and_strings(src: &str) -> Result<String, String>
         }
         if matches!(b, b'"' | b'\'' | b'`') {
             let quote = b;
-            out.push(' ');
+            out.push_str(" 0 ");
             i += 1;
             let mut closed = false;
             while i < bytes.len() {
@@ -270,55 +270,167 @@ fn consume_colon_or_opt_colon(bytes: &[u8], mut idx: usize) -> Option<usize> {
 }
 
 struct BraceFrame {
-    depth: usize,
-    ternary_depth: usize,
+    ternary_depths: Vec<usize>,
+}
+
+impl BraceFrame {
+    fn new() -> Self {
+        Self {
+            ternary_depths: vec![0],
+        }
+    }
+
+    #[inline]
+    fn ternary_depth(&self) -> usize {
+        self.ternary_depths.last().copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn at_top(&self) -> bool {
+        self.ternary_depths.len() == 1 && self.ternary_depths[0] == 0
+    }
+
+    #[inline]
+    fn push_delim(&mut self) {
+        self.ternary_depths.push(0);
+    }
+
+    #[inline]
+    fn pop_delim(&mut self) {
+        if self.ternary_depths.len() > 1 {
+            self.ternary_depths.pop();
+        }
+    }
+
+    #[inline]
+    fn inc_ternary(&mut self) {
+        if let Some(last) = self.ternary_depths.last_mut() {
+            *last = last.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn dec_ternary(&mut self) {
+        if let Some(last) = self.ternary_depths.last_mut() {
+            if *last > 0 {
+                *last -= 1;
+            }
+        }
+    }
 }
 
 struct KeyBraceFrame {
     keys: BTreeSet<String>,
-    depth: usize,
-    ternary_depth: usize,
+    frame: BraceFrame,
 }
 
 #[inline]
 fn at_object_prop_line_boundary(stack: &[BraceFrame], prev_was_op: bool) -> bool {
-    !prev_was_op
-        && stack
-            .last()
-            .is_some_and(|frame| frame.depth == 0 && frame.ternary_depth == 0)
+    !prev_was_op && stack.last().is_some_and(BraceFrame::at_top)
 }
 
 #[inline]
 fn at_key_object_prop_line_boundary(stack: &[KeyBraceFrame], prev_was_op: bool) -> bool {
-    !prev_was_op
-        && stack
-            .last()
-            .is_some_and(|frame| frame.depth == 0 && frame.ternary_depth == 0)
+    !prev_was_op && stack.last().is_some_and(|f| f.frame.at_top())
 }
 
 #[inline]
-fn active_ternary_depth(stack: &[BraceFrame], root_ternary_depth: usize) -> usize {
-    stack.last().map_or(root_ternary_depth, |f| f.ternary_depth)
+fn active_ternary_depth(stack: &[BraceFrame], root: &BraceFrame) -> usize {
+    stack.last().unwrap_or(root).ternary_depth()
 }
 
 #[inline]
-fn active_ternary_depth_mut<'a>(
+fn active_frame_mut<'a>(
     stack: &'a mut [BraceFrame],
-    root_ternary_depth: &'a mut usize,
-) -> &'a mut usize {
-    stack
-        .last_mut()
-        .map_or(root_ternary_depth, |f| &mut f.ternary_depth)
+    root: &'a mut BraceFrame,
+) -> &'a mut BraceFrame {
+    stack.last_mut().unwrap_or(root)
 }
 
 #[inline]
-fn active_key_ternary_depth_mut<'a>(
+fn active_key_frame_mut<'a>(
     stack: &'a mut [KeyBraceFrame],
-    root_ternary_depth: &'a mut usize,
-) -> &'a mut usize {
-    stack
-        .last_mut()
-        .map_or(root_ternary_depth, |f| &mut f.ternary_depth)
+    root: &'a mut BraceFrame,
+) -> &'a mut BraceFrame {
+    stack.last_mut().map_or(root, |f| &mut f.frame)
+}
+
+fn skip_ts_quoted_literal(ts: &str, start: usize) -> Result<usize, String> {
+    let bytes = ts.as_bytes();
+    let quote = bytes[start];
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+            let Some(escaped) = ts[i..].chars().next() else {
+                return Err("unterminated escape sequence in string literal".to_owned());
+            };
+            i += escaped.len_utf8();
+            continue;
+        }
+        if bytes[i] == quote {
+            return Ok(i + 1);
+        }
+        let Some(ch) = ts[i..].chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
+    }
+    Err("unterminated string literal in generated TypeScript".to_owned())
+}
+
+fn skip_bracket_index_sig(ts: &str, start: usize) -> Result<usize, String> {
+    let bytes = ts.as_bytes();
+    let mut i = start + 1;
+    let mut bracket_depth = 1usize;
+    while i < bytes.len() && bracket_depth > 0 {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("unterminated block comment in generated TypeScript".to_owned());
+            }
+            continue;
+        }
+        if matches!(b, b'"' | b'\'' | b'`') {
+            i = skip_ts_quoted_literal(ts, i)?;
+            continue;
+        }
+        if b == b'[' {
+            bracket_depth = bracket_depth.saturating_add(1);
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            bracket_depth -= 1;
+            i += 1;
+            continue;
+        }
+        let Some(ch) = ts[i..].chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
+    }
+    if bracket_depth != 0 {
+        return Err("unterminated bracket in index signature in generated TypeScript".to_owned());
+    }
+    Ok(i)
 }
 
 /// Static self-check verifying auto-generated header, valid comments/strings, zero `any` tokens
@@ -458,7 +570,7 @@ fn check_no_forbidden_any_tokens(stripped: &str) -> Result<(), String> {
     let bytes = stripped.as_bytes();
     let mut i = 0;
     let mut stack: Vec<BraceFrame> = Vec::new();
-    let mut root_ternary_depth = 0usize;
+    let mut root = BraceFrame::new();
     let mut expect_prop_key = false;
     let mut prev_was_op = false;
 
@@ -476,10 +588,7 @@ fn check_no_forbidden_any_tokens(stripped: &str) -> Result<(), String> {
             continue;
         }
         if b == b'{' {
-            stack.push(BraceFrame {
-                depth: 0,
-                ternary_depth: 0,
-            });
+            stack.push(BraceFrame::new());
             expect_prop_key = true;
             prev_was_op = false;
             i += 1;
@@ -492,10 +601,14 @@ fn check_no_forbidden_any_tokens(stripped: &str) -> Result<(), String> {
             i += 1;
             continue;
         }
+        if b == b'=' && bytes.get(i + 1) == Some(&b'>') {
+            expect_prop_key = false;
+            prev_was_op = true;
+            i += 2;
+            continue;
+        }
         if b == b'[' {
-            if let Some(frame) = stack.last_mut() {
-                frame.depth = frame.depth.saturating_add(1);
-            }
+            active_frame_mut(&mut stack, &mut root).push_delim();
             expect_prop_key = false;
             prev_was_op = false;
             i += 1;
@@ -503,27 +616,19 @@ fn check_no_forbidden_any_tokens(stripped: &str) -> Result<(), String> {
         }
         if !expect_prop_key {
             if matches!(b, b'<' | b'(') {
-                if let Some(frame) = stack.last_mut() {
-                    frame.depth = frame.depth.saturating_add(1);
-                }
+                active_frame_mut(&mut stack, &mut root).push_delim();
                 prev_was_op = false;
                 i += 1;
                 continue;
             }
             if matches!(b, b'>' | b')' | b']') {
-                if let Some(frame) = stack.last_mut() {
-                    frame.depth = frame.depth.saturating_sub(1);
-                }
+                active_frame_mut(&mut stack, &mut root).pop_delim();
                 prev_was_op = false;
                 i += 1;
                 continue;
             }
         }
-        if (b == b';' || b == b',')
-            && stack
-                .last()
-                .is_some_and(|frame| frame.depth == 0 && frame.ternary_depth == 0)
-        {
+        if (b == b';' || b == b',') && stack.last().is_some_and(BraceFrame::at_top) {
             expect_prop_key = true;
             prev_was_op = false;
             i += 1;
@@ -531,8 +636,8 @@ fn check_no_forbidden_any_tokens(stripped: &str) -> Result<(), String> {
         }
         if b == b'?' {
             if expect_prop_key
-                && active_ternary_depth(&stack, root_ternary_depth) == 0
-                && stack.last().is_some_and(|frame| frame.depth == 0)
+                && active_ternary_depth(&stack, &root) == 0
+                && stack.last().is_some_and(BraceFrame::at_top)
                 && bytes.get(i + 1) == Some(&b':')
             {
                 expect_prop_key = false;
@@ -541,8 +646,7 @@ fn check_no_forbidden_any_tokens(stripped: &str) -> Result<(), String> {
                 continue;
             }
             if bytes.get(i + 1) != Some(&b':') {
-                let td = active_ternary_depth_mut(&mut stack, &mut root_ternary_depth);
-                *td = td.saturating_add(1);
+                active_frame_mut(&mut stack, &mut root).inc_ternary();
             }
             expect_prop_key = false;
             prev_was_op = true;
@@ -550,10 +654,7 @@ fn check_no_forbidden_any_tokens(stripped: &str) -> Result<(), String> {
             continue;
         }
         if b == b':' {
-            let td = active_ternary_depth_mut(&mut stack, &mut root_ternary_depth);
-            if *td > 0 {
-                *td -= 1;
-            }
+            active_frame_mut(&mut stack, &mut root).dec_ternary();
             expect_prop_key = false;
             prev_was_op = true;
             i += 1;
@@ -572,10 +673,7 @@ fn check_no_forbidden_any_tokens(stripped: &str) -> Result<(), String> {
                 i += 1;
             }
             let ident = &stripped[start..i];
-            let at_prop_pos = expect_prop_key
-                && stack
-                    .last()
-                    .is_some_and(|frame| frame.depth == 0 && frame.ternary_depth == 0);
+            let at_prop_pos = expect_prop_key && stack.last().is_some_and(BraceFrame::at_top);
             let colon_end = if at_prop_pos {
                 consume_colon_or_opt_colon(bytes, i)
             } else {
@@ -615,7 +713,7 @@ fn check_dangling_refs_in_type_decl(
     let mut i = 0;
     let mut skipped_header_tokens = 0usize;
     let mut stack: Vec<BraceFrame> = Vec::new();
-    let mut root_ternary_depth = 0usize;
+    let mut root = BraceFrame::new();
     let mut expect_prop_key = false;
     let mut prev_was_op = false;
     let mut allow_index_param = false;
@@ -634,10 +732,7 @@ fn check_dangling_refs_in_type_decl(
             continue;
         }
         if b == b'{' {
-            stack.push(BraceFrame {
-                depth: 0,
-                ternary_depth: 0,
-            });
+            stack.push(BraceFrame::new());
             expect_prop_key = true;
             prev_was_op = false;
             allow_index_param = false;
@@ -652,14 +747,17 @@ fn check_dangling_refs_in_type_decl(
             i += 1;
             continue;
         }
+        if b == b'=' && bytes.get(i + 1) == Some(&b'>') {
+            expect_prop_key = false;
+            prev_was_op = true;
+            allow_index_param = false;
+            i += 2;
+            continue;
+        }
         if b == b'[' {
-            let is_index_sig_start = expect_prop_key
-                && stack
-                    .last()
-                    .is_some_and(|frame| frame.depth == 0 && frame.ternary_depth == 0);
-            if let Some(frame) = stack.last_mut() {
-                frame.depth = frame.depth.saturating_add(1);
-            }
+            let is_index_sig_start =
+                expect_prop_key && stack.last().is_some_and(BraceFrame::at_top);
+            active_frame_mut(&mut stack, &mut root).push_delim();
             expect_prop_key = false;
             prev_was_op = false;
             allow_index_param = is_index_sig_start;
@@ -667,28 +765,20 @@ fn check_dangling_refs_in_type_decl(
             continue;
         }
         if matches!(b, b'<' | b'(') {
-            if let Some(frame) = stack.last_mut() {
-                frame.depth = frame.depth.saturating_add(1);
-            }
+            active_frame_mut(&mut stack, &mut root).push_delim();
             prev_was_op = false;
             allow_index_param = false;
             i += 1;
             continue;
         }
         if matches!(b, b'>' | b')' | b']') {
-            if let Some(frame) = stack.last_mut() {
-                frame.depth = frame.depth.saturating_sub(1);
-            }
+            active_frame_mut(&mut stack, &mut root).pop_delim();
             prev_was_op = false;
             allow_index_param = false;
             i += 1;
             continue;
         }
-        if (b == b';' || b == b',')
-            && stack
-                .last()
-                .is_some_and(|frame| frame.depth == 0 && frame.ternary_depth == 0)
-        {
+        if (b == b';' || b == b',') && stack.last().is_some_and(BraceFrame::at_top) {
             expect_prop_key = true;
             prev_was_op = false;
             allow_index_param = false;
@@ -697,8 +787,8 @@ fn check_dangling_refs_in_type_decl(
         }
         if b == b'?' {
             if expect_prop_key
-                && active_ternary_depth(&stack, root_ternary_depth) == 0
-                && stack.last().is_some_and(|frame| frame.depth == 0)
+                && active_ternary_depth(&stack, &root) == 0
+                && stack.last().is_some_and(BraceFrame::at_top)
                 && bytes.get(i + 1) == Some(&b':')
             {
                 expect_prop_key = false;
@@ -708,8 +798,7 @@ fn check_dangling_refs_in_type_decl(
                 continue;
             }
             if bytes.get(i + 1) != Some(&b':') {
-                let td = active_ternary_depth_mut(&mut stack, &mut root_ternary_depth);
-                *td = td.saturating_add(1);
+                active_frame_mut(&mut stack, &mut root).inc_ternary();
             }
             expect_prop_key = false;
             prev_was_op = true;
@@ -718,10 +807,7 @@ fn check_dangling_refs_in_type_decl(
             continue;
         }
         if b == b':' {
-            let td = active_ternary_depth_mut(&mut stack, &mut root_ternary_depth);
-            if *td > 0 {
-                *td -= 1;
-            }
+            active_frame_mut(&mut stack, &mut root).dec_ternary();
             expect_prop_key = false;
             prev_was_op = true;
             allow_index_param = false;
@@ -750,10 +836,7 @@ fn check_dangling_refs_in_type_decl(
                 continue;
             }
 
-            let at_prop_pos = expect_prop_key
-                && stack
-                    .last()
-                    .is_some_and(|frame| frame.depth == 0 && frame.ternary_depth == 0);
+            let at_prop_pos = expect_prop_key && stack.last().is_some_and(BraceFrame::at_top);
             if at_prop_pos {
                 if let Some(next_i) = consume_colon_or_opt_colon(bytes, i) {
                     expect_prop_key = false;
@@ -798,7 +881,7 @@ fn check_duplicate_object_property_keys(ts: &str) -> Result<(), String> {
     let bytes = ts.as_bytes();
     let mut i = 0;
     let mut stack: Vec<KeyBraceFrame> = Vec::new();
-    let mut root_ternary_depth = 0usize;
+    let mut root = BraceFrame::new();
     let mut expect_prop_key = false;
     let mut prev_was_op = false;
 
@@ -845,8 +928,7 @@ fn check_duplicate_object_property_keys(ts: &str) -> Result<(), String> {
         if b == b'{' {
             stack.push(KeyBraceFrame {
                 keys: BTreeSet::new(),
-                depth: 0,
-                ternary_depth: 0,
+                frame: BraceFrame::new(),
             });
             expect_prop_key = true;
             prev_was_op = false;
@@ -860,49 +942,37 @@ fn check_duplicate_object_property_keys(ts: &str) -> Result<(), String> {
             i += 1;
             continue;
         }
+        if b == b'=' && bytes.get(i + 1) == Some(&b'>') {
+            expect_prop_key = false;
+            prev_was_op = true;
+            i += 2;
+            continue;
+        }
         if !expect_prop_key {
             if matches!(b, b'<' | b'(' | b'[') {
-                if let Some(frame) = stack.last_mut() {
-                    frame.depth = frame.depth.saturating_add(1);
-                }
+                active_key_frame_mut(&mut stack, &mut root).push_delim();
                 prev_was_op = false;
                 i += 1;
                 continue;
             }
             if matches!(b, b'>' | b')' | b']') {
-                if let Some(frame) = stack.last_mut() {
-                    frame.depth = frame.depth.saturating_sub(1);
-                }
+                active_key_frame_mut(&mut stack, &mut root).pop_delim();
                 prev_was_op = false;
                 i += 1;
                 continue;
             }
         }
-        if (b == b';' || b == b',')
-            && stack
-                .last()
-                .is_some_and(|frame| frame.depth == 0 && frame.ternary_depth == 0)
-        {
+        if (b == b';' || b == b',') && stack.last().is_some_and(|f| f.frame.at_top()) {
             expect_prop_key = true;
             prev_was_op = false;
             i += 1;
             continue;
         }
 
-        if expect_prop_key
-            && stack
-                .last()
-                .is_some_and(|frame| frame.depth == 0 && frame.ternary_depth == 0)
-        {
-            // Index signature `[key: string]: ...` — skip until matching `]`.
+        if expect_prop_key && stack.last().is_some_and(|f| f.frame.at_top()) {
+            // Index signature `[key: string]: ...` — skip until matching `]`, ignoring strings/comments.
             if b == b'[' {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b']' {
-                    i += 1;
-                }
-                if i < bytes.len() {
-                    i += 1;
-                }
+                i = skip_bracket_index_sig(ts, i)?;
                 if let Some(next_i) = consume_colon_or_opt_colon(bytes, i) {
                     i = next_i;
                     prev_was_op = true;
@@ -999,8 +1069,7 @@ fn check_duplicate_object_property_keys(ts: &str) -> Result<(), String> {
 
         if b == b'?' {
             if bytes.get(i + 1) != Some(&b':') {
-                let td = active_key_ternary_depth_mut(&mut stack, &mut root_ternary_depth);
-                *td = td.saturating_add(1);
+                active_key_frame_mut(&mut stack, &mut root).inc_ternary();
             }
             expect_prop_key = false;
             prev_was_op = true;
@@ -1008,10 +1077,7 @@ fn check_duplicate_object_property_keys(ts: &str) -> Result<(), String> {
             continue;
         }
         if b == b':' {
-            let td = active_key_ternary_depth_mut(&mut stack, &mut root_ternary_depth);
-            if *td > 0 {
-                *td -= 1;
-            }
+            active_key_frame_mut(&mut stack, &mut root).dec_ternary();
             expect_prop_key = false;
             prev_was_op = true;
             i += 1;
@@ -1027,31 +1093,7 @@ fn check_duplicate_object_property_keys(ts: &str) -> Result<(), String> {
         // Skip string/template literals inside type expressions so `{`/`}` inside literals
         // never corrupt brace depth.
         if matches!(b, b'"' | b'\'' | b'`') {
-            let quote = b;
-            i += 1;
-            let mut closed = false;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i += 1;
-                    let Some(escaped) = ts[i..].chars().next() else {
-                        return Err("unterminated escape sequence in string literal".to_owned());
-                    };
-                    i += escaped.len_utf8();
-                    continue;
-                }
-                if bytes[i] == quote {
-                    i += 1;
-                    closed = true;
-                    break;
-                }
-                let Some(ch) = ts[i..].chars().next() else {
-                    break;
-                };
-                i += ch.len_utf8();
-            }
-            if !closed {
-                return Err("unterminated string literal in generated TypeScript".to_owned());
-            }
+            i = skip_ts_quoted_literal(ts, i)?;
             prev_was_op = false;
             continue;
         }
@@ -1138,6 +1180,85 @@ mod tests {
         assert!(verify_emitted_ts(&format!(
             "{TS_HEADER}\n\nexport type x = string;\nexport type FalseDup = {{ a: true ?\n  x\n  : 1;\n  x: 2; }};\n"
         ))
+        .is_ok());
+
+        // CR2-A-01 / CR2-A-06 regressions: arrow `=>`, paren colons, nested ternaries,
+        // string-literal value newline boundaries, and `]` inside index-signature strings.
+        let arrow_any_err = verify_emitted_ts(&format!(
+            "{TS_HEADER}\n\nexport type x = string;\nexport type T = {{ a: true ? (x: string) =>\n  any\n  : string; }};\n"
+        ))
+        .unwrap_err();
+        assert!(
+            arrow_any_err.contains("any"),
+            "unexpected error for arrow `any` regression: {arrow_any_err}"
+        );
+
+        let arrow_ref_err = verify_emitted_ts(&format!(
+            "{TS_HEADER}\n\nexport type x = string;\nexport type T = {{ a: true ? (x: string) =>\n  MissingRef\n  : string; }};\n"
+        ))
+        .unwrap_err();
+        assert!(
+            arrow_ref_err.contains("MissingRef"),
+            "unexpected error for arrow dangling ref regression: {arrow_ref_err}"
+        );
+
+        assert!(check_duplicate_object_property_keys(
+            "export type T = { a: string extends number ? (k: string) =>\n  y\n  : string;\n  y: number;\n};"
+        )
+        .is_ok());
+
+        let paren_nested_ternary_dup = check_duplicate_object_property_keys(
+            "export type T = { a: true ? (x: string) => (string extends number ? string : number) : string;\n  z: 1;\n  z: 2;\n};",
+        )
+        .unwrap_err();
+        assert!(
+            paren_nested_ternary_dup.contains("duplicate property key `z`"),
+            "unexpected error for nested ternary inside parens: {paren_nested_ternary_dup}"
+        );
+
+        let optional_tuple_dup = check_duplicate_object_property_keys(
+            "export type T = { a: [string, number?];\n  z: 1;\n  z: 2;\n};",
+        )
+        .unwrap_err();
+        assert!(
+            optional_tuple_dup.contains("duplicate property key `z`"),
+            "unexpected error for optional tuple element dup: {optional_tuple_dup}"
+        );
+
+        let generic_arrow_err = verify_emitted_ts(&format!(
+            "{TS_HEADER}\n\nexport type x = string;\nexport type Foo = string;\nexport type T = Foo<(x: string) => string, MissingType>;\n"
+        ))
+        .unwrap_err();
+        assert!(
+            generic_arrow_err.contains("MissingType"),
+            "unexpected error for generic arrow dangling ref: {generic_arrow_err}"
+        );
+
+        assert!(verify_emitted_ts(&format!(
+            "{TS_HEADER}\n\nexport type T = {{ a: \"hello\"\n  b: string; }};\n"
+        ))
+        .is_ok());
+
+        let str_nl_dup_err = verify_emitted_ts(&format!(
+            "{TS_HEADER}\n\nexport type T = {{ a: \"hello\"\n  a: string; }};\n"
+        ))
+        .unwrap_err();
+        assert!(
+            str_nl_dup_err.contains("duplicate property key `a`"),
+            "unexpected error for string-newline duplicate key: {str_nl_dup_err}"
+        );
+
+        let idx_bracket_dup_err = verify_emitted_ts(&format!(
+            "{TS_HEADER}\n\nexport type T = {{ [k in \"a]b\"]: string;\n  a: 1;\n  a: 2; }};\n"
+        ))
+        .unwrap_err();
+        assert!(
+            idx_bracket_dup_err.contains("duplicate property key `a`"),
+            "unexpected error for index-sig quoted bracket dup: {idx_bracket_dup_err}"
+        );
+        assert!(check_duplicate_object_property_keys(
+            "export type T = { [k in \"a]b\"]: string;\n  a: 1;\n  b: 2; };"
+        )
         .is_ok());
 
         // Duplicate export MUST fail

@@ -138,7 +138,8 @@ def find_cargo() -> str | None:
         p = Path(cargo)
         if _safe_is_file(p) and os.access(cargo, os.X_OK):
             return cargo
-    candidate = Path.home() / ".cargo" / "bin" / "cargo"
+    cargo_name = "cargo.exe" if os.name == "nt" else "cargo"
+    candidate = Path.home() / ".cargo" / "bin" / cargo_name
     if _safe_is_file(candidate) and os.access(candidate, os.X_OK):
         return str(candidate)
     return None
@@ -381,12 +382,12 @@ def _validate_manifest_target_paths(
                 errors.append(
                     f"Boundary violation: {field_label} escapes owning crate directory in {rel_manifest}: '{raw_val}'"
                 )
-            elif _has_symlink_component(crate_dir, target_posix, root_resolved):
+            if _has_symlink_component(crate_resolved, target_posix, root_resolved):
                 errors.append(
                     f"Forbidden symlinked {field_label} in {rel_manifest}: '{raw_val}'"
                 )
             continue
-        if _has_symlink_component(crate_dir, target_posix, root_resolved):
+        if _has_symlink_component(crate_resolved, target_posix, root_resolved):
             errors.append(
                 f"Forbidden symlinked {field_label} in {rel_manifest}: '{raw_val}'"
             )
@@ -730,36 +731,53 @@ def _inspect_patch_and_source_configs(
             )
 
         if not isinstance(raw_spec, dict):
-            errors.append(f"Invalid {section_label} entry '{entry_key}': expected inline table")
+            errors.append(
+                f"Boundary violation: invalid {section_label} entry '{entry_key}': "
+                "expected inline table with local 'path' string"
+            )
+            return
+
+        forbidden_external_keys = sorted(k for k in ("git", "registry", "branch", "tag", "rev") if k in raw_spec)
+        if forbidden_external_keys:
+            errors.append(
+                f"Boundary violation: {section_label} entry '{entry_key}' uses external override keys "
+                f"{forbidden_external_keys} (bypasses local manifest verification)"
+            )
             return
 
         rel_path = raw_spec.get("path")
-        if isinstance(rel_path, str):
-            manifest_rel = f"{rel_path}/Cargo.toml" if rel_path else "Cargo.toml"
-            manifest_path = _resolve_relative_repo_path_strict(
-                root_resolved,
-                root,
-                base_dir,
-                manifest_rel,
-                errors,
-                label=f"{section_label} manifest '{entry_key}'",
-                require_dir=False,
-                symlink_cache=symlink_cache,
-                symlink_budget=symlink_budget,
-                dir_entries_cache=dir_entries_cache,
-                forbid_symlinks=True,
+        if not isinstance(rel_path, str):
+            errors.append(
+                f"Boundary violation: {section_label} entry '{entry_key}' lacks a valid local 'path' string "
+                "(external/registry overrides bypass local manifest verification)"
             )
-            if manifest_path is None:
-                return
-            node_key = _walk_local_manifest(manifest_path, f"{section_label} manifest '{entry_key}'")
-            if node_key is None:
-                return
-            for alias in {raw_name, target_pkg, node_key[0]}:
-                patch_redirect_nodes.setdefault(alias, set()).add(node_key)
-            if node_key[0] in ISOLATED_FORBIDDEN:
-                errors.append(
-                    f"Boundary violation: {section_label} entry '{entry_key}' redirects to isolated crate '{node_key[0]}'"
-                )
+            return
+
+        manifest_rel = f"{rel_path}/Cargo.toml" if rel_path else "Cargo.toml"
+        manifest_path = _resolve_relative_repo_path_strict(
+            root_resolved,
+            root,
+            base_dir,
+            manifest_rel,
+            errors,
+            label=f"{section_label} manifest '{entry_key}'",
+            require_dir=False,
+            symlink_cache=symlink_cache,
+            symlink_budget=symlink_budget,
+            dir_entries_cache=dir_entries_cache,
+            forbid_symlinks=True,
+        )
+        if manifest_path is None:
+            return
+        node_key = _walk_local_manifest(manifest_path, f"{section_label} manifest '{entry_key}'")
+        if node_key is None:
+            return
+        for alias in {raw_name, target_pkg, node_key[0]}:
+            patch_redirect_nodes.setdefault(alias, set()).add(node_key)
+        if node_key[0] in ISOLATED_FORBIDDEN:
+            errors.append(
+                f"Boundary violation: {section_label} entry '{entry_key}' redirects to isolated crate '{node_key[0]}'"
+            )
 
     config_candidates = _discover_cargo_configs(
         root,
@@ -783,6 +801,18 @@ def _inspect_patch_and_source_configs(
         )
         if data is None:
             continue
+
+        paths_val = data.get("paths")
+        if paths_val is not None:
+            if not isinstance(paths_val, list) or not all(isinstance(item, str) for item in paths_val):
+                errors.append(
+                    f"Boundary violation: invalid top-level 'paths' override in {label}: expected list of strings"
+                )
+            elif paths_val:
+                errors.append(
+                    f"Boundary violation: forbidden top-level 'paths' override in {label} "
+                    "(local path overrides bypass manifest verification)"
+                )
 
         patch_tbl = data.get("patch")
         if patch_tbl is not None:
@@ -857,13 +887,8 @@ def _parse_rust_normal_string(
                 out.append("\n")
                 i += 2
             elif nxt == "r":
-                if i + 2 < n and src[i + 2] == "\n":
-                    i += 3
-                    while i < n and src[i] in (" ", "\t", "\r", "\n"):
-                        i += 1
-                else:
-                    failed = True
-                    i += 2
+                out.append("\r")
+                i += 2
             elif nxt == "t":
                 out.append("\t")
                 i += 2
@@ -873,6 +898,14 @@ def _parse_rust_normal_string(
             elif nxt in ("\\", '"', "'"):
                 out.append(nxt)
                 i += 2
+            elif nxt == "\r":
+                if i + 2 < n and src[i + 2] == "\n":
+                    i += 3
+                    while i < n and src[i] in (" ", "\t", "\r", "\n"):
+                        i += 1
+                else:
+                    failed = True
+                    i += 2
             elif nxt == "\n":
                 i += 2
                 while i < n and src[i] in (" ", "\t", "\r", "\n"):
@@ -1169,10 +1202,9 @@ def _scan_rust_directives(src: str) -> tuple[list[tuple[str, str]], list[str]]:
             continue
         # Attribute `#[...]` / `#![...]`.
         if ch == "#":
-            j = i + 1
+            j = _skip_rust_ws_and_comments(src, i + 1, n)
             if j < n and src[j] == "!":
-                j += 1
-            j = _skip_rust_ws_and_comments(src, j, n)
+                j = _skip_rust_ws_and_comments(src, j + 1, n)
             if j < n and src[j] == "[":
                 close_b = _find_matching_delim(src, j, "[", "]")
                 if close_b is None:
@@ -1404,28 +1436,67 @@ def _check_rust_source_includes(
                         f"Boundary violation: {kind} escapes repository root in {rel_rs}: '{raw_target}'"
                     )
                     continue
+                crates_resolved = root_resolved / "crates"
+                fixtures_resolved = root_resolved / "fixtures"
+                is_data_include = kind in ("include_str!", "include_bytes!")
                 if resolved_target is None:
-                    # Only flag unresolvable path if it lexically points outside owning crate dir or repo.
                     lex_target = _lexical_relative_target(parent_resolved, target_posix)
                     if lex_target is None or not lex_target.is_relative_to(root_resolved):
                         errors.append(
                             f"Boundary violation: {kind} escapes repository root in {rel_rs}: '{raw_target}'"
                         )
-                    elif lex_target.is_relative_to(root_resolved / "crates") and not lex_target.is_relative_to(
+                    elif lex_target.is_relative_to(crates_resolved) and not lex_target.is_relative_to(
                         crate_resolved
                     ):
                         errors.append(
                             f"Boundary violation: {kind} crosses into another crate in {rel_rs}: '{raw_target}'"
                         )
+                    elif not lex_target.is_relative_to(crate_resolved):
+                        if not is_data_include:
+                            errors.append(
+                                f"Boundary violation: {kind} escapes owning crate directory in {rel_rs}: '{raw_target}'"
+                            )
+                        elif not lex_target.is_relative_to(fixtures_resolved):
+                            errors.append(
+                                f"Boundary violation: {kind} escapes owning crate and fixtures/ in {rel_rs}: '{raw_target}'"
+                            )
+                        elif lex_target.name.lower().endswith(".rs") or target_posix.lower().endswith(".rs"):
+                            errors.append(
+                                f"Boundary violation: {kind} accesses Rust source file outside owning crate in {rel_rs}: '{raw_target}'"
+                            )
+                        elif _has_symlink_component(parent_resolved, target_posix, root_resolved):
+                            errors.append(
+                                f"Forbidden symlinked {kind} target in {rel_rs}: '{raw_target}'"
+                            )
+                    elif _has_symlink_component(parent_resolved, target_posix, root_resolved):
+                        errors.append(
+                            f"Forbidden symlinked {kind} target in {rel_rs}: '{raw_target}'"
+                        )
                     continue
 
-                crates_resolved = root_resolved / "crates"
+                if _has_symlink_component(parent_resolved, target_posix, root_resolved):
+                    errors.append(
+                        f"Forbidden symlinked {kind} target in {rel_rs}: '{raw_target}'"
+                    )
                 if resolved_target.is_relative_to(crates_resolved) and not resolved_target.is_relative_to(
                     crate_resolved
                 ):
                     errors.append(
                         f"Boundary violation: {kind} in {rel_rs} accesses another crate: '{raw_target}'"
                     )
+                elif not resolved_target.is_relative_to(crate_resolved):
+                    if not is_data_include:
+                        errors.append(
+                            f"Boundary violation: {kind} in {rel_rs} escapes owning crate directory: '{raw_target}'"
+                        )
+                    elif not resolved_target.is_relative_to(fixtures_resolved):
+                        errors.append(
+                            f"Boundary violation: {kind} in {rel_rs} accesses path outside owning crate and fixtures/: '{raw_target}'"
+                        )
+                    elif resolved_target.name.lower().endswith(".rs") or target_posix.lower().endswith(".rs"):
+                        errors.append(
+                            f"Boundary violation: {kind} in {rel_rs} accesses Rust source file in fixtures/: '{raw_target}'"
+                        )
 
 
 def check_crate_boundaries(

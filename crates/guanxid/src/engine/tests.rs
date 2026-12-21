@@ -1277,14 +1277,15 @@ fn f04_f06_f23_atomic_precommit_size_guards_and_revocation_idempotency() {
         })
         .is_ok());
 
-    // F-06 + CR1-B-07: memory.confirm_t2 with JSON-escaping confirmed_by on a borderline
-    // T2_PROPOSED (sized to the exact 256-byte ASCII confirmed_by reserve) fails atomically
-    // WITHOUT flipping tier to T2_CONFIRMED, so shorter confirmed_by still succeeds & is queryable.
+    // F-06 + CR1-B-07 + CR2-B-02: memory.put reserves worst-case JSON-escaped MAX_IDENTIFIER_LEN
+    // confirmed_by (512 wire bytes) so any accepted T2_PROPOSED succeeds on confirm_t2 AND
+    // query_prompt even with 256 quote characters, while +1 byte is rejected atomically by put.
     let eng_mem = MockEngine::new(MockServerConfig::default());
     let base_entry = sample_memory("t2-atom", MemoryTier::T2Proposed, "");
+    let worst_confirmed_by = "\"".repeat(crate::engine::state::MAX_IDENTIFIER_LEN);
     let mut probe_confirmed = base_entry.clone();
     probe_confirmed.tier = MemoryTier::T2Confirmed;
-    probe_confirmed.confirmed_by = Some("x".repeat(crate::engine::state::MAX_IDENTIFIER_LEN));
+    probe_confirmed.confirmed_by = Some(worst_confirmed_by.clone());
     let query_prefix_len = format!(
         r#"{{"jsonrpc":"2.0","id":{},"result":{{"entries":["#,
         u64::MAX
@@ -1292,36 +1293,35 @@ fn f04_f06_f23_atomic_precommit_size_guards_and_revocation_idempotency() {
     .len();
     let query_overhead =
         query_prefix_len + serde_json::to_vec(&probe_confirmed).unwrap().len() + "]}}\n".len();
+
+    let mut over_by_one = base_entry.clone();
+    over_by_one.content = "z".repeat(MAX_FRAME_BYTES - query_overhead + 1);
+    assert_eq!(
+        eng_mem.put(over_by_one).unwrap_err().code,
+        RpcErrorCode::CAPACITY_LIMIT_EXCEEDED
+    );
+    assert!(!eng_mem
+        .lock_state()
+        .unwrap()
+        .memories
+        .contains_key("t2-atom"));
+
     let mut borderline = base_entry;
     borderline.content = "z".repeat(MAX_FRAME_BYTES - query_overhead);
     eng_mem.put(borderline).unwrap();
 
-    // 200 quotes JSON-escape to 400 wire bytes, exceeding the 256-byte ASCII confirmed_by reserve.
-    let err_confirm = eng_mem
-        .confirm_t2(&ConfirmT2Request {
-            memory_id: "t2-atom".to_owned(),
-            confirmed_by: "\"".repeat(200),
-        })
-        .unwrap_err();
-    assert_eq!(err_confirm.code, RpcErrorCode::CAPACITY_LIMIT_EXCEEDED);
-    // Must STILL be quarantined (invisible in query_prompt)!
-    assert!(eng_mem
-        .query_prompt(&MemoryQueryRequest {
-            query: "".to_owned(),
-            limit: Some(10),
-        })
-        .unwrap()
-        .entries
-        .is_empty());
-    // Retry with short confirmed_by succeeds AND is queryable!
+    // Confirming with worst-case 256 quotes (512 wire bytes) AND querying back both succeed.
     let ok_confirm = eng_mem
         .confirm_t2(&ConfirmT2Request {
             memory_id: "t2-atom".to_owned(),
-            confirmed_by: "ok".to_owned(),
+            confirmed_by: worst_confirmed_by.clone(),
         })
         .unwrap();
     assert_eq!(ok_confirm.tier, MemoryTier::T2Confirmed);
-    assert_eq!(ok_confirm.confirmed_by.as_deref(), Some("ok"));
+    assert_eq!(
+        ok_confirm.confirmed_by.as_deref(),
+        Some(worst_confirmed_by.as_str())
+    );
     assert_eq!(
         eng_mem
             .query_prompt(&MemoryQueryRequest {
@@ -1333,6 +1333,80 @@ fn f04_f06_f23_atomic_precommit_size_guards_and_revocation_idempotency() {
             .len(),
         1
     );
+
+    // Confirm_t2 -32007 atomicity (budget path): exact max_memory_bytes leaves 0 headroom for
+    // confirmed_by, so confirm_t2 fails atomically leaving the entry quarantined.
+    let tight_entry = sample_memory("t2-tight", MemoryTier::T2Proposed, "tight");
+    let exact_bytes =
+        crate::engine::state::StoredMemoryEntry::from_entry(tight_entry.clone()).accounted_bytes;
+    let eng_tight = MockEngine::new(MockServerConfig {
+        max_memory_bytes: exact_bytes,
+        ..Default::default()
+    });
+    eng_tight.put(tight_entry).unwrap();
+    assert_eq!(
+        eng_tight
+            .confirm_t2(&ConfirmT2Request {
+                memory_id: "t2-tight".to_owned(),
+                confirmed_by: "reviewer".to_owned(),
+            })
+            .unwrap_err()
+            .code,
+        RpcErrorCode::CAPACITY_LIMIT_EXCEEDED
+    );
+    assert!(eng_tight
+        .query_prompt(&MemoryQueryRequest {
+            query: "".to_owned(),
+            limit: Some(10),
+        })
+        .unwrap()
+        .entries
+        .is_empty());
+    {
+        let st = eng_tight.lock_state().unwrap();
+        let stored = st.memories.get("t2-tight").unwrap();
+        assert_eq!(stored.entry.tier, MemoryTier::T2Proposed);
+        assert_eq!(stored.entry.confirmed_by, None);
+    }
+
+    // Confirm_t2 -32007 atomicity (wire-size path): directly inserted oversized T2_PROPOSED
+    // fails confirm_t2 with -32007 without flipping tier to T2_CONFIRMED.
+    let eng_wire = MockEngine::new(MockServerConfig::default());
+    let oversized_t2 = sample_memory(
+        "t2-wire-over",
+        MemoryTier::T2Proposed,
+        &"w".repeat(MAX_FRAME_BYTES - 100),
+    );
+    {
+        let mut st = eng_wire.lock_state().unwrap();
+        let stored = crate::engine::state::StoredMemoryEntry::from_entry(oversized_t2);
+        st.memory_bytes = st.memory_bytes.saturating_add(stored.accounted_bytes);
+        st.memories.insert("t2-wire-over".to_owned(), stored);
+    }
+    assert_eq!(
+        eng_wire
+            .confirm_t2(&ConfirmT2Request {
+                memory_id: "t2-wire-over".to_owned(),
+                confirmed_by: "ok".to_owned(),
+            })
+            .unwrap_err()
+            .code,
+        RpcErrorCode::CAPACITY_LIMIT_EXCEEDED
+    );
+    assert!(eng_wire
+        .query_prompt(&MemoryQueryRequest {
+            query: "".to_owned(),
+            limit: Some(10),
+        })
+        .unwrap()
+        .entries
+        .is_empty());
+    {
+        let st = eng_wire.lock_state().unwrap();
+        let stored = st.memories.get("t2-wire-over").unwrap();
+        assert_eq!(stored.entry.tier, MemoryTier::T2Proposed);
+        assert_eq!(stored.entry.confirmed_by, None);
+    }
 
     // F-04 + F-23: Oversized peer_endpoint_id STILL revokes peer (fail-closed!), emits bounded
     // PeerQuotaUpdated ID, and repeating revoke_peer is idempotent (exactly 1 event).
@@ -1763,6 +1837,22 @@ fn cr1_b04_sha256_vectors_oversized_revoked_peer_hashes_and_max_task_bytes() {
         })
         .unwrap();
     assert_eq!(post.events.len(), 1);
+    // CR2-B-06: bounded_peer_display_id uses the first 8 bytes (16 hex chars) of SHA-256.
+    let expected_hash_hex = to_hex(&crate::engine::state::sha256_bytes(
+        oversized_peer.as_bytes(),
+    ));
+    assert!(
+        crate::engine::state::bounded_peer_display_id(&oversized_peer)
+            .ends_with(&format!("#h:{}", &expected_hash_hex[..16]))
+    );
+    match &post.events[0].event {
+        AgUiEvent::PeerQuotaUpdated { entry } => {
+            assert!(entry
+                .peer_endpoint_id
+                .ends_with(&format!("#h:{}", &expected_hash_hex[..16])));
+        }
+        other => panic!("expected PeerQuotaUpdated, got {other:?}"),
+    }
     {
         let st = engine.lock_state().unwrap();
         assert!(
@@ -1847,6 +1937,244 @@ fn cr1_b04_sha256_vectors_oversized_revoked_peer_hashes_and_max_task_bytes() {
         timestamp_ms: 1_734_437_202_000,
     };
     assert!(task_cap_engine.append_journal(small_journal).is_ok());
+
+    // CR2-B-03: Empty-string Vec<String> elements count `size_of::<String>()` overhead across
+    // all 6 fields, and entry_id counts its BTreeSet<String> clone overhead.
+    let slot = std::mem::size_of::<String>();
+    let vec_cap_engine = MockEngine::new(MockServerConfig {
+        max_task_bytes: 512,
+        ..Default::default()
+    });
+    let mut spec_crit = sample_task_spec("t-vec");
+    spec_crit.acceptance_criteria = vec![String::new(); 30];
+    assert_eq!(
+        vec_cap_engine.create_task(spec_crit).unwrap_err().code,
+        RpcErrorCode::CAPACITY_LIMIT_EXCEEDED
+    );
+    let mut spec_cons = sample_task_spec("t-vec");
+    spec_cons.acceptance_criteria = vec![];
+    spec_cons.constraints = vec![String::new(); 30];
+    assert_eq!(
+        vec_cap_engine.create_task(spec_cons).unwrap_err().code,
+        RpcErrorCode::CAPACITY_LIMIT_EXCEEDED
+    );
+    let mut ok_spec = sample_task_spec("t-vec");
+    ok_spec.acceptance_criteria = vec![];
+    vec_cap_engine.create_task(ok_spec).unwrap();
+    let tid_vec = TaskId::new("t-vec").unwrap();
+    let empty_vec_entries = [
+        TaskJournalEntry {
+            entry_id: "j-art".to_owned(),
+            task_id: tid_vec.clone(),
+            step_index: 0,
+            fencing_epoch: FencingEpoch::new(1),
+            actor_role: ActorRole::Executor,
+            summary: String::new(),
+            artifacts: vec![String::new(); 30],
+            verdict: None,
+            timestamp_ms: 1_734_437_202_000,
+        },
+        TaskJournalEntry {
+            entry_id: "j-pass".to_owned(),
+            task_id: tid_vec.clone(),
+            step_index: 0,
+            fencing_epoch: FencingEpoch::new(1),
+            actor_role: ActorRole::Verifier,
+            summary: String::new(),
+            artifacts: vec![],
+            verdict: Some(VerifierVerdict {
+                outcome: VerifierOutcome::Pass,
+                reason: String::new(),
+                checks_passed: vec![String::new(); 30],
+                checks_failed: vec![],
+                evidence_refs: vec![],
+            }),
+            timestamp_ms: 1_734_437_202_000,
+        },
+        TaskJournalEntry {
+            entry_id: "j-fail".to_owned(),
+            task_id: tid_vec.clone(),
+            step_index: 0,
+            fencing_epoch: FencingEpoch::new(1),
+            actor_role: ActorRole::Verifier,
+            summary: String::new(),
+            artifacts: vec![],
+            verdict: Some(VerifierVerdict {
+                outcome: VerifierOutcome::Retry,
+                reason: String::new(),
+                checks_passed: vec![],
+                checks_failed: vec![String::new(); 30],
+                evidence_refs: vec![],
+            }),
+            timestamp_ms: 1_734_437_202_000,
+        },
+        TaskJournalEntry {
+            entry_id: "j-ev".to_owned(),
+            task_id: tid_vec.clone(),
+            step_index: 0,
+            fencing_epoch: FencingEpoch::new(1),
+            actor_role: ActorRole::Verifier,
+            summary: String::new(),
+            artifacts: vec![],
+            verdict: Some(VerifierVerdict {
+                outcome: VerifierOutcome::Pass,
+                reason: String::new(),
+                checks_passed: vec![],
+                checks_failed: vec![],
+                evidence_refs: vec![String::new(); 30],
+            }),
+            timestamp_ms: 1_734_437_202_000,
+        },
+    ];
+    for entry in empty_vec_entries {
+        assert_eq!(
+            vec_cap_engine.append_journal(entry).unwrap_err().code,
+            RpcErrorCode::CAPACITY_LIMIT_EXCEEDED
+        );
+    }
+    let long_id_entry = TaskJournalEntry {
+        entry_id: "e".repeat(200),
+        task_id: tid_vec,
+        step_index: 0,
+        fencing_epoch: FencingEpoch::new(1),
+        actor_role: ActorRole::Executor,
+        summary: String::new(),
+        artifacts: vec![],
+        verdict: None,
+        timestamp_ms: 1_734_437_202_000,
+    };
+    let expected_entry_bytes = 200 + (200 + slot) + "t-vec".len() + 64;
+    assert_eq!(
+        crate::engine::state::estimate_journal_entry_bytes(&long_id_entry),
+        expected_entry_bytes
+    );
+    assert_eq!(
+        vec_cap_engine
+            .append_journal(long_id_entry)
+            .unwrap_err()
+            .code,
+        RpcErrorCode::CAPACITY_LIMIT_EXCEEDED
+    );
+}
+
+#[test]
+fn cr2_b04_target_resource_traversal_rejected_when_canonical_path_absent() {
+    let engine = MockEngine::new(MockServerConfig::default());
+    let traversals = [
+        "../../etc/passwd",
+        "sub/../../etc/passwd",
+        r"sub\..\..\etc\passwd",
+        "/workspace/../etc/passwd",
+    ];
+    let benign_labels = [
+        "policy/update",
+        "https://checkout.example.com",
+        "vault://prod/signing",
+    ];
+
+    for bad in traversals {
+        // 1. DraftLocal & ReversibleWorktree web-tainted worktree containment.
+        let mut ctx_wt = base_context();
+        ctx_wt.web_tainted = true;
+        ctx_wt.worktree_path = Some("/tmp/wt".to_owned());
+        for (class, trust) in [
+            (ActionClass::DraftLocal, TrustLevel::L1),
+            (ActionClass::ReversibleWorktree, TrustLevel::L2),
+        ] {
+            let mut env = base_envelope(class, trust, ctx_wt.clone());
+            env.target_resource = bad.to_owned();
+            assert_eq!(
+                engine.evaluate(&env).unwrap().reason_code,
+                "WEB_TAINT_DENIED",
+                "worktree target_resource {bad:?} must be denied for {class:?}"
+            );
+        }
+
+        // 2. Grant containment (grant_id: Some("root")).
+        let mut ctx_grant = base_context();
+        ctx_grant.grant_id = Some("root".to_owned());
+        let mut env_grant = base_envelope(ActionClass::ReadOnly, TrustLevel::L0, ctx_grant);
+        env_grant.target_resource = bad.to_owned();
+        let expected_grant_code = if bad.starts_with('/') {
+            "PATH_OUTSIDE_GRANT"
+        } else {
+            "INVALID_PATH"
+        };
+        assert_eq!(
+            engine.evaluate(&env_grant).unwrap().reason_code,
+            expected_grant_code,
+            "grant target_resource {bad:?} must be denied"
+        );
+
+        // 3. ReadOnly web-tainted allow.
+        let mut ctx_ro = base_context();
+        ctx_ro.web_tainted = true;
+        let mut env_ro = base_envelope(ActionClass::ReadOnly, TrustLevel::L1, ctx_ro);
+        env_ro.target_resource = bad.to_owned();
+        assert_eq!(
+            engine.evaluate(&env_ro).unwrap().reason_code,
+            "WEB_TAINT_DENIED",
+            "web-tainted ReadOnly target_resource {bad:?} must be denied"
+        );
+
+        // 4. Clean allow (grant_id: None).
+        let mut env_clean = base_envelope(ActionClass::ReadOnly, TrustLevel::L0, base_context());
+        env_clean.target_resource = bad.to_owned();
+        assert_eq!(
+            engine.evaluate(&env_clean).unwrap().reason_code,
+            "INVALID_PATH",
+            "clean target_resource {bad:?} must be denied"
+        );
+    }
+
+    // Benign non-path labels remain allowed in all 4 sites.
+    for label in benign_labels {
+        let mut env_clean = base_envelope(ActionClass::ReadOnly, TrustLevel::L0, base_context());
+        env_clean.target_resource = label.to_owned();
+        assert_eq!(
+            engine.evaluate(&env_clean).unwrap().effect,
+            PolicyEffect::Allow
+        );
+
+        let mut ctx_grant = base_context();
+        ctx_grant.grant_id = Some("root".to_owned());
+        let mut env_grant = base_envelope(ActionClass::ReadOnly, TrustLevel::L0, ctx_grant);
+        env_grant.target_resource = label.to_owned();
+        assert_eq!(
+            engine.evaluate(&env_grant).unwrap().effect,
+            PolicyEffect::Allow
+        );
+
+        let mut ctx_ro = base_context();
+        ctx_ro.web_tainted = true;
+        let mut env_ro = base_envelope(ActionClass::ReadOnly, TrustLevel::L1, ctx_ro);
+        env_ro.target_resource = label.to_owned();
+        assert_eq!(
+            engine.evaluate(&env_ro).unwrap().effect,
+            PolicyEffect::Allow
+        );
+
+        let mut ctx_wt = base_context();
+        ctx_wt.web_tainted = true;
+        ctx_wt.worktree_path = Some("/tmp/wt".to_owned());
+        let mut env_draft = base_envelope(ActionClass::DraftLocal, TrustLevel::L1, ctx_wt);
+        env_draft.target_resource = label.to_owned();
+        assert_eq!(
+            engine.evaluate(&env_draft).unwrap().effect,
+            PolicyEffect::Allow
+        );
+    }
+
+    // When canonical_target_path is Some(...), target_resource traversal is NOT rejected
+    // (preserving symlink test semantics).
+    let mut ctx_sym = base_context();
+    ctx_sym.canonical_target_path = Some("/tmp/wt/safe.rs".to_owned());
+    let mut env_sym = base_envelope(ActionClass::ReadOnly, TrustLevel::L0, ctx_sym);
+    env_sym.target_resource = "link/../safe.rs".to_owned();
+    assert_eq!(
+        engine.evaluate(&env_sym).unwrap().effect,
+        PolicyEffect::Allow
+    );
 }
 
 #[test]

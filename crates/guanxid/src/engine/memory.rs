@@ -111,12 +111,13 @@ impl MemoryPort for MockEngine {
                 },
                 seq,
             )?;
-            // Reserve worst-case MAX_IDENTIFIER_LEN confirmed_by overhead so accepted T2_PROPOSED
-            // entries can always be confirmed via memory.confirm_t2 and read back via
-            // memory.query_prompt without hitting -32007 post-insert.
+            // Reserve worst-case JSON-escaped MAX_IDENTIFIER_LEN confirmed_by overhead
+            // (512 wire bytes for `is_clean_identifier` quotes/backslashes) so accepted
+            // T2_PROPOSED entries can always be confirmed via memory.confirm_t2 and read back
+            // via memory.query_prompt without hitting -32007 post-insert.
             let mut probe_confirmed = (*stored.entry).clone();
             probe_confirmed.tier = MemoryTier::T2Confirmed;
-            probe_confirmed.confirmed_by = Some("x".repeat(MAX_IDENTIFIER_LEN));
+            probe_confirmed.confirmed_by = Some("\"".repeat(MAX_IDENTIFIER_LEN));
             check_ok_response_fits(
                 |w| serde_json::to_writer(w, &probe_confirmed),
                 "confirmed T2 memory entry exceeds MAX_FRAME_BYTES for memory.confirm_t2",

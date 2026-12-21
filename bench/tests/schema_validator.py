@@ -134,10 +134,11 @@ def _matches_single_type(type_name: str, instance: Any) -> bool:
     raise SchemaError(f'Unsupported JSON Schema type "{type_name}"')
 
 
-def _rewrite_end_anchors(pattern: str) -> str:
+def _rewrite_end_anchors(pattern: str, path: str = "$") -> str:
     """Rewrites unescaped `$` outside `[...]` character classes to `\\Z` for ECMA-262 parity.
 
     Python's `$` matches before a single trailing `\\n`, unlike ECMA-262 / JSON Schema `$`.
+    Fails closed on Python inline regex flag groups (`(?[aiLmsux-]+...)`).
     """
     out: list[str] = []
     in_char_class = False
@@ -169,6 +170,16 @@ def _rewrite_end_anchors(pattern: str) -> str:
             out.append(ch)
             i += 1
             continue
+        if (
+            not in_char_class
+            and ch == "("
+            and i + 2 < length
+            and pattern[i + 1] == "?"
+            and pattern[i + 2] in "aiLmsux-"
+        ):
+            raise SchemaError(
+                f'{path}: unsupported inline regex flag group in pattern "{pattern}"'
+            )
         if not in_char_class and ch == "$":
             out.append(r"\Z")
             i += 1
@@ -186,7 +197,7 @@ def _compile_pattern(
     cached = pattern_cache.get(pattern)
     if cached is not None:
         return cached
-    rewritten = _rewrite_end_anchors(pattern)
+    rewritten = _rewrite_end_anchors(pattern, path)
     try:
         compiled = re.compile(rewritten)
     except re.error as exc:

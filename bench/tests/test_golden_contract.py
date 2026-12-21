@@ -315,14 +315,19 @@ class TestGoldenContractV09(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 assert_handoff_envelope_valid(self, bad)
 
-        # 4. Invalid regex pattern, ECMA-262 `$` end-anchor parity, & VaultRef
+        # 4. Invalid regex pattern, inline flag rejection, ECMA-262 `$` end-anchor parity, & VaultRef
         with self.assertRaises(SchemaError):
             validate_against_schema(self.schema, {"pattern": "["}, 42)
+        for unsupported_pat in ("(?m:^a$)", "(?m)^a$", "(?-m:^a$)", "(?i)foo"):
+            with self.assertRaises(SchemaError, msg=f"expected rejection for {unsupported_pat!r}"):
+                validate_against_schema(self.schema, {"type": "string", "pattern": unsupported_pat}, "a")
         for pattern, good, bad in (
             (r"^abc\\$", "abc\\", "abc\\\n"),
             ("^(a$|b$)", "a", "a\n"),
+            ("(?:^a$)", "a", "a\n"),
             ("(^a$)", "a", "a\n"),
             (r"^a\$", "a$", "a"),
+            (r"^\(\?m\)$", "(?m)", "(?m)\n"),
             ("[a$]", "$", "b"),
         ):
             pat_schema = {"type": "string", "pattern": pattern}

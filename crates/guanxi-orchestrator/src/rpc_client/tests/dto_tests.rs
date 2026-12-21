@@ -453,7 +453,7 @@ fn tcp_rejects_nested_array_shaped_dto_fields_and_map_enums_while_preserving_unk
         request: SubgrantRequest {
             requested_grant_id: "g".into(),
             max_trust: TrustLevel::L2,
-            allowed_paths: vec![],
+            allowed_paths: vec!["/workspace".into()],
             budget: BudgetEnvelope {
                 max_usd_micros: 100,
                 max_tokens: 10,
@@ -1406,6 +1406,210 @@ fn tcp_mint_subgrant_and_poll_agui_events_enforce_response_invariants() {
         .expect("events.len() <= limit must succeed");
     assert_eq!(ok_poll.events.len(), 1);
     assert!(client.is_open());
+
+    handle.join().expect("server thread join");
+}
+
+#[test]
+fn tcp_mint_subgrant_rejects_widened_budget_paths_and_expiry_without_poisoning() {
+    let make_grant =
+        |paths: serde_json::Value, budget: serde_json::Value, expires_at_ms: serde_json::Value| {
+            serde_json::json!({
+                "grant_id": "child-g",
+                "parent_grant_id": "root",
+                "max_trust": "L2",
+                "allowed_paths": paths,
+                "budget": budget,
+                "expires_at_ms": expires_at_ms
+            })
+        };
+    let req_budget_json = serde_json::json!({
+        "max_usd_micros": 100,
+        "max_tokens": 10,
+        "max_wall_time_ms": 50,
+        "max_steps": 2
+    });
+    let req_paths_json = serde_json::json!(["/workspace"]);
+
+    let (addr, handle) = spawn_scripted_results(vec![
+        // 1. Widened max_usd_micros
+        make_grant(
+            req_paths_json.clone(),
+            serde_json::json!({"max_usd_micros": 101, "max_tokens": 10, "max_wall_time_ms": 50, "max_steps": 2}),
+            serde_json::json!(1_000),
+        ),
+        // 2. Widened max_tokens
+        make_grant(
+            req_paths_json.clone(),
+            serde_json::json!({"max_usd_micros": 100, "max_tokens": 11, "max_wall_time_ms": 50, "max_steps": 2}),
+            serde_json::json!(1_000),
+        ),
+        // 3. Widened max_wall_time_ms
+        make_grant(
+            req_paths_json.clone(),
+            serde_json::json!({"max_usd_micros": 100, "max_tokens": 10, "max_wall_time_ms": 51, "max_steps": 2}),
+            serde_json::json!(1_000),
+        ),
+        // 4. Widened max_steps
+        make_grant(
+            req_paths_json.clone(),
+            serde_json::json!({"max_usd_micros": 100, "max_tokens": 10, "max_wall_time_ms": 50, "max_steps": 3}),
+            serde_json::json!(1_000),
+        ),
+        // 5. Widened allowed_paths (/etc)
+        make_grant(
+            serde_json::json!(["/etc"]),
+            req_budget_json.clone(),
+            serde_json::json!(1_000),
+        ),
+        // 6. Prefix-confused allowed_paths (/workspace-evil)
+        make_grant(
+            serde_json::json!(["/workspace-evil"]),
+            req_budget_json.clone(),
+            serde_json::json!(1_000),
+        ),
+        // 7. Root allowed_paths (/)
+        make_grant(
+            serde_json::json!(["/"]),
+            req_budget_json.clone(),
+            serde_json::json!(1_000),
+        ),
+        // 8. Traversal allowed_paths (/workspace/../etc)
+        make_grant(
+            serde_json::json!(["/workspace/../etc"]),
+            req_budget_json.clone(),
+            serde_json::json!(1_000),
+        ),
+        // 9. Extended expires_at_ms (2000 > 1000)
+        make_grant(
+            req_paths_json.clone(),
+            req_budget_json.clone(),
+            serde_json::json!(2_000),
+        ),
+        // 10. Omitted expires_at_ms (null when request required Some(1000))
+        make_grant(req_paths_json, req_budget_json, serde_json::Value::Null),
+        // 11. JS-unsafe budget (when request had None expiry)
+        make_grant(
+            serde_json::json!(["/workspace"]),
+            serde_json::json!({"max_usd_micros": MAX_SAFE_JS_INT + 1, "max_tokens": 10, "max_wall_time_ms": 50, "max_steps": 2}),
+            serde_json::Value::Null,
+        ),
+        // 12. JS-unsafe expires_at_ms (when request had None expiry)
+        make_grant(
+            serde_json::json!(["/workspace"]),
+            serde_json::json!({"max_usd_micros": 100, "max_tokens": 10, "max_wall_time_ms": 50, "max_steps": 2}),
+            serde_json::json!(MAX_SAFE_JS_INT + 1),
+        ),
+        // 13. Non-empty allowed_paths when request allowed_paths was empty
+        make_grant(
+            serde_json::json!(["/workspace"]),
+            serde_json::json!({"max_usd_micros": 100, "max_tokens": 10, "max_wall_time_ms": 50, "max_steps": 2}),
+            serde_json::Value::Null,
+        ),
+        // 14. Valid strictly attenuated grant
+        make_grant(
+            serde_json::json!(["/workspace/sub"]),
+            serde_json::json!({"max_usd_micros": 50, "max_tokens": 5, "max_wall_time_ms": 25, "max_steps": 1}),
+            serde_json::json!(500),
+        ),
+    ]);
+
+    let mut client = GuanxidRpcClient::connect_tcp(addr, Duration::from_secs(2)).expect("connect");
+    let bounded_params = MintSubgrantParams {
+        parent_grant_id: "root".into(),
+        request: SubgrantRequest {
+            requested_grant_id: "child-g".into(),
+            max_trust: TrustLevel::L2,
+            allowed_paths: vec!["/workspace".into()],
+            budget: BudgetEnvelope {
+                max_usd_micros: 100,
+                max_tokens: 10,
+                max_wall_time_ms: 50,
+                max_steps: 2,
+            },
+            expires_at_ms: Some(1_000),
+        },
+    };
+    for case in 1..=10 {
+        let err = client
+            .mint_subgrant(&bounded_params)
+            .expect_err("widened attenuation response must be rejected");
+        assert!(
+            matches!(err, ClientError::Serialization(_)),
+            "case {case} must return ClientError::Serialization, got {err:?}"
+        );
+        assert!(client.is_open(), "case {case} must not poison client");
+    }
+
+    let unsafe_budget_params = MintSubgrantParams {
+        parent_grant_id: "root".into(),
+        request: SubgrantRequest {
+            requested_grant_id: "child-g".into(),
+            max_trust: TrustLevel::L2,
+            allowed_paths: vec!["/workspace".into()],
+            budget: BudgetEnvelope {
+                max_usd_micros: MAX_SAFE_JS_INT + 1,
+                max_tokens: 10,
+                max_wall_time_ms: 50,
+                max_steps: 2,
+            },
+            expires_at_ms: None,
+        },
+    };
+    assert!(matches!(
+        client.mint_subgrant(&unsafe_budget_params),
+        Err(ClientError::Serialization(_))
+    ));
+    assert!(client.is_open());
+
+    let no_expiry_params = MintSubgrantParams {
+        parent_grant_id: "root".into(),
+        request: SubgrantRequest {
+            requested_grant_id: "child-g".into(),
+            max_trust: TrustLevel::L2,
+            allowed_paths: vec!["/workspace".into()],
+            budget: BudgetEnvelope {
+                max_usd_micros: 100,
+                max_tokens: 10,
+                max_wall_time_ms: 50,
+                max_steps: 2,
+            },
+            expires_at_ms: None,
+        },
+    };
+    assert!(matches!(
+        client.mint_subgrant(&no_expiry_params),
+        Err(ClientError::Serialization(_))
+    ));
+    assert!(client.is_open());
+
+    let empty_paths_params = MintSubgrantParams {
+        parent_grant_id: "root".into(),
+        request: SubgrantRequest {
+            requested_grant_id: "child-g".into(),
+            max_trust: TrustLevel::L2,
+            allowed_paths: vec![],
+            budget: BudgetEnvelope {
+                max_usd_micros: 100,
+                max_tokens: 10,
+                max_wall_time_ms: 50,
+                max_steps: 2,
+            },
+            expires_at_ms: None,
+        },
+    };
+    assert!(matches!(
+        client.mint_subgrant(&empty_paths_params),
+        Err(ClientError::Serialization(_))
+    ));
+    assert!(client.is_open());
+
+    let ok = client
+        .mint_subgrant(&bounded_params)
+        .expect("strictly attenuated grant must succeed");
+    assert_eq!(ok.allowed_paths, vec!["/workspace/sub".to_owned()]);
+    assert_eq!(ok.budget.max_usd_micros, 50);
+    assert_eq!(ok.expires_at_ms, Some(500));
 
     handle.join().expect("server thread join");
 }

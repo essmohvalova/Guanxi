@@ -430,7 +430,10 @@ pub(crate) fn bounded_peer_display_id(peer_id: &str) -> String {
     if peer_id.len() <= MAX_PEER_EVENT_ID_LEN {
         return format_bounded_untrusted(peer_id, MAX_PEER_EVENT_ID_LEN);
     }
-    let digest = fnv1a_64(peer_id.as_bytes());
+    let full = sha256_bytes(peer_id.as_bytes());
+    let digest = u64::from_be_bytes([
+        full[0], full[1], full[2], full[3], full[4], full[5], full[6], full[7],
+    ]);
     let prefix = format_bounded_untrusted(peer_id, 64);
     let out = format!("{prefix}#h:{digest:016x}");
     if out.len() <= MAX_PEER_EVENT_ID_LEN {
@@ -438,15 +441,6 @@ pub(crate) fn bounded_peer_display_id(peer_id: &str) -> String {
     } else {
         format!("peer#h:{digest:016x}")
     }
-}
-
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
 }
 
 /// Pure-std zero-allocation FIPS 180-4 SHA-256 used to bound oversized revoked peer IDs.
@@ -595,15 +589,14 @@ pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 }
 
 pub(crate) fn estimate_task_record_bytes(record: &TaskRecord) -> usize {
+    let string_slot = std::mem::size_of::<String>();
     let spec = &record.spec;
-    let criteria_bytes = spec
-        .acceptance_criteria
-        .iter()
-        .fold(0usize, |acc, s| acc.saturating_add(s.len()));
-    let constraint_bytes = spec
-        .constraints
-        .iter()
-        .fold(0usize, |acc, s| acc.saturating_add(s.len()));
+    let criteria_bytes = spec.acceptance_criteria.iter().fold(0usize, |acc, s| {
+        acc.saturating_add(s.len().saturating_add(string_slot))
+    });
+    let constraint_bytes = spec.constraints.iter().fold(0usize, |acc, s| {
+        acc.saturating_add(s.len().saturating_add(string_slot))
+    });
     spec.task_id
         .as_str()
         .len()
@@ -615,23 +608,20 @@ pub(crate) fn estimate_task_record_bytes(record: &TaskRecord) -> usize {
 }
 
 pub(crate) fn estimate_journal_entry_bytes(entry: &TaskJournalEntry) -> usize {
-    let artifacts_bytes = entry
-        .artifacts
-        .iter()
-        .fold(0usize, |acc, s| acc.saturating_add(s.len()));
+    let string_slot = std::mem::size_of::<String>();
+    let artifacts_bytes = entry.artifacts.iter().fold(0usize, |acc, s| {
+        acc.saturating_add(s.len().saturating_add(string_slot))
+    });
     let verdict_bytes = entry.verdict.as_ref().map_or(0, |v| {
-        let passed = v
-            .checks_passed
-            .iter()
-            .fold(0usize, |acc, s| acc.saturating_add(s.len()));
-        let failed = v
-            .checks_failed
-            .iter()
-            .fold(0usize, |acc, s| acc.saturating_add(s.len()));
-        let evidence = v
-            .evidence_refs
-            .iter()
-            .fold(0usize, |acc, s| acc.saturating_add(s.len()));
+        let passed = v.checks_passed.iter().fold(0usize, |acc, s| {
+            acc.saturating_add(s.len().saturating_add(string_slot))
+        });
+        let failed = v.checks_failed.iter().fold(0usize, |acc, s| {
+            acc.saturating_add(s.len().saturating_add(string_slot))
+        });
+        let evidence = v.evidence_refs.iter().fold(0usize, |acc, s| {
+            acc.saturating_add(s.len().saturating_add(string_slot))
+        });
         v.reason
             .len()
             .saturating_add(passed)
@@ -641,6 +631,7 @@ pub(crate) fn estimate_journal_entry_bytes(entry: &TaskJournalEntry) -> usize {
     entry
         .entry_id
         .len()
+        .saturating_add(entry.entry_id.len().saturating_add(string_slot))
         .saturating_add(entry.task_id.as_str().len())
         .saturating_add(entry.summary.len())
         .saturating_add(artifacts_bytes)

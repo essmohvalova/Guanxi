@@ -10,9 +10,12 @@ use std::time::{Duration, Instant};
 use guanxi_contract::agui::{AgUiEvent, PanelActionAck, PanelActionCallback};
 use guanxi_contract::capability::{CapabilityInvocation, CapabilityInvocationResult};
 use guanxi_contract::governor::{PauseAck, PauseCommand, ResourceSnapshot, ResumeAck};
+use guanxi_contract::is_js_safe_u64;
 use guanxi_contract::memory_otel::{MemoryEntry, MemoryTier};
 use guanxi_contract::mesh_ops::{PeerRevokeAck, PeerRevokeCommand};
-use guanxi_contract::policy::{ActionEnvelope, GrantToken, PolicyDecision};
+use guanxi_contract::policy::{
+    is_non_root_posix_path, is_path_within_allowed, ActionEnvelope, GrantToken, PolicyDecision,
+};
 use guanxi_contract::rpc::{
     AcquireLeaseRequest, AppendJournalAck, CapabilityListResponse, ConfirmT2Request,
     HealthResponse, LeaseGrant, MemoryPutAck, MemoryQueryRequest, MemoryQueryResponse,
@@ -372,21 +375,38 @@ impl GuanxidRpcClient {
         call_typed_with_params!(self, RpcMethod::PolicyEvaluate, envelope, PolicyDecision)
     }
 
-    /// Calls `policy.mint_subgrant`, verifying `grant_id`, `parent_grant_id`, and `max_trust`
-    /// attenuation invariants.
+    /// Calls `policy.mint_subgrant`, verifying `grant_id`, `parent_grant_id`, `max_trust`,
+    /// `budget`, `allowed_paths`, and `expires_at_ms` attenuation invariants.
     pub fn mint_subgrant(
         &mut self,
         params: &MintSubgrantParams,
     ) -> Result<GrantToken, ClientError> {
         let grant: GrantToken =
             call_typed_with_params!(self, RpcMethod::PolicyMintSubgrant, params, GrantToken)?;
+        let budget_ok =
+            grant.budget.is_js_safe() && grant.budget.is_narrower_or_equal(&params.request.budget);
+        let paths_ok = grant.allowed_paths.iter().all(|p| {
+            is_non_root_posix_path(p)
+                && params
+                    .request
+                    .allowed_paths
+                    .iter()
+                    .any(|req_p| is_path_within_allowed(p, req_p))
+        });
+        let expiry_ok = grant.expires_at_ms.is_none_or(is_js_safe_u64)
+            && params
+                .request
+                .expires_at_ms
+                .is_none_or(|req_exp| grant.expires_at_ms.is_some_and(|exp| exp <= req_exp));
         if grant.grant_id != params.request.requested_grant_id
             || grant.parent_grant_id.as_deref() != Some(params.parent_grant_id.as_str())
             || grant.max_trust > params.request.max_trust
+            || !budget_ok
+            || !paths_ok
+            || !expiry_ok
         {
             return Err(ClientError::Serialization(
-                "GrantToken violates grant_id, parent_grant_id, or max_trust attenuation invariant"
-                    .into(),
+                "GrantToken violates mint_subgrant attenuation invariants".into(),
             ));
         }
         Ok(grant)

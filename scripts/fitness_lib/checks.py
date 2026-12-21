@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import string
 from typing import Callable
 from urllib.parse import unquote
 
@@ -64,11 +65,15 @@ REQUIRED_RFC_SECTIONS: tuple[str, ...] = (
 )
 
 
-def _parse_yaml_scalar_value(raw: str) -> str | None:
-    """Strip inline `# ...` comments outside quotes and reject unclosed quotes or trailing garbage."""
+_COMMONMARK_ASCII_PUNCT: frozenset[str] = frozenset(string.punctuation)
+
+
+def _parse_yaml_scalar_value(raw: str) -> tuple[str, bool] | None:
+    """Strip inline `# ...` comments outside quotes and reject unclosed quotes or trailing garbage.
+    Returns `(value, was_quoted)` or `None` on malformed scalar syntax."""
     v = raw.lstrip(" \t")
     if not v or v.startswith("#"):
-        return ""
+        return "", False
     if v[0] == "'":
         i = 1
         out: list[str] = []
@@ -81,7 +86,7 @@ def _parse_yaml_scalar_value(raw: str) -> str | None:
                     continue
                 tail = v[i + 1 :]
                 if not tail.strip(" \t") or (tail[0] in (" ", "\t") and tail.lstrip(" \t").startswith("#")):
-                    return "".join(out).strip()
+                    return "".join(out).strip(), True
                 return None
             out.append(v[i])
             i += 1
@@ -101,7 +106,7 @@ def _parse_yaml_scalar_value(raw: str) -> str | None:
             if ch == '"':
                 tail = v[i + 1 :]
                 if not tail.strip(" \t") or (tail[0] in (" ", "\t") and tail.lstrip(" \t").startswith("#")):
-                    return "".join(out).strip()
+                    return "".join(out).strip(), True
                 return None
             out.append(ch)
             i += 1
@@ -109,8 +114,8 @@ def _parse_yaml_scalar_value(raw: str) -> str | None:
     # Unquoted scalar: strip `# ...` only when preceded by whitespace (YAML §6.1).
     for idx, ch in enumerate(v):
         if ch == "#" and idx > 0 and v[idx - 1] in (" ", "\t"):
-            return v[:idx].strip()
-    return v.strip()
+            return v[:idx].strip(), False
+    return v.strip(), False
 
 
 def _parse_skill_frontmatter(text: str) -> dict[str, str] | None:
@@ -140,10 +145,11 @@ def _parse_skill_frontmatter(text: str) -> dict[str, str] | None:
         key = m.group(1)
         if key in fields:
             return None
-        raw_val = _parse_yaml_scalar_value(m.group(2))
-        if raw_val is None:
+        parsed = _parse_yaml_scalar_value(m.group(2))
+        if parsed is None:
             return None
-        if raw_val in ("|", ">", "|-", ">-", "|+", ">+"):
+        raw_val, was_quoted = parsed
+        if not was_quoted and raw_val in ("|", ">", "|-", ">-", "|+", ">+"):
             block_parts: list[str] = []
             j = idx + 1
             while j < end_idx and (lines[j].startswith((" ", "\t")) or not lines[j].strip()):
@@ -169,8 +175,13 @@ def _strip_html_comments_for_headings(line: str, in_comment: bool) -> tuple[str,
             close_idx = line.find("-->", i)
             if close_idx == -1:
                 return "".join(out), True
+            out.append(" ")
             i = close_idx + 3
             in_comment = False
+            continue
+        if line[i] == "\\" and i + 1 < n and line[i + 1] in _COMMONMARK_ASCII_PUNCT:
+            out.append(line[i : i + 2])
+            i += 2
             continue
         if line[i] == "`":
             tick_end = i
@@ -749,10 +760,10 @@ def check_external_docs_index(
     if readme is None or symlink_budget[0] < 0:
         return
 
-    all_cards = _safe_glob(ext_dir, "*.md", errors, "docs/external/")
-    if all_cards is None:
+    entries = _safe_iterdir(ext_dir, errors, "docs/external/")
+    if entries is None:
         return
-    cards = [p for p in all_cards if p.name != "README.md"]
+    cards = [p for p in entries if p.name.lower().endswith(".md") and p.name != "README.md"]
     record_check(errors, len(cards) >= 1, "docs/external/ must contain external tool cards")
 
     card_names = {p.name for p in cards}

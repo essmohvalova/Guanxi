@@ -223,7 +223,9 @@ fn is_valid_punycode_body(puny_body: &str) -> bool {
         if ch.is_control()
             || matches!(
                 ch,
-                '\u{200B}'..='\u{200F}'
+                '\u{00AD}'
+                    | '\u{061C}'
+                    | '\u{200B}'..='\u{200F}'
                     | '\u{202A}'..='\u{202E}'
                     | '\u{2060}'..='\u{206F}'
                     | '\u{FEFF}'
@@ -317,6 +319,8 @@ mod tests {
             "https://xn--a.com",        // U+0080 control char
             "https://xn--aa.com",       // control char
             "https://xn--1ug.com",      // U+200D ZWJ
+            "https://xn--a-dmc.com",    // U+061C Arabic Letter Mark
+            "https://xn--a-vca.com",    // U+00AD Soft Hyphen
             "https://\u{0430}pple.com", // Cyrillic 'а' homoglyph
         ] {
             assert!(
