@@ -98,6 +98,9 @@ pub fn is_canonical_https_origin(origin: &str) -> bool {
         if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
             return false;
         }
+        if label.as_bytes().get(2..4) == Some(b"--") && !label.starts_with("xn--") {
+            return false;
+        }
         if let Some(puny_body) = label.strip_prefix("xn--") {
             if !is_valid_punycode_body(puny_body) {
                 return false;
@@ -325,6 +328,8 @@ mod tests {
             "https://a..b.com",
             "https://-bad.com",
             "https://bad-.com",
+            "https://ab--cd.example",
+            "https://zz--123.com",
             "https://xn--.com",
             "https://xn---tda.com", // non-canonical empty basic part (RFC 3492 §3.1)
             "https://xn---80aswg.com", // non-canonical empty basic part (RFC 3492 §3.1)

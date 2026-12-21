@@ -134,22 +134,64 @@ def _matches_single_type(type_name: str, instance: Any) -> bool:
     raise SchemaError(f'Unsupported JSON Schema type "{type_name}"')
 
 
+def _parse_brace_quantifier(pattern: str, start: int, path: str) -> int:
+    """Validates a `{m}`, `{m,}`, or `{m,n}` quantifier at `start` and returns the `}` index."""
+    length = len(pattern)
+    j = start + 1
+    m_start = j
+    while j < length and "0" <= pattern[j] <= "9":
+        j += 1
+    if j == m_start or j >= length:
+        raise SchemaError(
+            f'{path}: unsupported unescaped "{{" outside character class in pattern "{pattern}"'
+        )
+    if pattern[j] == "}":
+        return j
+    if pattern[j] != ",":
+        raise SchemaError(
+            f'{path}: unsupported unescaped "{{" outside character class in pattern "{pattern}"'
+        )
+    m_val = int(pattern[m_start:j])
+    j += 1
+    if j >= length:
+        raise SchemaError(
+            f'{path}: unsupported unescaped "{{" outside character class in pattern "{pattern}"'
+        )
+    if pattern[j] == "}":
+        return j
+    n_start = j
+    while j < length and "0" <= pattern[j] <= "9":
+        j += 1
+    if j == n_start or j >= length or pattern[j] != "}":
+        raise SchemaError(
+            f'{path}: unsupported unescaped "{{" outside character class in pattern "{pattern}"'
+        )
+    if m_val > int(pattern[n_start:j]):
+        raise SchemaError(
+            f'{path}: invalid quantifier bounds "{pattern[start : j + 1]}" in pattern "{pattern}"'
+        )
+    return j
+
+
 def _rewrite_end_anchors(pattern: str, path: str = "$") -> str:
-    """Rewrites unescaped `$` outside `[...]` character classes to `\\Z` for ECMA-262 parity.
+    """Rewrites unescaped `$` outside `[...]` character classes to `\\Z` for ECMA-262 `/u` parity.
 
     Python's `$` matches before a single trailing `\\n`, unlike ECMA-262 / JSON Schema `$`.
     Fails closed on Python inline regex flag groups (`(?[aiLmsux-]+...)`), Python-only
-    extension groups (`(?#...)`, `(?P...)`, `(?(...)...)`, `(?>...)`), Python-only anchors
-    (`\\A`, `\\Z`, `\\z`), Unicode-divergent shorthands (`\\d`, `\\D`, `\\w`, `\\W`),
-    possessive quantifiers (`++`, `*+`, `?+`, `}+`), and leading unescaped `]` in `[...]` /
-    `[^...]` character classes.
+    extension groups (`(?#...)`, `(?P...)`, `(?(...)...)`, `(?>...)`), Python-only escapes
+    (`\\a`, `\\N`, `\\A`, `\\Z`, `\\z`), multi-digit octal/decimal escapes (`\\0[0-9]`),
+    Unicode-divergent word boundaries (`\\b`, `\\B` outside `[...]`; `[\\b]` remains valid),
+    Unicode-divergent shorthands (`\\d`, `\\D`, `\\w`, `\\W`, `\\s`, `\\S`), possessive
+    quantifiers (`++`, `*+`, `?+`, `}+`), quantified assertions (`(?=...)`, `(?!...)`,
+    `(?<=...)`, `(?<!...)`, `^`, `$`), unescaped literal `]`, `{`, `}` outside `[...]`
+    (other than valid `{m}`, `{m,}`, `{m,n}` quantifiers with `m <= n`), and leading
+    unescaped `]` in `[...]` / `[^...]` character classes.
     """
     out: list[str] = []
     in_char_class = False
     prev_was_quantifier = False
-    brace_start: int | None = None
-    saw_digit_before = False
-    saw_comma = False
+    prev_was_assertion = False
+    group_stack: list[bool] = []
     i = 0
     length = len(pattern)
     while i < length:
@@ -157,14 +199,24 @@ def _rewrite_end_anchors(pattern: str, path: str = "$") -> str:
         if ch == "\\":
             if i + 1 < length:
                 nxt = pattern[i + 1]
-                if not in_char_class and nxt in ("A", "Z", "z"):
+                if nxt in ("a", "N", "A", "Z", "z"):
                     raise SchemaError(
-                        f'{path}: unsupported Python regex anchor "\\{nxt}" in pattern "{pattern}"'
+                        f'{path}: unsupported Python regex escape "\\{nxt}" in pattern "{pattern}"'
                     )
-                if nxt in ("d", "D", "w", "W"):
+                if not in_char_class and nxt in ("b", "B"):
+                    raise SchemaError(
+                        f'{path}: unsupported Unicode-divergent word boundary "\\{nxt}" '
+                        f'in pattern "{pattern}"'
+                    )
+                if nxt in ("d", "D", "w", "W", "s", "S"):
                     raise SchemaError(
                         f'{path}: unsupported Unicode-divergent regex shorthand "\\{nxt}" '
                         f'(use explicit ASCII character class) in pattern "{pattern}"'
+                    )
+                if nxt == "0" and i + 2 < length and "0" <= pattern[i + 2] <= "9":
+                    raise SchemaError(
+                        f'{path}: unsupported multi-digit octal/decimal escape '
+                        f'"\\0{pattern[i + 2]}" in pattern "{pattern}"'
                     )
                 out.append(ch)
                 out.append(nxt)
@@ -173,7 +225,7 @@ def _rewrite_end_anchors(pattern: str, path: str = "$") -> str:
                 out.append(ch)
                 i += 1
             prev_was_quantifier = False
-            brace_start = None
+            prev_was_assertion = False
             continue
         if not in_char_class and ch == "[":
             in_char_class = True
@@ -188,14 +240,14 @@ def _rewrite_end_anchors(pattern: str, path: str = "$") -> str:
                     f'in pattern "{pattern}"'
                 )
             prev_was_quantifier = False
-            brace_start = None
+            prev_was_assertion = False
             continue
         if in_char_class and ch == "]":
             in_char_class = False
             out.append(ch)
             i += 1
             prev_was_quantifier = False
-            brace_start = None
+            prev_was_assertion = False
             continue
         if in_char_class:
             out.append(ch)
@@ -214,37 +266,85 @@ def _rewrite_end_anchors(pattern: str, path: str = "$") -> str:
             raise SchemaError(
                 f'{path}: unsupported inline regex flag group in pattern "{pattern}"'
             )
-        if ch == "+" and prev_was_quantifier:
-            raise SchemaError(
-                f'{path}: unsupported possessive quantifier in pattern "{pattern}"'
-            )
-        is_closing_brace_quant = False
-        if ch == "{":
-            brace_start = i
-            saw_digit_before = False
-            saw_comma = False
-        elif brace_start is not None:
-            if "0" <= ch <= "9":
-                if not saw_comma:
-                    saw_digit_before = True
-            elif ch == "," and saw_digit_before and not saw_comma:
-                saw_comma = True
-            elif ch == "}" and saw_digit_before:
-                is_closing_brace_quant = True
-                brace_start = None
-            else:
-                brace_start = None
-        if ch == "$":
-            out.append(r"\Z")
+        if pattern[i : i + 4] in ("(?<=", "(?<!"):
+            out.append(pattern[i : i + 4])
+            group_stack.append(True)
+            prev_was_quantifier = False
+            prev_was_assertion = False
+            i += 4
+            continue
+        if pattern[i : i + 3] in ("(?=", "(?!"):
+            out.append(pattern[i : i + 3])
+            group_stack.append(True)
+            prev_was_quantifier = False
+            prev_was_assertion = False
+            i += 3
+            continue
+        if pattern[i : i + 3] == "(?:":
+            out.append("(?:")
+            group_stack.append(False)
+            prev_was_quantifier = False
+            prev_was_assertion = False
+            i += 3
+            continue
+        if ch == "(":
+            out.append("(")
+            group_stack.append(False)
+            prev_was_quantifier = False
+            prev_was_assertion = False
+            i += 1
+            continue
+        if ch == ")":
+            out.append(")")
+            prev_was_assertion = group_stack.pop() if group_stack else False
             prev_was_quantifier = False
             i += 1
             continue
-        out.append(ch)
+        if ch in ("]", "}"):
+            raise SchemaError(
+                f'{path}: unsupported unescaped "{ch}" outside character class in pattern "{pattern}"'
+            )
+        if ch == "{":
+            quant_end = _parse_brace_quantifier(pattern, i, path)
+            if prev_was_assertion:
+                raise SchemaError(
+                    f'{path}: unsupported quantified assertion in pattern "{pattern}"'
+                )
+            out.append(pattern[i : quant_end + 1])
+            prev_was_quantifier = True
+            prev_was_assertion = False
+            i = quant_end + 1
+            continue
         if ch in ("*", "+", "?"):
+            if prev_was_assertion:
+                raise SchemaError(
+                    f'{path}: unsupported quantified assertion in pattern "{pattern}"'
+                )
+            if ch == "+" and prev_was_quantifier:
+                raise SchemaError(
+                    f'{path}: unsupported possessive quantifier in pattern "{pattern}"'
+                )
+            out.append(ch)
             # Lazy quantifier (`*?`, `+?`, `??`, `{m,n}?`) does not start a new base quantifier.
             prev_was_quantifier = not (ch == "?" and prev_was_quantifier)
-        else:
-            prev_was_quantifier = is_closing_brace_quant
+            prev_was_assertion = False
+            i += 1
+            continue
+        if ch == "^":
+            out.append("^")
+            prev_was_quantifier = False
+            prev_was_assertion = True
+            i += 1
+            continue
+        if ch == "$":
+            out.append(r"\Z")
+            prev_was_quantifier = False
+            prev_was_assertion = True
+            i += 1
+            continue
+        out.append(ch)
+        prev_was_quantifier = False
+        prev_was_assertion = False
         i += 1
     return "".join(out)
 

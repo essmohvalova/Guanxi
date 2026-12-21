@@ -2621,6 +2621,227 @@ class TestArchFitnessHardening(unittest.TestCase):
                 f"Expected symlink via non-canonical casing violation, got: {errors}",
             )
 
+            # CR6-C-03: simulate case-sensitive Linux ext4 so report_symlink=True branch is exercised on APFS.
+            with self.subTest(fs="simulated-ext4"):
+                real_is_symlink = arch_fitness._crate_boundaries._safe_is_symlink
+
+                def _ext4_is_symlink(p: pathlib.Path) -> bool | None:
+                    if p.name == "SYM_EVIL.INC":
+                        return False
+                    return real_is_symlink(p)
+
+                errors_ext4: list[str] = []
+                with (
+                    mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")),
+                    mock.patch("fitness_lib.crate_boundaries._safe_is_symlink", side_effect=_ext4_is_symlink),
+                ):
+                    arch_fitness.check_crate_boundaries(ws, errors_ext4, cargo_bin="mock-cargo")
+                self.assertTrue(
+                    any(
+                        "sym_case.rs" in e
+                        and "Forbidden symlinked" in e
+                        and "via non-canonical path casing" in e
+                        for e in errors_ext4
+                    ),
+                    f"Expected report_symlink=True non-canonical casing symlink violation, got: {errors_ext4}",
+                )
+
+    def test_round6_data_includes_noncanonical_casing_trailing_dot_ads_and_symlinks_rejected(self) -> None:
+        # CR6-C-01 (a): root crate (root_is_virtual=False) include_str!/include_bytes! non-canonical casing/trailing dot/ADS.
+        root_cases = [
+            ('pub const A: &str = include_str!("../CRATES/guanxi-dendrem/src/lib.rs");', "non-canonical path casing"),
+            ('pub const B: &[u8] = include_bytes!("../CRATES/guanxi-dendrem/src/lib.rs");', "non-canonical path casing"),
+            ('pub const C: &str = include_str!("../crates./guanxi-dendrem/src/lib.rs");', "trailing dot/space"),
+            ('pub const D: &str = include_str!("../crates::$DATA/guanxi-dendrem/src/lib.rs");', "NTFS alternate data stream"),
+        ]
+        for snippet, expected_phrase in root_cases:
+            with self.subTest(root_crate=snippet):
+                with tempfile.TemporaryDirectory() as tmp:
+                    ws = copy_minimal_workspace(pathlib.Path(tmp))
+                    ws_cargo = ws / "Cargo.toml"
+                    ws_cargo.write_text(
+                        ws_cargo.read_text(encoding="utf-8")
+                        + '\n[package]\nname = "root-pkg"\nversion = "0.1.0"\nedition = "2021"\n',
+                        encoding="utf-8",
+                    )
+                    (ws / "src").mkdir(parents=True, exist_ok=True)
+                    (ws / "src" / "main.rs").write_text(snippet + "\nfn main() {}\n", encoding="utf-8")
+                    errors: list[str] = []
+                    with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                        arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+                    self.assertTrue(
+                        any("src/main.rs" in e and expected_phrase in e for e in errors),
+                        f"Expected {expected_phrase!r} for root crate {snippet!r}, got: {errors}",
+                    )
+
+        # CR6-C-01 (b): in-crate symlinked non-.rs with trailing dot/space, ADS, and mocked ext4 non-canonical casing.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            sub_dir = ws / "crates" / "guanxid" / "src" / "sub"
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            self._create_symlink_or_skip(
+                sub_dir / "sym.inc",
+                ws / "crates" / "guanxi-dendrem" / "src" / "lib.rs",
+            )
+            in_crate_cases = [
+                ('pub const A: &str = include_str!("sub/sym.inc.");', "trailing dot/space"),
+                ('pub const B: &str = include_str!("sub/sym.inc ");', "trailing dot/space"),
+                ('pub const C: &str = include_str!("sub/sym.inc::$DATA");', "NTFS alternate data stream"),
+                ('pub const D: &str = include_str!("SUB/sym.inc");', "via non-canonical path casing"),
+                ('pub const E: &[u8] = include_bytes!("SUB/sym.inc");', "via non-canonical path casing"),
+            ]
+            real_is_symlink = arch_fitness._crate_boundaries._safe_is_symlink
+
+            def _ext4_sub_is_symlink(p: pathlib.Path) -> bool | None:
+                if "SUB" in p.parts:
+                    return False
+                return real_is_symlink(p)
+
+            for snippet, expected_phrase in in_crate_cases:
+                with self.subTest(in_crate=snippet):
+                    repro = ws / "crates" / "guanxid" / "src" / "repro_data.rs"
+                    repro.write_text(snippet + "\n", encoding="utf-8")
+                    errors = []
+                    with (
+                        mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")),
+                        mock.patch("fitness_lib.crate_boundaries._safe_is_symlink", side_effect=_ext4_sub_is_symlink),
+                    ):
+                        arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+                    self.assertTrue(
+                        any("repro_data.rs" in e and expected_phrase in e for e in errors),
+                        f"Expected {expected_phrase!r} for {snippet!r}, got: {errors}",
+                    )
+                    if "SUB/" in snippet:
+                        self.assertTrue(
+                            any("repro_data.rs" in e and "Forbidden symlinked" in e for e in errors),
+                            f"Expected symlink violation for {snippet!r}, got: {errors}",
+                        )
+
+        # CR6-C-01 (c): fixtures/ symlink with trailing dot and mocked ext4 case mismatch, plus regular case mismatch,
+        # while genuinely absent canonical fixture does not false-positive.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            fix_sub = ws / "fixtures" / "sub"
+            fix_sub.mkdir(parents=True, exist_ok=True)
+            (fix_sub / "file.json").write_text("{}\n", encoding="utf-8")
+            self._create_symlink_or_skip(
+                fix_sub / "link.txt",
+                ws / "crates" / "guanxi-dendrem" / "src" / "lib.rs",
+            )
+            real_is_symlink = arch_fitness._crate_boundaries._safe_is_symlink
+
+            def _ext4_fix_is_symlink(p: pathlib.Path) -> bool | None:
+                if "SUB" in p.parts:
+                    return False
+                return real_is_symlink(p)
+
+            fixture_cases = [
+                ('pub const A: &str = include_str!("../../../fixtures/sub/link.txt.");', "trailing dot/space"),
+                ('pub const B: &str = include_str!("../../../fixtures/SUB/link.txt");', "via non-canonical path casing"),
+                ('pub const C: &str = include_str!("../../../fixtures/SUB/file.json");', "non-canonical path casing"),
+            ]
+            for snippet, expected_phrase in fixture_cases:
+                with self.subTest(fixtures=snippet):
+                    repro = ws / "crates" / "guanxid" / "src" / "repro_fix.rs"
+                    repro.write_text(snippet + "\n", encoding="utf-8")
+                    errors = []
+                    with (
+                        mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")),
+                        mock.patch("fitness_lib.crate_boundaries._safe_is_symlink", side_effect=_ext4_fix_is_symlink),
+                    ):
+                        arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+                    self.assertTrue(
+                        any("repro_fix.rs" in e and expected_phrase in e for e in errors),
+                        f"Expected {expected_phrase!r} for {snippet!r}, got: {errors}",
+                    )
+                    if "SUB/link.txt" in snippet:
+                        self.assertTrue(
+                            any("repro_fix.rs" in e and "Forbidden symlinked" in e for e in errors),
+                            f"Expected symlink violation for {snippet!r}, got: {errors}",
+                        )
+
+            repro_absent = ws / "crates" / "guanxid" / "src" / "repro_fix.rs"
+            repro_absent.write_text(
+                'pub const OK: &str = include_str!("../../../fixtures/nonexistent.json");\n',
+                encoding="utf-8",
+            )
+            errors_absent: list[str] = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors_absent, cargo_bin="mock-cargo")
+            self.assertFalse(
+                any("repro_fix.rs" in e for e in errors_absent),
+                f"Expected absent canonical fixture not to false-positive, got: {errors_absent}",
+            )
+
+    def test_round6_use_import_aliases_of_include_macros_rejected(self) -> None:
+        # CR6-C-02: reject use imports/aliases of built-in include*! macros while preserving benign use statements.
+        scan = arch_fitness._crate_boundaries._scan_rust_directives
+        rejected_cases = [
+            ("use core::include as inc;", "include"),
+            ("use std::include_str as s;", "include_str"),
+            ("use core::include_bytes as b;", "include_bytes"),
+            ("use std::{include as inc};", "include"),
+            ("pub use core::include as f;", "include"),
+            ("use ::core::prelude::v1::include as i;", "include"),
+            ("pub(crate) use std::{self, include_str as s};", "include_str"),
+            ("use core::{fmt, prelude::{v1::{include_bytes as ib}}};", "include_bytes"),
+            ("use core::r#include as inc;", "include"),
+            ("use core::include as _;", "include"),
+            ("use core::include;", "include"),
+            ("use core::include::{self};", "include"),
+            ("use /* c */ core :: include /* c */ as /* c */ inc /* c */ ;", "include"),
+            ("use\u200ecore::include as inc;", "include"),
+            ("fn r#use() { use core::include as inc; }", "include"),
+            ("// :\nuse core::include as inc;", "include"),
+            ("/* . */ use core::include as inc;", "include"),
+        ]
+        for snippet, macro_name in rejected_cases:
+            with self.subTest(rejected=snippet):
+                findings, derrs = scan(snippet)
+                self.assertEqual(findings, [])
+                self.assertTrue(
+                    any("forbidden use import/alias" in e and f"'{macro_name}'" in e for e in derrs),
+                    f"Expected use alias rejection for {macro_name!r} in {snippet!r}, got: {derrs}",
+                )
+
+        # Follow-up include_str! after a rejected use item must still be scanned.
+        findings_after, derrs_after = scan(
+            'use core::include as inc; include_str!("../../guanxi-dendrem/src/lib.rs");'
+        )
+        self.assertEqual(findings_after, [("include_str!", "../../guanxi-dendrem/src/lib.rs")])
+        self.assertEqual(len(derrs_after), 1)
+
+        benign_cases = [
+            "use std::collections::HashMap;",
+            "use crate::foo::include_helper;",
+            "use crate::include::helper;",
+            "use std::prelude::v1::*;",
+            "use core::fmt::{self, Debug};",
+            "fn r#use() {}",
+            "fn foo() { macro_rules! m { (use core) => {}; } }",
+            "// use core::include as inc;",
+            'let s = "use core::include as inc;";',
+        ]
+        for snippet in benign_cases:
+            with self.subTest(benign=snippet):
+                findings, derrs = scan(snippet)
+                self.assertEqual((findings, derrs), ([], []), f"Unexpected error for benign snippet: {snippet!r}")
+
+        # End-to-end check_crate_boundaries wiring.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            (ws / "crates" / "guanxid" / "src" / "alias_bypass.rs").write_text(
+                "use core::include as inc;\n",
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("alias_bypass.rs" in e and "forbidden use import/alias" in e for e in errors),
+                f"Expected check_crate_boundaries to reject use alias, got: {errors}",
+            )
+
     def test_round5_rust_pattern_whitespace_bypass_rejected(self) -> None:
         # CR5-C-02: all 7 non-ASCII/control Rust Pattern_White_Space characters across 6 directive forms.
         non_ascii_ws = (

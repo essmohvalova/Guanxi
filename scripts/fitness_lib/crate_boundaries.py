@@ -1362,18 +1362,110 @@ def _inspect_rust_meta_item(
                 )
 
 
+def _read_rust_use_ident(src: str, idx: int, limit: int) -> tuple[str | None, bool, int]:
+    """Read a Rust identifier (stripping optional `r#`) or `_`. Returns `(name, is_raw, next_idx)`."""
+    j = _skip_rust_ws_and_comments(src, idx, limit)
+    is_raw = False
+    if src.startswith("r#", j) and j + 2 < limit and (src[j + 2].isalpha() or src[j + 2] == "_"):
+        is_raw = True
+        j += 2
+    if j >= limit or not (src[j].isalpha() or src[j] == "_"):
+        return None, False, idx
+    start = j
+    j += 1
+    while j < limit and (src[j].isalnum() or src[j] == "_"):
+        j += 1
+    return src[start:j], is_raw, j
+
+
+def _scan_rust_use_tree(
+    src: str,
+    idx: int,
+    limit: int,
+    imported_macros: list[str],
+    *,
+    parent_last_seg: str | None = None,
+    allow_leading_colon: bool = True,
+    depth: int = 0,
+) -> tuple[bool, int, bool]:
+    """Parse a Rust `use` tree item and record leaf imports of built-in `include*!` macros.
+
+    Returns `(ok, next_idx, too_deep)`. Callers commit findings only when the enclosing `use ... ;` parses.
+    """
+    if depth > 64:
+        return False, idx, True
+    j = _skip_rust_ws_and_comments(src, idx, limit)
+    if allow_leading_colon and j + 1 < limit and src[j : j + 2] == "::":
+        j = _skip_rust_ws_and_comments(src, j + 2, limit)
+    last_seg = parent_last_seg
+    while j < limit:
+        j = _skip_rust_ws_and_comments(src, j, limit)
+        if j >= limit:
+            return False, idx, False
+        if src[j] == "*":
+            return True, _skip_rust_ws_and_comments(src, j + 1, limit), False
+        if src[j] == "{":
+            close_b = _find_matching_delim(src, j, "{", "}", limit=limit)
+            if close_b is None:
+                return False, idx, False
+            for seg_s, seg_e in _split_top_level_commas(src, j + 1, close_b):
+                if _skip_rust_ws_and_comments(src, seg_s, seg_e) >= seg_e:
+                    continue
+                ok, end_pos, too_deep = _scan_rust_use_tree(
+                    src,
+                    seg_s,
+                    seg_e,
+                    imported_macros,
+                    parent_last_seg=last_seg,
+                    allow_leading_colon=False,
+                    depth=depth + 1,
+                )
+                if too_deep:
+                    return False, idx, True
+                if not ok or _skip_rust_ws_and_comments(src, end_pos, seg_e) < seg_e:
+                    return False, idx, False
+            return True, _skip_rust_ws_and_comments(src, close_b + 1, limit), False
+        seg, is_raw, after_seg = _read_rust_use_ident(src, j, limit)
+        if seg is None:
+            return False, idx, False
+        after = _skip_rust_ws_and_comments(src, after_seg, limit)
+        if after + 1 < limit and src[after : after + 2] == "::":
+            last_seg = seg
+            j = after + 2
+            continue
+        imported_name = parent_last_seg if (seg == "self" and not is_raw) else seg
+        kw, kw_is_raw, after_kw = _read_rust_use_ident(src, after, limit)
+        if kw == "as" and not kw_is_raw:
+            alias, _, after_alias = _read_rust_use_ident(src, after_kw, limit)
+            if alias is None:
+                return False, idx, False
+            after = _skip_rust_ws_and_comments(src, after_alias, limit)
+        if imported_name in _RUST_INCLUDE_MACRO_NAMES:
+            imported_macros.append(imported_name)
+        return True, after, False
+    return False, idx, False
+
+
 def _scan_rust_directives(src: str) -> tuple[list[tuple[str, str]], list[str]]:
     """Lex Rust source skipping comments and string/char literals, extracting:
     - `(kind, literal_path)` for `#[path = "..."]`, `#![path = "..."]`, `#[cfg_attr(..., path = "...")]`,
       `include!("...")`, `include_str!("...")`, and `include_bytes!("...")`;
-    - fail-closed error messages for non-literal or malformed directives / escape sequences."""
+    - fail-closed error messages for non-literal or malformed directives / escape sequences, and for
+      `use` imports/aliases of built-in `include*!` macros (e.g. `use core::include as inc;`).
+
+    Note: general `macro_rules!` token-pasting indirection is an inherent limitation of static lexical
+    scanning and is mitigated by `Cargo.toml` / `cargo metadata` crate boundaries."""
     n = len(src)
     i = 0
     findings: list[tuple[str, str]] = []
     directive_errors: list[str] = []
+    prev_sig_ch = ""
 
     while i < n:
         ch = src[i]
+        if ch in _RUST_PATTERN_WHITE_SPACE:
+            i += 1
+            continue
         # Line comment.
         if ch == "/" and i + 1 < n and src[i + 1] == "/":
             nl = src.find("\n", i + 2)
@@ -1395,8 +1487,10 @@ def _scan_rust_directives(src: str) -> tuple[list[tuple[str, str]], list[str]]:
                     break
                 _inspect_rust_meta_item(src, j + 1, close_b, findings, directive_errors)
                 # Advance only past `[` so nested `include_str!(...)` (e.g. `#[doc = include_str!(...)]`) is still scanned.
+                prev_sig_ch = "["
                 i = j + 1
                 continue
+            prev_sig_ch = "#"
             i += 1
             continue
         # String literals (normal, byte, C, raw).
@@ -1406,19 +1500,37 @@ def _scan_rust_directives(src: str) -> tuple[list[tuple[str, str]], list[str]]:
             or (ch in ("b", "c") and i + 2 < n and src[i + 1] == "r" and src[i + 2] in ('"', "#"))
             or (ch == "r" and i + 1 < n and src[i + 1] in ('"', "#"))
         ):
-            i = _skip_rust_token_atom(src, i, n)
+            nxt = _skip_rust_token_atom(src, i, n)
+            prev_sig_ch = src[nxt - 1] if nxt > i else ch
+            i = nxt
             continue
         # Char literal vs lifetime.
         if ch == "'":
-            i = _skip_rust_token_atom(src, i, n)
+            nxt = _skip_rust_token_atom(src, i, n)
+            prev_sig_ch = src[nxt - 1] if nxt > i else ch
+            i = nxt
             continue
-        # Identifiers: check `include!` / `include_str!` / `include_bytes!`.
+        # Identifiers: check `use` imports/aliases and `include!` / `include_str!` / `include_bytes!`.
         if ch.isalpha() or ch == "_":
             start = i
             i += 1
             while i < n and (src[i].isalnum() or src[i] == "_"):
                 i += 1
             ident = src[start:i]
+            is_raw_kw = start >= 2 and src[start - 2 : start] == "r#"
+            if ident == "use" and not is_raw_kw and prev_sig_ch not in (":", "."):
+                imported_macros: list[str] = []
+                ok, end_pos, too_deep = _scan_rust_use_tree(src, i, n, imported_macros)
+                if too_deep:
+                    directive_errors.append("excessively nested use tree")
+                elif ok and end_pos < n and src[end_pos] == ";":
+                    for macro_name in imported_macros:
+                        directive_errors.append(
+                            f"forbidden use import/alias of built-in macro '{macro_name}'"
+                        )
+                    prev_sig_ch = ";"
+                    i = end_pos + 1
+                    continue
             if ident in _RUST_INCLUDE_MACRO_NAMES:
                 j = _skip_rust_ws_and_comments(src, i, n)
                 if j < n and src[j] == "!":
@@ -1442,9 +1554,12 @@ def _scan_rust_directives(src: str) -> tuple[list[tuple[str, str]], list[str]]:
                                 directive_errors.append(f"non-literal or malformed {ident}!(...) directive")
                             else:
                                 findings.append((f"{ident}!", lit))
+                        prev_sig_ch = close_ch
                         i = close_pos + 1
                         continue
+            prev_sig_ch = ident[-1]
             continue
+        prev_sig_ch = ch
         i += 1
 
     return findings, directive_errors
@@ -1703,31 +1818,50 @@ def _check_rust_source_includes(
                             errors.append(
                                 f"Boundary violation: {kind} contains NTFS alternate data stream / ':' in fixtures/ path in {rel_rs}: '{raw_target}'"
                             )
-                        elif _has_symlink_component(parent_resolved, target_posix, root_resolved):
-                            errors.append(
-                                f"Forbidden symlinked {kind} target in {rel_rs}: '{raw_target}'"
-                            )
+                        else:
+                            has_trailing_dot_space = _has_trailing_dot_or_space_segment(target_posix)
+                            if has_trailing_dot_space:
+                                errors.append(
+                                    f"Boundary violation: {kind} contains Windows-ambiguous trailing dot/space in fixtures/ path in {rel_rs}: '{raw_target}'"
+                                )
+                            has_sym = _has_symlink_component(parent_resolved, target_posix, root_resolved)
+                            if has_sym:
+                                errors.append(
+                                    f"Forbidden symlinked {kind} target in {rel_rs}: '{raw_target}'"
+                                )
+                            if not has_trailing_dot_space:
+                                _check_noncanonical_in_crate_target(
+                                    root_resolved,
+                                    crate_resolved,
+                                    parent_resolved,
+                                    target_posix,
+                                    raw_target,
+                                    errors,
+                                    label=kind,
+                                    context=rel_rs,
+                                    dir_entries_cache=dir_entries_cache,
+                                    report_symlink=not has_sym,
+                                )
                     else:
                         has_sym = _has_symlink_component(parent_resolved, target_posix, root_resolved)
                         if has_sym:
                             errors.append(
                                 f"Forbidden symlinked {kind} target in {rel_rs}: '{raw_target}'"
                             )
-                        if kind in _RUST_CODE_INCLUDE_KINDS:
-                            matched = _check_noncanonical_in_crate_target(
-                                root_resolved,
-                                crate_resolved,
-                                parent_resolved,
-                                target_posix,
-                                raw_target,
-                                errors,
-                                label=kind,
-                                context=rel_rs,
-                                dir_entries_cache=dir_entries_cache,
-                                report_symlink=not has_sym,
-                            )
-                            if matched is not None:
-                                _enqueue_file(matched)
+                        matched = _check_noncanonical_in_crate_target(
+                            root_resolved,
+                            crate_resolved,
+                            parent_resolved,
+                            target_posix,
+                            raw_target,
+                            errors,
+                            label=kind,
+                            context=rel_rs,
+                            dir_entries_cache=dir_entries_cache,
+                            report_symlink=not has_sym,
+                        )
+                        if matched is not None and kind in _RUST_CODE_INCLUDE_KINDS:
+                            _enqueue_file(matched)
                     continue
 
                 has_sym = _has_symlink_component(parent_resolved, target_posix, root_resolved)

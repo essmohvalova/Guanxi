@@ -16,12 +16,23 @@ pub fn contains_bank_card_input(text: &str) -> bool {
 /// false-positive while `"cVV"`, `"card1number"`, `"cardno"`, `"ccno"`, `"securitycode"`,
 /// `"ccexp"`, and `"primary_account_number"` are caught.
 pub fn is_sensitive_card_field(field_hint: &str) -> bool {
-    let tokens = tokenize_field_hint(field_hint);
+    let skip_tokens = tokenize_field_hint(field_hint, false);
+    if tokens_are_sensitive(&skip_tokens) {
+        return true;
+    }
+    if field_hint.chars().any(super::is_invisible_or_format_char) {
+        let split_tokens = tokenize_field_hint(field_hint, true);
+        return tokens_are_sensitive(&split_tokens);
+    }
+    false
+}
+
+fn tokens_are_sensitive(tokens: &[String]) -> bool {
     if tokens.is_empty() {
         return false;
     }
 
-    for token in &tokens {
+    for token in tokens {
         if matches!(
             token.as_str(),
             "cvv"
@@ -99,20 +110,41 @@ fn fold_cyrillic_homoglyph_for_field(
     }
 }
 
-fn tokenize_field_hint(hint: &str) -> Vec<String> {
+fn tokenize_field_hint(hint: &str, split_invisible: bool) -> Vec<String> {
+    if split_invisible {
+        tokenize_field_hint_inner(hint.chars(), true)
+    } else {
+        tokenize_field_hint_inner(
+            hint.chars()
+                .filter(|&c| !super::is_invisible_or_format_char(c)),
+            false,
+        )
+    }
+}
+
+fn tokenize_field_hint_inner(
+    raw_chars: impl Iterator<Item = char>,
+    split_invisible: bool,
+) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut prev_raw: Option<char> = None;
     let mut prev_was_lower = false;
     let mut prev_was_upper = false;
     let mut prev_was_digit = false;
-    let mut chars = hint
-        .chars()
-        .filter(|&c| !super::is_invisible_or_format_char(c))
-        .map(normalize_fullwidth_ascii)
-        .peekable();
+    let mut chars = raw_chars.map(normalize_fullwidth_ascii).peekable();
 
     while let Some(raw_ch) = chars.next() {
+        if split_invisible && super::is_invisible_or_format_char(raw_ch) {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            prev_was_lower = false;
+            prev_was_upper = false;
+            prev_was_digit = false;
+            prev_raw = None;
+            continue;
+        }
         let next_raw = chars.peek().copied();
         let ch = fold_cyrillic_homoglyph_for_field(raw_ch, prev_raw, next_raw);
         if ch.is_alphanumeric() {
@@ -154,9 +186,7 @@ fn tokenize_field_hint(hint: &str) -> Vec<String> {
 #[inline]
 fn normalize_fullwidth_ascii(ch: char) -> char {
     match ch {
-        '\u{FF10}'..='\u{FF19}' => char::from(b'0' + ((ch as u32) - ('\u{FF10}' as u32)) as u8),
-        '\u{FF21}'..='\u{FF3A}' => char::from(b'A' + ((ch as u32) - ('\u{FF21}' as u32)) as u8),
-        '\u{FF41}'..='\u{FF5A}' => char::from(b'a' + ((ch as u32) - ('\u{FF41}' as u32)) as u8),
+        '\u{FF01}'..='\u{FF5E}' => char::from(((ch as u32) - 0xFEE0) as u8),
         _ => ch,
     }
 }
@@ -429,22 +459,45 @@ fn contains_pan_candidate(text: &str) -> bool {
     window.flush_all()
 }
 
-/// Returns `true` when `tail` begins with ASCII case-insensitive `"exp"` followed by end-of-text,
-/// a digit (e.g. `exp12/28`), or a non-alphabetic separator (e.g. `exp:12/28`).
+/// Returns `true` when `tail` begins with ASCII/fullwidth case-insensitive `"exp"` followed by
+/// end-of-text, a digit (e.g. `exp12/28`), or a non-alphabetic separator (e.g. `exp:12/28`).
 fn has_exp_right_boundary(tail: &str) -> bool {
-    let bytes = tail.as_bytes();
-    if bytes.len() < 3 {
-        return false;
+    let mut chars = tail.chars();
+    let mut zw_skipped = 0usize;
+    let mut matched_any = false;
+
+    for expected in ['e', 'x', 'p'] {
+        let ch = loop {
+            let Some(raw) = chars.next() else {
+                return false;
+            };
+            if matched_any && is_cvv_zw_char(raw) {
+                if zw_skipped >= MAX_CVV_ZW_SKIP {
+                    return false;
+                }
+                zw_skipped += 1;
+                continue;
+            }
+            break raw;
+        };
+        if normalize_fullwidth_ascii(ch).to_ascii_lowercase() != expected {
+            return false;
+        }
+        matched_any = true;
     }
-    if !bytes[0].eq_ignore_ascii_case(&b'e')
-        || !bytes[1].eq_ignore_ascii_case(&b'x')
-        || !bytes[2].eq_ignore_ascii_case(&b'p')
-    {
-        return false;
-    }
-    match tail[3..].chars().next() {
-        None => true,
-        Some(ch) => !ch.is_alphabetic(),
+
+    loop {
+        let Some(ch) = chars.next() else {
+            return true;
+        };
+        if is_cvv_zw_char(ch) {
+            if zw_skipped >= MAX_CVV_ZW_SKIP {
+                return false;
+            }
+            zw_skipped += 1;
+            continue;
+        }
+        return !ch.is_alphabetic();
     }
 }
 
@@ -712,6 +765,27 @@ fn match_cvv_keyword_at(text: &str, start: usize, kw: &str) -> Option<usize> {
     let mut zw_skipped = 0usize;
 
     while let Some(expected) = kw_chars.next() {
+        if expected == ' ' {
+            let mut sep_count = 0usize;
+            while let Some(ch) = text[cursor..].chars().next() {
+                if ch.is_whitespace() || is_cvv_zw_char(ch) {
+                    if sep_count >= MAX_CVV_SPACE_SKIP {
+                        return None;
+                    }
+                    sep_count += 1;
+                    cursor += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if sep_count == 0 {
+                return None;
+            }
+            prev_kw = Some(expected);
+            matched_any = true;
+            continue;
+        }
+
         let raw_ch = loop {
             let ch = text[cursor..].chars().next()?;
             if matched_any && is_cvv_zw_char(ch) {
@@ -725,7 +799,7 @@ fn match_cvv_keyword_at(text: &str, start: usize, kw: &str) -> Option<usize> {
             break ch;
         };
 
-        let mut lc = lowercase_single_char(raw_ch)?;
+        let mut lc = lowercase_single_char(normalize_fullwidth_ascii(raw_ch))?;
         if expected == 'c' && lc == '\u{0441}' {
             let prev_is_cv = prev_kw.is_some_and(|p| matches!(p, 'v' | 's' | 'c'));
             let next_is_cv = kw_chars
@@ -765,7 +839,7 @@ fn contains_cvv_candidate(text: &str) -> bool {
         let left_ok = prev_ch.is_none_or(|c| !is_card_boundary_alnum(c));
         if left_ok
             && matches!(
-                ch,
+                normalize_fullwidth_ascii(ch),
                 'c' | 'C' | '\u{0441}' | '\u{0421}' | 's' | 'S' | 'к' | 'К'
             )
         {
@@ -787,13 +861,15 @@ fn contains_cvv_candidate(text: &str) -> bool {
 }
 
 const MAX_CVV_ZW_SKIP: usize = 8;
+const MAX_CVV_SPACE_SKIP: usize = 64;
 
 fn is_cvv_punct(ch: char) -> bool {
+    let norm = normalize_fullwidth_ascii(ch);
     ch.is_whitespace()
         || is_cvv_zw_char(ch)
         || is_pan_hyphen_char(ch)
         || matches!(
-            ch,
+            norm,
             ':' | '=' | '#' | '(' | ')' | '[' | ']' | ',' | ';' | '"' | '\'' | '*' | '`'
         )
 }
@@ -825,7 +901,7 @@ fn strip_cvv_bridge_word(rest: &str) -> Option<(usize, usize)> {
                 matched = false;
                 break;
             };
-            if lowercase_single_char(ch) != Some(expected) {
+            if lowercase_single_char(normalize_fullwidth_ascii(ch)) != Some(expected) {
                 matched = false;
                 break;
             }
@@ -924,7 +1000,7 @@ fn has_preceding_cvv_digits(before_kw: &str) -> bool {
             }
             return (3..=4).contains(&count) && left_ok;
         }
-        if skipped >= 24 || !(is_cvv_punct(ch) || ch == '/') {
+        if skipped >= 24 || !(is_cvv_punct(ch) || normalize_fullwidth_ascii(ch) == '/') {
             return false;
         }
         skipped += 1;
@@ -1342,6 +1418,21 @@ mod tests {
             "CVV\u{3030}123".into(),
             "CVV\u{10D6E}123".into(),
             "код с оборота: 123".into(),
+            // CR6-A-01: fullwidth ASCII letters, bridge words, exp suffix, and punctuation
+            "\u{FF23}\u{FF36}\u{FF36}: 123".into(),
+            "\u{FF43}\u{FF56}\u{FF56}: 123".into(),
+            "\u{FF43}\u{FF56}\u{FF43}: 456".into(),
+            "\u{FF43}\u{FF53}\u{FF43}: 789".into(),
+            "cvv \u{FF43}\u{FF4F}\u{FF44}\u{FF45}: 123".into(),
+            "4111 1100 0000 0005\u{FF45}\u{FF58}\u{FF50}12/28".into(),
+            "CVV\u{FF1A}123".into(),
+            "CVV\u{FF1D}123".into(),
+            "123\u{FF08}CVV\u{FF09}".into(),
+            // CR6-A-04: multi-word CVV keywords with NBSP / ZWSP separators
+            "security\u{00A0}code: 321".into(),
+            "код\u{00A0}безопасности: 987".into(),
+            "код\u{00A0}с\u{00A0}оборота: 123".into(),
+            "security\u{200B}code: 321".into(),
         ] {
             assert!(
                 contains_bank_card_input(&pos),
@@ -1491,6 +1582,16 @@ mod tests {
             "\u{FF23}\u{FF36}\u{FF36}",
             "card\u{200B}Number",
             "c\u{200E}vvCode",
+            // CR6-A-02: invisible/format word-gluing bypasses
+            "card\u{3164}cvv",
+            "pan\u{2800}number",
+            "cvv\u{3164}code",
+            "my\u{3164}cvv",
+            "my\u{2800}pan",
+            "primary\u{200B}account\u{200B}number",
+            "card\u{200B}cvv",
+            "cc\u{200B}cvv",
+            "card\u{200B}pan",
         ] {
             assert!(
                 is_sensitive_card_field(sensitive),

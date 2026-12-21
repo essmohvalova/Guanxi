@@ -43,6 +43,8 @@ class TestScaffoldCommon(unittest.TestCase):
             [sys.executable, str(ROOT / "scripts" / "new_adr.py"), "smoke-check", "Smoke Check", "--dry-run"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="strict",
         )
         self.assertEqual(ok_adr.returncode, 0, ok_adr.stderr)
         self.assertIn("DRY-RUN:", ok_adr.stdout)
@@ -59,6 +61,8 @@ class TestScaffoldCommon(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="strict",
         )
         self.assertNotEqual(bad_area.returncode, 0)
 
@@ -66,6 +70,8 @@ class TestScaffoldCommon(unittest.TestCase):
             [sys.executable, str(ROOT / "scripts" / "new_rfc.py"), "..", "Bad", "--dry-run"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="strict",
         )
         self.assertNotEqual(bad_slug_rfc.returncode, 0)
 
@@ -73,6 +79,8 @@ class TestScaffoldCommon(unittest.TestCase):
             [sys.executable, str(ROOT / "scripts" / "new_rfc.py"), "smoke-check", "Smoke Check", "--dry-run"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="strict",
         )
         self.assertEqual(ok_rfc.returncode, 0, ok_rfc.stderr)
         self.assertIn("DRY-RUN:", ok_rfc.stdout)
