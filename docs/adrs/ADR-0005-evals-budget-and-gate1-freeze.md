@@ -11,7 +11,7 @@
 
 Рубеж **Gate 1 (`#30`, до `29.12.2026`)** разблокирует параллельную работу над боевым `guanxid` TCB (`#32`, Матвей) и агентным циклом `Gen-1` / UI (`#34`, `#39`, Екатерина) после новогодних каникул. Три первые части Gate 1 уже влиты в `main`:
 1. `#55` (PR `#60`): wire-контракт `crates/guanxi-contract` `v0.9.0` (9 модулей, JSON-RPC 2.0, 8 синхронных `&self` порт-трейтов, DLP/TOFU-шов и бюджет `StructuredPanel` по [ADR-0004](ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md), `N-1`).
-2. `#56` (PR `#61`): оффлайн-генератор `generate_contract` (`fixtures/schema/guanxi-contract-v0.9.schema.json` и `packages/contract-ts/src/index.ts`), 11 golden-фикстур, трёхсторонняя валидация (Rust/Node/Python) и честный гейт `0 drift`.
+2. `#56` (PR `#61`): оффлайн-генератор `generate_contract` (`fixtures/schema/guanxi-contract-v0.9.schema.json` и `packages/contract-ts/src/index.ts`), `11` новых `v0.9` + `1` историческая `v0.1` (`12` всего) golden-фикстур, трёхсторонняя валидация (Rust/Node/Python) и честный гейт `0 drift`.
 3. `#57` (PR `#62`): исполняемый демон `guanxid --mock` (все 8 портов, 21 метод `RpcMethod`, UDS/loopback TCP/stdio).
 
 Финальный PR 4/4 (`#58`, PR `#63`) добавляет тонкий синхронный JSON-RPC 2.0 клиент `GuanxidRpcClient` в `crates/guanxi-orchestrator` (без зависимости от `guanxid` в `Cargo.toml`), сквозные `$0` smoke-тесты UDS + loopback TCP в `.github/scripts/unit.sh`, механическую проверку относительных ссылок `docs/**/*.md` в `scripts/arch_fitness.py` и оформляет **Human Decision Gate** по бюджету экспериментальных прогонов `S3–S4` ([evals-methodology-and-budget.md](../experiments/evals-methodology-and-budget.md)).

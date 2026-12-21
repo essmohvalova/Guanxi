@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   repository:
@@ -52,13 +52,49 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Verify toolchains
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Verify toolchains (Python >= 3.11, Node >= 22.18.0)
         run: |
+          python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else f"Python >= 3.11 required, found {sys.version}")'
+          node -e 'const [maj, min] = process.versions.node.split(".").map(Number); if (maj < 22 || (maj === 22 && min < 18)) { console.error("Node >= 22.18.0 required, found " + process.versions.node); process.exit(1); }'
           python3 --version
           node --version
           cargo --version
+      - name: Check Rust formatting
+        run: cargo fmt --check
+      - name: Lint Rust workspace with Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run unit suite
         run: bash .github/scripts/unit.sh
+
+  cross-os:
+    name: Cross-OS check (${{ matrix.os }})
+    needs: repository
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Type-check Rust workspace
+        run: cargo check --workspace --all-targets
+      - name: Run repo harness Python tests
+        shell: bash
+        run: |
+          if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
+            PY=python3
+          elif command -v python >/dev/null 2>&1 && python -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
+            PY=python
+          else
+            echo "ERROR: Python >= 3.11 not found on runner" >&2
+            exit 1
+          fi
+          PYTHONDONTWRITEBYTECODE=1 "$PY" -m unittest discover -s scripts/tests -v
 
   e2e:
     name: E2E tests

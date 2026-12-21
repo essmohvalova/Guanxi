@@ -17,12 +17,12 @@
    - **Rust** — всё ядро и оркестрация (`crates/guanxi-contract`, `crates/guanxid`, `crates/guanxi-dendrem`, `crates/guanxi-orchestrator`).
    - **TypeScript + React 19 + Tauri 2** — только фронтенд (`apps/guanxi-ui`, автогенерируемые типы `packages/contract-ts`); поддерживаемый путь миграции на нативный GPU-клиент **Zed GPUI (`v2+`)** и чеклист 120/144 Гц рендера зафиксированы в [ADR-0004](ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md).
    - **Python** — только бенчмарки и статистика (`bench/` под `inspect_harbor` и `stats.py`).
-2. **Короткие карты в корне:** `AGENTS.md` (`<= 100` строк) + тонкие `CLAUDE.md` и `GEMINI.md` (`<= 35` строк), ведущие в `docs/README.md` и `docs/external/README.md`.
+2. **Короткие карты в корне:** `AGENTS.md` (`<= 110` строк) + тонкие `CLAUDE.md` и `GEMINI.md` (`<= 40` строк), ведущие в `docs/README.md` и `docs/external/README.md`.
 3. **6 общих командных скиллов в `.agents/skills/`** (единых для обоих участников): `guanxi-research-rfc`, `guanxi-adr`, `guanxi-implement-ralph` (Ralph Loop + жёсткая матрица делегирования субагентам + обязательный критик со свежим контекстом), `guanxi-external-docs-ci`, `guanxi-contract-sync`, `guanxi-verify-ship`.
 4. **Реестр внешней документации `docs/external/`:** при подключении нового инструмента/SDK агент обязан задокументировать версию, официальные ссылки и грабли.
 5. **Механические проверки и политика PR:**
    - `scripts/arch_fitness.py` в обязательном `.github/scripts/unit.sh` (убрано условие пропуска в `ci.yml`);
-   - правило большого/критичного PR в `.github/workflows/pr-policy.yml`: `> 400` чистых строк (без lockfiles/`packages/contract-ts/`/`fixtures/golden/`) ИЛИ правки `crates/guanxi-contract/`, `policy/`, `vault/`, `.github/`, `docs/adrs/` → автоматический `needs:joint-review` и запрос ревью партнёра.
+   - правило большого/критичного PR в `.github/workflows/pr-policy.yml`: `> 400` чистых строк (без lockfiles, включая `package-lock.json`, а также `packages/contract-ts/`, `fixtures/golden/` и `fixtures/schema/`) ИЛИ правки `crates/guanxi-contract/`, `policy/` (и вложенных `/policy/`), `vault/` (и вложенных `/vault/`), `.github/`, `docs/adrs/`, `scripts/arch_fitness.py`, `scripts/fitness_lib/`, `Cargo.toml`, `.cargo/` → автоматический `needs:joint-review` и запрос ревью партнёра.
 
 ## Rejected Alternatives
 

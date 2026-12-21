@@ -35,7 +35,7 @@
 
 ### Автоматическая политика в `.github/workflows/pr-policy.yml`
 - Новый PR всегда открывается в **Draft** (`--draft`) и требует `assignee`, `type:*`, `area:*`.
-- **Порог большого PR (`> 400` чистых строк):** если сумма `additions + deletions` (без учёта `Cargo.lock`, `pnpm-lock.yaml`, `uv.lock`, автогенерируемых `packages/contract-ts/`, `fixtures/golden/` и `fixtures/schema/`) превышает **`400` строк**, ЛИБО PR затрагивает критичные пути (`crates/guanxi-contract/`, `policy/`, `vault/`, `.github/`, `docs/adrs/`), бот автоматически:
+- **Порог большого PR (`> 400` чистых строк):** если сумма `additions + deletions` (без учёта `Cargo.lock`, `pnpm-lock.yaml`, `uv.lock`, `package-lock.json`, автогенерируемых `packages/contract-ts/`, `fixtures/golden/` и `fixtures/schema/`) превышает **`400` строк**, ЛИБО PR затрагивает критичные пути (`crates/guanxi-contract/`, `policy/` и вложенные `/policy/`, `vault/` и вложенные `/vault/`, `.github/`, `docs/adrs/`, `scripts/arch_fitness.py`, `scripts/fitness_lib/`, `Cargo.toml`, `.cargo/`), бот автоматически:
   1. добавляет лейбл `needs:joint-review`;
   2. запрашивает ревью второго участника (`@MattoYuzuru` ↔ `@essmohvalova`).
 

@@ -25,9 +25,10 @@ AREA_LABELS = {
     "area:repo",
 }
 TEAM_PARTNER = {
-    "MattoYuzuru": "essmohvalova",
+    "mattoyuzuru": "essmohvalova",
     "essmohvalova": "MattoYuzuru",
 }
+TEAM_MEMBERS_CANONICAL: tuple[str, ...] = ("MattoYuzuru", "essmohvalova")
 PR_SIZE_THRESHOLD = 400
 EXCLUDED_SIZE_PREFIXES = (
     "packages/contract-ts/",
@@ -46,8 +47,25 @@ CRITICAL_PATH_PREFIXES = (
     "vault/",
     ".github/",
     "docs/adrs/",
+    "scripts/fitness_lib/",
+    ".cargo/",
+)
+CRITICAL_PATH_FILES = frozenset(
+    {
+        "scripts/arch_fitness.py",
+        "Cargo.toml",
+    }
 )
 DECISIVE_REVIEW_STATES = {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+BLOCKING_CHECK_CONCLUSIONS = {
+    "failure",
+    "timed_out",
+    "cancelled",
+    "action_required",
+    "startup_failure",
+}
+GH_API_TIMEOUT_SECONDS = 30
+MAX_CHECK_RUN_PAGES = 50
 
 
 @dataclass(frozen=True)
@@ -75,12 +93,70 @@ class PolicyResult:
 GhApiFn = Callable[[list[str], bool], CommandResult]
 
 
+def _parse_json_object(raw: str, label: str) -> dict:
+    """Decode JSON strictly requiring a top-level object (`dict`)."""
+    if not raw.strip():
+        raise ValueError(f"Empty JSON response for {label}")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object for {label}, got {type(data).__name__}")
+    return data
+
+
+def _is_non_bool_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _escape_workflow_command(msg: str) -> str:
+    return msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _escape_md_cell(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>").replace("|", r"\|")
+
+
+def _safe_login_list(raw_items: object) -> list[str]:
+    if not isinstance(raw_items, list):
+        return []
+    logins: list[str] = []
+    for item in raw_items:
+        if isinstance(item, dict) and isinstance(item.get("login"), str):
+            logins.append(item["login"])
+    return logins
+
+
+def _safe_label_list(raw_items: object) -> list[str]:
+    if not isinstance(raw_items, list):
+        return []
+    names: list[str] = []
+    for item in raw_items:
+        if isinstance(item, dict) and isinstance(item.get("name"), str):
+            names.append(item["name"])
+    return names
+
+
 def default_gh_api(args: list[str], check: bool = True) -> CommandResult:
-    proc = subprocess.run(
-        ["gh", "api", *args],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc = subprocess.run(
+            ["gh", "api", *args],
+            capture_output=True,
+            text=True,
+            timeout=GH_API_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        res = CommandResult(
+            returncode=124,
+            stdout="",
+            stderr=f"gh api timed out after {GH_API_TIMEOUT_SECONDS}s",
+        )
+        if check:
+            raise RuntimeError(f"gh api {' '.join(args)} failed: {res.stderr}")
+        return res
+    except OSError as exc:
+        res = CommandResult(returncode=127, stdout="", stderr=str(exc))
+        if check:
+            raise RuntimeError(f"gh api {' '.join(args)} failed: {res.stderr}")
+        return res
     if check and proc.returncode != 0:
         raise RuntimeError(f"gh api {' '.join(args)} failed: {proc.stderr.strip()}")
     return CommandResult(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
@@ -102,7 +178,10 @@ def parse_paginated_json_array(raw: str) -> list[dict]:
         page, idx = decoder.raw_decode(raw, idx)
         if not isinstance(page, list):
             raise ValueError(f"Expected JSON array page, got {type(page).__name__}")
-        items.extend(page)
+        for entry in page:
+            if not isinstance(entry, dict):
+                raise ValueError(f"Expected JSON object entry in array page, got {type(entry).__name__}")
+            items.append(entry)
     return items
 
 
@@ -110,7 +189,8 @@ def is_critical_path(path: str) -> bool:
     if not path:
         return False
     return (
-        any(path.startswith(prefix) for prefix in CRITICAL_PATH_PREFIXES)
+        path in CRITICAL_PATH_FILES
+        or any(path.startswith(prefix) for prefix in CRITICAL_PATH_PREFIXES)
         or "/policy/" in path
         or "/vault/" in path
     )
@@ -135,8 +215,39 @@ def inspect_pr_files(files: list[dict]) -> tuple[int, list[str]]:
         excluded = is_excluded_size_path(fname) and (not prev or is_excluded_size_path(prev))
         if excluded:
             continue
-        net_loc += int(entry.get("additions", 0)) + int(entry.get("deletions", 0))
+        net_loc += int(entry.get("additions") or 0) + int(entry.get("deletions") or 0)
     return net_loc, critical_hits
+
+
+def _fetch_all_reviews(
+    repo: str,
+    pr_number: str,
+    gh_api: GhApiFn,
+) -> tuple[list[dict] | None, str | None]:
+    res = gh_api(["--paginate", f"repos/{repo}/pulls/{pr_number}/reviews?per_page=100"], check=False)
+    if res.returncode != 0:
+        return None, res.stderr.strip() or f"exit {res.returncode}"
+    try:
+        return parse_paginated_json_array(res.stdout), None
+    except (json.JSONDecodeError, ValueError) as exc:
+        return None, f"некорректный JSON отзывов PR: {exc}"
+
+
+def _is_approved_in_reviews(reviews: list[dict], login: str, head_sha: str) -> bool:
+    target = login.casefold()
+    latest_decisive: dict | None = None
+    for review in reviews:
+        user = review.get("user")
+        reviewer = user.get("login") if isinstance(user, dict) else None
+        if not isinstance(reviewer, str) or reviewer.casefold() != target:
+            continue
+        if review.get("state") in DECISIVE_REVIEW_STATES:
+            latest_decisive = review
+    if latest_decisive is None:
+        return False
+    return (
+        latest_decisive.get("state") == "APPROVED" and latest_decisive.get("commit_id") == head_sha
+    )
 
 
 def has_current_partner_approval(
@@ -147,28 +258,61 @@ def has_current_partner_approval(
     gh_api: GhApiFn,
 ) -> tuple[bool, str | None]:
     """Return True if partner's latest decisive review is APPROVED for the current head_sha."""
-    res = gh_api(["--paginate", f"repos/{repo}/pulls/{pr_number}/reviews?per_page=100"], check=False)
-    if res.returncode != 0:
-        return False, res.stderr.strip() or f"exit {res.returncode}"
-    try:
-        reviews = parse_paginated_json_array(res.stdout)
-    except (json.JSONDecodeError, ValueError) as exc:
-        return False, f"некорректный JSON отзывов PR: {exc}"
+    reviews, err = _fetch_all_reviews(repo, pr_number, gh_api)
+    if err is not None or reviews is None:
+        return False, err
+    return _is_approved_in_reviews(reviews, partner, head_sha), None
 
-    latest_decisive: dict | None = None
-    for review in reviews:
-        reviewer = (review.get("user") or {}).get("login")
-        if reviewer != partner:
-            continue
-        if review.get("state") in DECISIVE_REVIEW_STATES:
-            latest_decisive = review
 
-    if latest_decisive is None:
-        return False, None
-    return (
-        latest_decisive.get("state") == "APPROVED" and latest_decisive.get("commit_id") == head_sha,
-        None,
-    )
+def _fetch_all_check_runs(
+    repo: str,
+    head_sha: str,
+    gh_api: GhApiFn,
+) -> tuple[list[dict] | None, str | None]:
+    """Paginate `/check-runs?per_page=100&page=N` safely (never bare `--paginate` on a JSON object)."""
+    all_runs: list[dict] = []
+    expected_total: int | None = None
+    for page in range(1, MAX_CHECK_RUN_PAGES + 1):
+        res = gh_api(
+            [f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100&page={page}"],
+            False,
+        )
+        if res.returncode != 0:
+            detail = res.stderr.strip() or f"exit {res.returncode}"
+            return None, f"ошибка запроса check-runs (page {page}): {detail}"
+        try:
+            payload = _parse_json_object(res.stdout, f"check-runs page {page}")
+        except (json.JSONDecodeError, ValueError) as exc:
+            return None, f"некорректный JSON check-runs (page {page}): {exc}"
+
+        page_runs = payload.get("check_runs")
+        if not isinstance(page_runs, list):
+            return None, f"в ответе check-runs (page {page}) отсутствует список `check_runs`"
+        for run in page_runs:
+            if not isinstance(run, dict):
+                return None, f"некорректный элемент в `check_runs` (page {page})"
+            all_runs.append(run)
+
+        raw_total = payload.get("total_count")
+        if raw_total is not None:
+            if not _is_non_bool_int(raw_total) or raw_total < 0:
+                return None, f"некорректное поле `total_count` ({raw_total!r}) в check-runs (page {page})"
+            expected_total = raw_total if expected_total is None else max(expected_total, raw_total)
+
+        if not page_runs:
+            break
+        if expected_total is not None and len(all_runs) >= expected_total:
+            break
+        if len(page_runs) < 100:
+            break
+    else:
+        return None, f"превышен лимит страниц check-runs ({MAX_CHECK_RUN_PAGES})"
+
+    if expected_total is not None and len(all_runs) < expected_total:
+        return None, (
+            f"список check-runs неполон: получено {len(all_runs)}, ожидалось `total_count={expected_total}`"
+        )
+    return all_runs, None
 
 
 def evaluate_pr(
@@ -178,16 +322,17 @@ def evaluate_pr(
     is_fork: bool,
     gh_api: GhApiFn = default_gh_api,
 ) -> PolicyResult:
-    pr = json.loads(gh_api([f"repos/{repo}/pulls/{pr_number}"], True).stdout)
+    pr = _parse_json_object(gh_api([f"repos/{repo}/pulls/{pr_number}"], True).stdout, "PR")
     node_id = pr["node_id"]
     author = pr["user"]["login"]
     is_draft = bool(pr.get("draft"))
     head_sha = pr["head"]["sha"]
     body = pr.get("body") or ""
-    assignees = [a["login"] for a in pr.get("assignees") or []]
-    labels = [lbl["name"] for lbl in pr.get("labels") or []]
-    requested_reviewers = [r["login"] for r in pr.get("requested_reviewers") or []]
-    milestone = (pr.get("milestone") or {}).get("title")
+    assignees = _safe_login_list(pr.get("assignees"))
+    labels = _safe_label_list(pr.get("labels"))
+    requested_reviewers = _safe_login_list(pr.get("requested_reviewers"))
+    milestone_obj = pr.get("milestone")
+    milestone = milestone_obj.get("title") if isinstance(milestone_obj, dict) else None
     expected_changed_files = pr.get("changed_files")
 
     notes: list[str] = []
@@ -205,11 +350,32 @@ def evaluate_pr(
             ],
             False,
         )
-        if res.returncode == 0:
+        converted = False
+        convert_err = ""
+        if res.returncode != 0:
+            convert_err = res.stderr.strip() or f"exit {res.returncode}"
+        else:
+            try:
+                gql_payload = _parse_json_object(res.stdout, "convertPullRequestToDraft")
+            except (json.JSONDecodeError, ValueError) as exc:
+                convert_err = f"некорректный JSON ответа GraphQL: {exc}"
+            else:
+                gql_errors = gql_payload.get("errors")
+                if gql_errors:
+                    convert_err = f"GraphQL errors: {gql_errors}"
+                else:
+                    data_obj = gql_payload.get("data")
+                    conv_obj = data_obj.get("convertPullRequestToDraft") if isinstance(data_obj, dict) else None
+                    pr_obj = conv_obj.get("pullRequest") if isinstance(conv_obj, dict) else None
+                    if isinstance(pr_obj, dict) and pr_obj.get("isDraft") is True:
+                        converted = True
+                    else:
+                        convert_err = "в ответе GraphQL `isDraft` не подтверждён как `true`"
+        if converted:
             is_draft = True
             notes.append("PR был открыт не в Draft и автоматически переведён в Draft до прохождения всех проверок.")
         else:
-            notes.append(f"Не удалось автоматически перевести PR в Draft: {res.stderr.strip()}")
+            errors.append(f"Не удалось автоматически перевести PR в Draft: {convert_err}.")
 
     # 2. Auto-assign PR author when no assignee is set.
     if not assignees and not is_fork:
@@ -224,10 +390,14 @@ def evaluate_pr(
             False,
         )
         if res.returncode == 0:
-            updated = json.loads(res.stdout)
-            assignees = [a["login"] for a in updated.get("assignees") or []]
-            if assignees:
-                notes.append(f"Автоматически назначен assignee: `@{author}`.")
+            try:
+                updated = _parse_json_object(res.stdout, "assignees")
+            except (json.JSONDecodeError, ValueError) as exc:
+                notes.append(f"Не удалось разобрать ответ назначения `@{author}`: {exc}")
+            else:
+                assignees = _safe_login_list(updated.get("assignees"))
+                if assignees:
+                    notes.append(f"Автоматически назначен assignee: `@{author}`.")
         else:
             notes.append(f"Не удалось автоматически назначить `@{author}`: {res.stderr.strip()}")
 
@@ -262,7 +432,7 @@ def evaluate_pr(
         except (json.JSONDecodeError, ValueError) as exc:
             errors.append(f"Не удалось разобрать список файлов PR: {exc}.")
         else:
-            if not isinstance(expected_changed_files, int) or expected_changed_files < 0:
+            if not _is_non_bool_int(expected_changed_files) or expected_changed_files < 0:
                 errors.append(
                     f"В ответе PR отсутствует корректное поле `changed_files` ({expected_changed_files!r})."
                 )
@@ -307,40 +477,79 @@ def evaluate_pr(
             label_write_err = res.stderr.strip() or f"exit {res.returncode}"
             notes.append(f"Не удалось автоматически добавить лейбл `needs:joint-review`: {label_write_err}")
 
-    partner = TEAM_PARTNER.get(author)
+    partner = TEAM_PARTNER.get(author.casefold())
+    requested_cf = {r.casefold() for r in requested_reviewers}
     review_write_failed = False
     review_write_err = ""
-    if needs_partner_review and partner and not is_fork and not is_draft:
-        if partner not in requested_reviewers:
-            already_approved, _ = has_current_partner_approval(repo, pr_number, partner, head_sha, gh_api)
-            if not already_approved:
-                res = gh_api(
-                    [
-                        "-X",
-                        "POST",
-                        f"repos/{repo}/pulls/{pr_number}/requested_reviewers",
-                        "-f",
-                        f"reviewers[]={partner}",
-                    ],
-                    False,
-                )
+    fallback_review_needed = False
+
+    if needs_partner_review and not is_fork and not is_draft:
+        if partner is not None:
+            if partner.casefold() not in requested_cf:
+                already_approved, _ = has_current_partner_approval(repo, pr_number, partner, head_sha, gh_api)
+                if not already_approved:
+                    res = gh_api(
+                        [
+                            "-X",
+                            "POST",
+                            f"repos/{repo}/pulls/{pr_number}/requested_reviewers",
+                            "-f",
+                            f"reviewers[]={partner}",
+                        ],
+                        False,
+                    )
+                    if res.returncode == 0:
+                        requested_reviewers.append(partner)
+                        requested_cf.add(partner.casefold())
+                        notes.append(f"Запрошено обязательное человеческое ревью партнёра: `@{partner}`.")
+                    else:
+                        review_write_failed = True
+                        review_write_err = res.stderr.strip() or f"exit {res.returncode}"
+                        notes.append(f"Не удалось автоматически запросить ревью `@{partner}`: {review_write_err}")
+        else:
+            # 3rd-party / bot author on an internal Ready PR requiring joint review:
+            # require at least one canonical team member to be requested or have current approval.
+            fallback_review_needed = True
+            has_team_request = any(m.casefold() in requested_cf for m in TEAM_MEMBERS_CANONICAL)
+            reviews, _ = _fetch_all_reviews(repo, pr_number, gh_api)
+            has_team_approval = bool(
+                reviews and any(_is_approved_in_reviews(reviews, m, head_sha) for m in TEAM_MEMBERS_CANONICAL)
+            )
+            if not has_team_request and not has_team_approval:
+                req_args = [
+                    "-X",
+                    "POST",
+                    f"repos/{repo}/pulls/{pr_number}/requested_reviewers",
+                ]
+                for member in TEAM_MEMBERS_CANONICAL:
+                    req_args.extend(["-f", f"reviewers[]={member}"])
+                res = gh_api(req_args, False)
                 if res.returncode == 0:
-                    requested_reviewers.append(partner)
-                    notes.append(f"Запрошено обязательное человеческое ревью партнёра: `@{partner}`.")
+                    for member in TEAM_MEMBERS_CANONICAL:
+                        requested_reviewers.append(member)
+                        requested_cf.add(member.casefold())
+                    notes.append(
+                        f"Автор `@{author}` не входит в пару `TEAM_PARTNER`: запрошено обязательное ревью "
+                        + ", ".join(f"`@{m}`" for m in TEAM_MEMBERS_CANONICAL)
+                        + "."
+                    )
                 else:
                     review_write_failed = True
                     review_write_err = res.stderr.strip() or f"exit {res.returncode}"
-                    notes.append(f"Не удалось автоматически запросить ревью `@{partner}`: {review_write_err}")
+                    notes.append(
+                        f"Автор `@{author}` не входит в пару `TEAM_PARTNER`; не удалось запросить резервных ревьюеров: {review_write_err}"
+                    )
 
     # Re-verify joint-review requirements on write failure for internal Ready PRs.
     if needs_partner_review and not is_fork and not is_draft and (label_write_failed or review_write_failed):
         refetch_res = gh_api([f"repos/{repo}/pulls/{pr_number}"], False)
         if refetch_res.returncode == 0:
             try:
-                latest_pr = json.loads(refetch_res.stdout)
-                labels = [lbl["name"] for lbl in latest_pr.get("labels") or []]
-                requested_reviewers = [r["login"] for r in latest_pr.get("requested_reviewers") or []]
-            except json.JSONDecodeError as exc:
+                latest_pr = _parse_json_object(refetch_res.stdout, "PR refetch")
+                labels = _safe_label_list(latest_pr.get("labels"))
+                requested_reviewers = _safe_login_list(latest_pr.get("requested_reviewers"))
+                requested_cf = {r.casefold() for r in requested_reviewers}
+            except (json.JSONDecodeError, ValueError) as exc:
                 notes.append(f"Не удалось разобрать повторный ответ PR API: {exc}")
         else:
             notes.append(f"Не удалось повторно получить состояние PR: {refetch_res.stderr.strip()}")
@@ -351,28 +560,43 @@ def evaluate_pr(
                 "и после повторной проверки лейбл отсутствует на PR."
             )
 
-        if review_write_failed and partner:
+        if review_write_failed and partner is not None:
             approved_now, rev_err = has_current_partner_approval(repo, pr_number, partner, head_sha, gh_api)
-            if partner not in requested_reviewers and not approved_now:
+            if partner.casefold() not in requested_cf and not approved_now:
                 extra = f" (ошибка проверки ревью: {rev_err})" if rev_err else ""
                 errors.append(
                     f"Не удалось запросить обязательное ревью `@{partner}` ({review_write_err}); "
                     f"после повторной проверки нет ни запроса ревью, ни актуального одобрения для `{head_sha[:7]}`{extra}."
                 )
+        elif review_write_failed and fallback_review_needed:
+            reviews, rev_err = _fetch_all_reviews(repo, pr_number, gh_api)
+            has_team_req_now = any(m.casefold() in requested_cf for m in TEAM_MEMBERS_CANONICAL)
+            has_team_app_now = bool(
+                reviews and any(_is_approved_in_reviews(reviews, m, head_sha) for m in TEAM_MEMBERS_CANONICAL)
+            )
+            if not has_team_req_now and not has_team_app_now:
+                extra = f" (ошибка проверки ревью: {rev_err})" if rev_err else ""
+                errors.append(
+                    f"Автор `@{author}` не входит в пару `TEAM_PARTNER`, и не удалось запросить обязательное ревью "
+                    f"({', '.join(f'@{m}' for m in TEAM_MEMBERS_CANONICAL)}): {review_write_err}{extra}."
+                )
 
-    # 5. Check failed CI runs if PR is Ready for review (not Draft).
+    # 5. Check failed CI runs if PR is Ready for review (not Draft) — fail-closed.
     failed_checks: list[str] = []
     if not is_draft:
-        checks_res = gh_api([f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100"], False)
-        if checks_res.returncode == 0:
-            runs = json.loads(checks_res.stdout).get("check_runs", [])
-            for run in runs:
-                if run.get("name") == "PR policy":
-                    continue
-                if run.get("conclusion") in {"failure", "timed_out", "cancelled", "action_required"}:
-                    failed_checks.append(f"{run['name']} ({run['conclusion']})")
+        runs, checks_err = _fetch_all_check_runs(repo, head_sha, gh_api)
+        if checks_err is not None or runs is None:
+            errors.append(
+                f"Не удалось достоверно проверить статусы check-runs для `{head_sha[:7]}`: {checks_err}."
+            )
         else:
-            notes.append(f"Не удалось получить статусы check-runs для `{head_sha[:7]}`: {checks_res.stderr.strip()}")
+            for run in runs:
+                run_name = run.get("name")
+                if run_name == "PR policy":
+                    continue
+                conclusion = run.get("conclusion")
+                if conclusion in BLOCKING_CHECK_CONCLUSIONS:
+                    failed_checks.append(f"{run_name or '<unnamed>'} ({conclusion})")
     if failed_checks:
         errors.append(
             "PR переведён в Ready for review при проваленных проверках CI: "
@@ -401,15 +625,18 @@ def evaluate_pr(
             False,
         )
         if gql.returncode == 0:
-            data = json.loads(gql.stdout)
-            count = (
-                data.get("data", {})
-                .get("repository", {})
-                .get("pullRequest", {})
-                .get("closingIssuesReferences", {})
-                .get("totalCount", 0)
-            )
-            has_dev_ref = count > 0
+            try:
+                data = _parse_json_object(gql.stdout, "closingIssuesReferences")
+            except (json.JSONDecodeError, ValueError) as exc:
+                notes.append(f"Не удалось разобрать ответ GraphQL closingIssuesReferences: {exc}")
+            else:
+                if not data.get("errors"):
+                    d_obj = data.get("data")
+                    r_obj = d_obj.get("repository") if isinstance(d_obj, dict) else None
+                    pr_obj = r_obj.get("pullRequest") if isinstance(r_obj, dict) else None
+                    refs_obj = pr_obj.get("closingIssuesReferences") if isinstance(pr_obj, dict) else None
+                    count = refs_obj.get("totalCount") if isinstance(refs_obj, dict) else 0
+                    has_dev_ref = _is_non_bool_int(count) and count > 0
 
     if not files_complete:
         size_status = "❌ Ошибка проверки"
@@ -427,11 +654,11 @@ def evaluate_pr(
         "| Правило | Статус | Детали |",
         "| --- | --- | --- |",
         f"| Статус PR | {'📝 Draft' if is_draft else '✅ Ready for review'} | При открытии PR начинается в Draft до зелёных проверок |",
-        f"| Assignee | {'✅' if assignees else '❌'} | {', '.join(f'`@{a}`' for a in assignees) if assignees else 'не задан'} |",
-        f"| Лейбл `type:*` | {'✅' if matched_types else '❌'} | {', '.join(f'`{lbl}`' for lbl in matched_types) if matched_types else 'не задан'} |",
-        f"| Лейбл `area:*` | {'✅' if matched_areas else '❌'} | {', '.join(f'`{lbl}`' for lbl in matched_areas) if matched_areas else 'не задан'} |",
-        f"| Размер и критичные пути | {size_status} | {size_details} |",
-        f"| Milestone (рекомендуется) | {'✅' if milestone else '⚠️'} | {milestone or 'не задан'} |",
+        f"| Assignee | {'✅' if assignees else '❌'} | {_escape_md_cell(', '.join(f'`@{a}`' for a in assignees) if assignees else 'не задан')} |",
+        f"| Лейбл `type:*` | {'✅' if matched_types else '❌'} | {_escape_md_cell(', '.join(f'`{lbl}`' for lbl in matched_types) if matched_types else 'не задан')} |",
+        f"| Лейбл `area:*` | {'✅' if matched_areas else '❌'} | {_escape_md_cell(', '.join(f'`{lbl}`' for lbl in matched_areas) if matched_areas else 'не задан')} |",
+        f"| Размер и критичные пути | {size_status} | {_escape_md_cell(size_details)} |",
+        f"| Milestone (рекомендуется) | {'✅' if milestone else '⚠️'} | {_escape_md_cell(str(milestone) if milestone else 'не задан')} |",
         f"| Development / Issue (рекомендуется) | {'✅' if has_dev_ref else '⚠️'} | {'связан с Issue' if has_dev_ref else 'добавьте `Closes #N` / `Refs #N` или поясните в описании PR'} |",
     ]
     if notes:
@@ -464,7 +691,7 @@ def main() -> int:
 
     print("\n".join(result.summary_lines))
     for err in result.errors:
-        print(f"::error::{err}")
+        print(f"::error::{_escape_workflow_command(err)}")
     return result.exit_code
 
 

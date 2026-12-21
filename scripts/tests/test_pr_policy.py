@@ -504,5 +504,249 @@ class TestPrPolicyRenamesAndSize(unittest.TestCase):
         self.assertTrue(result.needs_partner_review)
 
 
+class TestPrPolicyHardening(unittest.TestCase):
+    def test_graphql_null_chain_and_bad_json_fail_safely(self) -> None:
+        class CustomApi(MockGhApi):
+            def __call__(self, args: list[str], check: bool = True) -> CommandResult:
+                if args and args[0] == "graphql":
+                    return CommandResult(0, json.dumps({"data": {"repository": None}}))
+                return super().__call__(args, check)
+
+        mock = CustomApi(
+            pr_responses=[make_pr(body="no issue ref", changed_files=1)],
+            files_response=CommandResult(
+                0,
+                json.dumps([{"filename": "README.md", "additions": None, "deletions": None}]),
+            ),
+        )
+        result = pr_policy.evaluate_pr("o/r", "70", "ready_for_review", False, gh_api=mock)
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.net_loc, 0)
+
+        # Non-object assignees JSON does not crash with AttributeError.
+        class BadAssigneesApi(MockGhApi):
+            def __call__(self, args: list[str], check: bool = True) -> CommandResult:
+                if "-X" in args and "/assignees" in " ".join(args):
+                    return CommandResult(0, "[]")
+                return super().__call__(args, check)
+
+        pr_no_assignee = make_pr(changed_files=1)
+        pr_no_assignee["assignees"] = []
+        res_bad = pr_policy.evaluate_pr(
+            "o/r",
+            "71",
+            "ready_for_review",
+            False,
+            gh_api=BadAssigneesApi(
+                pr_responses=[pr_no_assignee],
+                files_response=CommandResult(
+                    0,
+                    json.dumps([{"filename": "README.md", "additions": 1, "deletions": 0}]),
+                ),
+            ),
+        )
+        self.assertEqual(res_bad.exit_code, 1)
+        self.assertTrue(any("assignee" in e for e in res_bad.errors))
+
+    def test_check_runs_pagination_startup_failure_and_fail_closed(self) -> None:
+        sha = "23c8472cc1033e12379afc7e85bea054c6235292"
+        page1 = {
+            "total_count": 101,
+            "check_runs": [{"name": f"ok-{i}", "conclusion": "success"} for i in range(100)],
+        }
+        page2 = {
+            "total_count": 101,
+            "check_runs": [{"name": "Unit tests", "conclusion": "startup_failure"}],
+        }
+
+        class MultiPageChecksApi(MockGhApi):
+            def __init__(self) -> None:
+                super().__init__(
+                    pr_responses=[make_pr(head_sha=sha, changed_files=1)],
+                    files_response=CommandResult(
+                        0,
+                        json.dumps([{"filename": "README.md", "additions": 1, "deletions": 0}]),
+                    ),
+                )
+                self.check_pages: list[str] = []
+
+            def __call__(self, args: list[str], check: bool = True) -> CommandResult:
+                if "/check-runs" in " ".join(args):
+                    self.check_pages.append(args[-1])
+                    if args[-1].endswith("&page=1"):
+                        return CommandResult(0, json.dumps(page1))
+                    if args[-1].endswith("&page=2"):
+                        return CommandResult(0, json.dumps(page2))
+                return super().__call__(args, check)
+
+        api = MultiPageChecksApi()
+        result = pr_policy.evaluate_pr("o/r", "72", "ready_for_review", False, gh_api=api)
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(len(api.check_pages), 2)
+        self.assertTrue(any("startup_failure" in e for e in result.errors))
+
+        # Ready PR with HTTP 502 on check-runs fails closed.
+        api_err = MockGhApi(
+            pr_responses=[make_pr(head_sha=sha, changed_files=1)],
+            files_response=CommandResult(
+                0,
+                json.dumps([{"filename": "README.md", "additions": 1, "deletions": 0}]),
+            ),
+            check_runs_response=CommandResult(1, "", "HTTP 502"),
+        )
+        res_err = pr_policy.evaluate_pr("o/r", "73", "ready_for_review", False, gh_api=api_err)
+        self.assertEqual(res_err.exit_code, 1)
+        self.assertTrue(any("check-runs" in e for e in res_err.errors))
+
+        # Incomplete check-runs (`len(runs) < total_count`) fails closed.
+        api_short = MockGhApi(
+            pr_responses=[make_pr(head_sha=sha, changed_files=1)],
+            files_response=CommandResult(
+                0,
+                json.dumps([{"filename": "README.md", "additions": 1, "deletions": 0}]),
+            ),
+            check_runs_response=CommandResult(0, json.dumps({"total_count": 5, "check_runs": []})),
+        )
+        res_short = pr_policy.evaluate_pr("o/r", "74", "ready_for_review", False, gh_api=api_short)
+        self.assertEqual(res_short.exit_code, 1)
+        self.assertTrue(any("неполон" in e for e in res_short.errors))
+
+    def test_convert_pull_request_to_draft_checks_graphql_response(self) -> None:
+        # rc=0 with GraphQL errors must NOT pretend PR became Draft.
+        class GqlErrApi(MockGhApi):
+            def __call__(self, args: list[str], check: bool = True) -> CommandResult:
+                if args and args[0] == "graphql" and "convertPullRequestToDraft" in " ".join(args):
+                    return CommandResult(0, json.dumps({"errors": [{"message": "forbidden"}]}))
+                return super().__call__(args, check)
+
+        res_err = pr_policy.evaluate_pr(
+            "o/r",
+            "75",
+            "opened",
+            False,
+            gh_api=GqlErrApi(
+                pr_responses=[make_pr(draft=False, changed_files=1)],
+                files_response=CommandResult(
+                    0,
+                    json.dumps([{"filename": "README.md", "additions": 1, "deletions": 0}]),
+                ),
+            ),
+        )
+        self.assertEqual(res_err.exit_code, 1)
+        self.assertTrue(any("Draft" in e for e in res_err.errors))
+        self.assertIn("Ready for review", "\n".join(res_err.summary_lines))
+
+        # Valid isDraft: true converts cleanly and skips Ready-PR check-runs error.
+        class GqlOkApi(MockGhApi):
+            def __call__(self, args: list[str], check: bool = True) -> CommandResult:
+                if args and args[0] == "graphql" and "convertPullRequestToDraft" in " ".join(args):
+                    return CommandResult(
+                        0,
+                        json.dumps({"data": {"convertPullRequestToDraft": {"pullRequest": {"isDraft": True}}}}),
+                    )
+                return super().__call__(args, check)
+
+        res_ok = pr_policy.evaluate_pr(
+            "o/r",
+            "76",
+            "opened",
+            False,
+            gh_api=GqlOkApi(
+                pr_responses=[make_pr(draft=False, changed_files=1)],
+                files_response=CommandResult(
+                    0,
+                    json.dumps([{"filename": "README.md", "additions": 1, "deletions": 0}]),
+                ),
+                check_runs_response=CommandResult(1, "", "HTTP 502"),
+            ),
+        )
+        self.assertEqual(res_ok.exit_code, 0)
+        self.assertIn("Draft", "\n".join(res_ok.summary_lines))
+
+    def test_case_insensitive_logins_and_third_party_author_fallback(self) -> None:
+        sha = "23c8472cc1033e12379afc7e85bea054c6235292"
+        # Author lowercase, requested reviewer uppercase: matches without duplicate POST.
+        api_ci = MockGhApi(
+            pr_responses=[
+                make_pr(
+                    author="mattoyuzuru",
+                    head_sha=sha,
+                    changed_files=1,
+                    labels=["type:chore", "area:repo", "needs:joint-review"],
+                    requested_reviewers=["ESSMOHVALOVA"],
+                )
+            ],
+            files_response=CommandResult(
+                0,
+                json.dumps([{"filename": "Cargo.toml", "additions": 1, "deletions": 0}]),
+            ),
+        )
+        res_ci = pr_policy.evaluate_pr("o/r", "77", "ready_for_review", False, gh_api=api_ci)
+        self.assertEqual(res_ci.exit_code, 0)
+        self.assertTrue(res_ci.needs_partner_review)
+        self.assertFalse(any("/requested_reviewers" in " ".join(call) for call in api_ci.calls))
+
+        # 3rd-party / bot author on critical Ready PR triggers fallback reviewer request and fails closed on error.
+        api_bot = MockGhApi(
+            pr_responses=[
+                make_pr(
+                    author="dependabot[bot]",
+                    head_sha=sha,
+                    changed_files=1,
+                    labels=["type:chore", "area:repo"],
+                ),
+                make_pr(
+                    author="dependabot[bot]",
+                    head_sha=sha,
+                    changed_files=1,
+                    labels=["type:chore", "area:repo", "needs:joint-review"],
+                ),
+            ],
+            files_response=CommandResult(
+                0,
+                json.dumps([{"filename": "scripts/arch_fitness.py", "additions": 2, "deletions": 1}]),
+            ),
+            review_post_response=CommandResult(1, "", "HTTP 403"),
+        )
+        res_bot = pr_policy.evaluate_pr("o/r", "78", "ready_for_review", False, gh_api=api_bot)
+        self.assertEqual(res_bot.exit_code, 1)
+        self.assertTrue(any("TEAM_PARTNER" in e for e in res_bot.errors))
+
+    def test_new_critical_paths_and_escaping(self) -> None:
+        self.assertTrue(pr_policy.is_critical_path("scripts/arch_fitness.py"))
+        self.assertTrue(pr_policy.is_critical_path("scripts/fitness_lib/checks.py"))
+        self.assertTrue(pr_policy.is_critical_path("Cargo.toml"))
+        self.assertTrue(pr_policy.is_critical_path(".cargo/config.toml"))
+        self.assertFalse(pr_policy.is_critical_path("Cargo.toml.bak"))
+        self.assertFalse(pr_policy.is_critical_path("scripts/other.py"))
+
+        self.assertEqual(pr_policy._escape_workflow_command("a%b\rc\nd"), "a%25b%0Dc%0Ad")
+        self.assertEqual(pr_policy._escape_md_cell("a|b\nc\r\nd"), r"a\|b<br>c<br>d")
+
+        pr_ms = make_pr(changed_files=1)
+        pr_ms["milestone"] = {"title": "S1 | Alpha\nBeta"}
+        api = MockGhApi(
+            pr_responses=[pr_ms],
+            files_response=CommandResult(
+                0,
+                json.dumps([{"filename": "README.md", "additions": 1, "deletions": 0}]),
+            ),
+        )
+        res = pr_policy.evaluate_pr("o/r", "79", "ready_for_review", False, gh_api=api)
+        summary = "\n".join(res.summary_lines)
+        self.assertIn(r"S1 \| Alpha<br>Beta", summary)
+
+    def test_default_gh_api_handles_timeout(self) -> None:
+        from unittest import mock as umock
+
+        with umock.patch(
+            "pr_policy.subprocess.run",
+            side_effect=pr_policy.subprocess.TimeoutExpired(cmd="gh", timeout=30),
+        ):
+            res = pr_policy.default_gh_api(["repos/o/r/pulls/1"], check=False)
+            self.assertEqual(res.returncode, 124)
+            self.assertIn("timed out", res.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
