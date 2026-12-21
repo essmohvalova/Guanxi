@@ -134,23 +134,65 @@ def _matches_single_type(type_name: str, instance: Any) -> bool:
     raise SchemaError(f'Unsupported JSON Schema type "{type_name}"')
 
 
+def _rewrite_end_anchors(pattern: str) -> str:
+    """Rewrites unescaped `$` outside `[...]` character classes to `\\Z` for ECMA-262 parity.
+
+    Python's `$` matches before a single trailing `\\n`, unlike ECMA-262 / JSON Schema `$`.
+    """
+    out: list[str] = []
+    in_char_class = False
+    i = 0
+    length = len(pattern)
+    while i < length:
+        ch = pattern[i]
+        if ch == "\\":
+            out.append(ch)
+            if i + 1 < length:
+                out.append(pattern[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if not in_char_class and ch == "[":
+            in_char_class = True
+            out.append(ch)
+            i += 1
+            if i < length and pattern[i] == "^":
+                out.append("^")
+                i += 1
+            if i < length and pattern[i] == "]":
+                out.append("]")
+                i += 1
+            continue
+        if in_char_class and ch == "]":
+            in_char_class = False
+            out.append(ch)
+            i += 1
+            continue
+        if not in_char_class and ch == "$":
+            out.append(r"\Z")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _compile_pattern(
     pattern: str,
     path: str,
-    pattern_cache: dict[str, tuple[re.Pattern[str], bool]],
-) -> tuple[re.Pattern[str], bool]:
+    pattern_cache: dict[str, re.Pattern[str]],
+) -> re.Pattern[str]:
     cached = pattern_cache.get(pattern)
     if cached is not None:
         return cached
+    rewritten = _rewrite_end_anchors(pattern)
     try:
-        compiled = re.compile(pattern)
+        compiled = re.compile(rewritten)
     except re.error as exc:
         raise SchemaError(f'{path}: invalid regex pattern "{pattern}": {exc}') from exc
-    # Python `$` matches before a single trailing `\n`, unlike ECMA-262 / JSON Schema `$`.
-    strict_end_anchor = pattern.endswith("$") and not pattern.endswith(r"\$")
-    entry = (compiled, strict_end_anchor)
-    pattern_cache[pattern] = entry
-    return entry
+    pattern_cache[pattern] = compiled
+    return compiled
 
 
 def assert_schema_supported(
@@ -158,8 +200,8 @@ def assert_schema_supported(
     schema: Any,
     path: str = "$",
     visited_defs: set[str] | None = None,
-    pattern_cache: dict[str, tuple[re.Pattern[str], bool]] | None = None,
-) -> dict[str, tuple[re.Pattern[str], bool]]:
+    pattern_cache: dict[str, re.Pattern[str]] | None = None,
+) -> dict[str, re.Pattern[str]]:
     if visited_defs is None:
         visited_defs = set()
     if pattern_cache is None:
@@ -316,7 +358,7 @@ def _validate_instance(
     instance: Any,
     path: str,
     active_refs: dict[str, set[int]],
-    pattern_cache: dict[str, tuple[re.Pattern[str], bool]],
+    pattern_cache: dict[str, re.Pattern[str]],
     depth: int,
 ) -> list[str]:
     if depth > MAX_VALIDATION_DEPTH:
@@ -388,8 +430,8 @@ def _validate_instance(
         if "maxLength" in schema and length > schema["maxLength"]:
             errors.append(f"{path}: string length {length} > maxLength {schema['maxLength']}")
         if "pattern" in schema:
-            compiled, strict_end = _compile_pattern(schema["pattern"], path, pattern_cache)
-            if (strict_end and instance.endswith("\n")) or compiled.search(instance) is None:
+            compiled = _compile_pattern(schema["pattern"], path, pattern_cache)
+            if compiled.search(instance) is None:
                 errors.append(f"{path}: string does not match pattern {schema['pattern']}")
 
     if isinstance(instance, list):

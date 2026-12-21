@@ -198,8 +198,9 @@ fn is_valid_punycode_body(puny_body: &str) -> bool {
             Some(v) => v,
             None => return false,
         };
+        let is_first = output_len == basic.len() as u32;
         let mut delta = i - oldi;
-        delta = if oldi == 0 { delta / DAMP } else { delta / 2 };
+        delta = if is_first { delta / DAMP } else { delta / 2 };
         delta = delta.saturating_add(delta / len_plus_one);
         let mut ak: u32 = 0;
         while delta > ((BASE - TMIN) * TMAX) / 2 {
@@ -213,9 +214,27 @@ fn is_valid_punycode_body(puny_body: &str) -> bool {
             None => return false,
         };
         i %= len_plus_one;
-        if n < INITIAL_N || char::from_u32(n).is_none() {
+        if n < INITIAL_N {
             return false;
         }
+        let Some(ch) = char::from_u32(n) else {
+            return false;
+        };
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+            )
+        {
+            return false;
+        }
+        i = match i.checked_add(1) {
+            Some(next) => next,
+            None => return false,
+        };
         saw_non_ascii = true;
         output_len = len_plus_one;
         if output_len > 63 {
@@ -240,6 +259,7 @@ mod tests {
             "https://xn--80aswg.xn--p1ai",
             "https://xn--e1afmkfd.xn--p1ai:9443",
             "https://xn--bcher-kva.example", // bücher.example
+            "https://xn--fsq.example",       // 例.example
         ] {
             assert!(
                 is_canonical_https_origin(good),
@@ -247,6 +267,7 @@ mod tests {
             );
         }
 
+        let long_puny_bad = format!("https://xn--{}.com", "z".repeat(59));
         for bad in [
             "http://example.com",
             "HTTPS://example.com",
@@ -286,6 +307,16 @@ mod tests {
             "https://xn--a1.com",
             "https://xn--foo-.com",
             "https://xn--999999999999.com",
+            "https://xn--zzzzzz.com",
+            "https://xn--1h1l3hq.com",
+            "https://xn--927n4kh.com",
+            "https://xn--65wo3ex.com",
+            "https://xn--cbs0qw.com",
+            "https://xn--wkx0bs9js.com",
+            long_puny_bad.as_str(),
+            "https://xn--a.com",        // U+0080 control char
+            "https://xn--aa.com",       // control char
+            "https://xn--1ug.com",      // U+200D ZWJ
             "https://\u{0430}pple.com", // Cyrillic 'а' homoglyph
         ] {
             assert!(

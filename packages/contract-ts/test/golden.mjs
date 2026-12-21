@@ -417,9 +417,10 @@ test("all canonical v0_9_*.json fixtures cover 100% of $defs and N-1 compat scen
         `${fileName}/${entry.name} (#/$defs/${entry.def}) failed schema validation:\n${res.errors.join("\n")}`,
       );
 
+      const encodedDef = entry.def.replace(/~/g, "~0").replace(/\//g, "~1");
       const intErrs = assertStrictIntegerSyntax(
         schema,
-        { $ref: `#/$defs/${entry.def}` },
+        { $ref: `#/$defs/${encodedDef}` },
         entry.payload,
         payloadSyntax,
         `${fileName}/${entry.name}`,

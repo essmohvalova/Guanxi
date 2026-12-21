@@ -177,9 +177,7 @@ fn unix_nofollow_nonblock_flags() -> i32 {
             target_arch = "riscv64",
             target_arch = "riscv32",
             target_arch = "s390x",
-            target_arch = "loongarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
+            target_arch = "loongarch64"
         )
     ))]
     {
@@ -187,10 +185,38 @@ fn unix_nofollow_nonblock_flags() -> i32 {
     }
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),
-        any(target_arch = "aarch64", target_arch = "arm")
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
     ))]
     {
-        0x8000 | 0x0800 // O_NOFOLLOW | O_NONBLOCK
+        0x8000 | 0x0800 // O_NOFOLLOW | O_NONBLOCK (powerpc: 0x20000 is O_DIRECT)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "mips", target_arch = "mips64"),
+        not(all(target_arch = "mips", target_env = "musl"))
+    ))]
+    {
+        0x20000 | 0x80 // O_NOFOLLOW | O_NONBLOCK
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        target_arch = "mips",
+        target_env = "musl"
+    ))]
+    {
+        0o400000 | 0o200 // O_NOFOLLOW | O_NONBLOCK (musl 32-bit mips)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0o400000 | 0x4000 // O_NOFOLLOW | O_NONBLOCK
     }
     #[cfg(not(any(
         target_os = "macos",
@@ -208,10 +234,14 @@ fn unix_nofollow_nonblock_flags() -> i32 {
                 target_arch = "riscv32",
                 target_arch = "s390x",
                 target_arch = "loongarch64",
+                target_arch = "aarch64",
+                target_arch = "arm",
                 target_arch = "powerpc",
                 target_arch = "powerpc64",
-                target_arch = "aarch64",
-                target_arch = "arm"
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
             )
         )
     )))]

@@ -2,4 +2,4 @@
 name = "guanxi-bench"
 version = "0.1.0"
 description = "Guanxi v3.1 evaluation harness (inspect_harbor, stats.py, Chaos C1-C7)"
-requires-python = ">=3.10"
+requires-python = ">=3.11"

@@ -212,7 +212,10 @@ impl ColdArchiveIndexEntry {
 }
 
 /// Validation error returned by `OtelRecordV1::validate`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The custom `Debug` implementation redacts untrusted string payloads while keeping fields
+/// lossless for programmatic checks.
+#[derive(Clone, PartialEq, Eq)]
 pub enum OtelRecordError {
     InvalidSchemaNamespace {
         expected: &'static str,
@@ -221,6 +224,27 @@ pub enum OtelRecordError {
     InvalidEventName(String),
     ForbiddenGenAiAttributeKey(String),
     UnsafeJsInteger(&'static str),
+}
+
+impl fmt::Debug for OtelRecordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSchemaNamespace { expected, .. } => f
+                .debug_struct("InvalidSchemaNamespace")
+                .field("expected", expected)
+                .field("actual", &REDACTED_DEBUG)
+                .finish(),
+            Self::InvalidEventName(_) => f
+                .debug_tuple("InvalidEventName")
+                .field(&REDACTED_DEBUG)
+                .finish(),
+            Self::ForbiddenGenAiAttributeKey(_) => f
+                .debug_tuple("ForbiddenGenAiAttributeKey")
+                .field(&REDACTED_DEBUG)
+                .finish(),
+            Self::UnsafeJsInteger(field) => f.debug_tuple("UnsafeJsInteger").field(field).finish(),
+        }
+    }
 }
 
 impl fmt::Display for OtelRecordError {
@@ -492,5 +516,18 @@ mod tests {
             OtelRecordError::ForbiddenGenAiAttributeKey(_)
         ));
         assert!(!err.to_string().contains("CANARY_SECRET_KEY"));
+        assert!(!format!("{err:?}").contains("CANARY_SECRET_KEY"));
+        assert!(!format!("{err:#?}").contains("CANARY_SECRET_KEY"));
+        assert!(format!("{err:?}").contains("<redacted>"));
+
+        let ns_err = OtelRecordError::InvalidSchemaNamespace {
+            expected: SCHEMA_NAMESPACE,
+            actual: "NS_CANARY_4111".into(),
+        };
+        assert!(!format!("{ns_err:?}").contains("NS_CANARY_4111"));
+        assert!(format!("{ns_err:?}").contains("<redacted>"));
+        let ev_err = OtelRecordError::InvalidEventName("EV_CANARY_4111".into());
+        assert!(!format!("{ev_err:?}").contains("EV_CANARY_4111"));
+        assert!(format!("{ev_err:?}").contains("<redacted>"));
     }
 }

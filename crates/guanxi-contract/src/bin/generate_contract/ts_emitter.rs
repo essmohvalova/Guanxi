@@ -671,8 +671,19 @@ fn compile_literal(val: &Value) -> Result<TsExpr, String> {
                         guanxi_contract::MAX_SAFE_JS_INT
                     ));
                 }
-            } else if n.as_f64().is_none_or(|f| !f.is_finite()) {
-                return Err(format!("non-finite numeric literal `{n}` (fail-closed)"));
+            } else {
+                let Some(f) = n.as_f64() else {
+                    return Err(format!("non-finite numeric literal `{n}` (fail-closed)"));
+                };
+                if !f.is_finite() {
+                    return Err(format!("non-finite numeric literal `{n}` (fail-closed)"));
+                }
+                if f.fract() == 0.0 && f.abs() > guanxi_contract::MAX_SAFE_JS_INT as f64 {
+                    return Err(format!(
+                        "float-formatted integer literal `{n}` exceeds safe JS integer range (±{})",
+                        guanxi_contract::MAX_SAFE_JS_INT
+                    ));
+                }
             }
             Ok(TsExpr::Literal(n.to_string()))
         }
@@ -1127,6 +1138,13 @@ mod tests {
             (
                 "unsafe negative integer enum",
                 json!({ "$defs": { "Bad": { "type": "integer", "enum": [-9_007_199_254_740_993_i64] } } }),
+            ),
+            (
+                "unsafe float-formatted integer const",
+                serde_json::from_str(
+                    r#"{ "$defs": { "Bad": { "type": "number", "const": 9007199254740993.0 } } }"#,
+                )
+                .unwrap(),
             ),
             (
                 "collision with TS builtin type",

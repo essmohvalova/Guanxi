@@ -6,10 +6,23 @@ use std::str::FromStr;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::REDACTED_DEBUG;
+
 /// Error returned when parsing an unknown `RpcMethod` wire string.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The custom `Debug` implementation redacts `method` so untrusted wire values never leak into
+/// diagnostic logs or panic output.
+#[derive(Clone, PartialEq, Eq)]
 pub struct UnknownRpcMethodError {
     pub method: String,
+}
+
+impl fmt::Debug for UnknownRpcMethodError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnknownRpcMethodError")
+            .field("method", &REDACTED_DEBUG)
+            .finish()
+    }
 }
 
 impl fmt::Display for UnknownRpcMethodError {
@@ -130,5 +143,9 @@ mod tests {
         let canary = "UNKNOWN_METHOD_CANARY_4111";
         let err = canary.parse::<RpcMethod>().unwrap_err();
         assert!(!err.to_string().contains(canary));
+        assert!(!format!("{err:?}").contains(canary));
+        assert!(!format!("{err:#?}").contains(canary));
+        assert!(format!("{err:?}").contains("<redacted>"));
+        assert_eq!(err.method, canary);
     }
 }

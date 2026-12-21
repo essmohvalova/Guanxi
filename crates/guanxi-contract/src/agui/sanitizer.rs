@@ -5,7 +5,7 @@ use super::PanelValidationError;
 const NON_EVENT_ON_WORDS: [&str; 6] = ["online", "only", "once", "onto", "onward", "onboard"];
 
 /// Strictly sorted ASCII lowercase list of known DOM inline event handler attribute names.
-const KNOWN_HANDLERS: [&str; 113] = [
+const KNOWN_HANDLERS: [&str; 118] = [
     "onabort",
     "onanimationcancel",
     "onanimationend",
@@ -24,9 +24,11 @@ const KNOWN_HANDLERS: [&str; 113] = [
     "onchange",
     "onclick",
     "onclose",
+    "oncommand",
     "oncompositionend",
     "oncompositionstart",
     "oncompositionupdate",
+    "oncontentvisibilityautostatechange",
     "oncontextmenu",
     "oncopy",
     "oncuechange",
@@ -85,6 +87,7 @@ const KNOWN_HANDLERS: [&str; 113] = [
     "onpointermove",
     "onpointerout",
     "onpointerover",
+    "onpointerrawupdate",
     "onpointerup",
     "onpopstate",
     "onprogress",
@@ -94,6 +97,8 @@ const KNOWN_HANDLERS: [&str; 113] = [
     "onresize",
     "onscroll",
     "onscrollend",
+    "onscrollsnapchange",
+    "onscrollsnapchanging",
     "onsearch",
     "onsecuritypolicyviolation",
     "onseeked",
@@ -831,6 +836,22 @@ mod tests {
                 "KNOWN_HANDLERS must be strictly sorted: {:?} >= {:?}",
                 pair[0],
                 pair[1]
+            );
+        }
+        for handler in [
+            "oncommand",
+            "oncontentvisibilityautostatechange",
+            "onpointerrawupdate",
+            "onscrollsnapchange",
+            "onscrollsnapchanging",
+        ] {
+            assert!(
+                KNOWN_HANDLERS.binary_search(&handler).is_ok(),
+                "missing handler {handler}"
+            );
+            assert!(
+                validate_safe_panel_text(&format!("{handler}=alert(1)")).is_err(),
+                "expected rejection for {handler}=alert(1)"
             );
         }
     }

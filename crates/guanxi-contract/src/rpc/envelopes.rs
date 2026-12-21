@@ -109,12 +109,29 @@ impl<'de> Deserialize<'de> for RpcErrorObject {
 }
 
 /// Validation error returned by `RpcRequest::validate`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The custom `Debug` implementation redacts `InvalidJsonRpcVersion` payloads so untrusted
+/// wire values never leak into diagnostic logs or panic output.
+#[derive(Clone, PartialEq, Eq)]
 pub enum RpcValidationError {
     InvalidJsonRpcVersion(String),
     EmptyMethod,
     InvalidMethod,
     InvalidParamsType,
+}
+
+impl fmt::Debug for RpcValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidJsonRpcVersion(_) => f
+                .debug_tuple("InvalidJsonRpcVersion")
+                .field(&REDACTED_DEBUG)
+                .finish(),
+            Self::EmptyMethod => f.write_str("EmptyMethod"),
+            Self::InvalidMethod => f.write_str("InvalidMethod"),
+            Self::InvalidParamsType => f.write_str("InvalidParamsType"),
+        }
+    }
 }
 
 impl fmt::Display for RpcValidationError {
@@ -163,7 +180,7 @@ fn nullable_rpc_id_schema(generator: &mut SchemaGenerator) -> Schema {
 ///   `system.shutdown`). Explicit `Some(v)` in `validate()` must be a JSON object or array.
 /// - The custom `Debug` implementation redacts `params` so raw untrusted arguments never leak
 ///   into diagnostic logs or panic output.
-#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, JsonSchema)]
 pub struct RpcRequest {
     #[schemars(schema_with = "jsonrpc_v2_const_schema")]
     pub jsonrpc: String,
@@ -172,6 +189,53 @@ pub struct RpcRequest {
     pub method: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<serde_json::Value>,
+}
+
+impl<'de> Deserialize<'de> for RpcRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let mut map = deserialize_strict_unique_map(deserializer)?;
+        let jsonrpc = match map.remove("jsonrpc") {
+            Some(serde_json::Value::String(s)) => s,
+            Some(_) => {
+                return Err(de::Error::custom("invalid field `jsonrpc` in RpcRequest"));
+            }
+            None => {
+                return Err(de::Error::custom("missing field `jsonrpc` in RpcRequest"));
+            }
+        };
+        let id = match map.remove("id") {
+            None => RpcRequestId::Missing,
+            Some(serde_json::Value::Null) => RpcRequestId::Null,
+            Some(val) => {
+                let rpc_id: RpcId = serde_json::from_value(val)
+                    .map_err(|_| de::Error::custom("invalid field `id` in RpcRequest"))?;
+                RpcRequestId::Value(rpc_id)
+            }
+        };
+        let method = match map.remove("method") {
+            Some(serde_json::Value::String(s)) => s,
+            Some(_) => {
+                return Err(de::Error::custom("invalid field `method` in RpcRequest"));
+            }
+            None => {
+                return Err(de::Error::custom("missing field `method` in RpcRequest"));
+            }
+        };
+        // Preserve v0.9 relaxation: wire `"params": null` deserializes to `None`.
+        let params = match map.remove("params") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(val) => Some(val),
+        };
+        Ok(Self {
+            jsonrpc,
+            id,
+            method,
+            params,
+        })
+    }
 }
 
 impl fmt::Debug for RpcRequest {
@@ -516,7 +580,7 @@ mod tests {
         assert!(err_json.contains(canary));
         assert!(err_json.contains(msg_canary));
 
-        // Oversized untrusted jsonrpc version must never be echoed in Display or Deserialize error
+        // Oversized untrusted jsonrpc version must never be echoed in Display, Debug, or Deserialize error
         let huge_ver = "V".repeat(10_000);
         let bad_ver_err = RpcRequest {
             jsonrpc: huge_ver.clone(),
@@ -527,6 +591,9 @@ mod tests {
         .validate()
         .unwrap_err();
         assert!(!bad_ver_err.to_string().contains(&huge_ver));
+        assert!(!format!("{bad_ver_err:?}").contains(&huge_ver));
+        assert!(!format!("{bad_ver_err:#?}").contains(&huge_ver));
+        assert!(format!("{bad_ver_err:?}").contains("<redacted>"));
 
         let bad_resp_err = serde_json::from_str::<RpcResponse>(&format!(
             r#"{{"jsonrpc":"{huge_ver}","id":1,"result":true}}"#
@@ -577,6 +644,30 @@ mod tests {
             serde_json::from_str::<RpcRequestId>("null").unwrap(),
             RpcRequestId::Null
         );
+
+        // Unique top-level keys (including unknown keys) and unique nested keys in `params` (CR1-A-10)
+        for dup_req in [
+            r#"{"jsonrpc":"2.0","jsonrpc":"2.0","id":1,"method":"system.health"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"id":2,"method":"system.health"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"system.health","method":"system.version"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"system.health","params":{"a":1},"params":{"b":2}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"system.health","future":1,"future":2}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"policy.evaluate","params":{"a":1,"a":2}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"policy.evaluate","params":{"nested":{"k":1,"k":2}}}"#,
+            r#"["2.0",1,"system.health",null]"#,
+        ] {
+            assert!(
+                serde_json::from_str::<RpcRequest>(dup_req).is_err(),
+                "expected duplicate/non-map rejection for RpcRequest {dup_req}"
+            );
+        }
+        // Unique unknown N-1 top-level fields remain ignored
+        let n_minus_1: RpcRequest = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":5,"method":"system.health","params":null,"future_meta":"ok"}"#,
+        )
+        .unwrap();
+        assert_eq!(n_minus_1.id, RpcRequestId::Value(RpcId::Number(5)));
+        assert!(n_minus_1.params.is_none());
     }
 
     #[test]

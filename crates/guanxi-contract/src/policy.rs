@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::task_handoff::TaskId;
 use crate::vault_ipc::{DataSensitivityClass, VaultRef};
-use crate::{is_js_safe_u64, MAX_SAFE_JS_INT, REDACTED_DEBUG};
+use crate::{is_clean_identifier, is_js_safe_u64, MAX_SAFE_JS_INT, REDACTED_DEBUG};
+
+/// Maximum UTF-8 byte length for `grant_id` / `requested_grant_id` in [`mint_subgrant`].
+const MAX_GRANT_ID_LEN: usize = 256;
 
 /// Monotonic action trust levels (`L0` read-only .. `L4` biometric approval).
 ///
@@ -248,7 +251,10 @@ pub struct SubgrantRequest {
 }
 
 /// Deterministic error returned when [`mint_subgrant`] rejects a delegation request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The custom `Debug` implementation redacts raw path payloads (`InvalidPath.path` and
+/// `PathOutsideParentScope.requested_path`) while keeping fields lossless for programmatic checks.
+#[derive(Clone, PartialEq, Eq)]
 pub enum PolicyError {
     InvalidGrantId(String),
     TrustEscalation {
@@ -268,6 +274,38 @@ pub enum PolicyError {
     PathOutsideParentScope {
         requested_path: String,
     },
+}
+
+impl fmt::Debug for PolicyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidGrantId(reason) => f.debug_tuple("InvalidGrantId").field(reason).finish(),
+            Self::TrustEscalation { parent, requested } => f
+                .debug_struct("TrustEscalation")
+                .field("parent", parent)
+                .field("requested", requested)
+                .finish(),
+            Self::BudgetExceeded => f.write_str("BudgetExceeded"),
+            Self::UnsafeJsInteger(field) => f.debug_tuple("UnsafeJsInteger").field(field).finish(),
+            Self::TtlExceeded {
+                parent_expires_at_ms,
+                requested_expires_at_ms,
+            } => f
+                .debug_struct("TtlExceeded")
+                .field("parent_expires_at_ms", parent_expires_at_ms)
+                .field("requested_expires_at_ms", requested_expires_at_ms)
+                .finish(),
+            Self::InvalidPath { side, .. } => f
+                .debug_struct("InvalidPath")
+                .field("side", side)
+                .field("path", &REDACTED_DEBUG)
+                .finish(),
+            Self::PathOutsideParentScope { .. } => f
+                .debug_struct("PathOutsideParentScope")
+                .field("requested_path", &REDACTED_DEBUG)
+                .finish(),
+        }
+    }
 }
 
 impl fmt::Display for PolicyError {
@@ -318,20 +356,14 @@ pub fn mint_subgrant(
     parent: &GrantToken,
     req: &SubgrantRequest,
 ) -> Result<GrantToken, PolicyError> {
-    if parent.grant_id.is_empty()
-        || parent.grant_id.trim() != parent.grant_id
-        || parent.grant_id.chars().any(char::is_control)
-    {
+    if !is_clean_identifier(&parent.grant_id, MAX_GRANT_ID_LEN) {
         return Err(PolicyError::InvalidGrantId(
-            "parent.grant_id must be non-empty, trimmed, and free of control characters".into(),
+            "parent.grant_id must be non-empty, <= 256 bytes, trimmed, and free of control characters".into(),
         ));
     }
-    if req.requested_grant_id.is_empty()
-        || req.requested_grant_id.trim() != req.requested_grant_id
-        || req.requested_grant_id.chars().any(char::is_control)
-    {
+    if !is_clean_identifier(&req.requested_grant_id, MAX_GRANT_ID_LEN) {
         return Err(PolicyError::InvalidGrantId(
-            "requested_grant_id must be non-empty, trimmed, and free of control characters".into(),
+            "requested_grant_id must be non-empty, <= 256 bytes, trimmed, and free of control characters".into(),
         ));
     }
     if req.requested_grant_id == parent.grant_id {
@@ -586,6 +618,18 @@ mod tests {
             mint_subgrant(&ctrl_parent, &ok_req),
             Err(PolicyError::InvalidGrantId(_))
         ));
+        let mut oversized_parent = parent.clone();
+        oversized_parent.grant_id = "g".repeat(MAX_GRANT_ID_LEN + 1);
+        assert!(matches!(
+            mint_subgrant(&oversized_parent, &ok_req),
+            Err(PolicyError::InvalidGrantId(_))
+        ));
+        let mut oversized_req = ok_req.clone();
+        oversized_req.requested_grant_id = "c".repeat(MAX_GRANT_ID_LEN + 1);
+        assert!(matches!(
+            mint_subgrant(&parent, &oversized_req),
+            Err(PolicyError::InvalidGrantId(_))
+        ));
 
         // JS-safe integer enforcement on req.budget and req.expires_at_ms
         let mut unsafe_budget_parent = parent.clone();
@@ -609,19 +653,23 @@ mod tests {
         expired_child_req.expires_at_ms = Some(1);
         assert!(mint_subgrant(&no_ttl_parent, &expired_child_req).is_ok());
 
-        // PolicyError::Display must not echo raw untrusted paths
+        // PolicyError::Display and Debug must not echo raw untrusted paths
         let path_canary = "/secret/CANARY_4111_PATH";
-        let inv_disp = PolicyError::InvalidPath {
+        let inv_err = PolicyError::InvalidPath {
             side: "request.allowed_paths",
             path: path_canary.into(),
-        }
-        .to_string();
-        assert!(!inv_disp.contains(path_canary));
-        let out_disp = PolicyError::PathOutsideParentScope {
+        };
+        assert!(!inv_err.to_string().contains(path_canary));
+        assert!(!format!("{inv_err:?}").contains(path_canary));
+        assert!(!format!("{inv_err:#?}").contains(path_canary));
+        assert!(format!("{inv_err:?}").contains("<redacted>"));
+        let out_err = PolicyError::PathOutsideParentScope {
             requested_path: path_canary.into(),
-        }
-        .to_string();
-        assert!(!out_disp.contains(path_canary));
+        };
+        assert!(!out_err.to_string().contains(path_canary));
+        assert!(!format!("{out_err:?}").contains(path_canary));
+        assert!(!format!("{out_err:#?}").contains(path_canary));
+        assert!(format!("{out_err:?}").contains("<redacted>"));
 
         // Trust escalation
         let mut req = ok_req.clone();

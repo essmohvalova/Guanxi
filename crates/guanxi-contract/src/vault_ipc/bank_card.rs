@@ -79,21 +79,47 @@ pub fn is_sensitive_card_field(field_hint: &str) -> bool {
     false
 }
 
+fn fold_cyrillic_homoglyph_for_field(
+    ch: char,
+    prev_raw: Option<char>,
+    next_raw: Option<char>,
+) -> char {
+    let is_latin_cvv_neighbor = |c: char| matches!(c, 'v' | 'V' | 's' | 'S' | 'c' | 'C');
+    if matches!(ch, '\u{0421}' | '\u{0441}')
+        && (prev_raw.is_some_and(is_latin_cvv_neighbor)
+            || next_raw.is_some_and(is_latin_cvv_neighbor))
+    {
+        if ch == '\u{0421}' {
+            'C'
+        } else {
+            'c'
+        }
+    } else {
+        ch
+    }
+}
+
 fn tokenize_field_hint(hint: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
+    let mut prev_raw: Option<char> = None;
     let mut prev_was_lower = false;
     let mut prev_was_upper = false;
     let mut prev_was_digit = false;
     let mut chars = hint.chars().peekable();
 
     while let Some(raw_ch) = chars.next() {
-        let ch = normalize_fullwidth_digit(raw_ch);
+        let next_raw = chars.peek().copied();
+        let ch = fold_cyrillic_homoglyph_for_field(
+            normalize_fullwidth_digit(raw_ch),
+            prev_raw,
+            next_raw,
+        );
         if ch.is_alphanumeric() {
             let is_digit = ch.is_ascii_digit();
             let is_upper = ch.is_uppercase();
             let is_lower = ch.is_lowercase();
-            let next_is_lower = chars.peek().is_some_and(|next| next.is_lowercase());
+            let next_is_lower = next_raw.is_some_and(|next| next.is_lowercase());
             let split_camel = is_upper
                 && !current.is_empty()
                 && ((prev_was_lower || prev_was_digit) || (prev_was_upper && next_is_lower));
@@ -117,6 +143,7 @@ fn tokenize_field_hint(hint: &str) -> Vec<String> {
             prev_was_upper = false;
             prev_was_digit = false;
         }
+        prev_raw = Some(raw_ch);
     }
     if !current.is_empty() {
         tokens.push(current);
@@ -257,30 +284,36 @@ impl PanWindow {
 
         let start = usize::from(self.groups[0].0);
         let mut total = 0usize;
+        let mut has_non_hyphen_internal = false;
         for win_end in 0..self.group_count {
             let g = self.groups[win_end];
             total += usize::from(g.1);
             if total > 19 {
                 break;
             }
-            if total < 13 {
-                continue;
+            if total >= 13 {
+                let right_allowed = if win_end + 1 < self.group_count {
+                    match g.2 {
+                        SepKind::None | SepKind::Space | SepKind::SoftSingle => true,
+                        // For pure hyphenated chains, reject balanced 20+ digit keys (`4-4-4-4-4`)
+                        // while catching mixed space+hyphen PANs (`4 4 4 4-1234`, `4 4 4 4-2028`)
+                        // and `-MM/YY` (`len == 2`) / `-CVV` (`len == 3`) suffixes.
+                        SepKind::Hyphen => {
+                            has_non_hyphen_internal || matches!(self.groups[win_end + 1].1, 2 | 3)
+                        }
+                    }
+                } else {
+                    at_run_end
+                };
+                if right_allowed {
+                    let is_multi_group = win_end > 0;
+                    if is_valid_card_pan(&self.digits[start..start + total], is_multi_group) {
+                        return true;
+                    }
+                }
             }
-            let right_allowed = if win_end + 1 < self.group_count {
-                match g.2 {
-                    SepKind::None | SepKind::Space | SepKind::SoftSingle => true,
-                    // For hyphenated chains, reject balanced 20+ digit keys (`4-4-4-4-4`) while
-                    // catching `-MM/YY` (`len == 2`) and `-CVV` (`len == 3`) suffixes.
-                    SepKind::Hyphen => matches!(self.groups[win_end + 1].1, 2 | 3),
-                }
-            } else {
-                at_run_end
-            };
-            if right_allowed {
-                let is_multi_group = win_end > 0;
-                if is_valid_card_pan(&self.digits[start..start + total], is_multi_group) {
-                    return true;
-                }
+            if matches!(g.2, SepKind::Space | SepKind::SoftSingle) {
+                has_non_hyphen_internal = true;
             }
         }
         false
@@ -496,8 +529,15 @@ fn scan_pan_separator(text: &str, start: usize) -> (SepKind, usize, Option<char>
 fn is_pan_space_or_zw_char(ch: char) -> bool {
     matches!(
         ch,
-        ' ' | '\t' | '\u{00A0}' | '\u{2009}' | '\u{202F}' | '\u{200B}'
-            ..='\u{200D}' | '\u{2060}' | '\u{FEFF}'
+        ' ' | '\t'
+            | '\u{00A0}'
+            | '\u{2002}'
+            | '\u{2003}'
+            | '\u{2009}'
+            | '\u{200A}'
+            | '\u{202F}'
+            | '\u{3000}'
+            | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'
     )
 }
 
@@ -505,7 +545,13 @@ fn is_pan_space_or_zw_char(ch: char) -> bool {
 fn is_pan_hyphen_char(ch: char) -> bool {
     matches!(
         ch,
-        '-' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}'
+        '-' | '\u{00AD}'
+            | '\u{2010}'
+            | '\u{2011}'
+            | '\u{2012}'
+            | '\u{2013}'
+            | '\u{2014}'
+            | '\u{2212}'
     )
 }
 
@@ -570,14 +616,10 @@ fn matches_known_card_iin(digits: &[u8], is_multi_group: bool) -> bool {
     if (3528..=3589).contains(&p4) && (16..=19).contains(&len) {
         return true;
     }
-    // Maestro: standard ISO/IEC 7812 prefixes (`50` requires len 16..=19 or card separator so
-    // contiguous 13-digit RU OGRNs starting with `50` do not false-positive).
-    if (matches!(
-        p4,
-        5018 | 5020 | 5038 | 5893 | 6304 | 6759 | 6761 | 6762 | 6763
-    ) || p6 == 639_002
-        || p2 == 67
-        || (56..=58).contains(&p2))
+    // Maestro: standard ISO/IEC 7812 prefixes (`50`, including `5018`/`5020`/`5038`, requires
+    // len 16..=19 or card separator so contiguous 13-digit RU OGRNs starting with `50` do not
+    // false-positive).
+    if (p4 == 6304 || p6 == 639_002 || p2 == 67 || (56..=58).contains(&p2))
         && (13..=19).contains(&len)
     {
         return true;
@@ -618,28 +660,66 @@ pub(super) fn passes_luhn_str(digits: &str) -> bool {
     passes_luhn_digits(&buf[..digits.len()])
 }
 
-/// Builds a lowercased scan string normalizing fullwidth digits (`０..９` -> `0..9`) and folding
-/// Cyrillic homoglyph `С/с` -> `c` strictly when adjacent to Latin `'v' | 's' | 'c'` (catching
-/// spoofed `СVV`/`СVС`/`СSC` without altering unrelated Russian prose).
-fn normalize_for_cvv_scan(text: &str) -> String {
-    let chars: Vec<char> = text
-        .chars()
-        .flat_map(char::to_lowercase)
-        .map(normalize_fullwidth_digit)
-        .collect();
-    let mut out = String::with_capacity(text.len());
-    for (idx, &ch) in chars.iter().enumerate() {
-        if ch == '\u{0441}' {
-            let prev_is_cv = idx > 0 && matches!(chars[idx - 1], 'v' | 's' | 'c');
-            let next_is_cv = idx + 1 < chars.len() && matches!(chars[idx + 1], 'v' | 's' | 'c');
-            if prev_is_cv || next_is_cv {
-                out.push('c');
+#[inline]
+fn is_cvv_zw_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'
+    )
+}
+
+#[inline]
+fn lowercase_single_char(ch: char) -> Option<char> {
+    let mut lc = ch.to_lowercase();
+    let first = lc.next()?;
+    if lc.next().is_some() {
+        None
+    } else {
+        Some(first)
+    }
+}
+
+/// Zero-heap-allocation matcher for one CVV keyword starting at `start` in `text`.
+///
+/// Skips invisible zero-width/soft-hyphen chars inside keywords (e.g. `"C\u{200B}VV: 123"`) and
+/// folds Cyrillic homoglyph `С/с` -> `c` strictly when adjacent to keyword Latin `'v' | 's' | 'c'`
+/// so spoofed `СVV`/`СVС`/`СSC` match without altering unrelated Russian prose.
+fn match_cvv_keyword_at(text: &str, start: usize, kw: &str) -> Option<usize> {
+    let mut cursor = start;
+    let mut kw_chars = kw.chars().peekable();
+    let mut prev_kw: Option<char> = None;
+    let mut matched_any = false;
+
+    while let Some(expected) = kw_chars.next() {
+        let raw_ch = loop {
+            let ch = text[cursor..].chars().next()?;
+            if matched_any && is_cvv_zw_char(ch) {
+                cursor += ch.len_utf8();
                 continue;
             }
+            break ch;
+        };
+
+        let mut lc = lowercase_single_char(raw_ch)?;
+        if expected == 'c' && lc == '\u{0441}' {
+            let prev_is_cv = prev_kw.is_some_and(|p| matches!(p, 'v' | 's' | 'c'));
+            let next_is_cv = kw_chars
+                .peek()
+                .copied()
+                .is_some_and(|n| matches!(n, 'v' | 's' | 'c'));
+            if prev_is_cv || next_is_cv {
+                lc = 'c';
+            }
         }
-        out.push(ch);
+        if lc != expected {
+            return None;
+        }
+        cursor += raw_ch.len_utf8();
+        prev_kw = Some(expected);
+        matched_any = true;
     }
-    out
+
+    Some(cursor)
 }
 
 fn contains_cvv_candidate(text: &str) -> bool {
@@ -655,50 +735,61 @@ fn contains_cvv_candidate(text: &str) -> bool {
         "код с оборота",
     ];
 
-    let lower = normalize_for_cvv_scan(text);
-    for kw in KEYWORDS {
-        let mut search_from = 0;
-        while let Some(rel) = lower[search_from..].find(kw) {
-            let start = search_from + rel;
-            let end = start + kw.len();
-            let left_ok = prev_char(&lower, start).is_none_or(|c| !c.is_alphanumeric());
-            let right_ok = next_char(&lower, end).is_none_or(|c| !c.is_alphanumeric());
-            if left_ok
-                && right_ok
-                && (has_nearby_cvv_digits(&lower[end..])
-                    || has_preceding_cvv_digits(&lower[..start]))
-            {
-                return true;
-            }
-            if let Some(ch) = lower[start..].chars().next() {
-                search_from = start + ch.len_utf8();
-            } else {
-                break;
+    let mut prev_ch: Option<char> = None;
+    for (start, ch) in text.char_indices() {
+        let left_ok = prev_ch.is_none_or(|c| !c.is_alphanumeric());
+        if left_ok
+            && matches!(
+                ch,
+                'c' | 'C' | '\u{0441}' | '\u{0421}' | 's' | 'S' | 'к' | 'К'
+            )
+        {
+            for kw in KEYWORDS {
+                if let Some(end) = match_cvv_keyword_at(text, start, kw) {
+                    let right_ok = next_char(text, end).is_none_or(|c| !c.is_alphanumeric());
+                    if right_ok
+                        && (has_nearby_cvv_digits(&text[end..])
+                            || has_preceding_cvv_digits(&text[..start]))
+                    {
+                        return true;
+                    }
+                }
             }
         }
+        prev_ch = Some(ch);
     }
     false
 }
 
 fn is_cvv_punct(ch: char) -> bool {
     ch.is_whitespace()
+        || is_cvv_zw_char(ch)
         || matches!(
             ch,
-            ':' | '='
-                | '-'
-                | '#'
-                | '('
-                | ')'
-                | '['
-                | ']'
-                | ','
-                | ';'
-                | '"'
-                | '\''
-                | '*'
-                | '`'
-                | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'
+            ':' | '=' | '-' | '#' | '(' | ')' | '[' | ']' | ',' | ';' | '"' | '\'' | '*' | '`'
         )
+}
+
+fn strip_cvv_bridge_word(rest: &str) -> Option<usize> {
+    for bw in ["is", "code", "код"] {
+        let mut cursor = 0usize;
+        let mut matched = true;
+        for expected in bw.chars() {
+            let Some(ch) = rest[cursor..].chars().next() else {
+                matched = false;
+                break;
+            };
+            if lowercase_single_char(ch) != Some(expected) {
+                matched = false;
+                break;
+            }
+            cursor += ch.len_utf8();
+        }
+        if matched && rest[cursor..].chars().next().is_some_and(is_cvv_punct) {
+            return Some(cursor);
+        }
+    }
+    None
 }
 
 fn has_nearby_cvv_digits(after_kw: &str) -> bool {
@@ -710,11 +801,11 @@ fn has_nearby_cvv_digits(after_kw: &str) -> bool {
         let Some(ch) = after_kw[cursor..].chars().next() else {
             break;
         };
-        if ch.is_ascii_digit() {
+        if as_normalized_ascii_digit(ch).is_some() {
             let mut end = cursor;
             let mut count = 0usize;
             for (rel, d_ch) in after_kw[cursor..].char_indices() {
-                if d_ch.is_ascii_digit() {
+                if as_normalized_ascii_digit(d_ch).is_some() {
                     count += 1;
                     end = cursor + rel + d_ch.len_utf8();
                 } else {
@@ -734,17 +825,7 @@ fn has_nearby_cvv_digits(after_kw: &str) -> bool {
         }
         // Allow bounded bridge words such as `cvv is 123`, `cvv code: 123`, `cvv-код: 123`.
         if bridge_words < 2 {
-            let rest = &after_kw[cursor..];
-            let mut matched_bridge = None;
-            for bw in ["is", "code", "код"] {
-                if let Some(after_bw) = rest.strip_prefix(bw) {
-                    if after_bw.chars().next().is_some_and(is_cvv_punct) {
-                        matched_bridge = Some(bw.len());
-                        break;
-                    }
-                }
-            }
-            if let Some(bw_len) = matched_bridge {
+            if let Some(bw_len) = strip_cvv_bridge_word(&after_kw[cursor..]) {
                 cursor += bw_len;
                 skipped += bw_len;
                 bridge_words += 1;
@@ -757,24 +838,35 @@ fn has_nearby_cvv_digits(after_kw: &str) -> bool {
 }
 
 fn has_preceding_cvv_digits(before_kw: &str) -> bool {
-    let trimmed = before_kw.trim_end_matches(is_cvv_punct);
-    if trimmed.len() == before_kw.len() {
-        return false;
-    }
-    let bytes = trimmed.as_bytes();
-    let mut start = bytes.len();
-    while start > 0 && bytes[start - 1].is_ascii_digit() {
-        start -= 1;
-    }
-    let count = bytes.len() - start;
-    if !(3..=4).contains(&count) {
-        return false;
-    }
-    prev_char(trimmed, start).is_none_or(|c| !c.is_alphanumeric())
-}
+    let mut rev = before_kw.chars().rev();
+    let mut skipped = 0usize;
 
-fn prev_char(s: &str, byte_idx: usize) -> Option<char> {
-    s[..byte_idx].chars().next_back()
+    while let Some(ch) = rev.next() {
+        if as_normalized_ascii_digit(ch).is_some() {
+            if skipped == 0 {
+                return false;
+            }
+            let mut count = 1usize;
+            let mut left_ok = true;
+            for d_ch in rev {
+                if as_normalized_ascii_digit(d_ch).is_some() {
+                    count += 1;
+                    if count > 4 {
+                        return false;
+                    }
+                } else {
+                    left_ok = !d_ch.is_alphanumeric();
+                    break;
+                }
+            }
+            return (3..=4).contains(&count) && left_ok;
+        }
+        if skipped >= 24 || !(is_cvv_punct(ch) || ch == '/') {
+            return false;
+        }
+        skipped += 1;
+    }
+    false
 }
 
 fn next_char(s: &str, byte_idx: usize) -> Option<char> {
@@ -824,6 +916,17 @@ mod tests {
         let maestro_56 = make_luhn_card("561234", 16);
         let maestro_639 = make_luhn_card("639002", 16);
         let maestro_50_13 = make_luhn_card("502770", 13);
+        let maestro_5018_13 = make_luhn_card("501800", 13);
+        let maestro_5020_13 = make_luhn_card("502000", 13);
+        let maestro_5038_13 = make_luhn_card("503800", 13);
+        let maestro_5018_16 = make_luhn_card("501800", 16);
+        let maestro_5018_13_spaced = format!(
+            "{} {} {} {}",
+            &maestro_5018_13[0..4],
+            &maestro_5018_13[4..8],
+            &maestro_5018_13[8..12],
+            &maestro_5018_13[12..13]
+        );
 
         let spaced_visa = format!(
             "{} {} {} {} 12/28",
@@ -892,6 +995,20 @@ mod tests {
             &visa[8..12],
             &visa[12..16]
         );
+        let mixed_sep_4 = format!(
+            "{} {} {} {}-1234",
+            &visa[0..4],
+            &visa[4..8],
+            &visa[8..12],
+            &visa[12..16]
+        );
+        let mixed_sep_year = format!(
+            "{} {} {} {}-2028",
+            &visa[0..4],
+            &visa[4..8],
+            &visa[8..12],
+            &visa[12..16]
+        );
         let exp_right_boundary = format!(
             "{} {} {} {}exp12/28",
             &visa[0..4],
@@ -909,6 +1026,8 @@ mod tests {
             diners,
             diners_36,
             maestro_50_16,
+            maestro_5018_16,
+            maestro_5018_13_spaced,
             maestro_56,
             maestro_639,
             spaced_visa,
@@ -918,6 +1037,20 @@ mod tests {
             to_fullwidth(&visa),
             format!(
                 "{}\u{202F}{}\u{202F}{}\u{202F}{}",
+                &visa[0..4],
+                &visa[4..8],
+                &visa[8..12],
+                &visa[12..16]
+            ),
+            format!(
+                "{}\u{3000}{}\u{2002}{}\u{2003}{}\u{200A}",
+                &visa[0..4],
+                &visa[4..8],
+                &visa[8..12],
+                &visa[12..16]
+            ),
+            format!(
+                "{}\u{00AD}{}\u{2212}{}\u{00AD}{}",
                 &visa[0..4],
                 &visa[4..8],
                 &visa[8..12],
@@ -970,6 +1103,8 @@ mod tests {
             dashed_with_cvv,
             prefixed_dashed,
             mixed_sep_cvv,
+            mixed_sep_4,
+            mixed_sep_year,
             exp_right_boundary,
             format!(
                 "{} {} {} {}",
@@ -979,6 +1114,8 @@ mod tests {
                 &maestro_50_13[12..13]
             ),
             "CVV: 123".into(),
+            "C\u{200B}VV: 123".into(),
+            "123/cvv".into(),
             "CVV: **123**".into(),
             "123 (CVV)".into(),
             "cvc2=4567".into(),
@@ -1041,6 +1178,9 @@ mod tests {
             "cvv 12345",
             "500100732259",           // 12-digit RU INN
             &maestro_50_13,           // 13-digit contiguous RU OGRN starting with 50
+            &maestro_5018_13,         // 13-digit contiguous RU OGRN starting with 5018
+            &maestro_5020_13,         // 13-digit contiguous RU OGRN starting with 5020
+            &maestro_5038_13,         // 13-digit contiguous RU OGRN starting with 5038
             "2.16.840.1.101.3.4.2.1", // OID
         ] {
             assert!(
@@ -1066,6 +1206,9 @@ mod tests {
             "card_exp",
             "primary_account_number",
             "cVV",
+            "\u{0441}vv",
+            "\u{0421}VV",
+            "\u{0441}sc",
             "card1number",
             "cvv",
             "cvc",
@@ -1101,6 +1244,10 @@ mod tests {
             "account_id",
             "cardholder",
             "cardholder_name",
+            "сервис",
+            "список",
+            "статус",
+            "свойство",
         ] {
             assert!(
                 !is_sensitive_card_field(benign),

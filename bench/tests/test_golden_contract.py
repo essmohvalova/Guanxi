@@ -315,9 +315,26 @@ class TestGoldenContractV09(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 assert_handoff_envelope_valid(self, bad)
 
-        # 4. Invalid regex pattern & invalid VaultRef (including trailing newline)
+        # 4. Invalid regex pattern, ECMA-262 `$` end-anchor parity, & VaultRef
         with self.assertRaises(SchemaError):
             validate_against_schema(self.schema, {"pattern": "["}, 42)
+        for pattern, good, bad in (
+            (r"^abc\\$", "abc\\", "abc\\\n"),
+            ("^(a$|b$)", "a", "a\n"),
+            ("(^a$)", "a", "a\n"),
+            (r"^a\$", "a$", "a"),
+            ("[a$]", "$", "b"),
+        ):
+            pat_schema = {"type": "string", "pattern": pattern}
+            self.assertEqual(
+                validate_against_schema(self.schema, pat_schema, good),
+                [],
+                f"expected pattern {pattern!r} to match {good!r}",
+            )
+            self.assertTrue(
+                validate_against_schema(self.schema, pat_schema, bad),
+                f"expected pattern {pattern!r} to reject {bad!r}",
+            )
         self.assertTrue(
             validate_against_def(self.schema, "VaultRef", "vault://../../etc/passwd")
         )

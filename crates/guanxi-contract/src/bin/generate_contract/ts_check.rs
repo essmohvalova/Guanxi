@@ -256,12 +256,69 @@ fn unescape_single_quoted_key(raw: &str) -> Result<String, String> {
     Ok(out)
 }
 
-fn is_followed_by_colon_or_opt_colon(bytes: &[u8], mut idx: usize) -> bool {
+fn consume_colon_or_opt_colon(bytes: &[u8], mut idx: usize) -> Option<usize> {
     while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
         idx += 1;
     }
-    (idx < bytes.len() && bytes[idx] == b':')
-        || (idx + 1 < bytes.len() && bytes[idx] == b'?' && bytes[idx + 1] == b':')
+    if idx < bytes.len() && bytes[idx] == b':' {
+        Some(idx + 1)
+    } else if idx + 1 < bytes.len() && bytes[idx] == b'?' && bytes[idx + 1] == b':' {
+        Some(idx + 2)
+    } else {
+        None
+    }
+}
+
+struct BraceFrame {
+    depth: usize,
+    ternary_depth: usize,
+}
+
+struct KeyBraceFrame {
+    keys: BTreeSet<String>,
+    depth: usize,
+    ternary_depth: usize,
+}
+
+#[inline]
+fn at_object_prop_line_boundary(stack: &[BraceFrame], prev_was_op: bool) -> bool {
+    !prev_was_op
+        && stack
+            .last()
+            .is_some_and(|frame| frame.depth == 0 && frame.ternary_depth == 0)
+}
+
+#[inline]
+fn at_key_object_prop_line_boundary(stack: &[KeyBraceFrame], prev_was_op: bool) -> bool {
+    !prev_was_op
+        && stack
+            .last()
+            .is_some_and(|frame| frame.depth == 0 && frame.ternary_depth == 0)
+}
+
+#[inline]
+fn active_ternary_depth(stack: &[BraceFrame], root_ternary_depth: usize) -> usize {
+    stack.last().map_or(root_ternary_depth, |f| f.ternary_depth)
+}
+
+#[inline]
+fn active_ternary_depth_mut<'a>(
+    stack: &'a mut [BraceFrame],
+    root_ternary_depth: &'a mut usize,
+) -> &'a mut usize {
+    stack
+        .last_mut()
+        .map_or(root_ternary_depth, |f| &mut f.ternary_depth)
+}
+
+#[inline]
+fn active_key_ternary_depth_mut<'a>(
+    stack: &'a mut [KeyBraceFrame],
+    root_ternary_depth: &'a mut usize,
+) -> &'a mut usize {
+    stack
+        .last_mut()
+        .map_or(root_ternary_depth, |f| &mut f.ternary_depth)
 }
 
 /// Static self-check verifying auto-generated header, valid comments/strings, zero `any` tokens
@@ -400,13 +457,15 @@ fn find_word_boundary_keyword(src: &str, keyword: &str) -> Vec<usize> {
 fn check_no_forbidden_any_tokens(stripped: &str) -> Result<(), String> {
     let bytes = stripped.as_bytes();
     let mut i = 0;
-    let mut stack: Vec<usize> = Vec::new(); // nested non-brace depth per `{`
+    let mut stack: Vec<BraceFrame> = Vec::new();
+    let mut root_ternary_depth = 0usize;
     let mut expect_prop_key = false;
+    let mut prev_was_op = false;
 
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\n' {
-            if stack.last().is_some_and(|&depth| depth == 0) {
+            if at_object_prop_line_boundary(&stack, prev_was_op) {
                 expect_prop_key = true;
             }
             i += 1;
@@ -417,43 +476,92 @@ fn check_no_forbidden_any_tokens(stripped: &str) -> Result<(), String> {
             continue;
         }
         if b == b'{' {
-            stack.push(0);
+            stack.push(BraceFrame {
+                depth: 0,
+                ternary_depth: 0,
+            });
             expect_prop_key = true;
+            prev_was_op = false;
             i += 1;
             continue;
         }
         if b == b'}' {
             stack.pop();
             expect_prop_key = false;
-            i += 1;
-            continue;
-        }
-        if !expect_prop_key {
-            if matches!(b, b'<' | b'(' | b'[') {
-                if let Some(depth) = stack.last_mut() {
-                    *depth = depth.saturating_add(1);
-                }
-                i += 1;
-                continue;
-            }
-            if matches!(b, b'>' | b')' | b']') {
-                if let Some(depth) = stack.last_mut() {
-                    *depth = depth.saturating_sub(1);
-                }
-                i += 1;
-                continue;
-            }
-        }
-        if (b == b';' || b == b',') && stack.last().is_some_and(|&depth| depth == 0) {
-            expect_prop_key = true;
+            prev_was_op = false;
             i += 1;
             continue;
         }
         if b == b'[' {
-            if let Some(depth) = stack.last_mut() {
-                *depth = depth.saturating_add(1);
+            if let Some(frame) = stack.last_mut() {
+                frame.depth = frame.depth.saturating_add(1);
             }
             expect_prop_key = false;
+            prev_was_op = false;
+            i += 1;
+            continue;
+        }
+        if !expect_prop_key {
+            if matches!(b, b'<' | b'(') {
+                if let Some(frame) = stack.last_mut() {
+                    frame.depth = frame.depth.saturating_add(1);
+                }
+                prev_was_op = false;
+                i += 1;
+                continue;
+            }
+            if matches!(b, b'>' | b')' | b']') {
+                if let Some(frame) = stack.last_mut() {
+                    frame.depth = frame.depth.saturating_sub(1);
+                }
+                prev_was_op = false;
+                i += 1;
+                continue;
+            }
+        }
+        if (b == b';' || b == b',')
+            && stack
+                .last()
+                .is_some_and(|frame| frame.depth == 0 && frame.ternary_depth == 0)
+        {
+            expect_prop_key = true;
+            prev_was_op = false;
+            i += 1;
+            continue;
+        }
+        if b == b'?' {
+            if expect_prop_key
+                && active_ternary_depth(&stack, root_ternary_depth) == 0
+                && stack.last().is_some_and(|frame| frame.depth == 0)
+                && bytes.get(i + 1) == Some(&b':')
+            {
+                expect_prop_key = false;
+                prev_was_op = true;
+                i += 2;
+                continue;
+            }
+            if bytes.get(i + 1) != Some(&b':') {
+                let td = active_ternary_depth_mut(&mut stack, &mut root_ternary_depth);
+                *td = td.saturating_add(1);
+            }
+            expect_prop_key = false;
+            prev_was_op = true;
+            i += 1;
+            continue;
+        }
+        if b == b':' {
+            let td = active_ternary_depth_mut(&mut stack, &mut root_ternary_depth);
+            if *td > 0 {
+                *td -= 1;
+            }
+            expect_prop_key = false;
+            prev_was_op = true;
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'|' | b'&' | b'=') {
+            expect_prop_key = false;
+            prev_was_op = true;
             i += 1;
             continue;
         }
@@ -464,19 +572,35 @@ fn check_no_forbidden_any_tokens(stripped: &str) -> Result<(), String> {
                 i += 1;
             }
             let ident = &stripped[start..i];
-            let at_prop_pos = expect_prop_key && stack.last().is_some_and(|&depth| depth == 0);
-            let is_prop_key = at_prop_pos && is_followed_by_colon_or_opt_colon(bytes, i);
+            let at_prop_pos = expect_prop_key
+                && stack
+                    .last()
+                    .is_some_and(|frame| frame.depth == 0 && frame.ternary_depth == 0);
+            let colon_end = if at_prop_pos {
+                consume_colon_or_opt_colon(bytes, i)
+            } else {
+                None
+            };
+            let is_prop_key = colon_end.is_some();
             if at_prop_pos && ident == "readonly" && !is_prop_key {
                 continue;
             }
             if ident == "any" && !is_prop_key {
                 return Err("generated TypeScript contains forbidden `any` token".to_owned());
             }
-            if (at_prop_pos && is_prop_key) || matches!(ident, "type" | "interface") {
+            if let Some(next_i) = colon_end {
                 expect_prop_key = false;
+                prev_was_op = true;
+                i = next_i;
+            } else if matches!(ident, "type" | "interface") {
+                expect_prop_key = false;
+                prev_was_op = false;
+            } else {
+                prev_was_op = matches!(ident, "extends" | "infer" | "keyof" | "typeof");
             }
             continue;
         }
+        prev_was_op = false;
         i += 1;
     }
 
@@ -490,9 +614,128 @@ fn check_dangling_refs_in_type_decl(
     let bytes = decl.as_bytes();
     let mut i = 0;
     let mut skipped_header_tokens = 0usize;
+    let mut stack: Vec<BraceFrame> = Vec::new();
+    let mut root_ternary_depth = 0usize;
+    let mut expect_prop_key = false;
+    let mut prev_was_op = false;
+    let mut allow_index_param = false;
 
     while i < bytes.len() {
-        if is_ident_start_byte(bytes[i]) {
+        let b = bytes[i];
+        if b == b'\n' {
+            if at_object_prop_line_boundary(&stack, prev_was_op) {
+                expect_prop_key = true;
+            }
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            stack.push(BraceFrame {
+                depth: 0,
+                ternary_depth: 0,
+            });
+            expect_prop_key = true;
+            prev_was_op = false;
+            allow_index_param = false;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            stack.pop();
+            expect_prop_key = false;
+            prev_was_op = false;
+            allow_index_param = false;
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            let is_index_sig_start = expect_prop_key
+                && stack
+                    .last()
+                    .is_some_and(|frame| frame.depth == 0 && frame.ternary_depth == 0);
+            if let Some(frame) = stack.last_mut() {
+                frame.depth = frame.depth.saturating_add(1);
+            }
+            expect_prop_key = false;
+            prev_was_op = false;
+            allow_index_param = is_index_sig_start;
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'<' | b'(') {
+            if let Some(frame) = stack.last_mut() {
+                frame.depth = frame.depth.saturating_add(1);
+            }
+            prev_was_op = false;
+            allow_index_param = false;
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'>' | b')' | b']') {
+            if let Some(frame) = stack.last_mut() {
+                frame.depth = frame.depth.saturating_sub(1);
+            }
+            prev_was_op = false;
+            allow_index_param = false;
+            i += 1;
+            continue;
+        }
+        if (b == b';' || b == b',')
+            && stack
+                .last()
+                .is_some_and(|frame| frame.depth == 0 && frame.ternary_depth == 0)
+        {
+            expect_prop_key = true;
+            prev_was_op = false;
+            allow_index_param = false;
+            i += 1;
+            continue;
+        }
+        if b == b'?' {
+            if expect_prop_key
+                && active_ternary_depth(&stack, root_ternary_depth) == 0
+                && stack.last().is_some_and(|frame| frame.depth == 0)
+                && bytes.get(i + 1) == Some(&b':')
+            {
+                expect_prop_key = false;
+                prev_was_op = true;
+                allow_index_param = false;
+                i += 2;
+                continue;
+            }
+            if bytes.get(i + 1) != Some(&b':') {
+                let td = active_ternary_depth_mut(&mut stack, &mut root_ternary_depth);
+                *td = td.saturating_add(1);
+            }
+            expect_prop_key = false;
+            prev_was_op = true;
+            allow_index_param = false;
+            i += 1;
+            continue;
+        }
+        if b == b':' {
+            let td = active_ternary_depth_mut(&mut stack, &mut root_ternary_depth);
+            if *td > 0 {
+                *td -= 1;
+            }
+            expect_prop_key = false;
+            prev_was_op = true;
+            allow_index_param = false;
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'|' | b'&' | b'=') {
+            expect_prop_key = false;
+            prev_was_op = true;
+            allow_index_param = false;
+            i += 1;
+            continue;
+        }
+        if is_ident_start_byte(b) {
             let start = i;
             i += 1;
             while i < bytes.len() && is_ident_cont_byte(bytes[i]) {
@@ -503,18 +746,39 @@ fn check_dangling_refs_in_type_decl(
             // Skip `export`, `type`/`interface`, and the declared type name itself.
             if skipped_header_tokens < 3 {
                 skipped_header_tokens += 1;
+                prev_was_op = false;
                 continue;
             }
 
-            // Property keys and index-signature param names are immediately followed by `:` or `?:`
-            // (checked BEFORE `readonly` so `{ readonly: string; }` is treated as a property key).
-            if is_followed_by_colon_or_opt_colon(bytes, i) {
-                continue;
+            let at_prop_pos = expect_prop_key
+                && stack
+                    .last()
+                    .is_some_and(|frame| frame.depth == 0 && frame.ternary_depth == 0);
+            if at_prop_pos {
+                if let Some(next_i) = consume_colon_or_opt_colon(bytes, i) {
+                    expect_prop_key = false;
+                    prev_was_op = true;
+                    i = next_i;
+                    continue;
+                }
+                if ident == "readonly" {
+                    continue;
+                }
+            }
+            if allow_index_param {
+                allow_index_param = false;
+                if let Some(next_i) = consume_colon_or_opt_colon(bytes, i) {
+                    prev_was_op = true;
+                    i = next_i;
+                    continue;
+                }
             }
             if ident == "readonly" {
+                prev_was_op = true;
                 continue;
             }
 
+            prev_was_op = false;
             if TS_BUILTIN_TYPES.contains(&ident) || declared_types.contains(ident) {
                 continue;
             }
@@ -522,9 +786,10 @@ fn check_dangling_refs_in_type_decl(
                 "dangling TypeScript type reference `{ident}` in declaration `{}`",
                 decl.lines().next().unwrap_or(decl)
             ));
-        } else {
-            i += 1;
         }
+        prev_was_op = false;
+        allow_index_param = false;
+        i += 1;
     }
     Ok(())
 }
@@ -532,9 +797,10 @@ fn check_dangling_refs_in_type_decl(
 fn check_duplicate_object_property_keys(ts: &str) -> Result<(), String> {
     let bytes = ts.as_bytes();
     let mut i = 0;
-    // Each stack frame stores (seen property keys in this object block, nested non-brace depth).
-    let mut stack: Vec<(BTreeSet<String>, usize)> = Vec::new();
+    let mut stack: Vec<KeyBraceFrame> = Vec::new();
+    let mut root_ternary_depth = 0usize;
     let mut expect_prop_key = false;
+    let mut prev_was_op = false;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -555,7 +821,7 @@ fn check_duplicate_object_property_keys(ts: &str) -> Result<(), String> {
                     closed = true;
                     break;
                 }
-                if bytes[i] == b'\n' && stack.last().is_some_and(|(_, depth)| *depth == 0) {
+                if bytes[i] == b'\n' && at_key_object_prop_line_boundary(&stack, prev_was_op) {
                     expect_prop_key = true;
                 }
                 i += 1;
@@ -566,7 +832,7 @@ fn check_duplicate_object_property_keys(ts: &str) -> Result<(), String> {
             continue;
         }
         if b == b'\n' {
-            if stack.last().is_some_and(|(_, depth)| *depth == 0) {
+            if at_key_object_prop_line_boundary(&stack, prev_was_op) {
                 expect_prop_key = true;
             }
             i += 1;
@@ -577,40 +843,57 @@ fn check_duplicate_object_property_keys(ts: &str) -> Result<(), String> {
             continue;
         }
         if b == b'{' {
-            stack.push((BTreeSet::new(), 0));
+            stack.push(KeyBraceFrame {
+                keys: BTreeSet::new(),
+                depth: 0,
+                ternary_depth: 0,
+            });
             expect_prop_key = true;
+            prev_was_op = false;
             i += 1;
             continue;
         }
         if b == b'}' {
             stack.pop();
             expect_prop_key = false;
+            prev_was_op = false;
             i += 1;
             continue;
         }
         if !expect_prop_key {
             if matches!(b, b'<' | b'(' | b'[') {
-                if let Some((_, depth)) = stack.last_mut() {
-                    *depth = depth.saturating_add(1);
+                if let Some(frame) = stack.last_mut() {
+                    frame.depth = frame.depth.saturating_add(1);
                 }
+                prev_was_op = false;
                 i += 1;
                 continue;
             }
             if matches!(b, b'>' | b')' | b']') {
-                if let Some((_, depth)) = stack.last_mut() {
-                    *depth = depth.saturating_sub(1);
+                if let Some(frame) = stack.last_mut() {
+                    frame.depth = frame.depth.saturating_sub(1);
                 }
+                prev_was_op = false;
                 i += 1;
                 continue;
             }
         }
-        if (b == b';' || b == b',') && stack.last().is_some_and(|(_, depth)| *depth == 0) {
+        if (b == b';' || b == b',')
+            && stack
+                .last()
+                .is_some_and(|frame| frame.depth == 0 && frame.ternary_depth == 0)
+        {
             expect_prop_key = true;
+            prev_was_op = false;
             i += 1;
             continue;
         }
 
-        if expect_prop_key && stack.last().is_some_and(|(_, depth)| *depth == 0) {
+        if expect_prop_key
+            && stack
+                .last()
+                .is_some_and(|frame| frame.depth == 0 && frame.ternary_depth == 0)
+        {
             // Index signature `[key: string]: ...` — skip until matching `]`.
             if b == b'[' {
                 i += 1;
@@ -619,6 +902,12 @@ fn check_duplicate_object_property_keys(ts: &str) -> Result<(), String> {
                 }
                 if i < bytes.len() {
                     i += 1;
+                }
+                if let Some(next_i) = consume_colon_or_opt_colon(bytes, i) {
+                    i = next_i;
+                    prev_was_op = true;
+                } else {
+                    prev_was_op = false;
                 }
                 expect_prop_key = false;
                 continue;
@@ -662,17 +951,21 @@ fn check_duplicate_object_property_keys(ts: &str) -> Result<(), String> {
                 } else {
                     unescape_single_quoted_key(raw_key)?
                 };
-                if is_followed_by_colon_or_opt_colon(bytes, i) {
-                    if let Some((top, _)) = stack.last_mut() {
-                        if !top.insert(decoded_key.clone()) {
+                if let Some(next_i) = consume_colon_or_opt_colon(bytes, i) {
+                    if let Some(frame) = stack.last_mut() {
+                        if !frame.keys.insert(decoded_key.clone()) {
                             return Err(format!(
                                 "duplicate property key `{decoded_key}` in generated TypeScript object type"
                             ));
                         }
                     }
                     expect_prop_key = false;
+                    prev_was_op = true;
+                    i = next_i;
                     continue;
                 }
+                prev_was_op = false;
+                continue;
             } else if is_ident_start_byte(b) {
                 let start = i;
                 i += 1;
@@ -680,23 +973,55 @@ fn check_duplicate_object_property_keys(ts: &str) -> Result<(), String> {
                     i += 1;
                 }
                 let ident = &ts[start..i];
-                let is_prop_key = is_followed_by_colon_or_opt_colon(bytes, i);
+                let colon_end = consume_colon_or_opt_colon(bytes, i);
+                let is_prop_key = colon_end.is_some();
                 // Only treat `readonly` as a modifier when NOT followed by `:` or `?:`.
                 if ident == "readonly" && !is_prop_key {
                     continue;
                 }
-                if is_prop_key {
-                    if let Some((top, _)) = stack.last_mut() {
-                        if !top.insert(ident.to_owned()) {
+                if let Some(next_i) = colon_end {
+                    if let Some(frame) = stack.last_mut() {
+                        if !frame.keys.insert(ident.to_owned()) {
                             return Err(format!(
                                 "duplicate property key `{ident}` in generated TypeScript object type"
                             ));
                         }
                     }
                     expect_prop_key = false;
+                    prev_was_op = true;
+                    i = next_i;
                     continue;
                 }
+                prev_was_op = matches!(ident, "extends" | "infer" | "keyof" | "typeof");
+                continue;
             }
+        }
+
+        if b == b'?' {
+            if bytes.get(i + 1) != Some(&b':') {
+                let td = active_key_ternary_depth_mut(&mut stack, &mut root_ternary_depth);
+                *td = td.saturating_add(1);
+            }
+            expect_prop_key = false;
+            prev_was_op = true;
+            i += 1;
+            continue;
+        }
+        if b == b':' {
+            let td = active_key_ternary_depth_mut(&mut stack, &mut root_ternary_depth);
+            if *td > 0 {
+                *td -= 1;
+            }
+            expect_prop_key = false;
+            prev_was_op = true;
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'|' | b'&' | b'=') {
+            expect_prop_key = false;
+            prev_was_op = true;
+            i += 1;
+            continue;
         }
 
         // Skip string/template literals inside type expressions so `{`/`}` inside literals
@@ -727,9 +1052,22 @@ fn check_duplicate_object_property_keys(ts: &str) -> Result<(), String> {
             if !closed {
                 return Err("unterminated string literal in generated TypeScript".to_owned());
             }
+            prev_was_op = false;
             continue;
         }
 
+        if is_ident_start_byte(b) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_cont_byte(bytes[i]) {
+                i += 1;
+            }
+            let ident = &ts[start..i];
+            prev_was_op = matches!(ident, "extends" | "infer" | "keyof" | "typeof");
+            continue;
+        }
+
+        prev_was_op = false;
         i += 1;
     }
 
@@ -783,6 +1121,24 @@ mod tests {
             "{TS_HEADER}\n\nexport type Bad = string extends number ? any : string;\n"
         ))
         .is_err());
+
+        // Conditional-type ternary bypass & false-duplicate regressions (CR1-A-06)
+        assert!(verify_emitted_ts(&format!(
+            "{TS_HEADER}\n\nexport type Bypass = {{ a: true ?\n  any\n  : string }};\n"
+        ))
+        .is_err());
+        assert!(verify_emitted_ts(&format!(
+            "{TS_HEADER}\n\nexport type BadRef = {{ a: true ? MissingType : string }};\n"
+        ))
+        .is_err());
+        assert!(check_duplicate_object_property_keys(
+            "export type FalseDup = { a: true ?\n  x\n  : 1;\n  x: 2; };"
+        )
+        .is_ok());
+        assert!(verify_emitted_ts(&format!(
+            "{TS_HEADER}\n\nexport type x = string;\nexport type FalseDup = {{ a: true ?\n  x\n  : 1;\n  x: 2; }};\n"
+        ))
+        .is_ok());
 
         // Duplicate export MUST fail
         assert!(verify_emitted_ts(&format!(

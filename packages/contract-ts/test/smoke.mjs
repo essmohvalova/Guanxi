@@ -52,10 +52,22 @@ function isAsciiWhitespace(ch) {
   return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v";
 }
 
-function isFollowedByColonOrOptColon(src, idx) {
+function consumeColonOrOptColon(src, idx) {
   let la = idx;
   while (la < src.length && isAsciiWhitespace(src[la])) la += 1;
-  return src[la] === ":" || (src[la] === "?" && src[la + 1] === ":");
+  if (src[la] === ":") return la + 1;
+  if (src[la] === "?" && src[la + 1] === ":") return la + 2;
+  return -1;
+}
+
+function atPropLineBoundary(stack, prevWasOp) {
+  if (prevWasOp || stack.length === 0) return false;
+  const top = stack[stack.length - 1];
+  return top.depth === 0 && top.ternaryDepth === 0;
+}
+
+function isContinuationKeyword(ident) {
+  return ident === "extends" || ident === "infer" || ident === "keyof" || ident === "typeof";
 }
 
 function stripCommentsAndStrings(src) {
@@ -240,7 +252,9 @@ function unescapeSingleQuotedKey(raw) {
 function findDuplicateObjectPropertyKeys(src) {
   const errors = [];
   const stack = [];
+  let rootTernaryDepth = 0;
   let expectPropKey = false;
+  let prevWasOp = false;
   let i = 0;
 
   while (i < src.length) {
@@ -260,7 +274,7 @@ function findDuplicateObjectPropertyKeys(src) {
           closed = true;
           break;
         }
-        if (src[i] === "\n" && stack.length > 0 && stack[stack.length - 1].depth === 0) {
+        if (src[i] === "\n" && atPropLineBoundary(stack, prevWasOp)) {
           expectPropKey = true;
         }
         i += 1;
@@ -272,7 +286,7 @@ function findDuplicateObjectPropertyKeys(src) {
       continue;
     }
     if (ch === "\n") {
-      if (stack.length > 0 && stack[stack.length - 1].depth === 0) {
+      if (atPropLineBoundary(stack, prevWasOp)) {
         expectPropKey = true;
       }
       i += 1;
@@ -283,14 +297,16 @@ function findDuplicateObjectPropertyKeys(src) {
       continue;
     }
     if (ch === "{") {
-      stack.push({ keys: new Set(), depth: 0 });
+      stack.push({ keys: new Set(), depth: 0, ternaryDepth: 0 });
       expectPropKey = true;
+      prevWasOp = false;
       i += 1;
       continue;
     }
     if (ch === "}") {
       stack.pop();
       expectPropKey = false;
+      prevWasOp = false;
       i += 1;
       continue;
     }
@@ -298,25 +314,35 @@ function findDuplicateObjectPropertyKeys(src) {
     if (!expectPropKey && top) {
       if (ch === "<" || ch === "(" || ch === "[") {
         top.depth += 1;
+        prevWasOp = false;
         i += 1;
         continue;
       }
       if (ch === ">" || ch === ")" || ch === "]") {
         top.depth = Math.max(0, top.depth - 1);
+        prevWasOp = false;
         i += 1;
         continue;
       }
     }
-    if ((ch === ";" || ch === ",") && top && top.depth === 0) {
+    if ((ch === ";" || ch === ",") && top && top.depth === 0 && top.ternaryDepth === 0) {
       expectPropKey = true;
+      prevWasOp = false;
       i += 1;
       continue;
     }
-    if (expectPropKey && top && top.depth === 0) {
+    if (expectPropKey && top && top.depth === 0 && top.ternaryDepth === 0) {
       if (ch === "[") {
         i += 1;
         while (i < src.length && src[i] !== "]") i += 1;
         if (i < src.length) i += 1;
+        const colonEnd = consumeColonOrOptColon(src, i);
+        if (colonEnd !== -1) {
+          i = colonEnd;
+          prevWasOp = true;
+        } else {
+          prevWasOp = false;
+        }
         expectPropKey = false;
         continue;
       }
@@ -353,21 +379,27 @@ function findDuplicateObjectPropertyKeys(src) {
           errors.push(`Invalid quoted property key ${rawKey}: ${err.message}`);
           return errors;
         }
-        if (isFollowedByColonOrOptColon(src, i)) {
+        const colonEnd = consumeColonOrOptColon(src, i);
+        if (colonEnd !== -1) {
           if (top.keys.has(decoded)) {
             errors.push(`duplicate property key "${decoded}"`);
           } else {
             top.keys.add(decoded);
           }
           expectPropKey = false;
+          prevWasOp = true;
+          i = colonEnd;
           continue;
         }
+        prevWasOp = false;
+        continue;
       } else if (isIdentStart(ch)) {
         const start = i;
         i += 1;
         while (i < src.length && isIdentCont(src[i])) i += 1;
         const ident = src.slice(start, i);
-        const isPropKey = isFollowedByColonOrOptColon(src, i);
+        const colonEnd = consumeColonOrOptColon(src, i);
+        const isPropKey = colonEnd !== -1;
         // Only treat `readonly` as a modifier when NOT followed by `:` or `?:`.
         if (ident === "readonly" && !isPropKey) {
           continue;
@@ -379,9 +411,40 @@ function findDuplicateObjectPropertyKeys(src) {
             top.keys.add(ident);
           }
           expectPropKey = false;
+          prevWasOp = true;
+          i = colonEnd;
           continue;
         }
+        prevWasOp = isContinuationKeyword(ident);
+        continue;
       }
+    }
+    if (ch === "?") {
+      if (src[i + 1] !== ":") {
+        if (top) top.ternaryDepth += 1;
+        else rootTernaryDepth += 1;
+      }
+      expectPropKey = false;
+      prevWasOp = true;
+      i += 1;
+      continue;
+    }
+    if (ch === ":") {
+      if (top) {
+        if (top.ternaryDepth > 0) top.ternaryDepth -= 1;
+      } else if (rootTernaryDepth > 0) {
+        rootTernaryDepth -= 1;
+      }
+      expectPropKey = false;
+      prevWasOp = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "|" || ch === "&" || ch === "=") {
+      expectPropKey = false;
+      prevWasOp = true;
+      i += 1;
+      continue;
     }
     if (ch === '"' || ch === "'" || ch === "`") {
       const quote = ch;
@@ -407,8 +470,17 @@ function findDuplicateObjectPropertyKeys(src) {
         errors.push("Unterminated string literal");
         return errors;
       }
+      prevWasOp = false;
       continue;
     }
+    if (isIdentStart(ch)) {
+      const start = i;
+      i += 1;
+      while (i < src.length && isIdentCont(src[i])) i += 1;
+      prevWasOp = isContinuationKeyword(src.slice(start, i));
+      continue;
+    }
+    prevWasOp = false;
     i += 1;
   }
 
@@ -436,13 +508,15 @@ function findWordBoundaryKeyword(src, keyword) {
 function findForbiddenAnyTokens(stripped) {
   const errors = [];
   const stack = [];
+  let rootTernaryDepth = 0;
   let expectPropKey = false;
+  let prevWasOp = false;
   let i = 0;
 
   while (i < stripped.length) {
     const ch = stripped[i];
     if (ch === "\n") {
-      if (stack.length > 0 && stack[stack.length - 1] === 0) {
+      if (atPropLineBoundary(stack, prevWasOp)) {
         expectPropKey = true;
       }
       i += 1;
@@ -453,39 +527,78 @@ function findForbiddenAnyTokens(stripped) {
       continue;
     }
     if (ch === "{") {
-      stack.push(0);
+      stack.push({ depth: 0, ternaryDepth: 0 });
       expectPropKey = true;
+      prevWasOp = false;
       i += 1;
       continue;
     }
     if (ch === "}") {
       stack.pop();
       expectPropKey = false;
+      prevWasOp = false;
       i += 1;
       continue;
     }
+    const top = stack[stack.length - 1];
     if (ch === "[") {
-      if (stack.length > 0) {
-        stack[stack.length - 1] += 1;
-      }
+      if (top) top.depth += 1;
       expectPropKey = false;
+      prevWasOp = false;
       i += 1;
       continue;
     }
-    if (!expectPropKey && stack.length > 0) {
+    if (!expectPropKey && top) {
       if (ch === "<" || ch === "(") {
-        stack[stack.length - 1] += 1;
+        top.depth += 1;
+        prevWasOp = false;
         i += 1;
         continue;
       }
       if (ch === ">" || ch === ")" || ch === "]") {
-        stack[stack.length - 1] = Math.max(0, stack[stack.length - 1] - 1);
+        top.depth = Math.max(0, top.depth - 1);
+        prevWasOp = false;
         i += 1;
         continue;
       }
     }
-    if ((ch === ";" || ch === ",") && stack.length > 0 && stack[stack.length - 1] === 0) {
+    if ((ch === ";" || ch === ",") && top && top.depth === 0 && top.ternaryDepth === 0) {
       expectPropKey = true;
+      prevWasOp = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "?") {
+      const td = top ? top.ternaryDepth : rootTernaryDepth;
+      if (expectPropKey && top && top.depth === 0 && td === 0 && stripped[i + 1] === ":") {
+        expectPropKey = false;
+        prevWasOp = true;
+        i += 2;
+        continue;
+      }
+      if (stripped[i + 1] !== ":") {
+        if (top) top.ternaryDepth += 1;
+        else rootTernaryDepth += 1;
+      }
+      expectPropKey = false;
+      prevWasOp = true;
+      i += 1;
+      continue;
+    }
+    if (ch === ":") {
+      if (top) {
+        if (top.ternaryDepth > 0) top.ternaryDepth -= 1;
+      } else if (rootTernaryDepth > 0) {
+        rootTernaryDepth -= 1;
+      }
+      expectPropKey = false;
+      prevWasOp = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "|" || ch === "&" || ch === "=") {
+      expectPropKey = false;
+      prevWasOp = true;
       i += 1;
       continue;
     }
@@ -494,21 +607,28 @@ function findForbiddenAnyTokens(stripped) {
       i += 1;
       while (i < stripped.length && isIdentCont(stripped[i])) i += 1;
       const ident = stripped.slice(start, i);
-      const atPropPos = expectPropKey && stack.length > 0 && stack[stack.length - 1] === 0;
-      const isPropKey = atPropPos && isFollowedByColonOrOptColon(stripped, i);
+      const atPropPos = expectPropKey && top && top.depth === 0 && top.ternaryDepth === 0;
+      const colonEnd = atPropPos ? consumeColonOrOptColon(stripped, i) : -1;
+      const isPropKey = colonEnd !== -1;
       if (atPropPos && ident === "readonly" && !isPropKey) {
         continue;
       }
       if (ident === "any" && !isPropKey) {
         errors.push(`forbidden 'any' token at offset ${start}`);
       }
-      if (atPropPos && isPropKey) {
+      if (colonEnd !== -1) {
         expectPropKey = false;
+        prevWasOp = true;
+        i = colonEnd;
       } else if (ident === "type" || ident === "interface") {
         expectPropKey = false;
+        prevWasOp = false;
+      } else {
+        prevWasOp = isContinuationKeyword(ident);
       }
       continue;
     }
+    prevWasOp = false;
     i += 1;
   }
 
@@ -600,9 +720,111 @@ function analyzeGeneratedTs(tsSource) {
   // 5. Check zero dangling type references inside `export type` / `export interface`
   for (const { name, block } of typeBlocks) {
     let seenHeaderTokens = 0;
+    const stack = [];
+    let rootTernaryDepth = 0;
+    let expectPropKey = false;
+    let prevWasOp = false;
+    let allowIndexParam = false;
     let i = 0;
     while (i < block.length) {
-      if (isIdentStart(block[i])) {
+      const ch = block[i];
+      if (ch === "\n") {
+        if (atPropLineBoundary(stack, prevWasOp)) {
+          expectPropKey = true;
+        }
+        i += 1;
+        continue;
+      }
+      if (isAsciiWhitespace(ch)) {
+        i += 1;
+        continue;
+      }
+      if (ch === "{") {
+        stack.push({ depth: 0, ternaryDepth: 0 });
+        expectPropKey = true;
+        prevWasOp = false;
+        allowIndexParam = false;
+        i += 1;
+        continue;
+      }
+      if (ch === "}") {
+        stack.pop();
+        expectPropKey = false;
+        prevWasOp = false;
+        allowIndexParam = false;
+        i += 1;
+        continue;
+      }
+      const top = stack[stack.length - 1];
+      if (ch === "[") {
+        const isIndexSigStart = expectPropKey && top && top.depth === 0 && top.ternaryDepth === 0;
+        if (top) top.depth += 1;
+        expectPropKey = false;
+        prevWasOp = false;
+        allowIndexParam = Boolean(isIndexSigStart);
+        i += 1;
+        continue;
+      }
+      if (ch === "<" || ch === "(") {
+        if (top) top.depth += 1;
+        prevWasOp = false;
+        allowIndexParam = false;
+        i += 1;
+        continue;
+      }
+      if (ch === ">" || ch === ")" || ch === "]") {
+        if (top) top.depth = Math.max(0, top.depth - 1);
+        prevWasOp = false;
+        allowIndexParam = false;
+        i += 1;
+        continue;
+      }
+      if ((ch === ";" || ch === ",") && top && top.depth === 0 && top.ternaryDepth === 0) {
+        expectPropKey = true;
+        prevWasOp = false;
+        allowIndexParam = false;
+        i += 1;
+        continue;
+      }
+      if (ch === "?") {
+        const td = top ? top.ternaryDepth : rootTernaryDepth;
+        if (expectPropKey && top && top.depth === 0 && td === 0 && block[i + 1] === ":") {
+          expectPropKey = false;
+          prevWasOp = true;
+          allowIndexParam = false;
+          i += 2;
+          continue;
+        }
+        if (block[i + 1] !== ":") {
+          if (top) top.ternaryDepth += 1;
+          else rootTernaryDepth += 1;
+        }
+        expectPropKey = false;
+        prevWasOp = true;
+        allowIndexParam = false;
+        i += 1;
+        continue;
+      }
+      if (ch === ":") {
+        if (top) {
+          if (top.ternaryDepth > 0) top.ternaryDepth -= 1;
+        } else if (rootTernaryDepth > 0) {
+          rootTernaryDepth -= 1;
+        }
+        expectPropKey = false;
+        prevWasOp = true;
+        allowIndexParam = false;
+        i += 1;
+        continue;
+      }
+      if (ch === "|" || ch === "&" || ch === "=") {
+        expectPropKey = false;
+        prevWasOp = true;
+        allowIndexParam = false;
+        i += 1;
+        continue;
+      }
+      if (isIdentStart(ch)) {
         const start = i;
         i += 1;
         while (i < block.length && isIdentCont(block[i])) i += 1;
@@ -610,19 +832,42 @@ function analyzeGeneratedTs(tsSource) {
 
         if (seenHeaderTokens < 3) {
           seenHeaderTokens += 1;
+          prevWasOp = false;
           continue;
         }
-        // Check property/index-signature key BEFORE skipping `readonly` modifier.
-        if (isFollowedByColonOrOptColon(block, i)) {
-          continue;
+        const atPropPos = expectPropKey && top && top.depth === 0 && top.ternaryDepth === 0;
+        if (atPropPos) {
+          const colonEnd = consumeColonOrOptColon(block, i);
+          if (colonEnd !== -1) {
+            expectPropKey = false;
+            prevWasOp = true;
+            i = colonEnd;
+            continue;
+          }
+          if (ident === "readonly") {
+            continue;
+          }
+        }
+        if (allowIndexParam) {
+          allowIndexParam = false;
+          const colonEnd = consumeColonOrOptColon(block, i);
+          if (colonEnd !== -1) {
+            prevWasOp = true;
+            i = colonEnd;
+            continue;
+          }
         }
         if (ident === "readonly") {
+          prevWasOp = true;
           continue;
         }
+        prevWasOp = false;
         if (!TS_BUILTIN_TYPES.has(ident) && !declaredTypes.has(ident)) {
           errors.push(`dangling type reference '${ident}' in '${name}'`);
         }
       } else {
+        prevWasOp = false;
+        allowIndexParam = false;
         i += 1;
       }
     }
@@ -683,6 +928,21 @@ test("static analysis of generated index.ts proves 0 any, 0 duplicates, 0 dangli
     analyzeGeneratedTs(`${EXPECTED_HEADER}\n\nexport type Bad = string extends number ? any : string;\n`).errors.length > 0,
   );
   assert.ok(analyzeGeneratedTs(`${EXPECTED_HEADER}\n\nexport type Bad = { [k: any]: string };\n`).errors.length > 0);
+  // Conditional-type ternary bypass & false-duplicate regressions (CR1-A-06)
+  assert.ok(
+    analyzeGeneratedTs(`${EXPECTED_HEADER}\n\nexport type Bypass = { a: true ?\n  any\n  : string };\n`).errors.length > 0,
+  );
+  assert.ok(
+    analyzeGeneratedTs(`${EXPECTED_HEADER}\n\nexport type BadRef = { a: true ? MissingType : string };\n`).errors.length > 0,
+  );
+  assert.deepEqual(
+    findDuplicateObjectPropertyKeys("export type FalseDup = { a: true ?\n  x\n  : 1;\n  x: 2; };"),
+    [],
+  );
+  assert.deepEqual(
+    analyzeGeneratedTs(`${EXPECTED_HEADER}\n\nexport type x = string;\nexport type FalseDup = { a: true ?\n  x\n  : 1;\n  x: 2; };\n`).errors,
+    [],
+  );
   assert.ok(
     analyzeGeneratedTs(`${EXPECTED_HEADER}\n\nexport type Dup = string;\nexport type Dup = number;\n`).errors.length > 0,
   );
