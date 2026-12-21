@@ -122,7 +122,7 @@ def _sanitize_untrusted_md(text: object) -> str:
         ("\\", r"\\"),
         ("<", "&lt;"),
         (">", "&gt;"),
-        ("`", r"\`"),
+        ("`", "'"),
         ("[", r"\["),
         ("]", r"\]"),
         ("|", r"\|"),
@@ -236,6 +236,7 @@ def is_critical_path(path: str) -> bool:
         or any(path.startswith(prefix) for prefix in CRITICAL_PATH_PREFIXES)
         or "/policy/" in path
         or "/vault/" in path
+        or "/.cargo/" in path
     )
 
 
@@ -431,7 +432,8 @@ def evaluate_pr(
     labels = _safe_label_list(pr.get("labels"))
     requested_reviewers = _safe_login_list(pr.get("requested_reviewers"))
     milestone_obj = pr.get("milestone")
-    milestone = milestone_obj.get("title") if isinstance(milestone_obj, dict) else None
+    raw_milestone_title = milestone_obj.get("title") if isinstance(milestone_obj, dict) else None
+    milestone = raw_milestone_title.strip() or None if isinstance(raw_milestone_title, str) else None
     expected_changed_files = pr.get("changed_files")
     safe_author = _sanitize_untrusted_md(author)
 

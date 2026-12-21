@@ -718,6 +718,7 @@ class TestPrPolicyHardening(unittest.TestCase):
         self.assertTrue(pr_policy.is_critical_path("scripts/fitness_lib/checks.py"))
         self.assertTrue(pr_policy.is_critical_path("Cargo.toml"))
         self.assertTrue(pr_policy.is_critical_path(".cargo/config.toml"))
+        self.assertTrue(pr_policy.is_critical_path("crates/guanxid/.cargo/config.toml"))
         self.assertFalse(pr_policy.is_critical_path("Cargo.toml.bak"))
         self.assertFalse(pr_policy.is_critical_path("scripts/other.py"))
 
@@ -881,6 +882,30 @@ class TestPrPolicyHardening(unittest.TestCase):
         for forbidden_line in ("## InjectedHeading", "- FakeItem", "## FakeCheck", "### EvilGql", "## EvilStderr"):
             self.assertNotIn(f"\n{forbidden_line}", summary, f"Unescaped injection in summary:\n{summary}")
         self.assertNotIn("<script>", summary)
+
+    def test_author_backtick_code_span_breakout_and_whitespace_milestone(self) -> None:
+        # CR3-C-07: backticks inside untrusted author must never break out of `@{author}` code span,
+        # and whitespace-only milestone title must render as unset (`⚠️ | не задан`).
+        evil_author = "bot`[pwn](https://evil.com)`"
+        pr = make_pr(author=evil_author, changed_files=1)
+        pr["milestone"] = {"title": "   "}
+        api = MockGhApi(
+            pr_responses=[pr],
+            files_response=CommandResult(
+                0,
+                json.dumps([{"filename": "README.md", "additions": 1, "deletions": 0}]),
+            ),
+        )
+        res = pr_policy.evaluate_pr("o/r", "86", "ready_for_review", False, gh_api=api)
+        self.assertEqual(res.exit_code, 0)
+        summary = "\n".join(res.summary_lines)
+        self.assertNotIn(r"\`", summary)
+        self.assertNotIn("[pwn](https://evil.com)", summary)
+        assignee_lines = [line for line in res.summary_lines if line.startswith("| Assignee |")]
+        self.assertEqual(len(assignee_lines), 1)
+        self.assertEqual(assignee_lines[0].count("`"), 2, f"Code-span breakout in: {assignee_lines[0]}")
+        self.assertIn(r"`@bot'\[pwn\](https://evil.com)'`", assignee_lines[0])
+        self.assertIn("| Milestone (рекомендуется) | ⚠️ | не задан |", res.summary_lines)
 
 
 if __name__ == "__main__":

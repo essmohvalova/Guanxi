@@ -6,7 +6,9 @@ use guanxi_contract::agui::{AgUiEnvelope, AgUiEvent, StructuredPanel};
 use guanxi_contract::capability::CapabilityInvocation;
 use guanxi_contract::memory_otel::{MemoryDecayClass, MemoryEntry, MemoryTier};
 use guanxi_contract::mesh_ops::{FencingEpoch, LeaseScope, PeerRevokeCommand};
-use guanxi_contract::policy::{BudgetEnvelope, SubgrantRequest, TrustLevel};
+use guanxi_contract::policy::{
+    is_non_root_posix_path, is_path_within_allowed, BudgetEnvelope, SubgrantRequest, TrustLevel,
+};
 use guanxi_contract::rpc::{
     AcquireLeaseRequest, ConfirmT2Request, MemoryQueryRequest, MintSubgrantParams,
     PollEventsRequest, RpcMethod, ShutdownRequest,
@@ -16,6 +18,7 @@ use guanxi_contract::vault_ipc::{VaultMode, VaultRef, VaultResolveRequest};
 use guanxi_contract::MAX_SAFE_JS_INT;
 
 use super::{sample_action_envelope, sample_task_spec, spawn_scripted_results};
+use crate::rpc_client::client::allowed_paths_are_attenuated;
 use crate::rpc_client::error::ClientError;
 use crate::rpc_client::validation::validate_result_shape;
 use crate::rpc_client::GuanxidRpcClient;
@@ -1506,7 +1509,21 @@ fn tcp_mint_subgrant_rejects_widened_budget_paths_and_expiry_without_poisoning()
             serde_json::json!({"max_usd_micros": 100, "max_tokens": 10, "max_wall_time_ms": 50, "max_steps": 2}),
             serde_json::Value::Null,
         ),
-        // 14. Valid strictly attenuated grant
+        // 14. Self-delegation (grant_id == parent_grant_id == requested_grant_id == "root")
+        serde_json::json!({
+            "grant_id": "root",
+            "parent_grant_id": "root",
+            "max_trust": "L2",
+            "allowed_paths": ["/workspace"],
+            "budget": {
+                "max_usd_micros": 100,
+                "max_tokens": 10,
+                "max_wall_time_ms": 50,
+                "max_steps": 2
+            },
+            "expires_at_ms": null
+        }),
+        // 15. Valid strictly attenuated grant
         make_grant(
             serde_json::json!(["/workspace/sub"]),
             serde_json::json!({"max_usd_micros": 50, "max_tokens": 5, "max_wall_time_ms": 25, "max_steps": 1}),
@@ -1604,6 +1621,27 @@ fn tcp_mint_subgrant_rejects_widened_budget_paths_and_expiry_without_poisoning()
     ));
     assert!(client.is_open());
 
+    let self_delegation_params = MintSubgrantParams {
+        parent_grant_id: "root".into(),
+        request: SubgrantRequest {
+            requested_grant_id: "root".into(),
+            max_trust: TrustLevel::L2,
+            allowed_paths: vec!["/workspace".into()],
+            budget: BudgetEnvelope {
+                max_usd_micros: 100,
+                max_tokens: 10,
+                max_wall_time_ms: 50,
+                max_steps: 2,
+            },
+            expires_at_ms: None,
+        },
+    };
+    assert!(matches!(
+        client.mint_subgrant(&self_delegation_params),
+        Err(ClientError::Serialization(_))
+    ));
+    assert!(client.is_open());
+
     let ok = client
         .mint_subgrant(&bounded_params)
         .expect("strictly attenuated grant must succeed");
@@ -1612,4 +1650,134 @@ fn tcp_mint_subgrant_rejects_widened_budget_paths_and_expiry_without_poisoning()
     assert_eq!(ok.expires_at_ms, Some(500));
 
     handle.join().expect("server thread join");
+}
+
+#[test]
+fn allowed_path_trie_matches_reference_edge_cases_and_scales_linearly() {
+    let reference = |granted: &[String], requested: &[String]| {
+        granted.iter().all(|p| {
+            is_non_root_posix_path(p)
+                && requested
+                    .iter()
+                    .any(|req_p| is_path_within_allowed(p, req_p))
+        })
+    };
+
+    let corpus: Vec<String> = [
+        "",
+        "/",
+        "///",
+        "relative/path",
+        "/a/../b",
+        "/a/./b",
+        "/a\\b",
+        "/a\nb",
+        "/a\x7fb",
+        "/a",
+        "/a/",
+        "//a/",
+        "/a/b",
+        "/a//b/",
+        "/a/b/c",
+        "/a-evil",
+        "/ab",
+        "/b",
+        "/workspace",
+        "/workspace/sub",
+        "/workspace-evil",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+
+    let empty: Vec<String> = vec![];
+    assert_eq!(
+        allowed_paths_are_attenuated(&empty, &empty),
+        reference(&empty, &empty)
+    );
+    assert_eq!(
+        allowed_paths_are_attenuated(&empty, &corpus),
+        reference(&empty, &corpus)
+    );
+    for cand in &corpus {
+        let granted = std::slice::from_ref(cand);
+        assert_eq!(
+            allowed_paths_are_attenuated(granted, &empty),
+            reference(granted, &empty),
+            "mismatch for granted={cand:?} vs empty requested"
+        );
+        for req in &corpus {
+            let requested = std::slice::from_ref(req);
+            assert_eq!(
+                allowed_paths_are_attenuated(granted, requested),
+                reference(granted, requested),
+                "mismatch for granted={cand:?} vs requested={req:?}"
+            );
+        }
+    }
+
+    let request_sets: Vec<Vec<String>> = vec![
+        vec!["/a".into(), "/a/b".into()],
+        vec!["/a/b".into(), "/a".into()],
+        vec!["/a".into(), "/a/".into(), "//a/".into()],
+        vec![
+            "/".into(),
+            "///".into(),
+            "/a/../b".into(),
+            "//workspace/".into(),
+        ],
+        vec!["/".into(), "/a/../b".into()],
+    ];
+    let granted_sets: Vec<Vec<String>> = vec![
+        vec!["/a".into(), "/a//b/".into()],
+        vec!["/a/b".into(), "/a-evil".into()],
+        vec!["/workspace/sub".into(), "/".into()],
+        vec!["/workspace/sub".into(), "/workspace/../etc".into()],
+        vec!["/workspace".into(), "/workspace/sub".into()],
+    ];
+    for req_set in &request_sets {
+        for grant_set in &granted_sets {
+            assert_eq!(
+                allowed_paths_are_attenuated(grant_set, req_set),
+                reference(grant_set, req_set),
+                "mismatch for granted={grant_set:?} vs requested={req_set:?}"
+            );
+        }
+    }
+
+    // Iterative insert, lookup, and drop on a very deep path must not recurse or overflow stack.
+    let deep = "/a".repeat(20_000);
+    let deeper = format!("{deep}/leaf");
+    let shallower = "/a".repeat(19_999);
+    let deep_req = vec![deep.clone()];
+    assert!(allowed_paths_are_attenuated(
+        std::slice::from_ref(&deep),
+        &deep_req
+    ));
+    assert!(allowed_paths_are_attenuated(&[deeper], &deep_req));
+    assert!(!allowed_paths_are_attenuated(&[shallower], &deep_req));
+
+    // Worst-case O(M * N) pattern: 2,000 request paths x 50,000 response paths hitting the last entry.
+    let req_2k: Vec<String> = (0..2_000)
+        .map(|i| format!("/workspace/svc-{i:04}"))
+        .collect();
+    let mut granted_50k: Vec<String> = vec!["/workspace/svc-1999/sub/file".to_owned(); 50_000];
+    let start_ok = Instant::now();
+    assert!(allowed_paths_are_attenuated(&granted_50k, &req_2k));
+    let elapsed_ok = start_ok.elapsed();
+    assert!(
+        elapsed_ok < Duration::from_secs(2),
+        "2k x 50k allowed_paths_are_attenuated took too long: {elapsed_ok:?}"
+    );
+
+    if let Some(last) = granted_50k.last_mut() {
+        *last = "/workspace/svc-2000/sub/file".to_owned();
+    }
+    let start_err = Instant::now();
+    assert!(!allowed_paths_are_attenuated(&granted_50k, &req_2k));
+    let elapsed_err = start_err.elapsed();
+    assert!(
+        elapsed_err < Duration::from_secs(2),
+        "2k x 50k negative allowed_paths_are_attenuated took too long: {elapsed_err:?}"
+    );
 }

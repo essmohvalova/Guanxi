@@ -256,16 +256,54 @@ fn unescape_single_quoted_key(raw: &str) -> Result<String, String> {
     Ok(out)
 }
 
-fn consume_colon_or_opt_colon(bytes: &[u8], mut idx: usize) -> Option<usize> {
-    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-        idx += 1;
+fn skip_ws_and_comments(bytes: &[u8], mut idx: usize) -> Result<usize, String> {
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b.is_ascii_whitespace() {
+            idx += 1;
+            continue;
+        }
+        if b == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'/' {
+            idx += 2;
+            while idx < bytes.len() && bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            continue;
+        }
+        if b == b'/' && idx + 1 < bytes.len() && bytes[idx + 1] == b'*' {
+            idx += 2;
+            let mut closed = false;
+            while idx + 1 < bytes.len() {
+                if bytes[idx] == b'*' && bytes[idx + 1] == b'/' {
+                    idx += 2;
+                    closed = true;
+                    break;
+                }
+                idx += 1;
+            }
+            if !closed {
+                return Err("unterminated block comment in generated TypeScript".to_owned());
+            }
+            continue;
+        }
+        break;
     }
+    Ok(idx)
+}
+
+fn consume_colon_or_opt_colon(bytes: &[u8], idx: usize) -> Result<Option<usize>, String> {
+    let idx = skip_ws_and_comments(bytes, idx)?;
     if idx < bytes.len() && bytes[idx] == b':' {
-        Some(idx + 1)
-    } else if idx + 1 < bytes.len() && bytes[idx] == b'?' && bytes[idx + 1] == b':' {
-        Some(idx + 2)
+        Ok(Some(idx + 1))
+    } else if idx < bytes.len() && bytes[idx] == b'?' {
+        let after_q = skip_ws_and_comments(bytes, idx + 1)?;
+        if after_q < bytes.len() && bytes[after_q] == b':' {
+            Ok(Some(after_q + 1))
+        } else {
+            Ok(None)
+        }
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -614,19 +652,19 @@ fn check_no_forbidden_any_tokens(stripped: &str) -> Result<(), String> {
             i += 1;
             continue;
         }
-        if !expect_prop_key {
-            if matches!(b, b'<' | b'(') {
-                active_frame_mut(&mut stack, &mut root).push_delim();
-                prev_was_op = false;
-                i += 1;
-                continue;
-            }
-            if matches!(b, b'>' | b')' | b']') {
-                active_frame_mut(&mut stack, &mut root).pop_delim();
-                prev_was_op = false;
-                i += 1;
-                continue;
-            }
+        if matches!(b, b'<' | b'(') {
+            active_frame_mut(&mut stack, &mut root).push_delim();
+            expect_prop_key = false;
+            prev_was_op = true;
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'>' | b')' | b']') {
+            active_frame_mut(&mut stack, &mut root).pop_delim();
+            expect_prop_key = false;
+            prev_was_op = false;
+            i += 1;
+            continue;
         }
         if (b == b';' || b == b',') && stack.last().is_some_and(BraceFrame::at_top) {
             expect_prop_key = true;
@@ -675,7 +713,7 @@ fn check_no_forbidden_any_tokens(stripped: &str) -> Result<(), String> {
             let ident = &stripped[start..i];
             let at_prop_pos = expect_prop_key && stack.last().is_some_and(BraceFrame::at_top);
             let colon_end = if at_prop_pos {
-                consume_colon_or_opt_colon(bytes, i)
+                consume_colon_or_opt_colon(bytes, i)?
             } else {
                 None
             };
@@ -838,7 +876,7 @@ fn check_dangling_refs_in_type_decl(
 
             let at_prop_pos = expect_prop_key && stack.last().is_some_and(BraceFrame::at_top);
             if at_prop_pos {
-                if let Some(next_i) = consume_colon_or_opt_colon(bytes, i) {
+                if let Some(next_i) = consume_colon_or_opt_colon(bytes, i)? {
                     expect_prop_key = false;
                     prev_was_op = true;
                     i = next_i;
@@ -850,7 +888,7 @@ fn check_dangling_refs_in_type_decl(
             }
             if allow_index_param {
                 allow_index_param = false;
-                if let Some(next_i) = consume_colon_or_opt_colon(bytes, i) {
+                if let Some(next_i) = consume_colon_or_opt_colon(bytes, i)? {
                     prev_was_op = true;
                     i = next_i;
                     continue;
@@ -948,19 +986,25 @@ fn check_duplicate_object_property_keys(ts: &str) -> Result<(), String> {
             i += 2;
             continue;
         }
-        if !expect_prop_key {
-            if matches!(b, b'<' | b'(' | b'[') {
-                active_key_frame_mut(&mut stack, &mut root).push_delim();
-                prev_was_op = false;
-                i += 1;
-                continue;
-            }
-            if matches!(b, b'>' | b')' | b']') {
-                active_key_frame_mut(&mut stack, &mut root).pop_delim();
-                prev_was_op = false;
-                i += 1;
-                continue;
-            }
+        if matches!(b, b'<' | b'(') {
+            active_key_frame_mut(&mut stack, &mut root).push_delim();
+            expect_prop_key = false;
+            prev_was_op = true;
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'>' | b')' | b']') {
+            active_key_frame_mut(&mut stack, &mut root).pop_delim();
+            expect_prop_key = false;
+            prev_was_op = false;
+            i += 1;
+            continue;
+        }
+        if !expect_prop_key && b == b'[' {
+            active_key_frame_mut(&mut stack, &mut root).push_delim();
+            prev_was_op = false;
+            i += 1;
+            continue;
         }
         if (b == b';' || b == b',') && stack.last().is_some_and(|f| f.frame.at_top()) {
             expect_prop_key = true;
@@ -973,7 +1017,7 @@ fn check_duplicate_object_property_keys(ts: &str) -> Result<(), String> {
             // Index signature `[key: string]: ...` — skip until matching `]`, ignoring strings/comments.
             if b == b'[' {
                 i = skip_bracket_index_sig(ts, i)?;
-                if let Some(next_i) = consume_colon_or_opt_colon(bytes, i) {
+                if let Some(next_i) = consume_colon_or_opt_colon(bytes, i)? {
                     i = next_i;
                     prev_was_op = true;
                 } else {
@@ -1021,7 +1065,7 @@ fn check_duplicate_object_property_keys(ts: &str) -> Result<(), String> {
                 } else {
                     unescape_single_quoted_key(raw_key)?
                 };
-                if let Some(next_i) = consume_colon_or_opt_colon(bytes, i) {
+                if let Some(next_i) = consume_colon_or_opt_colon(bytes, i)? {
                     if let Some(frame) = stack.last_mut() {
                         if !frame.keys.insert(decoded_key.clone()) {
                             return Err(format!(
@@ -1043,7 +1087,7 @@ fn check_duplicate_object_property_keys(ts: &str) -> Result<(), String> {
                     i += 1;
                 }
                 let ident = &ts[start..i];
-                let colon_end = consume_colon_or_opt_colon(bytes, i);
+                let colon_end = consume_colon_or_opt_colon(bytes, i)?;
                 let is_prop_key = colon_end.is_some();
                 // Only treat `readonly` as a modifier when NOT followed by `:` or `?:`.
                 if ident == "readonly" && !is_prop_key {
@@ -1260,6 +1304,60 @@ mod tests {
             "export type T = { [k in \"a]b\"]: string;\n  a: 1;\n  b: 2; };"
         )
         .is_ok());
+
+        // CR3-A-02 regressions: call/construct/method/generic signatures at property start.
+        for bad_sig_any in [
+            "export type T = { (a: string, any: number): string; };",
+            "export type T = { new (a: string, any: number): object; };",
+            "export type T = { foo(x: string, any: number): void; };",
+            "export type T = { <U>(a: string, any: U): U; };",
+        ] {
+            let err = check_no_forbidden_any_tokens(bad_sig_any).unwrap_err();
+            assert!(
+                err.contains("any"),
+                "expected forbidden `any` error for `{bad_sig_any}`, got `{err}`"
+            );
+            let full_err =
+                verify_emitted_ts(&format!("{TS_HEADER}\n\n{bad_sig_any}\n")).unwrap_err();
+            assert!(
+                full_err.contains("any"),
+                "expected verify_emitted_ts `any` error for `{bad_sig_any}`, got `{full_err}`"
+            );
+        }
+        for ok_sig_no_dup in [
+            "export type T = { (x: string): void; x: number; };",
+            "export type T = { foo(x: string): void; x: number; };",
+        ] {
+            assert!(
+                check_duplicate_object_property_keys(ok_sig_no_dup).is_ok(),
+                "expected no false duplicate key for `{ok_sig_no_dup}`"
+            );
+        }
+
+        // CR3-A-03 regressions: comments before `:` / between `?` and `:` (and unterminated `/*`).
+        for bad_comment_dup in [
+            "export type T = { a /* c */ : string; a: number; };",
+            "export type T = { \"a\" /* c */ : string; a: number; };",
+            "export type T = { a? /* c */ : string; a: number; };",
+            "export type T = { a /* c */ ? /* d */ : string; a: number; };",
+            "export type T = { a // c\n : string; a: number; };",
+        ] {
+            let err = check_duplicate_object_property_keys(bad_comment_dup).unwrap_err();
+            assert!(
+                err.contains("duplicate property key `a`"),
+                "expected duplicate key `a` for `{bad_comment_dup}`, got `{err}`"
+            );
+        }
+        for unterminated in [
+            "export type T = { a /* unclosed",
+            "export type T = { a? /* unclosed",
+        ] {
+            let err = check_duplicate_object_property_keys(unterminated).unwrap_err();
+            assert!(
+                err.contains("unterminated block comment"),
+                "expected unterminated block comment error for `{unterminated}`, got `{err}`"
+            );
+        }
 
         // Duplicate export MUST fail
         assert!(verify_emitted_ts(&format!(

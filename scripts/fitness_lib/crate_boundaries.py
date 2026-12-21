@@ -310,10 +310,33 @@ def _extract_workspace_deps(data: dict) -> dict[str, tuple[str, dict]]:
     return out
 
 
+def _rel_posix(path: Path, root_resolved: Path, root: Path) -> str:
+    """Return a repository-relative POSIX path without crashing when `root` differs from `root_resolved`."""
+    if path.is_relative_to(root_resolved):
+        return path.relative_to(root_resolved).as_posix()
+    if path.is_relative_to(root):
+        return path.relative_to(root).as_posix()
+    return path.as_posix()
+
+
+def _manifest_has_package_or_targets(manifest_data: dict | None) -> bool:
+    """Return True if a Cargo.toml defines a package or target table (not merely a virtual workspace)."""
+    if manifest_data is None:
+        return False
+    return any(key in manifest_data for key in ("package", "lib", "bin", "test", "bench", "example"))
+
+
+def _looks_like_rust_source_path(target_name: str, target_posix: str) -> bool:
+    """Detect `.rs` targets including Windows trailing dot/space normalization (e.g. `foo.rs.` / `foo.rs `)."""
+    if target_name.rstrip(". ").lower().endswith(".rs"):
+        return True
+    segments = [seg for seg in target_posix.split("/") if seg]
+    return bool(segments and segments[-1].rstrip(". ").lower().endswith(".rs"))
+
+
 def _validate_manifest_target_paths(
     root_resolved: Path,
     root: Path,
-    crate_dir: Path,
     crate_resolved: Path,
     manifest_data: dict,
     rel_manifest: str,
@@ -324,6 +347,7 @@ def _validate_manifest_target_paths(
     dir_entries_cache: DirEntriesCache,
 ) -> None:
     """Validate `[package].build`, `[lib].path`, and `[[bin|test|bench|example]][].path` stay inside the crate."""
+    crates_resolved = root_resolved / "crates"
     entries: list[tuple[str, object]] = []
     pkg_tbl = manifest_data.get("package")
     if isinstance(pkg_tbl, dict) and "build" in pkg_tbl:
@@ -378,7 +402,9 @@ def _validate_manifest_target_paths(
             continue
         if resolved_target is None:
             lex_target = _lexical_relative_target(crate_resolved, target_posix)
-            if lex_target is None or not lex_target.is_relative_to(crate_resolved):
+            if lex_target is None or (
+                crate_resolved == root_resolved and lex_target.is_relative_to(crates_resolved)
+            ) or not lex_target.is_relative_to(crate_resolved):
                 errors.append(
                     f"Boundary violation: {field_label} escapes owning crate directory in {rel_manifest}: '{raw_val}'"
                 )
@@ -390,6 +416,10 @@ def _validate_manifest_target_paths(
         if _has_symlink_component(crate_resolved, target_posix, root_resolved):
             errors.append(
                 f"Forbidden symlinked {field_label} in {rel_manifest}: '{raw_val}'"
+            )
+        elif crate_resolved == root_resolved and resolved_target.is_relative_to(crates_resolved):
+            errors.append(
+                f"Boundary violation: {field_label} crosses into crates/ in {rel_manifest}: '{raw_val}'"
             )
         elif not resolved_target.is_relative_to(crate_resolved):
             errors.append(
@@ -542,13 +572,17 @@ def _discover_cargo_configs(
         dirnames.sort()
         filenames.sort()
 
-        if ".cargo" in filenames:
-            sym_cfg = cur_dir / ".cargo"
-            rel_cfg = sym_cfg.relative_to(root).as_posix()
-            if _safe_is_symlink(sym_cfg):
-                errors.append(f"Forbidden symlinked directory: {rel_cfg}")
-            else:
-                errors.append(f"Invalid .cargo entry (expected directory): {rel_cfg}")
+        for fname in filenames:
+            if fname.lower() == ".cargo":
+                sym_cfg = cur_dir / fname
+                rel_cfg = sym_cfg.relative_to(root).as_posix()
+                is_sym_cfg = _safe_is_symlink(sym_cfg)
+                if is_sym_cfg is None:
+                    errors.append(f"Unreadable entry: {rel_cfg}")
+                elif is_sym_cfg:
+                    errors.append(f"Forbidden symlinked directory: {rel_cfg}")
+                else:
+                    errors.append(f"Invalid .cargo entry (expected directory): {rel_cfg}")
 
         kept_dirs: list[str] = []
         for d in dirnames:
@@ -557,7 +591,7 @@ def _discover_cargo_configs(
             if is_sym is None:
                 errors.append(f"Unreadable directory: {child.relative_to(root).as_posix()}")
                 continue
-            if d == ".cargo":
+            if d.lower() == ".cargo":
                 rel_cargo = child.relative_to(root).as_posix()
                 if is_sym:
                     errors.append(f"Forbidden symlinked directory: {rel_cargo}")
@@ -594,13 +628,12 @@ def _discover_cargo_configs(
                         errors.append(f"Invalid parent directory for {rel_cargo}: {base_err or 'unresolvable'}")
                         continue
                     base_dir = resolved_base
-                for cfg_name in ("config.toml", "config"):
-                    cfg_path = child / cfg_name
-                    cfg_exists = _safe_exists_or_symlink(cfg_path)
-                    if cfg_exists is None:
-                        errors.append(f"Unreadable {rel_cargo}/{cfg_name}")
-                    elif cfg_exists:
-                        candidates.append((cfg_path, f"{rel_cargo}/{cfg_name}", base_dir))
+                cargo_entries = _safe_iterdir(safe_cargo_dir, errors, f"{rel_cargo}/")
+                if cargo_entries is None:
+                    continue
+                for entry in cargo_entries:
+                    if entry.name.lower() in ("config.toml", "config"):
+                        candidates.append((entry, f"{rel_cargo}/{entry.name}", base_dir))
                 continue
             if d in _SKIP_WALK_DIRS and not is_sym:
                 continue
@@ -620,6 +653,7 @@ def _inspect_patch_and_source_configs(
     symlink_cache: SymlinkCache,
     symlink_budget: list[int],
     dir_entries_cache: DirEntriesCache,
+    discovered_manifest_dirs: set[Path] | None = None,
 ) -> tuple[
     dict[str, set[tuple[str, str, str]]],
     dict[tuple[str, str, str], set[tuple[str, str, str]]],
@@ -636,6 +670,8 @@ def _inspect_patch_and_source_configs(
     def _walk_local_manifest(manifest_path: Path, source_label: str) -> NodeKey | None:
         if manifest_path in visited_patch_manifests:
             return visited_patch_manifests[manifest_path]
+        if discovered_manifest_dirs is not None and manifest_path.is_relative_to(root_resolved):
+            discovered_manifest_dirs.add(manifest_path.parent)
         data = _read_toml_safe(
             root_resolved,
             root,
@@ -1275,7 +1311,11 @@ def _check_rust_source_includes(
     symlink_cache: SymlinkCache,
     symlink_budget: list[int],
     dir_entries_cache: DirEntriesCache,
+    extra_crate_dirs: set[Path] | None = None,
+    root_is_virtual: bool = True,
 ) -> None:
+    crate_dirs_by_resolved: dict[Path, Path] = {}
+
     crates_dir = _resolve_safe_repo_dir(
         root_resolved,
         root,
@@ -1286,34 +1326,63 @@ def _check_rust_source_includes(
         symlink_budget=symlink_budget,
         dir_entries_cache=dir_entries_cache,
     )
-    if crates_dir is None or symlink_budget[0] < 0:
+    if symlink_budget[0] < 0:
         return
 
-    crate_entries = _safe_iterdir(crates_dir, errors, "crates/")
-    if crate_entries is None:
-        return
+    if crates_dir is not None:
+        crate_entries = _safe_iterdir(crates_dir, errors, "crates/")
+        if crate_entries is not None:
+            for entry in crate_entries:
+                rel_entry = _rel_posix(entry, root_resolved, root)
+                is_sym = _safe_is_symlink(entry)
+                if is_sym is None:
+                    errors.append(f"Unreadable crate directory: {rel_entry}")
+                elif is_sym:
+                    errors.append(f"Forbidden symlinked crate directory: {rel_entry}")
+                elif _safe_is_dir(entry):
+                    try:
+                        entry_resolved = entry.resolve(strict=True)
+                    except OSError:
+                        continue
+                    if entry_resolved.is_relative_to(root_resolved):
+                        crate_dirs_by_resolved.setdefault(entry_resolved, entry_resolved)
 
-    crate_dirs: list[Path] = []
-    for entry in crate_entries:
-        rel_entry = entry.relative_to(root).as_posix()
-        is_sym = _safe_is_symlink(entry)
-        if is_sym:
-            errors.append(f"Forbidden symlinked crate directory: {rel_entry}")
+    for extra_dir in extra_crate_dirs or ():
+        if not _safe_is_dir(extra_dir):
             continue
-        if _safe_is_dir(entry):
-            crate_dirs.append(entry)
+        try:
+            extra_resolved = extra_dir.resolve(strict=True)
+        except OSError:
+            continue
+        if not extra_resolved.is_relative_to(root_resolved):
+            errors.append(f"Boundary violation: discovered crate directory escapes repository root: {extra_dir}")
+            continue
+        if root_is_virtual and extra_resolved == root_resolved:
+            continue
+        if extra_resolved != root_resolved:
+            rel_extra = _rel_posix(extra_resolved, root_resolved, root)
+            if _has_symlink_component(root_resolved, rel_extra, root_resolved):
+                errors.append(f"Forbidden symlinked crate directory: {rel_extra}")
+                continue
+        crate_dirs_by_resolved.setdefault(extra_resolved, extra_resolved)
 
-    for crate_dir in crate_dirs:
-        crate_name = crate_dir.name
-        crate_resolved = crate_dir.resolve()
+    crate_resolved_set = set(crate_dirs_by_resolved.keys())
+    crate_dirs = sorted(
+        crate_dirs_by_resolved.values(),
+        key=lambda p: _rel_posix(p, root_resolved, root),
+    )
+
+    for crate_resolved in crate_dirs:
+        rel_crate = _rel_posix(crate_resolved, root_resolved, root)
+        other_crates = crate_resolved_set - {crate_resolved}
         rs_files: list[Path] = []
         manifest_files: list[Path] = []
 
-        def _on_crate_walk_error(exc: OSError, _name: str = crate_name) -> None:
-            errors.append(f"Failed to scan crate directory crates/{_name}/: {exc}")
+        def _on_crate_walk_error(exc: OSError, _rel: str = rel_crate) -> None:
+            errors.append(f"Failed to scan crate directory {_rel}/: {exc}")
 
         for dirpath, dirnames, filenames in os.walk(
-            crate_dir,
+            crate_resolved,
             topdown=True,
             followlinks=False,
             onerror=_on_crate_walk_error,
@@ -1325,7 +1394,7 @@ def _check_rust_source_includes(
             kept_dirs: list[str] = []
             for d in dirnames:
                 sub_path = cur_dir / d
-                rel_sub = sub_path.relative_to(root).as_posix()
+                rel_sub = _rel_posix(sub_path, root_resolved, root)
                 is_sym = _safe_is_symlink(sub_path)
                 if is_sym is None:
                     errors.append(f"Unreadable directory: {rel_sub}")
@@ -1333,14 +1402,18 @@ def _check_rust_source_includes(
                 if is_sym:
                     errors.append(f"Forbidden symlinked directory: {rel_sub}")
                     continue
-                if cur_dir == crate_dir and d == "target":
+                if cur_dir == crate_resolved and d == "target":
+                    continue
+                if crate_resolved == root_resolved and (d in _SKIP_WALK_DIRS or d == "crates"):
+                    continue
+                if sub_path in other_crates:
                     continue
                 kept_dirs.append(d)
             dirnames[:] = kept_dirs
 
             for fname in filenames:
                 fpath = cur_dir / fname
-                rel_file = fpath.relative_to(root).as_posix()
+                rel_file = _rel_posix(fpath, root_resolved, root)
                 is_sym = _safe_is_symlink(fpath)
                 if fname.lower().endswith(".rs"):
                     if is_sym is None:
@@ -1349,7 +1422,7 @@ def _check_rust_source_includes(
                         errors.append(f"Forbidden symlinked Rust source file: {rel_file}")
                     else:
                         rs_files.append(fpath)
-                elif fname == "Cargo.toml":
+                elif fname.lower() == "cargo.toml":
                     if is_sym is None:
                         errors.append(f"Unreadable crate manifest: {rel_file}")
                     elif is_sym:
@@ -1358,7 +1431,7 @@ def _check_rust_source_includes(
                         manifest_files.append(fpath)
 
         for manifest_path in sorted(manifest_files):
-            rel_manifest = manifest_path.relative_to(root).as_posix()
+            rel_manifest = _rel_posix(manifest_path, root_resolved, root)
             m_data = _read_toml_safe(
                 root_resolved,
                 root,
@@ -1371,12 +1444,10 @@ def _check_rust_source_includes(
             )
             if m_data is None:
                 continue
-            m_crate_dir = manifest_path.parent
-            m_crate_resolved = m_crate_dir.resolve()
+            m_crate_resolved = manifest_path.parent.resolve()
             _validate_manifest_target_paths(
                 root_resolved,
                 root,
-                m_crate_dir,
                 m_crate_resolved,
                 m_data,
                 rel_manifest,
@@ -1387,7 +1458,7 @@ def _check_rust_source_includes(
             )
 
         for rs_path in sorted(rs_files):
-            rel_rs = rs_path.relative_to(root).as_posix()
+            rel_rs = _rel_posix(rs_path, root_resolved, root)
             resolved_rs = _validate_manifest_contained(
                 root_resolved,
                 root,
@@ -1445,8 +1516,8 @@ def _check_rust_source_includes(
                         errors.append(
                             f"Boundary violation: {kind} escapes repository root in {rel_rs}: '{raw_target}'"
                         )
-                    elif lex_target.is_relative_to(crates_resolved) and not lex_target.is_relative_to(
-                        crate_resolved
+                    elif lex_target.is_relative_to(crates_resolved) and (
+                        crate_resolved == root_resolved or not lex_target.is_relative_to(crate_resolved)
                     ):
                         errors.append(
                             f"Boundary violation: {kind} crosses into another crate in {rel_rs}: '{raw_target}'"
@@ -1460,7 +1531,7 @@ def _check_rust_source_includes(
                             errors.append(
                                 f"Boundary violation: {kind} escapes owning crate and fixtures/ in {rel_rs}: '{raw_target}'"
                             )
-                        elif lex_target.name.lower().endswith(".rs") or target_posix.lower().endswith(".rs"):
+                        elif _looks_like_rust_source_path(lex_target.name, target_posix):
                             errors.append(
                                 f"Boundary violation: {kind} accesses Rust source file outside owning crate in {rel_rs}: '{raw_target}'"
                             )
@@ -1478,8 +1549,8 @@ def _check_rust_source_includes(
                     errors.append(
                         f"Forbidden symlinked {kind} target in {rel_rs}: '{raw_target}'"
                     )
-                if resolved_target.is_relative_to(crates_resolved) and not resolved_target.is_relative_to(
-                    crate_resolved
+                if resolved_target.is_relative_to(crates_resolved) and (
+                    crate_resolved == root_resolved or not resolved_target.is_relative_to(crate_resolved)
                 ):
                     errors.append(
                         f"Boundary violation: {kind} in {rel_rs} accesses another crate: '{raw_target}'"
@@ -1493,7 +1564,7 @@ def _check_rust_source_includes(
                         errors.append(
                             f"Boundary violation: {kind} in {rel_rs} accesses path outside owning crate and fixtures/: '{raw_target}'"
                         )
-                    elif resolved_target.name.lower().endswith(".rs") or target_posix.lower().endswith(".rs"):
+                    elif _looks_like_rust_source_path(resolved_target.name, target_posix):
                         errors.append(
                             f"Boundary violation: {kind} in {rel_rs} accesses Rust source file in fixtures/: '{raw_target}'"
                         )
@@ -1548,6 +1619,11 @@ def check_crate_boundaries(
         dir_entries_cache=dir_entries_cache,
     )
     workspace_deps = _extract_workspace_deps(root_manifest_data) if root_manifest_data is not None else {}
+    root_has_targets = _manifest_has_package_or_targets(root_manifest_data)
+    root_is_virtual = not root_has_targets
+    discovered_crate_dirs: set[Path] = set()
+    if root_has_targets:
+        discovered_crate_dirs.add(root_resolved)
 
     patch_redirect_nodes, patch_edges, patch_dep_names = _inspect_patch_and_source_configs(
         root,
@@ -1557,6 +1633,7 @@ def check_crate_boundaries(
         symlink_cache=symlink_cache,
         symlink_budget=symlink_budget,
         dir_entries_cache=dir_entries_cache,
+        discovered_manifest_dirs=discovered_crate_dirs,
     )
     _check_cargo_lock(
         root,
@@ -1569,25 +1646,30 @@ def check_crate_boundaries(
         symlink_budget=symlink_budget,
         dir_entries_cache=dir_entries_cache,
     )
-    _check_rust_source_includes(
-        root,
-        root_resolved,
-        errors,
-        symlink_cache=symlink_cache,
-        symlink_budget=symlink_budget,
-        dir_entries_cache=dir_entries_cache,
-    )
 
     cargo = cargo_bin if cargo_bin is not None else find_cargo()
+    metadata: dict | None = None
     if not cargo:
         errors.append(
             "Cannot verify crate boundaries: 'cargo' executable was not found on PATH or ~/.cargo/bin."
         )
-        return
+    else:
+        metadata, meta_err = _run_cargo_metadata(cargo, safe_root_manifest, timeout)
+        if meta_err is not None or metadata is None:
+            errors.append(meta_err or "cargo metadata failed")
+            metadata = None
 
-    metadata, meta_err = _run_cargo_metadata(cargo, safe_root_manifest, timeout)
-    if meta_err is not None or metadata is None:
-        errors.append(meta_err or "cargo metadata failed")
+    if cargo is None or metadata is None:
+        _check_rust_source_includes(
+            root,
+            root_resolved,
+            errors,
+            symlink_cache=symlink_cache,
+            symlink_budget=symlink_budget,
+            dir_entries_cache=dir_entries_cache,
+            extra_crate_dirs=discovered_crate_dirs,
+            root_is_virtual=root_is_virtual,
+        )
         return
 
     # Key nodes by `(name, version, manifest_path)` so two local non-workspace path crates
@@ -1643,6 +1725,7 @@ def check_crate_boundaries(
         else:
             return None
 
+        discovered_crate_dirs.add(safe_mp.parent)
         key: NodeKey = (name, version, str(safe_mp))
         if key not in nodes:
             nodes[key] = pkg
@@ -1668,6 +1751,7 @@ def check_crate_boundaries(
             if safe_dep_manifest is None or safe_dep_manifest in seen_manifests:
                 continue
             seen_manifests.add(safe_dep_manifest)
+            discovered_crate_dirs.add(safe_dep_manifest.parent)
             if safe_dep_manifest not in nodes_by_manifest:
                 pending_paths.append(safe_dep_manifest)
 
@@ -1684,6 +1768,17 @@ def check_crate_boundaries(
             key = _register_pkg(sub_pkg, expected_manifest=dep_manifest)
             if key is not None:
                 _enqueue_dep_paths(nodes[key])
+
+    _check_rust_source_includes(
+        root,
+        root_resolved,
+        errors,
+        symlink_cache=symlink_cache,
+        symlink_budget=symlink_budget,
+        dir_entries_cache=dir_entries_cache,
+        extra_crate_dirs=discovered_crate_dirs,
+        root_is_virtual=root_is_virtual,
+    )
 
     for crate in sorted(ISOLATED_FORBIDDEN):
         record_check(errors, crate in nodes_by_name, f"Missing expected workspace crate in cargo metadata: '{crate}'")

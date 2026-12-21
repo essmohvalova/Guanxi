@@ -1,6 +1,7 @@
 """High-level structural fitness checks for Guanxi (maps, skills, ADR/RFC, external docs, fixtures, contract-ts)."""
 from __future__ import annotations
 
+from collections import deque
 import json
 from pathlib import Path
 import re
@@ -164,12 +165,30 @@ def _parse_skill_frontmatter(text: str) -> dict[str, str] | None:
     return fields
 
 
+def _index_backtick_runs(line: str, start: int = 0) -> dict[int, deque[int]]:
+    """Index contiguous backtick runs in `line[start:]` by run length -> sorted start offsets."""
+    runs: dict[int, deque[int]] = {}
+    n = len(line)
+    i = start
+    while i < n:
+        pos = line.find("`", i)
+        if pos == -1:
+            break
+        end = pos + 1
+        while end < n and line[end] == "`":
+            end += 1
+        runs.setdefault(end - pos, deque()).append(pos)
+        i = end
+    return runs
+
+
 def _strip_html_comments_for_headings(line: str, in_comment: bool) -> tuple[str, bool]:
     """Mask HTML comments (`<!-- ... -->`, including multiline and abrupt `<!-->`/`<!--->`) on a line.
-    Skips backtick code spans when outside an active comment so inline code `` `<!--` `` does not leak."""
+    Skips backtick code spans in O(1) amortized time using pre-indexed runs so inline code `` `<!--` `` does not leak."""
     out: list[str] = []
     i = 0
     n = len(line)
+    backtick_runs: dict[int, deque[int]] | None = None
     while i < n:
         if in_comment:
             close_idx = line.find("-->", i)
@@ -187,22 +206,20 @@ def _strip_html_comments_for_headings(line: str, in_comment: bool) -> tuple[str,
             tick_end = i
             while tick_end < n and line[tick_end] == "`":
                 tick_end += 1
-            ticks = line[i:tick_end]
-            close_ticks = line.find(ticks, tick_end)
-            if close_ticks != -1:
-                while close_ticks != -1:
-                    after = close_ticks + len(ticks)
-                    if after < n and line[after] == "`":
-                        while after < n and line[after] == "`":
-                            after += 1
-                        close_ticks = line.find(ticks, after)
-                        continue
-                    out.append(line[i:after])
-                    i = after
-                    break
-                else:
-                    out.append(line[i:tick_end])
-                    i = tick_end
+            if backtick_runs is None:
+                backtick_runs = _index_backtick_runs(line, i)
+            tick_len = tick_end - i
+            bucket = backtick_runs.get(tick_len)
+            close_start = -1
+            if bucket is not None:
+                while bucket and bucket[0] < tick_end:
+                    bucket.popleft()
+                if bucket:
+                    close_start = bucket.popleft()
+            if close_start != -1:
+                after = close_start + tick_len
+                out.append(line[i:after])
+                i = after
                 continue
             out.append(line[i:tick_end])
             i = tick_end

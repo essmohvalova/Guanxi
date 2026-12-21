@@ -1,4 +1,5 @@
 import importlib.util
+import inspect
 import os
 import pathlib
 import shutil
@@ -2267,6 +2268,166 @@ class TestArchFitnessHardening(unittest.TestCase):
         errors: list[str] = []
         arch_fitness.check_non_docs_relative_links(ROOT, errors)
         self.assertEqual(errors, [])
+
+    def test_round3_crate_boundary_regressions(self) -> None:
+        # CR3-C-06: dead unused `crate_dir` parameter removed from _validate_manifest_target_paths.
+        params = list(
+            inspect.signature(arch_fitness._crate_boundaries._validate_manifest_target_paths).parameters
+        )
+        self.assertNotIn("crate_dir", params)
+
+        # CR3-C-01 (a): non-workspace local path dep outside crates/ (`extra/shim`).
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            shim = ws / "extra" / "shim"
+            (shim / "src").mkdir(parents=True)
+            (shim / "Cargo.toml").write_text(
+                '[package]\nname = "extra-shim"\nversion = "0.1.0"\nedition = "2021"\n',
+                encoding="utf-8",
+            )
+            (shim / "src" / "lib.rs").write_text(
+                '#[path = "../../../crates/guanxi-dendrem/src/lib.rs"]\nmod leak;\n',
+                encoding="utf-8",
+            )
+            gx_cargo = ws / "crates" / "guanxid" / "Cargo.toml"
+            gx_cargo.write_text(
+                gx_cargo.read_text(encoding="utf-8") + '\nextra-shim = { path = "../../extra/shim" }\n',
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            arch_fitness.check_crate_boundaries(ws, errors)
+            self.assertTrue(
+                any("extra/shim/src/lib.rs" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected local path dep extra/shim violation, got: {errors}",
+            )
+
+        # CR3-C-01 (b): workspace member outside crates/ (`extra/shim`).
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            shim = ws / "extra" / "shim"
+            (shim / "src").mkdir(parents=True)
+            (shim / "Cargo.toml").write_text(
+                '[package]\nname = "extra-ws-shim"\nversion = "0.1.0"\nedition = "2021"\n',
+                encoding="utf-8",
+            )
+            (shim / "src" / "lib.rs").write_text(
+                '#[path = "../../../crates/guanxi-dendrem/src/lib.rs"]\nmod leak;\n',
+                encoding="utf-8",
+            )
+            root_cargo = ws / "Cargo.toml"
+            root_cargo.write_text(
+                root_cargo.read_text(encoding="utf-8").replace(
+                    '"crates/guanxi-orchestrator",',
+                    '"crates/guanxi-orchestrator",\n    "extra/shim",',
+                ),
+                encoding="utf-8",
+            )
+            errors = []
+            arch_fitness.check_crate_boundaries(ws, errors)
+            self.assertTrue(
+                any("extra/shim/src/lib.rs" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected workspace member extra/shim violation, got: {errors}",
+            )
+
+        # CR3-C-01 (c): [patch.crates-io] shim in vendor/fake-shim with [lib].path + include!(...).
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            shim = ws / "vendor" / "fake-shim"
+            (shim / "src").mkdir(parents=True)
+            (shim / "Cargo.toml").write_text(
+                '[package]\nname = "serde_json"\nversion = "1.0.99"\nedition = "2021"\n\n'
+                '[lib]\npath = "../../crates/guanxi-dendrem/src/lib.rs"\n',
+                encoding="utf-8",
+            )
+            (shim / "src" / "lib.rs").write_text(
+                'include!("../../../crates/guanxi-dendrem/src/lib.rs");\n',
+                encoding="utf-8",
+            )
+            root_cargo = ws / "Cargo.toml"
+            root_cargo.write_text(
+                root_cargo.read_text(encoding="utf-8")
+                + '\n[patch.crates-io]\nserde_json = { path = "vendor/fake-shim" }\n',
+                encoding="utf-8",
+            )
+            errors = []
+            arch_fitness.check_crate_boundaries(ws, errors)
+            self.assertTrue(
+                any("vendor/fake-shim/Cargo.toml" in e and "[lib].path" in e for e in errors),
+                f"Expected vendor/fake-shim [lib].path violation, got: {errors}",
+            )
+            self.assertTrue(
+                any("vendor/fake-shim/src/lib.rs" in e and "include!" in e for e in errors),
+                f"Expected vendor/fake-shim include! violation, got: {errors}",
+            )
+
+        # CR3-C-02: case-insensitive .CARGO/CONFIG.TOML (and nested lowercase cargo.toml).
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            (ws / ".CARGO").mkdir()
+            (ws / ".CARGO" / "CONFIG.TOML").write_text(
+                'paths = ["crates/paths-shim"]\n',
+                encoding="utf-8",
+            )
+            sub_manifest = ws / "crates" / "guanxid" / "nested_pkg"
+            sub_manifest.mkdir(parents=True)
+            (sub_manifest / "cargo.toml").write_text(
+                '[package]\nname = "nested"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                '[lib]\npath = "../../guanxi-dendrem/src/lib.rs"\n',
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("paths" in e and ".CARGO/CONFIG.TOML" in e for e in errors),
+                f"Expected .CARGO/CONFIG.TOML paths override violation, got: {errors}",
+            )
+            self.assertTrue(
+                any("nested_pkg/cargo.toml" in e and "[lib].path" in e for e in errors),
+                f"Expected nested lowercase cargo.toml [lib].path violation, got: {errors}",
+            )
+
+        # CR3-C-05: trailing dot/space normalization on fixtures/*.rs targets.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            (ws / "fixtures" / "sneaky.rs").write_text("pub fn leak() {}\n", encoding="utf-8")
+            win_rs = ws / "crates" / "guanxid" / "src" / "win_dot_space.rs"
+            win_rs.write_text(
+                "\n".join(
+                    [
+                        'pub const DOT: &str = include_str!("../../../fixtures/sneaky.rs.");',
+                        'pub const SPACE: &str = include_str!("../../../fixtures/sneaky.rs ");',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            win_errs = [e for e in errors if "win_dot_space.rs" in e]
+            self.assertEqual(len(win_errs), 2, f"Expected 2 trailing dot/space .rs violations, got: {win_errs}")
+            joined = "\n".join(win_errs)
+            self.assertIn("sneaky.rs.", joined)
+            self.assertIn("sneaky.rs ", joined)
+
+    def test_strip_html_comments_backtick_scan_is_linear_time(self) -> None:
+        # CR3-C-04: eliminate O(N^3) backtick scan in _strip_html_comments_for_headings.
+        strip_fn = arch_fitness._checks._strip_html_comments_for_headings
+        line = " ".join("`" * k for k in range(1, 500))
+        start = time.monotonic()
+        cleaned, in_comment = strip_fn(line, False)
+        elapsed = time.monotonic() - start
+        self.assertFalse(in_comment)
+        self.assertEqual(cleaned, line)
+        self.assertLess(
+            elapsed,
+            0.1,
+            f"_strip_html_comments_for_headings took too long ({elapsed:.3f}s; expected O(N) < 0.1s)",
+        )
+        # Backticks inside a comment or escaped outside a code span behave accurately.
+        self.assertEqual(strip_fn("<!-- ` --> `<!--` ## Keep", False), ("  `<!--` ## Keep", False))
+        self.assertEqual(strip_fn(r"`a \` b` <!-- hide", False), (r"`a \` b` ", True))
 
 
 if __name__ == "__main__":

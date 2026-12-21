@@ -221,14 +221,25 @@ fn is_valid_punycode_body(puny_body: &str) -> bool {
             return false;
         };
         if ch.is_control()
+            || ch.is_whitespace()
+            || (0xFDD0..=0xFDEF).contains(&n)
+            || (n & 0xFFFE) == 0xFFFE
             || matches!(
                 ch,
                 '\u{00AD}'
+                    | '\u{034F}'
                     | '\u{061C}'
+                    | '\u{115F}'
+                    | '\u{1160}'
+                    | '\u{17B4}'
+                    | '\u{17B5}'
+                    | '\u{180E}'
                     | '\u{200B}'..='\u{200F}'
                     | '\u{202A}'..='\u{202E}'
                     | '\u{2060}'..='\u{206F}'
+                    | '\u{3164}'
                     | '\u{FEFF}'
+                    | '\u{FFA0}'
             )
         {
             return false;
@@ -321,6 +332,20 @@ mod tests {
             "https://xn--1ug.com",      // U+200D ZWJ
             "https://xn--a-dmc.com",    // U+061C Arabic Letter Mark
             "https://xn--a-vca.com",    // U+00AD Soft Hyphen
+            "https://xn--a-4ba.com",    // U+00A0 NBSP
+            "https://xn--a-egb.com",    // U+034F Combining Grapheme Joiner
+            "https://xn--a-3bh.com",    // U+115F Hangul Choseong Filler
+            "https://xn--a-5bh.com",    // U+1160 Hangul Jungseong Filler
+            "https://xn--a-qyj.com",    // U+17B4 Khmer Vowel Inherent Aq
+            "https://xn--a-syj.com",    // U+17B5 Khmer Vowel Inherent Aa
+            "https://xn--a-v3j.com",    // U+180E Mongolian Vowel Separator
+            "https://xn--a-ein.com",    // U+2028 Line Separator
+            "https://xn--a-53t.com",    // U+3000 Ideographic Space
+            "https://xn--a-ipu.com",    // U+3164 Hangul Filler
+            "https://xn--a-fw0i.com",   // U+FFA0 Halfwidth Hangul Filler
+            "https://xn--a-w49h.com",   // U+FDD0 non-character
+            "https://xn--a-s10i.com",   // U+FFFE non-character
+            "https://xn--a-p17s.com",   // U+1FFFE non-character
             "https://\u{0430}pple.com", // Cyrillic 'а' homoglyph
         ] {
             assert!(

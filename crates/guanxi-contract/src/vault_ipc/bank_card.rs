@@ -551,7 +551,11 @@ fn is_pan_hyphen_char(ch: char) -> bool {
             | '\u{2012}'
             | '\u{2013}'
             | '\u{2014}'
+            | '\u{2015}'
             | '\u{2212}'
+            | '\u{FE58}'
+            | '\u{FE63}'
+            | '\u{FF0D}'
     )
 }
 
@@ -689,11 +693,16 @@ fn match_cvv_keyword_at(text: &str, start: usize, kw: &str) -> Option<usize> {
     let mut kw_chars = kw.chars().peekable();
     let mut prev_kw: Option<char> = None;
     let mut matched_any = false;
+    let mut zw_skipped = 0usize;
 
     while let Some(expected) = kw_chars.next() {
         let raw_ch = loop {
             let ch = text[cursor..].chars().next()?;
             if matched_any && is_cvv_zw_char(ch) {
+                if zw_skipped >= MAX_CVV_ZW_SKIP {
+                    return None;
+                }
+                zw_skipped += 1;
                 cursor += ch.len_utf8();
                 continue;
             }
@@ -773,9 +782,10 @@ fn is_cvv_punct(ch: char) -> bool {
         )
 }
 
-fn strip_cvv_bridge_word(rest: &str) -> Option<usize> {
+fn strip_cvv_bridge_word(rest: &str) -> Option<(usize, usize)> {
     for bw in ["is", "code", "код"] {
         let mut cursor = 0usize;
+        let mut char_len = 0usize;
         let mut zw_skipped = 0usize;
         let mut matched_any = false;
         let mut matched = true;
@@ -790,6 +800,7 @@ fn strip_cvv_bridge_word(rest: &str) -> Option<usize> {
                     }
                     zw_skipped += 1;
                     cursor += c.len_utf8();
+                    char_len += 1;
                     continue;
                 }
                 break Some(c);
@@ -803,10 +814,11 @@ fn strip_cvv_bridge_word(rest: &str) -> Option<usize> {
                 break;
             }
             cursor += ch.len_utf8();
+            char_len += 1;
             matched_any = true;
         }
         if matched && rest[cursor..].chars().next().is_some_and(is_cvv_punct) {
-            return Some(cursor);
+            return Some((cursor, char_len));
         }
     }
     None
@@ -854,9 +866,9 @@ fn has_nearby_cvv_digits(after_kw: &str) -> bool {
         }
         // Allow bounded bridge words such as `cvv is 123`, `cvv code: 123`, `cvv-код: 123`.
         if bridge_words < 2 {
-            if let Some(bw_len) = strip_cvv_bridge_word(&after_kw[cursor..]) {
-                cursor += bw_len;
-                skipped += bw_len;
+            if let Some((bw_bytes, bw_chars)) = strip_cvv_bridge_word(&after_kw[cursor..]) {
+                cursor += bw_bytes;
+                skipped += bw_chars;
                 bridge_words += 1;
                 continue;
             }
@@ -1150,12 +1162,20 @@ mod tests {
             ),
             "CVV: 123".into(),
             "C\u{200B}VV: 123".into(),
+            format!("C{}VV: 123", "\u{200B}".repeat(8)),
             "CVV\u{2212}123".into(),
             "CVV\u{2013}123".into(),
+            "CVV\u{2015}123".into(),
+            "CVV\u{FE58}123".into(),
+            "CVV\u{FE63}123".into(),
+            "CVV\u{FF0D}123".into(),
+            "4111\u{FF0D}1111\u{FF0D}1111\u{FF0D}1111".into(),
             "123\u{2212}cvv".into(),
             "CVV: 1\u{200B}23".into(),
             "1\u{200B}23 (cvv)".into(),
             "cvv c\u{200B}ode: 123".into(),
+            format!("cvv c{}ode: 123", "\u{200B}".repeat(8)),
+            "cvv c\u{200B}\u{200B}o\u{200B}\u{200B}d\u{200B}\u{200B}e: 123".into(),
             format!("CVV: 123{}", "\u{200B}".repeat(12)),
             "123/cvv".into(),
             "CVV: **123**".into(),
@@ -1206,6 +1226,9 @@ mod tests {
             &visa[12..16]
         );
 
+        let over_zw_cvv = format!("C{}VV: 123", "\u{200B}".repeat(9));
+        let over_zw_bridge = format!("cvv c{}ode: 123", "\u{200B}".repeat(9));
+
         for neg in [
             "1734437202000", // Unix ms timestamp
             sha256,
@@ -1213,6 +1236,8 @@ mod tests {
             &balanced_20_key,
             &blank_line_sep,
             &ellipsis_sep,
+            &over_zw_cvv,
+            &over_zw_bridge,
             "HTTP 404",
             "port 8080",
             "2026",

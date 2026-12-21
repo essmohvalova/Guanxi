@@ -318,7 +318,14 @@ class TestGoldenContractV09(unittest.TestCase):
         # 4. Invalid regex pattern, inline flag rejection, ECMA-262 `$` end-anchor parity, & VaultRef
         with self.assertRaises(SchemaError):
             validate_against_schema(self.schema, {"pattern": "["}, 42)
-        for unsupported_pat in ("(?m:^a$)", "(?m)^a$", "(?-m:^a$)", "(?i)foo"):
+        for unsupported_pat in (
+            "(?m:^a$)",
+            "(?m)^a$",
+            "(?-m:^a$)",
+            "(?i)foo",
+            r"(?#[)(?m)^a$",
+            r"(?#[)^a$",
+        ):
             with self.assertRaises(SchemaError, msg=f"expected rejection for {unsupported_pat!r}"):
                 validate_against_schema(self.schema, {"type": "string", "pattern": unsupported_pat}, "a")
         for pattern, good, bad in (
@@ -328,6 +335,7 @@ class TestGoldenContractV09(unittest.TestCase):
             ("(^a$)", "a", "a\n"),
             (r"^a\$", "a$", "a"),
             (r"^\(\?m\)$", "(?m)", "(?m)\n"),
+            (r"^\(\?#\)$", "(?#)", "(?#)\n"),
             ("[a$]", "$", "b"),
         ):
             pat_schema = {"type": "string", "pattern": pattern}

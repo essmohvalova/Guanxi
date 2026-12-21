@@ -1,5 +1,6 @@
 //! Typed synchronous NDJSON JSON-RPC 2.0 client implementation (`GuanxidRpcClient`).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::BufReader;
 use std::net::SocketAddr;
@@ -13,9 +14,7 @@ use guanxi_contract::governor::{PauseAck, PauseCommand, ResourceSnapshot, Resume
 use guanxi_contract::is_js_safe_u64;
 use guanxi_contract::memory_otel::{MemoryEntry, MemoryTier};
 use guanxi_contract::mesh_ops::{PeerRevokeAck, PeerRevokeCommand};
-use guanxi_contract::policy::{
-    is_non_root_posix_path, is_path_within_allowed, ActionEnvelope, GrantToken, PolicyDecision,
-};
+use guanxi_contract::policy::{is_non_root_posix_path, ActionEnvelope, GrantToken, PolicyDecision};
 use guanxi_contract::rpc::{
     AcquireLeaseRequest, AppendJournalAck, CapabilityListResponse, ConfirmT2Request,
     HealthResponse, LeaseGrant, MemoryPutAck, MemoryQueryRequest, MemoryQueryResponse,
@@ -35,6 +34,93 @@ use super::framing::{
 use super::transport::connect_unix_stream;
 use super::transport::{connect_tcp_stream, TransportStream};
 use super::validation::validate_result_shape;
+
+#[derive(Default)]
+struct TrieNode<'a> {
+    children: HashMap<&'a str, usize>,
+    terminal: bool,
+}
+
+/// Iterative arena-backed POSIX segment trie for `O(total_bytes)` path containment checks
+/// with `O(1)` stack usage on insert, lookup, and drop.
+struct AllowedPathTrie<'a> {
+    nodes: Vec<TrieNode<'a>>,
+}
+
+impl<'a> AllowedPathTrie<'a> {
+    fn from_allowed_paths(paths: &'a [String]) -> Self {
+        let mut trie = Self {
+            nodes: vec![TrieNode::default()],
+        };
+        for path in paths {
+            trie.insert(path.as_str());
+        }
+        trie
+    }
+
+    fn insert(&mut self, path: &'a str) {
+        if !is_non_root_posix_path(path) {
+            return;
+        }
+        let mut node_idx = 0usize;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let Some(node) = self.nodes.get(node_idx) else {
+                return;
+            };
+            if node.terminal {
+                return;
+            }
+            let next_idx = match node.children.get(seg) {
+                Some(&existing) => existing,
+                None => {
+                    let idx = self.nodes.len();
+                    self.nodes.push(TrieNode::default());
+                    if let Some(parent) = self.nodes.get_mut(node_idx) {
+                        parent.children.insert(seg, idx);
+                    }
+                    idx
+                }
+            };
+            node_idx = next_idx;
+        }
+        if let Some(node) = self.nodes.get_mut(node_idx) {
+            node.terminal = true;
+        }
+    }
+
+    fn allows(&self, path: &str) -> bool {
+        if !is_non_root_posix_path(path) {
+            return false;
+        }
+        let mut node_idx = 0usize;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let Some(node) = self.nodes.get(node_idx) else {
+                return false;
+            };
+            let Some(&next_idx) = node.children.get(seg) else {
+                return false;
+            };
+            let Some(next) = self.nodes.get(next_idx) else {
+                return false;
+            };
+            if next.terminal {
+                return true;
+            }
+            node_idx = next_idx;
+        }
+        false
+    }
+}
+
+/// Returns `true` iff every path in `granted` satisfies `is_non_root_posix_path` and lies within
+/// some non-root POSIX path in `requested`, matching `is_path_within_allowed` in linear time.
+pub(super) fn allowed_paths_are_attenuated(granted: &[String], requested: &[String]) -> bool {
+    if granted.is_empty() {
+        return true;
+    }
+    let trie = AllowedPathTrie::from_allowed_paths(requested);
+    granted.iter().all(|p| trie.allows(p.as_str()))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClientState {
@@ -375,8 +461,9 @@ impl GuanxidRpcClient {
         call_typed_with_params!(self, RpcMethod::PolicyEvaluate, envelope, PolicyDecision)
     }
 
-    /// Calls `policy.mint_subgrant`, verifying `grant_id`, `parent_grant_id`, `max_trust`,
-    /// `budget`, `allowed_paths`, and `expires_at_ms` attenuation invariants.
+    /// Calls `policy.mint_subgrant`, verifying `grant_id` (rejecting self-delegation),
+    /// `parent_grant_id`, `max_trust`, `budget`, `allowed_paths`, and `expires_at_ms` attenuation
+    /// invariants.
     pub fn mint_subgrant(
         &mut self,
         params: &MintSubgrantParams,
@@ -385,20 +472,15 @@ impl GuanxidRpcClient {
             call_typed_with_params!(self, RpcMethod::PolicyMintSubgrant, params, GrantToken)?;
         let budget_ok =
             grant.budget.is_js_safe() && grant.budget.is_narrower_or_equal(&params.request.budget);
-        let paths_ok = grant.allowed_paths.iter().all(|p| {
-            is_non_root_posix_path(p)
-                && params
-                    .request
-                    .allowed_paths
-                    .iter()
-                    .any(|req_p| is_path_within_allowed(p, req_p))
-        });
+        let paths_ok =
+            allowed_paths_are_attenuated(&grant.allowed_paths, &params.request.allowed_paths);
         let expiry_ok = grant.expires_at_ms.is_none_or(is_js_safe_u64)
             && params
                 .request
                 .expires_at_ms
                 .is_none_or(|req_exp| grant.expires_at_ms.is_some_and(|exp| exp <= req_exp));
         if grant.grant_id != params.request.requested_grant_id
+            || grant.grant_id == params.parent_grant_id
             || grant.parent_grant_id.as_deref() != Some(params.parent_grant_id.as_str())
             || grant.max_trust > params.request.max_trust
             || !budget_ok

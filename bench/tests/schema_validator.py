@@ -138,7 +138,8 @@ def _rewrite_end_anchors(pattern: str, path: str = "$") -> str:
     """Rewrites unescaped `$` outside `[...]` character classes to `\\Z` for ECMA-262 parity.
 
     Python's `$` matches before a single trailing `\\n`, unlike ECMA-262 / JSON Schema `$`.
-    Fails closed on Python inline regex flag groups (`(?[aiLmsux-]+...)`).
+    Fails closed on Python inline regex flag groups (`(?[aiLmsux-]+...)`) and comment groups
+    (`(?#...)`).
     """
     out: list[str] = []
     in_char_class = False
@@ -170,6 +171,10 @@ def _rewrite_end_anchors(pattern: str, path: str = "$") -> str:
             out.append(ch)
             i += 1
             continue
+        if not in_char_class and pattern[i : i + 3] == "(?#":
+            raise SchemaError(
+                f"{path}: unsupported Python regex comment group '(?#...)'"
+            )
         if (
             not in_char_class
             and ch == "("

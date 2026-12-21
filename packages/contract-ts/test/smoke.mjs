@@ -52,12 +52,51 @@ function isAsciiWhitespace(ch) {
   return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v";
 }
 
-function consumeColonOrOptColon(src, idx) {
+function skipWsAndComments(src, idx) {
   let la = idx;
-  while (la < src.length && isAsciiWhitespace(src[la])) la += 1;
-  if (src[la] === ":") return la + 1;
-  if (src[la] === "?" && src[la + 1] === ":") return la + 2;
-  return -1;
+  while (la < src.length) {
+    const ch = src[la];
+    if (isAsciiWhitespace(ch)) {
+      la += 1;
+      continue;
+    }
+    if (ch === "/" && src[la + 1] === "/") {
+      la += 2;
+      while (la < src.length && src[la] !== "\n") la += 1;
+      continue;
+    }
+    if (ch === "/" && src[la + 1] === "*") {
+      la += 2;
+      let closed = false;
+      while (la + 1 < src.length) {
+        if (src[la] === "*" && src[la + 1] === "/") {
+          la += 2;
+          closed = true;
+          break;
+        }
+        la += 1;
+      }
+      if (!closed) {
+        return { error: "Unterminated block comment" };
+      }
+      continue;
+    }
+    break;
+  }
+  return { nextIndex: la };
+}
+
+function consumeColonOrOptColon(src, idx) {
+  const first = skipWsAndComments(src, idx);
+  if (first.error) return first;
+  const la = first.nextIndex;
+  if (src[la] === ":") return { nextIndex: la + 1 };
+  if (src[la] === "?") {
+    const afterQ = skipWsAndComments(src, la + 1);
+    if (afterQ.error) return afterQ;
+    if (src[afterQ.nextIndex] === ":") return { nextIndex: afterQ.nextIndex + 1 };
+  }
+  return { nextIndex: -1 };
 }
 
 function makeBraceFrame() {
@@ -415,19 +454,25 @@ function findDuplicateObjectPropertyKeys(src) {
     }
     const top = stack[stack.length - 1];
     const active = top || root;
-    if (!expectPropKey) {
-      if (ch === "<" || ch === "(" || ch === "[") {
-        framePushDelim(active);
-        prevWasOp = false;
-        i += 1;
-        continue;
-      }
-      if (ch === ">" || ch === ")" || ch === "]") {
-        framePopDelim(active);
-        prevWasOp = false;
-        i += 1;
-        continue;
-      }
+    if (ch === "<" || ch === "(") {
+      framePushDelim(active);
+      expectPropKey = false;
+      prevWasOp = true;
+      i += 1;
+      continue;
+    }
+    if (ch === ">" || ch === ")" || ch === "]") {
+      framePopDelim(active);
+      expectPropKey = false;
+      prevWasOp = false;
+      i += 1;
+      continue;
+    }
+    if (!expectPropKey && ch === "[") {
+      framePushDelim(active);
+      prevWasOp = false;
+      i += 1;
+      continue;
     }
     if ((ch === ";" || ch === ",") && top && frameAtTop(top)) {
       expectPropKey = true;
@@ -443,7 +488,12 @@ function findDuplicateObjectPropertyKeys(src) {
           return errors;
         }
         i = skipped.nextIndex;
-        const colonEnd = consumeColonOrOptColon(src, i);
+        const colon = consumeColonOrOptColon(src, i);
+        if (colon.error) {
+          errors.push(colon.error);
+          return errors;
+        }
+        const colonEnd = colon.nextIndex;
         if (colonEnd !== -1) {
           i = colonEnd;
           prevWasOp = true;
@@ -486,7 +536,12 @@ function findDuplicateObjectPropertyKeys(src) {
           errors.push(`Invalid quoted property key ${rawKey}: ${err.message}`);
           return errors;
         }
-        const colonEnd = consumeColonOrOptColon(src, i);
+        const colon = consumeColonOrOptColon(src, i);
+        if (colon.error) {
+          errors.push(colon.error);
+          return errors;
+        }
+        const colonEnd = colon.nextIndex;
         if (colonEnd !== -1) {
           if (top.keys.has(decoded)) {
             errors.push(`duplicate property key "${decoded}"`);
@@ -505,7 +560,12 @@ function findDuplicateObjectPropertyKeys(src) {
         i += 1;
         while (i < src.length && isIdentCont(src[i])) i += 1;
         const ident = src.slice(start, i);
-        const colonEnd = consumeColonOrOptColon(src, i);
+        const colon = consumeColonOrOptColon(src, i);
+        if (colon.error) {
+          errors.push(colon.error);
+          return errors;
+        }
+        const colonEnd = colon.nextIndex;
         const isPropKey = colonEnd !== -1;
         // Only treat `readonly` as a modifier when NOT followed by `:` or `?:`.
         if (ident === "readonly" && !isPropKey) {
@@ -640,19 +700,19 @@ function findForbiddenAnyTokens(stripped) {
       i += 1;
       continue;
     }
-    if (!expectPropKey) {
-      if (ch === "<" || ch === "(") {
-        framePushDelim(active);
-        prevWasOp = false;
-        i += 1;
-        continue;
-      }
-      if (ch === ">" || ch === ")" || ch === "]") {
-        framePopDelim(active);
-        prevWasOp = false;
-        i += 1;
-        continue;
-      }
+    if (ch === "<" || ch === "(") {
+      framePushDelim(active);
+      expectPropKey = false;
+      prevWasOp = true;
+      i += 1;
+      continue;
+    }
+    if (ch === ">" || ch === ")" || ch === "]") {
+      framePopDelim(active);
+      expectPropKey = false;
+      prevWasOp = false;
+      i += 1;
+      continue;
     }
     if ((ch === ";" || ch === ",") && top && frameAtTop(top)) {
       expectPropKey = true;
@@ -694,7 +754,15 @@ function findForbiddenAnyTokens(stripped) {
       while (i < stripped.length && isIdentCont(stripped[i])) i += 1;
       const ident = stripped.slice(start, i);
       const atPropPos = expectPropKey && top && frameAtTop(top);
-      const colonEnd = atPropPos ? consumeColonOrOptColon(stripped, i) : -1;
+      let colonEnd = -1;
+      if (atPropPos) {
+        const colon = consumeColonOrOptColon(stripped, i);
+        if (colon.error) {
+          errors.push(colon.error);
+          return errors;
+        }
+        colonEnd = colon.nextIndex;
+      }
       const isPropKey = colonEnd !== -1;
       if (atPropPos && ident === "readonly" && !isPropKey) {
         continue;
@@ -925,7 +993,12 @@ function analyzeGeneratedTs(tsSource) {
         }
         const atPropPos = expectPropKey && top && frameAtTop(top);
         if (atPropPos) {
-          const colonEnd = consumeColonOrOptColon(block, i);
+          const colon = consumeColonOrOptColon(block, i);
+          if (colon.error) {
+            errors.push(colon.error);
+            return { errors, declaredTypes, allExports };
+          }
+          const colonEnd = colon.nextIndex;
           if (colonEnd !== -1) {
             expectPropKey = false;
             prevWasOp = true;
@@ -938,7 +1011,12 @@ function analyzeGeneratedTs(tsSource) {
         }
         if (allowIndexParam) {
           allowIndexParam = false;
-          const colonEnd = consumeColonOrOptColon(block, i);
+          const colon = consumeColonOrOptColon(block, i);
+          if (colon.error) {
+            errors.push(colon.error);
+            return { errors, declaredTypes, allExports };
+          }
+          const colonEnd = colon.nextIndex;
           if (colonEnd !== -1) {
             prevWasOp = true;
             i = colonEnd;
@@ -1092,6 +1170,58 @@ test("static analysis of generated index.ts proves 0 any, 0 duplicates, 0 dangli
     findDuplicateObjectPropertyKeys('export type T = { [k in "a]b"]: string;\n  a: 1;\n  b: 2; };'),
     [],
   );
+  // CR3-A-02 regressions: call/construct/method/generic signatures at property start.
+  for (const badSigAny of [
+    "export type T = { (a: string, any: number): string; };",
+    "export type T = { new (a: string, any: number): object; };",
+    "export type T = { foo(x: string, any: number): void; };",
+    "export type T = { <U>(a: string, any: U): U; };",
+  ]) {
+    const anyErrs = findForbiddenAnyTokens(badSigAny);
+    assert.ok(
+      anyErrs.some((e) => e.includes("'any'")),
+      `expected forbidden 'any' error for ${badSigAny}, got: ${anyErrs.join("; ")}`,
+    );
+    const fullErrs = analyzeGeneratedTs(`${EXPECTED_HEADER}\n\n${badSigAny}\n`).errors;
+    assert.ok(
+      fullErrs.some((e) => e.includes("'any'")),
+      `expected analyzeGeneratedTs 'any' error for ${badSigAny}, got: ${fullErrs.join("; ")}`,
+    );
+  }
+  for (const okSigNoDup of [
+    "export type T = { (x: string): void; x: number; };",
+    "export type T = { foo(x: string): void; x: number; };",
+  ]) {
+    assert.deepEqual(
+      findDuplicateObjectPropertyKeys(okSigNoDup),
+      [],
+      `expected no false duplicate key for ${okSigNoDup}`,
+    );
+  }
+  // CR3-A-03 regressions: comments before `:` / between `?` and `:` (and unterminated `/*`).
+  for (const badCommentDup of [
+    "export type T = { a /* c */ : string; a: number; };",
+    'export type T = { "a" /* c */ : string; a: number; };',
+    "export type T = { a? /* c */ : string; a: number; };",
+    "export type T = { a /* c */ ? /* d */ : string; a: number; };",
+    "export type T = { a // c\n : string; a: number; };",
+  ]) {
+    const dupErrs = findDuplicateObjectPropertyKeys(badCommentDup);
+    assert.ok(
+      dupErrs.some((e) => e.includes('duplicate property key "a"')),
+      `expected duplicate key "a" for ${badCommentDup}, got: ${dupErrs.join("; ")}`,
+    );
+  }
+  for (const unterminated of [
+    "export type T = { a /* unclosed",
+    "export type T = { a? /* unclosed",
+  ]) {
+    const err = findDuplicateObjectPropertyKeys(unterminated);
+    assert.ok(
+      err.some((e) => e.includes("Unterminated block comment")),
+      `expected Unterminated block comment for ${unterminated}, got: ${err.join("; ")}`,
+    );
+  }
   assert.ok(
     analyzeGeneratedTs(`${EXPECTED_HEADER}\n\nexport type Dup = string;\nexport type Dup = number;\n`).errors.length > 0,
   );
