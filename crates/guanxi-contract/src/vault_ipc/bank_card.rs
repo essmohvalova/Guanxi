@@ -349,7 +349,7 @@ fn contains_pan_candidate(text: &str) -> bool {
             break;
         };
         if as_normalized_ascii_digit(ch).is_some() {
-            let left_ok = prev_ch.is_none_or(|c| !c.is_alphanumeric());
+            let left_ok = prev_ch.is_none_or(|c| !is_card_boundary_alnum(c));
             let mut grp_len = 0usize;
             let mut overflow = false;
             let mut cursor = i;
@@ -377,7 +377,7 @@ fn contains_pan_candidate(text: &str) -> bool {
             let right_tail = &text[cursor..];
             let next_ch = right_tail.chars().next();
             let exp_right_boundary = has_exp_right_boundary(right_tail);
-            let right_ok = next_ch.is_none_or(|c| !c.is_alphanumeric()) || exp_right_boundary;
+            let right_ok = next_ch.is_none_or(|c| !is_card_boundary_alnum(c)) || exp_right_boundary;
 
             if left_ok && right_ok && !overflow {
                 if exp_right_boundary {
@@ -527,18 +527,12 @@ fn scan_pan_separator(text: &str, start: usize) -> (SepKind, usize, Option<char>
 
 #[inline]
 fn is_pan_space_or_zw_char(ch: char) -> bool {
-    matches!(
-        ch,
-        ' ' | '\t'
-            | '\u{00A0}'
-            | '\u{2002}'
-            | '\u{2003}'
-            | '\u{2009}'
-            | '\u{200A}'
-            | '\u{202F}'
-            | '\u{3000}'
-            | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'
-    )
+    (ch.is_whitespace()
+        && !matches!(
+            ch,
+            '\r' | '\n' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+        ))
+        || is_cvv_zw_char(ch)
 }
 
 #[inline]
@@ -546,6 +540,9 @@ fn is_pan_hyphen_char(ch: char) -> bool {
     matches!(
         ch,
         '-' | '\u{00AD}'
+            | '\u{058A}'
+            | '\u{05BE}'
+            | '\u{1806}'
             | '\u{2010}'
             | '\u{2011}'
             | '\u{2012}'
@@ -553,9 +550,19 @@ fn is_pan_hyphen_char(ch: char) -> bool {
             | '\u{2014}'
             | '\u{2015}'
             | '\u{2212}'
+            | '\u{2E17}'
+            | '\u{2E1A}'
+            | '\u{2E3A}'
+            | '\u{2E3B}'
+            | '\u{2E40}'
+            | '\u{2E5D}'
+            | '\u{30A0}'
+            | '\u{FE31}'
+            | '\u{FE32}'
             | '\u{FE58}'
             | '\u{FE63}'
             | '\u{FF0D}'
+            | '\u{10EAD}'
     )
 }
 
@@ -668,8 +675,22 @@ pub(super) fn passes_luhn_str(digits: &str) -> bool {
 fn is_cvv_zw_char(ch: char) -> bool {
     matches!(
         ch,
-        '\u{00AD}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}'
     )
+}
+
+/// Returns `true` for real alphanumeric word boundaries while exempting invisible filler chars
+/// (e.g. Hangul fillers `U+115F`, `U+1160`, `U+3164`, `U+FFA0`, which have Unicode category `Lo`).
+#[inline]
+fn is_card_boundary_alnum(ch: char) -> bool {
+    ch.is_alphanumeric() && !is_cvv_zw_char(ch)
 }
 
 #[inline]
@@ -746,7 +767,7 @@ fn contains_cvv_candidate(text: &str) -> bool {
 
     let mut prev_ch: Option<char> = None;
     for (start, ch) in text.char_indices() {
-        let left_ok = prev_ch.is_none_or(|c| !c.is_alphanumeric());
+        let left_ok = prev_ch.is_none_or(|c| !is_card_boundary_alnum(c));
         if left_ok
             && matches!(
                 ch,
@@ -755,7 +776,7 @@ fn contains_cvv_candidate(text: &str) -> bool {
         {
             for kw in KEYWORDS {
                 if let Some(end) = match_cvv_keyword_at(text, start, kw) {
-                    let right_ok = next_char(text, end).is_none_or(|c| !c.is_alphanumeric());
+                    let right_ok = next_char(text, end).is_none_or(|c| !is_card_boundary_alnum(c));
                     if right_ok
                         && (has_nearby_cvv_digits(&text[end..])
                             || has_preceding_cvv_digits(&text[..start]))
@@ -853,7 +874,7 @@ fn has_nearby_cvv_digits(after_kw: &str) -> bool {
                     break;
                 }
             }
-            let right_ok = next_char(after_kw, end).is_none_or(|c| !c.is_alphanumeric());
+            let right_ok = next_char(after_kw, end).is_none_or(|c| !is_card_boundary_alnum(c));
             return (3..=4).contains(&count) && right_ok;
         }
         if skipped >= 24 {
@@ -902,7 +923,7 @@ fn has_preceding_cvv_digits(before_kw: &str) -> bool {
                     }
                     zw_skipped += 1;
                 } else {
-                    left_ok = !d_ch.is_alphanumeric();
+                    left_ok = !is_card_boundary_alnum(d_ch);
                     break;
                 }
             }
@@ -1118,6 +1139,34 @@ mod tests {
                 &visa[12..16]
             ),
             format!(
+                "{}\u{2007}{}\u{205F}{}\u{034F}{}",
+                &visa[0..4],
+                &visa[4..8],
+                &visa[8..12],
+                &visa[12..16]
+            ),
+            format!(
+                "{}\u{180E}{}\u{3164}{}\u{2E3A}{}",
+                &visa[0..4],
+                &visa[4..8],
+                &visa[8..12],
+                &visa[12..16]
+            ),
+            format!(
+                "{}\u{115F}{}\u{1160}{}\u{FFA0}{}",
+                &visa[0..4],
+                &visa[4..8],
+                &visa[8..12],
+                &visa[12..16]
+            ),
+            format!(
+                "{}\u{2E3B}{}\u{05BE}{}\u{2E3A}{}",
+                &visa[0..4],
+                &visa[4..8],
+                &visa[8..12],
+                &visa[12..16]
+            ),
+            format!(
                 "{}.{}.{}.{}",
                 &visa[0..4],
                 &visa[4..8],
@@ -1172,6 +1221,18 @@ mod tests {
             "4111\u{FF0D}1111\u{FF0D}1111\u{FF0D}1111".into(),
             "123\u{2212}cvv".into(),
             "CVV: 1\u{200B}23".into(),
+            "C\u{034F}VV: 123".into(),
+            "C\u{180E}VV: 123".into(),
+            "C\u{3164}VV: 123".into(),
+            "CVV\u{2007}123".into(),
+            "CVV\u{205F}123".into(),
+            "CVV: 1\u{034F}2\u{180E}3".into(),
+            "CVV: 1\u{3164}23".into(),
+            "CVV\u{3164}123".into(),
+            "CVV\u{115F}123".into(),
+            "CVV\u{2E3A}123".into(),
+            "CVV\u{2E3B}123".into(),
+            "CVV\u{05BE}123".into(),
             "1\u{200B}23 (cvv)".into(),
             "cvv c\u{200B}ode: 123".into(),
             format!("cvv c{}ode: 123", "\u{200B}".repeat(8)),

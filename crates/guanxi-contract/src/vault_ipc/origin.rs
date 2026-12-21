@@ -132,7 +132,7 @@ fn is_valid_punycode_body(puny_body: &str) -> bool {
     const INITIAL_BIAS: u32 = 72;
     const INITIAL_N: u32 = 128;
 
-    if puny_body.is_empty() || puny_body.len() > 59 {
+    if puny_body.is_empty() || puny_body.len() > 59 || puny_body.starts_with('-') {
         return false;
     }
 
@@ -228,7 +228,12 @@ fn is_valid_punycode_body(puny_body: &str) -> bool {
                 ch,
                 '\u{00AD}'
                     | '\u{034F}'
+                    | '\u{0600}'..='\u{0605}'
                     | '\u{061C}'
+                    | '\u{06DD}'
+                    | '\u{070F}'
+                    | '\u{0890}'..='\u{0891}'
+                    | '\u{08E2}'
                     | '\u{115F}'
                     | '\u{1160}'
                     | '\u{17B4}'
@@ -237,9 +242,19 @@ fn is_valid_punycode_body(puny_body: &str) -> bool {
                     | '\u{200B}'..='\u{200F}'
                     | '\u{202A}'..='\u{202E}'
                     | '\u{2060}'..='\u{206F}'
+                    | '\u{2800}'
                     | '\u{3164}'
+                    | '\u{FE00}'..='\u{FE0F}'
                     | '\u{FEFF}'
                     | '\u{FFA0}'
+                    | '\u{FFF9}'..='\u{FFFD}'
+                    | '\u{110BD}'
+                    | '\u{110CD}'
+                    | '\u{13430}'..='\u{1343F}'
+                    | '\u{1BCA0}'..='\u{1BCA3}'
+                    | '\u{1D173}'..='\u{1D17A}'
+                    | '\u{E0000}'..='\u{E007F}'
+                    | '\u{E0100}'..='\u{E01EF}'
             )
         {
             return false;
@@ -317,6 +332,8 @@ mod tests {
             "https://-bad.com",
             "https://bad-.com",
             "https://xn--.com",
+            "https://xn---tda.com", // non-canonical leading delimiter (RFC 3492 §3.1)
+            "https://xn---80aswg.com", // non-canonical leading delimiter (RFC 3492 §3.1)
             "https://xn--a1.com",
             "https://xn--foo-.com",
             "https://xn--999999999999.com",
@@ -346,6 +363,14 @@ mod tests {
             "https://xn--a-w49h.com",   // U+FDD0 non-character
             "https://xn--a-s10i.com",   // U+FFFE non-character
             "https://xn--a-p17s.com",   // U+1FFFE non-character
+            "https://xn--a-4rq.com",    // U+2800 Braille Pattern Blank
+            "https://xn--a-i89h.com",   // U+FE0F Variation Selector-16
+            "https://xn--a-u011m.com",  // U+E0001 Language Tag
+            "https://xn--a-m211m.com",  // U+E0020 Tag Space
+            "https://xn--a-fg21m.com",  // U+E0100 Variation Selector-17
+            "https://xn--a-i10i.com",   // U+FFF9 Interlinear Annotation Anchor
+            "https://xn--a-q10i.com",   // U+FFFD Replacement Character
+            "https://xn--a-rkc.com",    // U+0600 Arabic Number Sign
             "https://\u{0430}pple.com", // Cyrillic 'а' homoglyph
         ] {
             assert!(

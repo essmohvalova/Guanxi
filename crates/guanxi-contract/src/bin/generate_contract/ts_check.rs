@@ -804,13 +804,15 @@ fn check_dangling_refs_in_type_decl(
         }
         if matches!(b, b'<' | b'(') {
             active_frame_mut(&mut stack, &mut root).push_delim();
-            prev_was_op = false;
+            expect_prop_key = false;
+            prev_was_op = true;
             allow_index_param = false;
             i += 1;
             continue;
         }
         if matches!(b, b'>' | b')' | b']') {
             active_frame_mut(&mut stack, &mut root).pop_delim();
+            expect_prop_key = false;
             prev_was_op = false;
             allow_index_param = false;
             i += 1;
@@ -1356,6 +1358,28 @@ mod tests {
             assert!(
                 err.contains("unterminated block comment"),
                 "expected unterminated block comment error for `{unterminated}`, got `{err}`"
+            );
+        }
+
+        // CR4-A-04 regressions: dangling ref immediately after `()`, `<>`, or inside unclosed `(`.
+        for bad_sig_ref in [
+            "export type T = { () MissingType: string; };",
+            "export type T = { <> MissingType: string; };",
+            "export type T = { (\n MissingType: string; };",
+        ] {
+            let err = verify_emitted_ts(&format!("{TS_HEADER}\n\n{bad_sig_ref}\n")).unwrap_err();
+            assert!(
+                err.contains("MissingType"),
+                "expected dangling `MissingType` error for `{bad_sig_ref}`, got `{err}`"
+            );
+        }
+        for ok_after_close_delim in [
+            "export type T = { a: (string)\n b: string; };",
+            "export type T = { a: Array<string>\n b: string; };",
+        ] {
+            assert!(
+                verify_emitted_ts(&format!("{TS_HEADER}\n\n{ok_after_close_delim}\n")).is_ok(),
+                "expected valid newline property after closing delim for `{ok_after_close_delim}`"
             );
         }
 

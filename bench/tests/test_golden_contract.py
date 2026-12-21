@@ -325,6 +325,10 @@ class TestGoldenContractV09(unittest.TestCase):
             "(?i)foo",
             r"(?#[)(?m)^a$",
             r"(?#[)^a$",
+            "(?P<foo>a$)",
+            "(?P<foo>a)(?P=foo)$",
+            "(?>a$)",
+            "(?(1)a$|b$)",
         ):
             with self.assertRaises(SchemaError, msg=f"expected rejection for {unsupported_pat!r}"):
                 validate_against_schema(self.schema, {"type": "string", "pattern": unsupported_pat}, "a")

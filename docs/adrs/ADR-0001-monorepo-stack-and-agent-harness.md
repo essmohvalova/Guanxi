@@ -22,7 +22,7 @@
 4. **Реестр внешней документации `docs/external/`:** при подключении нового инструмента/SDK агент обязан задокументировать версию, официальные ссылки и грабли.
 5. **Механические проверки и политика PR:**
    - `scripts/arch_fitness.py` в обязательном `.github/scripts/unit.sh` (убрано условие пропуска в `ci.yml`);
-   - правило большого/критичного PR в `.github/workflows/pr-policy.yml`: `> 400` чистых строк (без lockfiles, включая `package-lock.json`, а также `packages/contract-ts/`, `fixtures/golden/` и `fixtures/schema/`) ИЛИ правки `crates/guanxi-contract/`, `policy/` (и вложенных `/policy/`), `vault/` (и вложенных `/vault/`), `.github/`, `docs/adrs/`, `scripts/arch_fitness.py`, `scripts/fitness_lib/`, `Cargo.toml`, `.cargo/` → автоматический `needs:joint-review` и запрос ревью партнёра.
+   - правило большого/критичного PR в `.github/workflows/pr-policy.yml`: `> 400` чистых строк (без lockfiles, включая `package-lock.json`, а также `packages/contract-ts/`, `fixtures/golden/` и `fixtures/schema/`) ИЛИ правки `crates/guanxi-contract/`, `policy/` (и вложенных `/policy/`), `vault/` (и вложенных `/vault/`), `.github/`, `docs/adrs/`, `scripts/arch_fitness.py`, `scripts/fitness_lib/`, `Cargo.toml`, `.cargo/` (и вложенных `/.cargo/`) → автоматический `needs:joint-review` и запрос ревью партнёра.
 
 ## Rejected Alternatives
 

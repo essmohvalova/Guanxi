@@ -929,13 +929,15 @@ function analyzeGeneratedTs(tsSource) {
       }
       if (ch === "<" || ch === "(") {
         framePushDelim(active);
-        prevWasOp = false;
+        expectPropKey = false;
+        prevWasOp = true;
         allowIndexParam = false;
         i += 1;
         continue;
       }
       if (ch === ">" || ch === ")" || ch === "]") {
         framePopDelim(active);
+        expectPropKey = false;
         prevWasOp = false;
         allowIndexParam = false;
         i += 1;
@@ -1220,6 +1222,28 @@ test("static analysis of generated index.ts proves 0 any, 0 duplicates, 0 dangli
     assert.ok(
       err.some((e) => e.includes("Unterminated block comment")),
       `expected Unterminated block comment for ${unterminated}, got: ${err.join("; ")}`,
+    );
+  }
+  // CR4-A-04 regressions: dangling ref immediately after `()`, `<>`, or inside unclosed `(`.
+  for (const badSigRef of [
+    "export type T = { () MissingType: string; };",
+    "export type T = { <> MissingType: string; };",
+    "export type T = { (\n MissingType: string; };",
+  ]) {
+    const errs = analyzeGeneratedTs(`${EXPECTED_HEADER}\n\n${badSigRef}\n`).errors;
+    assert.ok(
+      errs.some((e) => e.includes("MissingType")),
+      `expected dangling MissingType error for ${badSigRef}, got: ${errs.join("; ")}`,
+    );
+  }
+  for (const okAfterCloseDelim of [
+    "export type T = { a: (string)\n b: string; };",
+    "export type T = { a: Array<string>\n b: string; };",
+  ]) {
+    assert.deepEqual(
+      analyzeGeneratedTs(`${EXPECTED_HEADER}\n\n${okAfterCloseDelim}\n`).errors,
+      [],
+      `expected valid newline property after closing delim for ${okAfterCloseDelim}`,
     );
   }
   assert.ok(

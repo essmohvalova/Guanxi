@@ -36,6 +36,7 @@ ISOLATED_FORBIDDEN: dict[str, set[str]] = {
 CARGO_METADATA_TIMEOUT_SECONDS = 60
 
 _RUST_INCLUDE_MACRO_NAMES = frozenset({"include", "include_str", "include_bytes"})
+_RUST_CODE_INCLUDE_KINDS = frozenset({"#[path]", "#[cfg_attr(..., path)]", "include!"})
 _WINDOWS_DRIVE_RE = re.compile(r"^[a-zA-Z]:")
 _CFG_ATTR_PATHS = frozenset({("cfg_attr",), ("core", "cfg_attr"), ("std", "cfg_attr")})
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
@@ -326,12 +327,29 @@ def _manifest_has_package_or_targets(manifest_data: dict | None) -> bool:
     return any(key in manifest_data for key in ("package", "lib", "bin", "test", "bench", "example"))
 
 
+def _strip_ntfs_ads(segment: str) -> str:
+    """Strip Windows NTFS Alternate Data Stream suffixes (`name:stream[:$DATA]`)."""
+    return segment.split(":", 1)[0]
+
+
+def _has_ntfs_ads_segment(target_posix: str) -> bool:
+    """Return True if any non-drive relative path segment contains `:` (NTFS ADS)."""
+    for idx, seg in enumerate(target_posix.split("/")):
+        if not seg:
+            continue
+        if idx == 0 and _WINDOWS_DRIVE_RE.match(seg):
+            seg = seg[2:]
+        if ":" in seg:
+            return True
+    return False
+
+
 def _looks_like_rust_source_path(target_name: str, target_posix: str) -> bool:
-    """Detect `.rs` targets including Windows trailing dot/space normalization (e.g. `foo.rs.` / `foo.rs `)."""
-    if target_name.rstrip(". ").lower().endswith(".rs"):
+    """Detect `.rs` targets including Windows NTFS ADS (`foo.rs::$DATA`) and trailing dot/space (`foo.rs.`)."""
+    if _strip_ntfs_ads(target_name).rstrip(". ").lower().endswith(".rs"):
         return True
     segments = [seg for seg in target_posix.split("/") if seg]
-    return bool(segments and segments[-1].rstrip(". ").lower().endswith(".rs"))
+    return bool(segments and _strip_ntfs_ads(segments[-1]).rstrip(". ").lower().endswith(".rs"))
 
 
 def _validate_manifest_target_paths(
@@ -345,8 +363,10 @@ def _validate_manifest_target_paths(
     symlink_cache: SymlinkCache,
     symlink_budget: list[int],
     dir_entries_cache: DirEntriesCache,
-) -> None:
-    """Validate `[package].build`, `[lib].path`, and `[[bin|test|bench|example]][].path` stay inside the crate."""
+) -> list[Path]:
+    """Validate `[package].build`, `[lib].path`, and `[[bin|test|bench|example]][].path` stay inside the crate.
+    Returns all safe, symlink-free, in-crate regular file targets for transitive include scanning."""
+    referenced_targets: list[Path] = []
     crates_resolved = root_resolved / "crates"
     entries: list[tuple[str, object]] = []
     pkg_tbl = manifest_data.get("package")
@@ -394,7 +414,7 @@ def _validate_manifest_target_paths(
         )
         if err_kind == "symlink_budget":
             errors.append(f"Symlink expansion budget exceeded while checking {field_label} in {rel_manifest}")
-            return
+            return referenced_targets
         if err_kind == "escape":
             errors.append(
                 f"Boundary violation: {field_label} escapes repository root in {rel_manifest}: '{raw_val}'"
@@ -425,6 +445,9 @@ def _validate_manifest_target_paths(
             errors.append(
                 f"Boundary violation: {field_label} escapes owning crate directory in {rel_manifest}: '{raw_val}'"
             )
+        elif _safe_is_file(resolved_target):
+            referenced_targets.append(resolved_target)
+    return referenced_targets
 
 
 def _check_cargo_lock(
@@ -1430,6 +1453,7 @@ def _check_rust_source_includes(
                     else:
                         manifest_files.append(fpath)
 
+        manifest_target_files: list[Path] = []
         for manifest_path in sorted(manifest_files):
             rel_manifest = _rel_posix(manifest_path, root_resolved, root)
             m_data = _read_toml_safe(
@@ -1445,19 +1469,35 @@ def _check_rust_source_includes(
             if m_data is None:
                 continue
             m_crate_resolved = manifest_path.parent.resolve()
-            _validate_manifest_target_paths(
-                root_resolved,
-                root,
-                m_crate_resolved,
-                m_data,
-                rel_manifest,
-                errors,
-                symlink_cache=symlink_cache,
-                symlink_budget=symlink_budget,
-                dir_entries_cache=dir_entries_cache,
+            manifest_target_files.extend(
+                _validate_manifest_target_paths(
+                    root_resolved,
+                    root,
+                    m_crate_resolved,
+                    m_data,
+                    rel_manifest,
+                    errors,
+                    symlink_cache=symlink_cache,
+                    symlink_budget=symlink_budget,
+                    dir_entries_cache=dir_entries_cache,
+                )
             )
 
-        for rs_path in sorted(rs_files):
+        pending_files: deque[Path] = deque()
+        visited_files: set[Path] = set()
+
+        def _enqueue_file(fpath: Path) -> None:
+            if fpath not in visited_files:
+                visited_files.add(fpath)
+                pending_files.append(fpath)
+
+        for seed_path in sorted(rs_files):
+            _enqueue_file(seed_path)
+        for seed_path in sorted(manifest_target_files):
+            _enqueue_file(seed_path)
+
+        while pending_files:
+            rs_path = pending_files.popleft()
             rel_rs = _rel_posix(rs_path, root_resolved, root)
             resolved_rs = _validate_manifest_contained(
                 root_resolved,
@@ -1535,6 +1575,10 @@ def _check_rust_source_includes(
                             errors.append(
                                 f"Boundary violation: {kind} accesses Rust source file outside owning crate in {rel_rs}: '{raw_target}'"
                             )
+                        elif _has_ntfs_ads_segment(target_posix):
+                            errors.append(
+                                f"Boundary violation: {kind} contains NTFS alternate data stream / ':' in fixtures/ path in {rel_rs}: '{raw_target}'"
+                            )
                         elif _has_symlink_component(parent_resolved, target_posix, root_resolved):
                             errors.append(
                                 f"Forbidden symlinked {kind} target in {rel_rs}: '{raw_target}'"
@@ -1545,7 +1589,8 @@ def _check_rust_source_includes(
                         )
                     continue
 
-                if _has_symlink_component(parent_resolved, target_posix, root_resolved):
+                has_sym = _has_symlink_component(parent_resolved, target_posix, root_resolved)
+                if has_sym:
                     errors.append(
                         f"Forbidden symlinked {kind} target in {rel_rs}: '{raw_target}'"
                     )
@@ -1568,6 +1613,12 @@ def _check_rust_source_includes(
                         errors.append(
                             f"Boundary violation: {kind} in {rel_rs} accesses Rust source file in fixtures/: '{raw_target}'"
                         )
+                    elif _has_ntfs_ads_segment(target_posix):
+                        errors.append(
+                            f"Boundary violation: {kind} in {rel_rs} contains NTFS alternate data stream / ':' in fixtures/ path: '{raw_target}'"
+                        )
+                elif not has_sym and kind in _RUST_CODE_INCLUDE_KINDS and _safe_is_file(resolved_target):
+                    _enqueue_file(resolved_target)
 
 
 def check_crate_boundaries(

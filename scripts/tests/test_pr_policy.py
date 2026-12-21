@@ -719,7 +719,20 @@ class TestPrPolicyHardening(unittest.TestCase):
         self.assertTrue(pr_policy.is_critical_path("Cargo.toml"))
         self.assertTrue(pr_policy.is_critical_path(".cargo/config.toml"))
         self.assertTrue(pr_policy.is_critical_path("crates/guanxid/.cargo/config.toml"))
+        # CR4-C-01: case-insensitive critical-path matching (fail-closed on macOS/Windows).
+        for mixed_case in (
+            ".CARGO/config.toml",
+            "crates/guanxid/.CARGO/config.toml",
+            "POLICY/a.cedar",
+            "crates/guanxid/VAULT/secret.txt",
+            "Cargo.TOML",
+        ):
+            self.assertTrue(
+                pr_policy.is_critical_path(mixed_case),
+                f"Expected case-insensitive critical path hit for {mixed_case!r}",
+            )
         self.assertFalse(pr_policy.is_critical_path("Cargo.toml.bak"))
+        self.assertFalse(pr_policy.is_critical_path("Cargo.TOML.bak"))
         self.assertFalse(pr_policy.is_critical_path("scripts/other.py"))
 
         self.assertEqual(pr_policy._escape_workflow_command("a%b\rc\nd"), "a%25b%0Dc%0Ad")
@@ -906,6 +919,24 @@ class TestPrPolicyHardening(unittest.TestCase):
         self.assertEqual(assignee_lines[0].count("`"), 2, f"Code-span breakout in: {assignee_lines[0]}")
         self.assertIn(r"`@bot'\[pwn\](https://evil.com)'`", assignee_lines[0])
         self.assertIn("| Milestone (рекомендуется) | ⚠️ | не задан |", res.summary_lines)
+
+    def test_assignee_pipe_is_escaped_once_not_double_escaped(self) -> None:
+        # CR4-C-04: Assignee cell must not wrap already-sanitized text in _escape_md_cell().
+        pr = make_pr(author="bot|evil", changed_files=1)
+        api = MockGhApi(
+            pr_responses=[pr],
+            files_response=CommandResult(
+                0,
+                json.dumps([{"filename": "README.md", "additions": 1, "deletions": 0}]),
+            ),
+        )
+        res = pr_policy.evaluate_pr("o/r", "87", "ready_for_review", False, gh_api=api)
+        self.assertEqual(res.exit_code, 0)
+        summary = "\n".join(res.summary_lines)
+        assignee_lines = [line for line in res.summary_lines if line.startswith("| Assignee |")]
+        self.assertEqual(len(assignee_lines), 1)
+        self.assertIn(r"`@bot\|evil`", assignee_lines[0])
+        self.assertNotIn(r"\\|", summary)
 
 
 if __name__ == "__main__":

@@ -56,6 +56,8 @@ CRITICAL_PATH_FILES = frozenset(
         "Cargo.toml",
     }
 )
+_CRITICAL_PATH_PREFIXES_LOWER = tuple(p.lower() for p in CRITICAL_PATH_PREFIXES)
+_CRITICAL_PATH_FILES_LOWER = frozenset(p.lower() for p in CRITICAL_PATH_FILES)
 DECISIVE_REVIEW_STATES = {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
 BLOCKING_CHECK_CONCLUSIONS = {
     "failure",
@@ -231,12 +233,13 @@ def parse_paginated_json_array(raw: str) -> list[dict]:
 def is_critical_path(path: str) -> bool:
     if not path:
         return False
+    norm = path.lower()
     return (
-        path in CRITICAL_PATH_FILES
-        or any(path.startswith(prefix) for prefix in CRITICAL_PATH_PREFIXES)
-        or "/policy/" in path
-        or "/vault/" in path
-        or "/.cargo/" in path
+        norm in _CRITICAL_PATH_FILES_LOWER
+        or any(norm.startswith(prefix) for prefix in _CRITICAL_PATH_PREFIXES_LOWER)
+        or "/policy/" in norm
+        or "/vault/" in norm
+        or "/.cargo/" in norm
     )
 
 
@@ -755,6 +758,9 @@ def evaluate_pr(
         size_status = "✅ В норме"
         size_details = f"`{net_loc}` чистых строк (порог `{PR_SIZE_THRESHOLD}`), критичных файлов: `{len(critical_hits)}`"
 
+    assignee_cell = (
+        ", ".join(f"`@{_sanitize_untrusted_md(a)}`" for a in assignees) if assignees else "не задан"
+    )
     milestone_cell = (
         "<br>".join(
             _sanitize_untrusted_md(part)
@@ -769,7 +775,7 @@ def evaluate_pr(
         "| Правило | Статус | Детали |",
         "| --- | --- | --- |",
         f"| Статус PR | {'📝 Draft' if is_draft else '✅ Ready for review'} | При открытии PR начинается в Draft до зелёных проверок |",
-        f"| Assignee | {'✅' if assignees else '❌'} | {_escape_md_cell(', '.join(f'`@{_sanitize_untrusted_md(a)}`' for a in assignees) if assignees else 'не задан')} |",
+        f"| Assignee | {'✅' if assignees else '❌'} | {assignee_cell} |",
         f"| Лейбл `type:*` | {'✅' if matched_types else '❌'} | {_escape_md_cell(', '.join(f'`{lbl}`' for lbl in matched_types) if matched_types else 'не задан')} |",
         f"| Лейбл `area:*` | {'✅' if matched_areas else '❌'} | {_escape_md_cell(', '.join(f'`{lbl}`' for lbl in matched_areas) if matched_areas else 'не задан')} |",
         f"| Размер и критичные пути | {size_status} | {_escape_md_cell(size_details)} |",

@@ -2411,6 +2411,110 @@ class TestArchFitnessHardening(unittest.TestCase):
             self.assertIn("sneaky.rs.", joined)
             self.assertIn("sneaky.rs ", joined)
 
+        # CR4-C-02: worklist follows non-.rs in-crate indirection, manifest targets, and ../target/ files.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            # (a) include!("evil.inc") chaining to ../../guanxi-dendrem/src/lib.rs.
+            (ws / "crates" / "guanxid" / "src" / "evil.inc").write_text(
+                'include!("../../guanxi-dendrem/src/lib.rs");\n',
+                encoding="utf-8",
+            )
+            (ws / "crates" / "guanxid" / "src" / "chain_inc.rs").write_text(
+                'include!("evil.inc");\n',
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("crates/guanxid/src/evil.inc" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected include!('evil.inc') chain violation, got: {errors}",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            # (b) [lib] path = "src/evil.inc" chaining to ../../guanxi-dendrem/src/lib.rs.
+            (ws / "crates" / "guanxid" / "src" / "evil.inc").write_text(
+                '#[path = "../../guanxi-dendrem/src/lib.rs"]\nmod leak;\n',
+                encoding="utf-8",
+            )
+            gx_cargo = ws / "crates" / "guanxid" / "Cargo.toml"
+            gx_cargo.write_text(
+                gx_cargo.read_text(encoding="utf-8") + '\n[lib]\npath = "src/evil.inc"\n',
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("crates/guanxid/src/evil.inc" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected [lib] path = 'src/evil.inc' chain violation, got: {errors}",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            # (c) #[path = "../target/evil.rs"] chaining to ../../guanxi-dendrem/src/lib.rs.
+            target_dir = ws / "crates" / "guanxid" / "target"
+            target_dir.mkdir(parents=True, exist_ok=True)
+            (target_dir / "evil.rs").write_text(
+                'include!("../../guanxi-dendrem/src/lib.rs");\n',
+                encoding="utf-8",
+            )
+            (ws / "crates" / "guanxid" / "src" / "chain_target.rs").write_text(
+                '#[path = "../target/evil.rs"]\nmod from_target;\n',
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("crates/guanxid/target/evil.rs" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected #[path = '../target/evil.rs'] chain violation, got: {errors}",
+            )
+
+        # CR4-C-03: Windows NTFS Alternate Data Stream suffixes on fixtures/ include_str! targets.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            (ws / "fixtures" / "sneaky.rs").write_text("pub fn leak() {}\n", encoding="utf-8")
+            ads_rs = ws / "crates" / "guanxid" / "src" / "win_ads.rs"
+            ads_rs.write_text(
+                "\n".join(
+                    [
+                        'pub const A: &str = include_str!("../../../fixtures/sneaky.rs::$DATA");',
+                        'pub const B: &str = include_str!("../../../fixtures/sneaky.rs:stream");',
+                        'pub const C: &str = include_str!("../../../fixtures/sneaky.rs.:$DATA");',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            ads_errs = [e for e in errors if "win_ads.rs" in e]
+            self.assertEqual(len(ads_errs), 3, f"Expected 3 NTFS ADS .rs violations, got: {ads_errs}")
+            joined_ads = "\n".join(ads_errs)
+            self.assertIn("sneaky.rs::$DATA", joined_ads)
+            self.assertIn("sneaky.rs:stream", joined_ads)
+            self.assertIn("sneaky.rs.:$DATA", joined_ads)
+
+        # Also reject non-.rs ':' segments in cross-crate fixtures/ include_str!/include_bytes! paths.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            (ws / "fixtures" / "data.json").write_text("{}\n", encoding="utf-8")
+            ads_data_rs = ws / "crates" / "guanxid" / "src" / "win_ads_data.rs"
+            ads_data_rs.write_text(
+                'pub const D: &[u8] = include_bytes!("../../../fixtures/data.json:stream");\n',
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("win_ads_data.rs" in e and "data.json:stream" in e for e in errors),
+                f"Expected non-.rs NTFS ADS violation, got: {errors}",
+            )
+
     def test_strip_html_comments_backtick_scan_is_linear_time(self) -> None:
         # CR3-C-04: eliminate O(N^3) backtick scan in _strip_html_comments_for_headings.
         strip_fn = arch_fitness._checks._strip_html_comments_for_headings
@@ -2425,7 +2529,7 @@ class TestArchFitnessHardening(unittest.TestCase):
             0.1,
             f"_strip_html_comments_for_headings took too long ({elapsed:.3f}s; expected O(N) < 0.1s)",
         )
-        # Backticks inside a comment or escaped outside a code span behave accurately.
+        # Backticks inside a comment or a literal backslash inside a code span behave accurately.
         self.assertEqual(strip_fn("<!-- ` --> `<!--` ## Keep", False), ("  `<!--` ## Keep", False))
         self.assertEqual(strip_fn(r"`a \` b` <!-- hide", False), (r"`a \` b` ", True))
 
