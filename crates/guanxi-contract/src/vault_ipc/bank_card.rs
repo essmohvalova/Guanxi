@@ -106,15 +106,15 @@ fn tokenize_field_hint(hint: &str) -> Vec<String> {
     let mut prev_was_lower = false;
     let mut prev_was_upper = false;
     let mut prev_was_digit = false;
-    let mut chars = hint.chars().peekable();
+    let mut chars = hint
+        .chars()
+        .filter(|&c| !super::is_invisible_or_format_char(c))
+        .map(normalize_fullwidth_ascii)
+        .peekable();
 
     while let Some(raw_ch) = chars.next() {
         let next_raw = chars.peek().copied();
-        let ch = fold_cyrillic_homoglyph_for_field(
-            normalize_fullwidth_digit(raw_ch),
-            prev_raw,
-            next_raw,
-        );
+        let ch = fold_cyrillic_homoglyph_for_field(raw_ch, prev_raw, next_raw);
         if ch.is_alphanumeric() {
             let is_digit = ch.is_ascii_digit();
             let is_upper = ch.is_uppercase();
@@ -152,12 +152,12 @@ fn tokenize_field_hint(hint: &str) -> Vec<String> {
 }
 
 #[inline]
-fn normalize_fullwidth_digit(ch: char) -> char {
-    if ('\u{FF10}'..='\u{FF19}').contains(&ch) {
-        let offset = (ch as u32) - ('\u{FF10}' as u32);
-        char::from(b'0' + (offset as u8))
-    } else {
-        ch
+fn normalize_fullwidth_ascii(ch: char) -> char {
+    match ch {
+        '\u{FF10}'..='\u{FF19}' => char::from(b'0' + ((ch as u32) - ('\u{FF10}' as u32)) as u8),
+        '\u{FF21}'..='\u{FF3A}' => char::from(b'A' + ((ch as u32) - ('\u{FF21}' as u32)) as u8),
+        '\u{FF41}'..='\u{FF5A}' => char::from(b'a' + ((ch as u32) - ('\u{FF41}' as u32)) as u8),
+        _ => ch,
     }
 }
 
@@ -273,14 +273,6 @@ impl PanWindow {
     fn check_from_zero(&self, at_run_end: bool) -> bool {
         let left_sep = self.dropped_prev_sep;
         let left_len = self.dropped_prev_len;
-        let left_allowed = match left_sep {
-            SepKind::None | SepKind::Space | SepKind::SoftSingle => true,
-            // Allow short prefix such as `1-4111-1111-1111-1111` while blocking balanced keys.
-            SepKind::Hyphen => left_len <= 2,
-        };
-        if !left_allowed {
-            return false;
-        }
 
         let start = usize::from(self.groups[0].0);
         let mut total = 0usize;
@@ -292,6 +284,12 @@ impl PanWindow {
                 break;
             }
             if total >= 13 {
+                let left_allowed = match left_sep {
+                    SepKind::None | SepKind::Space | SepKind::SoftSingle => true,
+                    // Allow short prefix such as `1-4111-1111-1111-1111` or mixed space+hyphen
+                    // PANs such as `2026-4111 1100 0000 0005` while blocking pure hyphenated keys.
+                    SepKind::Hyphen => left_len <= 2 || has_non_hyphen_internal,
+                };
                 let right_allowed = if win_end + 1 < self.group_count {
                     match g.2 {
                         SepKind::None | SepKind::Space | SepKind::SoftSingle => true,
@@ -305,7 +303,7 @@ impl PanWindow {
                 } else {
                     at_run_end
                 };
-                if right_allowed {
+                if left_allowed && right_allowed {
                     let is_multi_group = win_end > 0;
                     if is_valid_card_pan(&self.digits[start..start + total], is_multi_group) {
                         return true;
@@ -483,14 +481,17 @@ fn scan_pan_separator(text: &str, start: usize) -> (SepKind, usize, Option<char>
             saw_any = true;
             last_ch = Some(ch);
             cursor += ch.len_utf8();
-        } else if ch == '\n' {
+        } else if matches!(
+            ch,
+            '\n' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+        ) {
             newline_count = newline_count.saturating_add(1);
             if newline_count > 1 {
                 return (SepKind::None, start, None);
             }
             saw_any = true;
             last_ch = Some(ch);
-            cursor += 1;
+            cursor += ch.len_utf8();
         } else if ch == '\r' {
             newline_count = newline_count.saturating_add(1);
             if newline_count > 1 {
@@ -542,6 +543,7 @@ fn is_pan_hyphen_char(ch: char) -> bool {
         '-' | '\u{00AD}'
             | '\u{058A}'
             | '\u{05BE}'
+            | '\u{1400}'
             | '\u{1806}'
             | '\u{2010}'
             | '\u{2011}'
@@ -556,12 +558,15 @@ fn is_pan_hyphen_char(ch: char) -> bool {
             | '\u{2E3B}'
             | '\u{2E40}'
             | '\u{2E5D}'
+            | '\u{301C}'
+            | '\u{3030}'
             | '\u{30A0}'
             | '\u{FE31}'
             | '\u{FE32}'
             | '\u{FE58}'
             | '\u{FE63}'
             | '\u{FF0D}'
+            | '\u{10D6E}'
             | '\u{10EAD}'
     )
 }
@@ -673,17 +678,7 @@ pub(super) fn passes_luhn_str(digits: &str) -> bool {
 
 #[inline]
 fn is_cvv_zw_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{00AD}'
-            | '\u{034F}'
-            | '\u{115F}'
-            | '\u{1160}'
-            | '\u{17B4}'
-            | '\u{17B5}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}'
-    )
+    super::is_invisible_or_format_char(ch)
 }
 
 /// Returns `true` for real alphanumeric word boundaries while exempting invisible filler chars
@@ -1254,6 +1249,98 @@ mod tests {
             "CVV: \u{FF11}\u{FF12}\u{FF13}".into(),
             "security code: 321".into(),
             "код безопасности: 987".into(),
+            "2026-4111 1100 0000 0005".into(),
+            "123-4111 1100 0000 0005".into(),
+            format!(
+                "{}\u{200E}{}\u{200F}{}\u{061C}{}",
+                &visa[0..4],
+                &visa[4..8],
+                &visa[8..12],
+                &visa[12..16]
+            ),
+            format!(
+                "{}\u{202A}{}\u{202C}{}\u{202D}{}",
+                &visa[0..4],
+                &visa[4..8],
+                &visa[8..12],
+                &visa[12..16]
+            ),
+            format!(
+                "{}\u{2066}{}\u{2069}{}\u{2061}{}",
+                &visa[0..4],
+                &visa[4..8],
+                &visa[8..12],
+                &visa[12..16]
+            ),
+            format!(
+                "{}\u{2062}{}\u{2063}{}\u{FE0F}{}",
+                &visa[0..4],
+                &visa[4..8],
+                &visa[8..12],
+                &visa[12..16]
+            ),
+            format!(
+                "{}\u{E0100}{}\u{E0020}{}\u{2800}{}",
+                &visa[0..4],
+                &visa[4..8],
+                &visa[8..12],
+                &visa[12..16]
+            ),
+            format!(
+                "{}\u{1D159}{}\u{0600}{}\u{1D173}{}",
+                &visa[0..4],
+                &visa[4..8],
+                &visa[8..12],
+                &visa[12..16]
+            ),
+            format!(
+                "{}\u{13430}{}\u{1400}{}\u{301C}{}",
+                &visa[0..4],
+                &visa[4..8],
+                &visa[8..12],
+                &visa[12..16]
+            ),
+            format!(
+                "{}\u{3030}{}\u{10D6E}{}\u{3030}{}",
+                &visa[0..4],
+                &visa[4..8],
+                &visa[8..12],
+                &visa[12..16]
+            ),
+            format!(
+                "{}\u{2028}{}\u{2029}{}\u{0085}{}",
+                &visa[0..4],
+                &visa[4..8],
+                &visa[8..12],
+                &visa[12..16]
+            ),
+            format!(
+                "{}\u{000B}{}\u{000C}{}\u{2028}{}",
+                &visa[0..4],
+                &visa[4..8],
+                &visa[8..12],
+                &visa[12..16]
+            ),
+            "C\u{200E}VV: 123".into(),
+            "C\u{200F}VV: 123".into(),
+            "C\u{061C}VV: 123".into(),
+            "C\u{202A}V\u{202C}V: 123".into(),
+            "C\u{202D}VV: 123".into(),
+            "C\u{2066}V\u{2069}V: 123".into(),
+            "C\u{2061}V\u{2062}V: 123".into(),
+            "CV\u{2063}V: 123".into(),
+            "C\u{FE0F}VV: 123".into(),
+            "C\u{E0100}VV: 123".into(),
+            "C\u{E0020}VV: 123".into(),
+            "C\u{2800}VV: 123".into(),
+            "C\u{1D159}VV: 123".into(),
+            "C\u{0600}VV: 123".into(),
+            "C\u{1D173}VV: 123".into(),
+            "C\u{13430}VV: 123".into(),
+            "CVV\u{1400}123".into(),
+            "CVV\u{301C}123".into(),
+            "CVV\u{3030}123".into(),
+            "CVV\u{10D6E}123".into(),
             "код с оборота: 123".into(),
         ] {
             assert!(
@@ -1295,7 +1382,43 @@ mod tests {
             sha256,
             &embedded,
             &balanced_20_key,
+            "1234-4111-1100-0000-0005", // pure hyphenated 20-digit key/token
             &blank_line_sep,
+            &format!(
+                "{}\u{2028}\u{2028}{}\u{2028}\u{2028}{}\u{2028}\u{2028}{}",
+                &visa[0..4],
+                &visa[4..8],
+                &visa[8..12],
+                &visa[12..16]
+            ),
+            &format!(
+                "{}\u{2029}\u{2029}{}\u{2029}\u{2029}{}\u{2029}\u{2029}{}",
+                &visa[0..4],
+                &visa[4..8],
+                &visa[8..12],
+                &visa[12..16]
+            ),
+            &format!(
+                "{}\u{0085}\u{0085}{}\u{0085}\u{0085}{}\u{0085}\u{0085}{}",
+                &visa[0..4],
+                &visa[4..8],
+                &visa[8..12],
+                &visa[12..16]
+            ),
+            &format!(
+                "{}\u{000B}\u{000B}{}\u{000B}\u{000B}{}\u{000B}\u{000B}{}",
+                &visa[0..4],
+                &visa[4..8],
+                &visa[8..12],
+                &visa[12..16]
+            ),
+            &format!(
+                "{}\u{000C}\u{000C}{}\u{000C}\u{000C}{}\u{000C}\u{000C}{}",
+                &visa[0..4],
+                &visa[4..8],
+                &visa[8..12],
+                &visa[12..16]
+            ),
             &ellipsis_sep,
             &over_zw_cvv,
             &over_zw_bridge,
@@ -1358,6 +1481,16 @@ mod tests {
             "paymentPANNumber",
             "CVCValue",
             "CCSecurityCode",
+            "c\u{3164}vv",
+            "card\u{3164}number",
+            "cv\u{200B}v",
+            "cs\u{200B}c",
+            "p\u{200B}an",
+            "cv\u{200E}v",
+            "\u{FF43}\u{FF56}\u{FF56}",
+            "\u{FF23}\u{FF36}\u{FF36}",
+            "card\u{200B}Number",
+            "c\u{200E}vvCode",
         ] {
             assert!(
                 is_sensitive_card_field(sensitive),
@@ -1378,6 +1511,8 @@ mod tests {
             "expand_all",
             "acid_level",
             "account_id",
+            "account",
+            "description",
             "cardholder",
             "cardholder_name",
             "сервис",

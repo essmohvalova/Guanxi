@@ -2515,6 +2515,182 @@ class TestArchFitnessHardening(unittest.TestCase):
                 f"Expected non-.rs NTFS ADS violation, got: {errors}",
             )
 
+    def test_round5_noncanonical_in_crate_targets_and_ads_bypass_rejected(self) -> None:
+        # CR5-C-01: all 12 reproducers across include!, #[path], #[cfg_attr(..., path)], and [lib].path.
+        evil_inc_body = 'include!("../../guanxi-dendrem/src/lib.rs");\n'
+
+        source_cases = [
+            ('include!("evil.inc::$DATA");', "NTFS alternate data stream"),
+            ('include!("evil.inc:stream");', "NTFS alternate data stream"),
+            ('include!("evil.inc.");', "trailing dot/space"),
+            ('include!("evil.inc ");', "trailing dot/space"),
+            ('include!("EVIL.INC");', "non-canonical path casing"),
+            (r'include!(r"sub\..\evil.inc::$DATA");', "NTFS alternate data stream"),
+            (r'include!("sub\\..\\evil.inc::$DATA");', "NTFS alternate data stream"),
+            ('#[path = "evil.inc::$DATA"] mod m;', "NTFS alternate data stream"),
+            ('#[cfg_attr(all(), path = "evil.inc.")] mod m;', "trailing dot/space"),
+        ]
+        for snippet, expected_phrase in source_cases:
+            with self.subTest(source=snippet):
+                with tempfile.TemporaryDirectory() as tmp:
+                    ws = copy_minimal_workspace(pathlib.Path(tmp))
+                    src_dir = ws / "crates" / "guanxid" / "src"
+                    (src_dir / "sub").mkdir(parents=True, exist_ok=True)
+                    (src_dir / "evil.inc").write_text(evil_inc_body, encoding="utf-8")
+                    (src_dir / "repro.rs").write_text(snippet + "\n", encoding="utf-8")
+                    errors: list[str] = []
+                    with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                        arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+                    repro_errs = [e for e in errors if "repro.rs" in e and expected_phrase in e]
+                    self.assertTrue(
+                        repro_errs,
+                        f"Expected {expected_phrase!r} for {snippet!r}, got: {errors}",
+                    )
+                    if expected_phrase == "non-canonical path casing":
+                        self.assertTrue(
+                            any("crates/guanxid/src/evil.inc" in e and "guanxi-dendrem" in e for e in errors),
+                            f"Expected case-mismatched evil.inc to also be enqueued and scanned, got: {errors}",
+                        )
+
+        manifest_cases = [
+            ("src/evil.inc::$DATA", "NTFS alternate data stream", False),
+            ("src/evil.inc.", "trailing dot/space", False),
+            ("src/EVIL.INC", "non-canonical path casing", True),
+            ("src/SUB/evil.inc", "non-canonical path casing", True),
+        ]
+        for lib_path, expected_phrase, expect_enqueued in manifest_cases:
+            with self.subTest(manifest=lib_path):
+                with tempfile.TemporaryDirectory() as tmp:
+                    ws = copy_minimal_workspace(pathlib.Path(tmp))
+                    src_dir = ws / "crates" / "guanxid" / "src"
+                    (src_dir / "sub").mkdir(parents=True, exist_ok=True)
+                    (src_dir / "evil.inc").write_text(evil_inc_body, encoding="utf-8")
+                    (src_dir / "sub" / "evil.inc").write_text(
+                        'include!("../../../guanxi-dendrem/src/lib.rs");\n',
+                        encoding="utf-8",
+                    )
+                    gx_cargo = ws / "crates" / "guanxid" / "Cargo.toml"
+                    gx_cargo.write_text(
+                        gx_cargo.read_text(encoding="utf-8") + f'\n[lib]\npath = "{lib_path}"\n',
+                        encoding="utf-8",
+                    )
+                    errors = []
+                    with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                        arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+                    manifest_errs = [e for e in errors if "[lib].path" in e and expected_phrase in e]
+                    self.assertTrue(
+                        manifest_errs,
+                        f"Expected {expected_phrase!r} for [lib] path={lib_path!r}, got: {errors}",
+                    )
+                    if expect_enqueued:
+                        expected_file = "crates/guanxid/src/sub/evil.inc" if "SUB" in lib_path else "crates/guanxid/src/evil.inc"
+                        self.assertTrue(
+                            any(expected_file in e and "guanxi-dendrem" in e for e in errors),
+                            f"Expected {expected_file} to also be enqueued and scanned, got: {errors}",
+                        )
+
+        # Genuinely absent canonical in-crate include target must not false-positive.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            (ws / "crates" / "guanxid" / "src" / "missing_ok.rs").write_text(
+                'include!("does_not_exist.inc");\n',
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertFalse(
+                any("missing_ok.rs" in e for e in errors),
+                f"Expected absent canonical target not to false-positive, got: {errors}",
+            )
+
+        # Case-mismatch pointing at a symlink must fail closed without following the symlink.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            src_dir = ws / "crates" / "guanxid" / "src"
+            self._create_symlink_or_skip(
+                src_dir / "sym_evil.inc",
+                ws / "crates" / "guanxi-dendrem" / "src" / "lib.rs",
+            )
+            (src_dir / "sym_case.rs").write_text('include!("SYM_EVIL.INC");\n', encoding="utf-8")
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("sym_case.rs" in e and "Forbidden symlinked" in e for e in errors),
+                f"Expected symlink via non-canonical casing violation, got: {errors}",
+            )
+
+    def test_round5_rust_pattern_whitespace_bypass_rejected(self) -> None:
+        # CR5-C-02: all 7 non-ASCII/control Rust Pattern_White_Space characters across 6 directive forms.
+        non_ascii_ws = (
+            ("\x0b", "VT"),
+            ("\x0c", "FF"),
+            ("\u0085", "NEL"),
+            ("\u200e", "LRM"),
+            ("\u200f", "RLM"),
+            ("\u2028", "LS"),
+            ("\u2029", "PS"),
+        )
+        for ws_ch, label in non_ascii_ws:
+            with self.subTest(whitespace=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    ws = copy_minimal_workspace(pathlib.Path(tmp))
+                    src_dir = ws / "crates" / "guanxid" / "src"
+                    (src_dir / "ws_bypass.rs").write_text(
+                        "\n".join(
+                            [
+                                f'include{ws_ch}!{ws_ch}({ws_ch}"../../guanxi-dendrem/src/lib.rs"{ws_ch});',
+                                f'include{ws_ch}!{ws_ch}{{{ws_ch}"../../guanxi-dendrem/src/lib.rs"{ws_ch}}};',
+                                f'#{ws_ch}[{ws_ch}path{ws_ch}={ws_ch}"../../guanxi-dendrem/src/lib.rs"{ws_ch}] mod m1;',
+                                f'#{ws_ch}[{ws_ch}cfg_attr{ws_ch}(all(),{ws_ch}path{ws_ch}={ws_ch}"../../guanxi-dendrem/src/lib.rs"{ws_ch})] mod m2;',
+                                f'#{ws_ch}!{ws_ch}[{ws_ch}path{ws_ch}={ws_ch}"../../guanxi-dendrem/src/lib.rs"{ws_ch}]',
+                                f'#{ws_ch}[{ws_ch}core{ws_ch}::{ws_ch}cfg_attr{ws_ch}(all(),{ws_ch}path{ws_ch}={ws_ch}"../../guanxi-dendrem/src/lib.rs"{ws_ch})] mod m3;',
+                            ]
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
+                    errors: list[str] = []
+                    with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                        arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+                    ws_errs = [e for e in errors if "ws_bypass.rs" in e]
+                    self.assertEqual(
+                        len(ws_errs),
+                        6,
+                        f"Expected 6 violations for Pattern_White_Space {label} (U+{ord(ws_ch):04X}), got: {ws_errs}",
+                    )
+
+        # Verify `//` line comments only terminate on `\n` (not \u0085, \u2028, \u2029, or bare \r).
+        for sep in ("\u0085", "\u2028", "\u2029", "\r"):
+            src = f'// comment{sep}include!("../../guanxi-dendrem/src/lib.rs");\n'
+            findings, derrs = arch_fitness._crate_boundaries._scan_rust_directives(src)
+            self.assertEqual((findings, derrs), ([], []), f"Line comment must not terminate on U+{ord(sep):04X}")
+
+        # Verify string continuation `\\\n` still skips only ASCII whitespace (not \u200e).
+        parsed, _ = arch_fitness._crate_boundaries._parse_rust_normal_string('"a\\\n  \u200eb"', 0)
+        self.assertEqual(parsed, "a\u200eb")
+
+    def test_round5_cargo_metadata_uses_explicit_utf8_and_handles_decode_error(self) -> None:
+        # CR5-C-03: _run_cargo_metadata passes encoding="utf-8", errors="strict" and catches UnicodeDecodeError.
+        manifest = ROOT / "Cargo.toml"
+        fake_proc = mock.Mock(returncode=0, stdout='{"packages": []}', stderr="")
+        with mock.patch("fitness_lib.crate_boundaries.subprocess.run", return_value=fake_proc) as mocked_run:
+            data, err = arch_fitness._crate_boundaries._run_cargo_metadata("cargo", manifest, 5)
+        self.assertIsNone(err)
+        self.assertEqual(data, {"packages": []})
+        self.assertEqual(mocked_run.call_args.kwargs.get("encoding"), "utf-8")
+        self.assertEqual(mocked_run.call_args.kwargs.get("errors"), "strict")
+
+        with mock.patch(
+            "fitness_lib.crate_boundaries.subprocess.run",
+            side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+        ):
+            data, err = arch_fitness._crate_boundaries._run_cargo_metadata("cargo", manifest, 5)
+        self.assertIsNone(data)
+        self.assertIsNotNone(err)
+        self.assertIn("UTF-8", err)
+
     def test_strip_html_comments_backtick_scan_is_linear_time(self) -> None:
         # CR3-C-04: eliminate O(N^3) backtick scan in _strip_html_comments_for_headings.
         strip_fn = arch_fitness._checks._strip_html_comments_for_headings

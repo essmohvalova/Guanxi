@@ -329,6 +329,23 @@ class TestGoldenContractV09(unittest.TestCase):
             "(?P<foo>a)(?P=foo)$",
             "(?>a$)",
             "(?(1)a$|b$)",
+            "a++$",
+            "a*+$",
+            "a?+$",
+            "a{1,3}+$",
+            "a{2}+$",
+            "a{2,}+$",
+            r"\Afoo\Z",
+            r"\Afoo\z",
+            "[^]]$",
+            "[]]$",
+            "[]a]$",
+            r"\d",
+            r"\D",
+            r"\w",
+            r"\W",
+            r"[\d]",
+            r"[\w]",
         ):
             with self.assertRaises(SchemaError, msg=f"expected rejection for {unsupported_pat!r}"):
                 validate_against_schema(self.schema, {"type": "string", "pattern": unsupported_pat}, "a")
@@ -341,6 +358,14 @@ class TestGoldenContractV09(unittest.TestCase):
             (r"^\(\?m\)$", "(?m)", "(?m)\n"),
             (r"^\(\?#\)$", "(?#)", "(?#)\n"),
             ("[a$]", "$", "b"),
+            (r"^a\++$", "a++", "a++\n"),
+            (r"^[++]+$", "++", "++\n"),
+            (r"^a+?$", "a", "a\n"),
+            (r"^a{1,3}?$", "aa", "aa\n"),
+            (r"^[\]]+$", "]", "]\n"),
+            (r"^\\d$", r"\d", r"\d" + "\n"),
+            (r"^\\A$", r"\A", r"\A" + "\n"),
+            (r"^\\Z$", r"\Z", r"\Z" + "\n"),
         ):
             pat_schema = {"type": "string", "pattern": pattern}
             self.assertEqual(

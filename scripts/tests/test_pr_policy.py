@@ -762,6 +762,26 @@ class TestPrPolicyHardening(unittest.TestCase):
             self.assertEqual(res.returncode, 124)
             self.assertIn("timed out", res.stderr)
 
+    def test_default_gh_api_uses_explicit_utf8_and_handles_decode_error(self) -> None:
+        from unittest import mock as umock
+
+        fake_proc = umock.Mock(returncode=0, stdout="{}", stderr="")
+        with umock.patch("pr_policy.subprocess.run", return_value=fake_proc) as mocked_run:
+            res = pr_policy.default_gh_api(["repos/o/r/pulls/1"], check=True)
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(mocked_run.call_args.kwargs.get("encoding"), "utf-8")
+        self.assertEqual(mocked_run.call_args.kwargs.get("errors"), "strict")
+
+        with umock.patch(
+            "pr_policy.subprocess.run",
+            side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+        ):
+            res_err = pr_policy.default_gh_api(["repos/o/r/pulls/1"], check=False)
+            self.assertEqual(res_err.returncode, 125)
+            self.assertIn("UTF-8", res_err.stderr)
+            with self.assertRaisesRegex(RuntimeError, "UTF-8"):
+                pr_policy.default_gh_api(["repos/o/r/pulls/1"], check=True)
+
     def test_inspect_pr_files_rejects_invalid_additions_and_deletions(self) -> None:
         for bad_val in (None, -1, "5", True, False, 1.5):
             with self.assertRaises(ValueError, msg=f"additions={bad_val!r} must fail closed"):

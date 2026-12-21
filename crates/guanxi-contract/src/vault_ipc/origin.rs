@@ -132,12 +132,18 @@ fn is_valid_punycode_body(puny_body: &str) -> bool {
     const INITIAL_BIAS: u32 = 72;
     const INITIAL_N: u32 = 128;
 
-    if puny_body.is_empty() || puny_body.len() > 59 || puny_body.starts_with('-') {
+    if puny_body.is_empty() || puny_body.len() > 59 {
         return false;
     }
 
     let (basic, encoded) = match puny_body.rsplit_once('-') {
-        Some((b, e)) => (b, e),
+        Some((b, e)) => {
+            // RFC 3492 §3.1: delimiter '-' must not appear when the basic part is empty.
+            if b.is_empty() {
+                return false;
+            }
+            (b, e)
+        }
         None => ("", puny_body),
     };
     // An IDNA A-label must carry at least one encoded non-ASCII code point after the last '-'.
@@ -145,7 +151,12 @@ fn is_valid_punycode_body(puny_body: &str) -> bool {
         return false;
     }
 
-    let mut output_len = basic.len() as u32;
+    let mut decoded = ['\0'; 63];
+    let mut output_len = 0usize;
+    for b in basic.bytes() {
+        decoded[output_len] = char::from(b);
+        output_len += 1;
+    }
     let mut n = INITIAL_N;
     let mut i: u32 = 0;
     let mut bias = INITIAL_BIAS;
@@ -195,13 +206,14 @@ fn is_valid_punycode_body(puny_body: &str) -> bool {
         }
 
         let len_plus_one = match output_len.checked_add(1) {
-            Some(v) => v,
-            None => return false,
+            Some(v) if v <= 63 => v,
+            _ => return false,
         };
-        let is_first = output_len == basic.len() as u32;
+        let len_plus_one_u32 = len_plus_one as u32;
+        let is_first = output_len == basic.len();
         let mut delta = i - oldi;
         delta = if is_first { delta / DAMP } else { delta / 2 };
-        delta = delta.saturating_add(delta / len_plus_one);
+        delta = delta.saturating_add(delta / len_plus_one_u32);
         let mut ak: u32 = 0;
         while delta > ((BASE - TMIN) * TMAX) / 2 {
             delta /= BASE - TMIN;
@@ -209,11 +221,11 @@ fn is_valid_punycode_body(puny_body: &str) -> bool {
         }
         bias = ak + ((BASE - TMIN + 1) * delta) / (delta + SKEW);
 
-        n = match n.checked_add(i / len_plus_one) {
+        n = match n.checked_add(i / len_plus_one_u32) {
             Some(next) => next,
             None => return false,
         };
-        i %= len_plus_one;
+        i %= len_plus_one_u32;
         if n < INITIAL_N {
             return false;
         }
@@ -224,53 +236,31 @@ fn is_valid_punycode_body(puny_body: &str) -> bool {
             || ch.is_whitespace()
             || (0xFDD0..=0xFDEF).contains(&n)
             || (n & 0xFFFE) == 0xFFFE
+            || super::is_invisible_or_format_char(ch)
             || matches!(
                 ch,
-                '\u{00AD}'
-                    | '\u{034F}'
-                    | '\u{0600}'..='\u{0605}'
-                    | '\u{061C}'
-                    | '\u{06DD}'
-                    | '\u{070F}'
-                    | '\u{0890}'..='\u{0891}'
-                    | '\u{08E2}'
-                    | '\u{115F}'
-                    | '\u{1160}'
-                    | '\u{17B4}'
-                    | '\u{17B5}'
-                    | '\u{180E}'
-                    | '\u{200B}'..='\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2060}'..='\u{206F}'
-                    | '\u{2800}'
-                    | '\u{3164}'
-                    | '\u{FE00}'..='\u{FE0F}'
-                    | '\u{FEFF}'
-                    | '\u{FFA0}'
-                    | '\u{FFF9}'..='\u{FFFD}'
-                    | '\u{110BD}'
-                    | '\u{110CD}'
-                    | '\u{13430}'..='\u{1343F}'
-                    | '\u{1BCA0}'..='\u{1BCA3}'
-                    | '\u{1D173}'..='\u{1D17A}'
-                    | '\u{E0000}'..='\u{E007F}'
-                    | '\u{E0100}'..='\u{E01EF}'
+                '\u{2065}'
+                    | '\u{E000}'..='\u{F8FF}'
+                    | '\u{FFFC}'..='\u{FFFD}'
+                    | '\u{F0000}'..='\u{FFFFD}'
+                    | '\u{100000}'..='\u{10FFFD}'
             )
         {
             return false;
         }
+        let insert_idx = i as usize;
+        decoded.copy_within(insert_idx..output_len, insert_idx + 1);
+        decoded[insert_idx] = ch;
         i = match i.checked_add(1) {
             Some(next) => next,
             None => return false,
         };
         saw_non_ascii = true;
         output_len = len_plus_one;
-        if output_len > 63 {
-            return false;
-        }
     }
 
-    saw_non_ascii
+    // RFC 5891 §4.2.3.1: decoded U-label must not start or end with '-'.
+    saw_non_ascii && output_len > 0 && decoded[0] != '-' && decoded[output_len - 1] != '-'
 }
 
 #[cfg(test)]
@@ -288,6 +278,10 @@ mod tests {
             "https://xn--e1afmkfd.xn--p1ai:9443",
             "https://xn--bcher-kva.example", // bücher.example
             "https://xn--fsq.example",       // 例.example
+            "https://xn---a-wka.example",    // ü-a (leading basic '-')
+            "https://xn---1-kmcq.example",   // рф-1 (leading basic '-')
+            "https://xn---1-pt3c.example",   // 例-1 (leading basic '-')
+            "https://xn---1-0p7k.example",   // 한-1 (leading basic '-')
         ] {
             assert!(
                 is_canonical_https_origin(good),
@@ -332,8 +326,10 @@ mod tests {
             "https://-bad.com",
             "https://bad-.com",
             "https://xn--.com",
-            "https://xn---tda.com", // non-canonical leading delimiter (RFC 3492 §3.1)
-            "https://xn---80aswg.com", // non-canonical leading delimiter (RFC 3492 §3.1)
+            "https://xn---tda.com", // non-canonical empty basic part (RFC 3492 §3.1)
+            "https://xn---80aswg.com", // non-canonical empty basic part (RFC 3492 §3.1)
+            "https://xn----eha.example", // decoded starts with '-' ("-ü")
+            "https://xn--a--tda.example", // decoded ends with '-' ("a©-")
             "https://xn--a1.com",
             "https://xn--foo-.com",
             "https://xn--999999999999.com",
@@ -371,6 +367,11 @@ mod tests {
             "https://xn--a-i10i.com",   // U+FFF9 Interlinear Annotation Anchor
             "https://xn--a-q10i.com",   // U+FFFD Replacement Character
             "https://xn--a-rkc.com",    // U+0600 Arabic Number Sign
+            "https://xn--a-dk8q.com",   // U+1D159 Musical Symbol Null Notehead
+            "https://xn--a-so7g.com",   // U+E000 Private Use Area
+            "https://xn--a-g47h.com",   // U+F8FF Private Use Area
+            "https://xn--a-p081n.com",  // U+F0000 Supplementary Private Use Area-A
+            "https://xn--a-d023p.com",  // U+10FFFD Supplementary Private Use Area-B
             "https://\u{0430}pple.com", // Cyrillic 'а' homoglyph
         ] {
             assert!(

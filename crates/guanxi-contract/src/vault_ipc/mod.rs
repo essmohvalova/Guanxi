@@ -19,6 +19,45 @@ use crate::{is_clean_identifier, is_js_safe_u64, is_lower_sha256_hex, MAX_SAFE_J
 /// Maximum allowed byte length of a serialized `VaultRef` URI.
 pub const MAX_VAULT_REF_LEN: usize = 256;
 
+/// Returns `true` for all Unicode 16.0 format (`Cf`) code points plus invisible filler,
+/// blank, zero-width, and variation-selector code points excluded from IDNA labels,
+/// `BANK_CARD_DENY` boundaries, and sensitive field-name tokenization.
+#[inline]
+pub(super) fn is_invisible_or_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}' // SOFT HYPHEN (Cf)
+            | '\u{034F}' // COMBINING GRAPHEME JOINER (Mn)
+            | '\u{0600}'..='\u{0605}' // Arabic format controls (Cf)
+            | '\u{061C}' // ARABIC LETTER MARK (Cf)
+            | '\u{06DD}' // ARABIC END OF AYAH (Cf)
+            | '\u{070F}' // SYRIAC ABBREVIATION MARK (Cf)
+            | '\u{0890}'..='\u{0891}' // Arabic format controls (Cf)
+            | '\u{08E2}' // ARABIC DISPUTED END OF AYAH (Cf)
+            | '\u{115F}'..='\u{1160}' // Hangul fillers (Lo)
+            | '\u{17B4}'..='\u{17B5}' // Khmer inherent vowels (Mn)
+            | '\u{180E}' // MONGOLIAN VOWEL SEPARATOR (Cf)
+            | '\u{200B}'..='\u{200F}' // ZWSP, ZWNJ, ZWJ, LRM, RLM (Cf)
+            | '\u{202A}'..='\u{202E}' // Bidi embedding/override (Cf)
+            | '\u{2060}'..='\u{2064}' // WJ + invisible math operators (Cf)
+            | '\u{2066}'..='\u{206F}' // Bidi isolates + deprecated format chars (Cf)
+            | '\u{2800}' // BRAILLE PATTERN BLANK (So)
+            | '\u{3164}' // HANGUL FILLER (Lo)
+            | '\u{FE00}'..='\u{FE0F}' // Variation Selectors (Mn)
+            | '\u{FEFF}' // BOM / ZWNBSP (Cf)
+            | '\u{FFA0}' // HALFWIDTH HANGUL FILLER (Lo)
+            | '\u{FFF9}'..='\u{FFFB}' // Interlinear annotation anchors (Cf)
+            | '\u{110BD}' // Kaithi number sign (Cf)
+            | '\u{110CD}' // Kaithi number sign above (Cf)
+            | '\u{13430}'..='\u{1343F}' // Egyptian hieroglyph format controls (Cf)
+            | '\u{1BCA0}'..='\u{1BCA3}' // Shorthand format controls (Cf)
+            | '\u{1D159}' // MUSICAL SYMBOL NULL NOTEHEAD (So)
+            | '\u{1D173}'..='\u{1D17A}' // Musical symbol format controls (Cf)
+            | '\u{E0000}'..='\u{E007F}' // Tag block (covers all Tag Cf code points)
+            | '\u{E0100}'..='\u{E01EF}' // Variation Selectors Supplement (Mn)
+    )
+}
+
 /// Linear, lookaround-free JSON Schema regex matching `vault://<seg>(/<seg>)*` where each segment
 /// uses `[A-Za-z0-9._-]+` and is neither `"."` nor `".."`.
 const VAULT_REF_SCHEMA_PATTERN: &str = r"^vault://(([A-Za-z0-9_-]|\.[A-Za-z0-9_-]|\.\.[A-Za-z0-9._-])[A-Za-z0-9._-]*)(/(([A-Za-z0-9_-]|\.[A-Za-z0-9_-]|\.\.[A-Za-z0-9._-])[A-Za-z0-9._-]*))*$";

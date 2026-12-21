@@ -186,6 +186,8 @@ def default_gh_api(args: list[str], check: bool = True) -> CommandResult:
             ["gh", "api", *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="strict",
             timeout=GH_API_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
@@ -193,6 +195,15 @@ def default_gh_api(args: list[str], check: bool = True) -> CommandResult:
             returncode=124,
             stdout="",
             stderr=f"gh api timed out after {GH_API_TIMEOUT_SECONDS}s",
+        )
+        if check:
+            raise RuntimeError(f"gh api {' '.join(args)} failed: {res.stderr}")
+        return res
+    except UnicodeDecodeError as exc:
+        res = CommandResult(
+            returncode=125,
+            stdout="",
+            stderr=f"failed to decode gh api output as UTF-8: {exc}",
         )
         if check:
             raise RuntimeError(f"gh api {' '.join(args)} failed: {res.stderr}")

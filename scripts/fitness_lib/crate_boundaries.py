@@ -14,6 +14,7 @@ from .paths import (
     DEFAULT_SYMLINK_BUDGET,
     DirEntriesCache,
     SymlinkCache,
+    _list_dir_entries_cached,
     _resolve_repo_path_strict,
     _resolve_safe_repo_dir,
     _safe_exists_or_symlink,
@@ -37,6 +38,9 @@ CARGO_METADATA_TIMEOUT_SECONDS = 60
 
 _RUST_INCLUDE_MACRO_NAMES = frozenset({"include", "include_str", "include_bytes"})
 _RUST_CODE_INCLUDE_KINDS = frozenset({"#[path]", "#[cfg_attr(..., path)]", "include!"})
+_RUST_PATTERN_WHITE_SPACE = frozenset(
+    (" ", "\t", "\r", "\n", "\x0b", "\x0c", "\u0085", "\u200e", "\u200f", "\u2028", "\u2029")
+)
 _WINDOWS_DRIVE_RE = re.compile(r"^[a-zA-Z]:")
 _CFG_ATTR_PATHS = frozenset({("cfg_attr",), ("core", "cfg_attr"), ("std", "cfg_attr")})
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
@@ -152,10 +156,14 @@ def _run_cargo_metadata(cargo: str, manifest: Path, timeout: float) -> tuple[dic
             [cargo, "metadata", "--format-version", "1", "--no-deps", "--manifest-path", str(manifest)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="strict",
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         return None, f"cargo metadata timed out after {timeout}s for {manifest}"
+    except UnicodeDecodeError as exc:
+        return None, f"failed to decode cargo metadata output as UTF-8 for {manifest}: {exc}"
     except OSError as exc:
         return None, f"failed to invoke cargo metadata for {manifest}: {exc}"
 
@@ -344,6 +352,103 @@ def _has_ntfs_ads_segment(target_posix: str) -> bool:
     return False
 
 
+def _has_trailing_dot_or_space_segment(target_posix: str) -> bool:
+    """Return True if any relative path segment has Windows-ambiguous trailing `.` or ` `."""
+    return any(
+        seg not in ("", ".", "..") and seg != seg.rstrip(". ")
+        for seg in target_posix.split("/")
+    )
+
+
+def _check_noncanonical_in_crate_target(
+    root_resolved: Path,
+    crate_resolved: Path,
+    base_resolved: Path,
+    target_posix: str,
+    raw_target: str,
+    errors: list[str],
+    *,
+    label: str,
+    context: str,
+    dir_entries_cache: DirEntriesCache,
+    report_symlink: bool = True,
+) -> Path | None:
+    """Fail closed on in-crate NTFS ADS (`:stream`), Windows trailing `.`/` `, or APFS/NTFS case mismatch.
+
+    Returns the canonical symlink-free in-crate regular file path when a case-mismatch hits a file on disk
+    so callers can still enqueue it for transitive include scanning (defense in depth).
+    """
+    if _has_ntfs_ads_segment(target_posix):
+        errors.append(
+            f"Boundary violation: {label} contains NTFS alternate data stream / ':' in {context}: '{raw_target}'"
+        )
+    if _has_trailing_dot_or_space_segment(target_posix):
+        errors.append(
+            f"Boundary violation: {label} contains Windows-ambiguous trailing dot/space in {context}: '{raw_target}'"
+        )
+
+    cur = base_resolved
+    case_mismatch = False
+    for seg in target_posix.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if cur == root_resolved or not _safe_is_dir(cur):
+                return None
+            parent = cur.parent
+            if not parent.is_relative_to(root_resolved):
+                return None
+            cur = parent
+            continue
+        if not _safe_is_dir(cur):
+            return None
+        entries = _list_dir_entries_cached(cur, dir_entries_cache)
+        if entries is None:
+            return None
+        if seg in entries:
+            chosen = seg
+        else:
+            seg_cf = seg.casefold()
+            matches = sorted(entry for entry in entries if entry.casefold() == seg_cf)
+            if not matches:
+                return None
+            chosen = matches[0]
+            case_mismatch = True
+        candidate = cur / chosen
+        is_sym = _safe_is_symlink(candidate)
+        if is_sym is None or is_sym:
+            if case_mismatch and report_symlink:
+                errors.append(
+                    f"Forbidden symlinked {label} via non-canonical path casing in {context}: '{raw_target}'"
+                )
+            return None
+        cur = candidate
+
+    if not case_mismatch:
+        return None
+    if not cur.is_relative_to(root_resolved):
+        return None
+    try:
+        cur_resolved = cur.resolve(strict=True)
+    except OSError:
+        return None
+    if not cur_resolved.is_relative_to(root_resolved):
+        return None
+
+    errors.append(
+        f"Boundary violation: {label} uses non-canonical path casing in {context}: '{raw_target}'"
+    )
+    crates_resolved = root_resolved / "crates"
+    if (
+        not target_posix.endswith("/")
+        and cur_resolved.is_relative_to(crate_resolved)
+        and not (crate_resolved == root_resolved and cur_resolved.is_relative_to(crates_resolved))
+        and _safe_is_file(cur_resolved)
+    ):
+        return cur_resolved
+    return None
+
+
 def _looks_like_rust_source_path(target_name: str, target_posix: str) -> bool:
     """Detect `.rs` targets including Windows NTFS ADS (`foo.rs::$DATA`) and trailing dot/space (`foo.rs.`)."""
     if _strip_ntfs_ads(target_name).rstrip(". ").lower().endswith(".rs"):
@@ -422,16 +527,35 @@ def _validate_manifest_target_paths(
             continue
         if resolved_target is None:
             lex_target = _lexical_relative_target(crate_resolved, target_posix)
-            if lex_target is None or (
-                crate_resolved == root_resolved and lex_target.is_relative_to(crates_resolved)
-            ) or not lex_target.is_relative_to(crate_resolved):
+            escapes_crate = (
+                lex_target is None
+                or (crate_resolved == root_resolved and lex_target.is_relative_to(crates_resolved))
+                or not lex_target.is_relative_to(crate_resolved)
+            )
+            if escapes_crate:
                 errors.append(
                     f"Boundary violation: {field_label} escapes owning crate directory in {rel_manifest}: '{raw_val}'"
                 )
-            if _has_symlink_component(crate_resolved, target_posix, root_resolved):
+            has_sym = _has_symlink_component(crate_resolved, target_posix, root_resolved)
+            if has_sym:
                 errors.append(
                     f"Forbidden symlinked {field_label} in {rel_manifest}: '{raw_val}'"
                 )
+            if not escapes_crate:
+                matched = _check_noncanonical_in_crate_target(
+                    root_resolved,
+                    crate_resolved,
+                    crate_resolved,
+                    target_posix,
+                    raw_val,
+                    errors,
+                    label=field_label,
+                    context=rel_manifest,
+                    dir_entries_cache=dir_entries_cache,
+                    report_symlink=not has_sym,
+                )
+                if matched is not None:
+                    referenced_targets.append(matched)
             continue
         if _has_symlink_component(crate_resolved, target_posix, root_resolved):
             errors.append(
@@ -1037,7 +1161,7 @@ def _parse_rust_raw_string(src: str, pos: int) -> tuple[str | None, int]:
 def _skip_rust_ws_and_comments(src: str, idx: int, limit: int) -> int:
     while idx < limit:
         ch = src[idx]
-        if ch in (" ", "\t", "\r", "\n"):
+        if ch in _RUST_PATTERN_WHITE_SPACE:
             idx += 1
         elif ch == "/" and idx + 1 < limit and src[idx + 1] == "/":
             nl = src.find("\n", idx + 2, limit)
@@ -1583,10 +1707,27 @@ def _check_rust_source_includes(
                             errors.append(
                                 f"Forbidden symlinked {kind} target in {rel_rs}: '{raw_target}'"
                             )
-                    elif _has_symlink_component(parent_resolved, target_posix, root_resolved):
-                        errors.append(
-                            f"Forbidden symlinked {kind} target in {rel_rs}: '{raw_target}'"
-                        )
+                    else:
+                        has_sym = _has_symlink_component(parent_resolved, target_posix, root_resolved)
+                        if has_sym:
+                            errors.append(
+                                f"Forbidden symlinked {kind} target in {rel_rs}: '{raw_target}'"
+                            )
+                        if kind in _RUST_CODE_INCLUDE_KINDS:
+                            matched = _check_noncanonical_in_crate_target(
+                                root_resolved,
+                                crate_resolved,
+                                parent_resolved,
+                                target_posix,
+                                raw_target,
+                                errors,
+                                label=kind,
+                                context=rel_rs,
+                                dir_entries_cache=dir_entries_cache,
+                                report_symlink=not has_sym,
+                            )
+                            if matched is not None:
+                                _enqueue_file(matched)
                     continue
 
                 has_sym = _has_symlink_component(parent_resolved, target_posix, root_resolved)
