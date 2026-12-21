@@ -48,6 +48,7 @@ NON_DOC_MARKDOWN_FILES: tuple[str, ...] = (
     "GEMINI.md",
     "README.md",
     "PROJECT_CONTEXT.md",
+    ".github/pull_request_template.md",
     "apps/guanxi-ui/README.md",
     "bench/README.md",
 )

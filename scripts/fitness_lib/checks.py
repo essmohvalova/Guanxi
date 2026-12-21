@@ -64,16 +64,58 @@ REQUIRED_RFC_SECTIONS: tuple[str, ...] = (
 )
 
 
-def _strip_yaml_scalar(value: str) -> str:
-    v = value.strip()
-    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-        return v[1:-1].strip()
-    return v
+def _parse_yaml_scalar_value(raw: str) -> str | None:
+    """Strip inline `# ...` comments outside quotes and reject unclosed quotes or trailing garbage."""
+    v = raw.lstrip(" \t")
+    if not v or v.startswith("#"):
+        return ""
+    if v[0] == "'":
+        i = 1
+        out: list[str] = []
+        n = len(v)
+        while i < n:
+            if v[i] == "'":
+                if i + 1 < n and v[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                tail = v[i + 1 :]
+                if not tail.strip(" \t") or (tail[0] in (" ", "\t") and tail.lstrip(" \t").startswith("#")):
+                    return "".join(out).strip()
+                return None
+            out.append(v[i])
+            i += 1
+        return None
+    if v[0] == '"':
+        i = 1
+        out = []
+        n = len(v)
+        while i < n:
+            ch = v[i]
+            if ch == "\\":
+                if i + 1 >= n:
+                    return None
+                out.append(v[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                tail = v[i + 1 :]
+                if not tail.strip(" \t") or (tail[0] in (" ", "\t") and tail.lstrip(" \t").startswith("#")):
+                    return "".join(out).strip()
+                return None
+            out.append(ch)
+            i += 1
+        return None
+    # Unquoted scalar: strip `# ...` only when preceded by whitespace (YAML §6.1).
+    for idx, ch in enumerate(v):
+        if ch == "#" and idx > 0 and v[idx - 1] in (" ", "\t"):
+            return v[:idx].strip()
+    return v.strip()
 
 
 def _parse_skill_frontmatter(text: str) -> dict[str, str] | None:
     """Parse YAML frontmatter strictly between line 1 `---` and closing `---` (LF or CRLF).
-    Returns a mapping of top-level keys to values, or None if frontmatter delimiters are missing."""
+    Fails closed (returns None) on missing delimiters, malformed lines, duplicate keys, or unclosed quotes."""
     lines = _split_commonmark_lines(text)
     if not lines or lines[0] != "---":
         return None
@@ -94,10 +136,13 @@ def _parse_skill_frontmatter(text: str) -> dict[str, str] | None:
             continue
         m = re.match(r"^([A-Za-z0-9_-]+):(.*)$", line)
         if m is None:
-            idx += 1
-            continue
+            return None
         key = m.group(1)
-        raw_val = m.group(2).strip()
+        if key in fields:
+            return None
+        raw_val = _parse_yaml_scalar_value(m.group(2))
+        if raw_val is None:
+            return None
         if raw_val in ("|", ">", "|-", ">-", "|+", ">+"):
             block_parts: list[str] = []
             j = idx + 1
@@ -108,16 +153,75 @@ def _parse_skill_frontmatter(text: str) -> dict[str, str] | None:
             fields[key] = " ".join(block_parts)
             idx = j
             continue
-        fields[key] = _strip_yaml_scalar(raw_val)
+        fields[key] = raw_val
         idx += 1
     return fields
 
 
+def _strip_html_comments_for_headings(line: str, in_comment: bool) -> tuple[str, bool]:
+    """Mask HTML comments (`<!-- ... -->`, including multiline and abrupt `<!-->`/`<!--->`) on a line.
+    Skips backtick code spans when outside an active comment so inline code `` `<!--` `` does not leak."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if in_comment:
+            close_idx = line.find("-->", i)
+            if close_idx == -1:
+                return "".join(out), True
+            i = close_idx + 3
+            in_comment = False
+            continue
+        if line[i] == "`":
+            tick_end = i
+            while tick_end < n and line[tick_end] == "`":
+                tick_end += 1
+            ticks = line[i:tick_end]
+            close_ticks = line.find(ticks, tick_end)
+            if close_ticks != -1:
+                while close_ticks != -1:
+                    after = close_ticks + len(ticks)
+                    if after < n and line[after] == "`":
+                        while after < n and line[after] == "`":
+                            after += 1
+                        close_ticks = line.find(ticks, after)
+                        continue
+                    out.append(line[i:after])
+                    i = after
+                    break
+                else:
+                    out.append(line[i:tick_end])
+                    i = tick_end
+                continue
+            out.append(line[i:tick_end])
+            i = tick_end
+            continue
+        if line.startswith("<!--", i):
+            if line.startswith("<!--->", i):
+                out.append(" ")
+                i += 6
+                continue
+            if line.startswith("<!-->", i):
+                out.append(" ")
+                i += 5
+                continue
+            close_idx = line.find("-->", i + 4)
+            if close_idx == -1:
+                return "".join(out), True
+            out.append(" ")
+            i = close_idx + 3
+            continue
+        out.append(line[i])
+        i += 1
+    return "".join(out), False
+
+
 def _extract_h2_headings_outside_fences(text: str) -> set[str]:
-    """Return exact `## ...` heading lines occurring strictly outside fenced code blocks."""
+    """Return exact `## ...` heading lines occurring strictly outside fenced code blocks and HTML comments."""
     headings: set[str] = set()
     fence_char: str | None = None
     fence_len = 0
+    in_html_comment = False
     for line in _split_commonmark_lines(text):
         stripped = line.lstrip(" ")
         leading_spaces = len(line) - len(stripped)
@@ -130,7 +234,7 @@ def _extract_h2_headings_outside_fences(text: str) -> set[str]:
                     fence_char = None
                     fence_len = 0
             continue
-        if leading_spaces <= 3 and stripped and stripped[0] in ("`", "~"):
+        if not in_html_comment and leading_spaces <= 3 and stripped and stripped[0] in ("`", "~"):
             fch = stripped[0]
             k = 0
             while k < len(stripped) and stripped[k] == fch:
@@ -139,8 +243,9 @@ def _extract_h2_headings_outside_fences(text: str) -> set[str]:
                 fence_char = fch
                 fence_len = k
                 continue
-        if line.startswith("## ") and line.rstrip(" \t") == line:
-            headings.add(line)
+        cleaned, in_html_comment = _strip_html_comments_for_headings(line, in_html_comment)
+        if cleaned.startswith("## ") and cleaned.rstrip(" \t") == cleaned:
+            headings.add(cleaned)
     return headings
 
 
@@ -241,11 +346,48 @@ def _check_json_fixture_dir(
     )
     if fdir is None or symlink_budget[0] < 0:
         return
-    files = _safe_glob(fdir, "*.json", errors, f"{rel_dir}/")
-    if files is None:
-        return
-    record_check(errors, len(files) >= 1, empty_msg)
-    for fp in files:
+    json_files: list[Path] = []
+    pending_dirs: list[Path] = [fdir]
+    is_root_dir = True
+    while pending_dirs:
+        cur_dir = pending_dirs.pop(0)
+        rel_cur = cur_dir.relative_to(root).as_posix()
+        cur_entries = _safe_glob(cur_dir, "*", errors, f"{rel_cur}/")
+        if cur_entries is None:
+            if is_root_dir:
+                return
+            continue
+        is_root_dir = False
+        for entry in cur_entries:
+            rel_entry = entry.relative_to(root).as_posix()
+            is_sym = _safe_is_symlink(entry)
+            if is_sym is None:
+                errors.append(f"Unreadable entry in {rel_dir}/: {rel_entry}")
+                continue
+            if is_sym:
+                # Route symlinked *.json entries through _read_safe_repo_text so escape detection,
+                # symlink_cache memoization, and cumulative symlink_budget apply uniformly.
+                if entry.name.lower().endswith(".json"):
+                    json_files.append(entry)
+                else:
+                    errors.append(f"Forbidden symlinked entry in {rel_dir}/: {rel_entry}")
+                continue
+            if not _safe_is_file(entry):
+                try:
+                    is_dir = entry.is_dir()
+                except OSError:
+                    is_dir = False
+                if is_dir:
+                    errors.append(f"Unexpected subdirectory in {rel_dir}/: {rel_entry}")
+                    pending_dirs.append(entry)
+                else:
+                    errors.append(f"Unexpected non-regular entry in {rel_dir}/: {rel_entry}")
+                continue
+            if entry.name.lower().endswith(".json"):
+                json_files.append(entry)
+
+    record_check(errors, len(json_files) >= 1, empty_msg)
+    for fp in sorted(json_files):
         rel = fp.relative_to(root).as_posix()
         txt = _read_safe_repo_text(
             root_resolved,
@@ -464,7 +606,7 @@ def _check_doc_collection(
         return
 
     doc_files: list[Path] = []
-    name_re = re.compile(rf"^{prefix}-(\d{{4}})-[a-z0-9.-]+\.md$")
+    name_re = re.compile(rf"^{prefix}-(\d{{4}})-(?!.*\.\.)[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.md$")
     seen_ids: dict[str, str] = {}
 
     for entry in entries:

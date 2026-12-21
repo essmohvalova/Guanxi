@@ -520,8 +520,9 @@ class TestPrPolicyHardening(unittest.TestCase):
             ),
         )
         result = pr_policy.evaluate_pr("o/r", "70", "ready_for_review", False, gh_api=mock)
-        self.assertEqual(result.exit_code, 0)
-        self.assertEqual(result.net_loc, 0)
+        self.assertEqual(result.exit_code, 1)
+        self.assertFalse(result.files_complete)
+        self.assertTrue(any("additions" in e for e in result.errors))
 
         # Non-object assignees JSON does not crash with AttributeError.
         class BadAssigneesApi(MockGhApi):
@@ -746,6 +747,93 @@ class TestPrPolicyHardening(unittest.TestCase):
             res = pr_policy.default_gh_api(["repos/o/r/pulls/1"], check=False)
             self.assertEqual(res.returncode, 124)
             self.assertIn("timed out", res.stderr)
+
+    def test_inspect_pr_files_rejects_invalid_additions_and_deletions(self) -> None:
+        for bad_val in (None, -1, "5", True, False, 1.5):
+            with self.assertRaises(ValueError, msg=f"additions={bad_val!r} must fail closed"):
+                pr_policy.inspect_pr_files([{"filename": "README.md", "additions": bad_val, "deletions": 0}])
+            with self.assertRaises(ValueError, msg=f"deletions={bad_val!r} must fail closed"):
+                pr_policy.inspect_pr_files([{"filename": "README.md", "additions": 0, "deletions": bad_val}])
+        net_loc, hits = pr_policy.inspect_pr_files([{"filename": "README.md", "additions": 0, "deletions": 3}])
+        self.assertEqual((net_loc, hits), (3, []))
+
+    def test_missing_or_null_pr_metadata_fields_fail_closed(self) -> None:
+        for mut_name, mut_fn in (
+            ("null_user", lambda p: p.__setitem__("user", None)),
+            ("empty_login", lambda p: p["user"].__setitem__("login", "  ")),
+            ("null_head", lambda p: p.__setitem__("head", None)),
+            ("empty_sha", lambda p: p["head"].__setitem__("sha", "")),
+            ("missing_node_id", lambda p: p.pop("node_id")),
+        ):
+            pr = make_pr(changed_files=1)
+            mut_fn(pr)
+            api = MockGhApi(
+                pr_responses=[pr],
+                files_response=CommandResult(0, json.dumps([{"filename": "README.md", "additions": 1, "deletions": 0}])),
+            )
+            res = pr_policy.evaluate_pr("o/r", "80", "ready_for_review", False, gh_api=api)
+            self.assertEqual(res.exit_code, 1, f"{mut_name} must fail closed")
+            self.assertTrue(res.errors, f"{mut_name} must record an error")
+
+    def test_pr_policy_check_run_skip_cannot_be_spoofed(self) -> None:
+        sha = "23c8472cc1033e12379afc7e85bea054c6235292"
+        # Active github-actions 'PR policy' self-check is skipped.
+        for self_run in (
+            {"name": "PR policy", "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}},
+            {"name": "PR policy", "status": "queued", "conclusion": None},
+        ):
+            api = MockGhApi(
+                pr_responses=[make_pr(head_sha=sha, changed_files=1)],
+                files_response=CommandResult(0, json.dumps([{"filename": "README.md", "additions": 1, "deletions": 0}])),
+                check_runs_response=CommandResult(0, json.dumps({"total_count": 1, "check_runs": [self_run]})),
+            )
+            res = pr_policy.evaluate_pr("o/r", "81", "ready_for_review", False, gh_api=api)
+            self.assertEqual(res.exit_code, 0, f"Genuine self check should pass: {res.errors}")
+
+        # Completed failed 'PR policy' check OR non-github-actions spoofed check MUST fail.
+        for spoof_run in (
+            {"name": "PR policy", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},
+            {"name": "PR policy", "status": "in_progress", "conclusion": "failure", "app": {"slug": "evil-app"}},
+            {"name": "PR policy", "status": "in_progress", "conclusion": "failure", "app": "evil"},
+        ):
+            api = MockGhApi(
+                pr_responses=[make_pr(head_sha=sha, changed_files=1)],
+                files_response=CommandResult(0, json.dumps([{"filename": "README.md", "additions": 1, "deletions": 0}])),
+                check_runs_response=CommandResult(0, json.dumps({"total_count": 1, "check_runs": [spoof_run]})),
+            )
+            res = pr_policy.evaluate_pr("o/r", "82", "ready_for_review", False, gh_api=api)
+            self.assertEqual(res.exit_code, 1, f"Spoofed/completed failed PR policy check must block: {spoof_run}")
+            self.assertTrue(any("PR policy" in e for e in res.errors))
+
+    def test_summary_sanitizes_untrusted_notes_and_errors(self) -> None:
+        sha = "23c8472cc1033e12379afc7e85bea054c6235292"
+        evil_author = "bot\n## InjectedHeading\n- FakeItem"
+        evil_run = "Unit\n## FakeCheck\n<script>x</script>`[pwn](https://evil)`"
+
+        class EvilGqlApi(MockGhApi):
+            def __call__(self, args: list[str], check: bool = True) -> CommandResult:
+                if args and args[0] == "graphql" and "convertPullRequestToDraft" in " ".join(args):
+                    return CommandResult(0, json.dumps({"errors": [{"message": "boom\n### EvilGql"}]}))
+                if "-X" in args and "/assignees" in " ".join(args):
+                    return CommandResult(1, "", "denied\n## EvilStderr")
+                return super().__call__(args, check)
+
+        pr = make_pr(author=evil_author, draft=False, head_sha=sha, changed_files=1)
+        pr["assignees"] = []
+        api = EvilGqlApi(
+            pr_responses=[pr],
+            files_response=CommandResult(0, json.dumps([{"filename": "README.md", "additions": 1, "deletions": 0}])),
+            check_runs_response=CommandResult(
+                0,
+                json.dumps({"total_count": 1, "check_runs": [{"name": evil_run, "conclusion": "failure"}]}),
+            ),
+        )
+        res = pr_policy.evaluate_pr("o/r", "83", "opened", False, gh_api=api)
+        self.assertEqual(res.exit_code, 1)
+        summary = "\n".join(res.summary_lines)
+        for forbidden_line in ("## InjectedHeading", "- FakeItem", "## FakeCheck", "### EvilGql", "## EvilStderr"):
+            self.assertNotIn(f"\n{forbidden_line}", summary, f"Unescaped injection in summary:\n{summary}")
+        self.assertNotIn("<script>", summary)
 
 
 if __name__ == "__main__":

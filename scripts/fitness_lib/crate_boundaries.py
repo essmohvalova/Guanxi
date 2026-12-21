@@ -21,7 +21,6 @@ from .paths import (
     _safe_is_file,
     _safe_is_symlink,
     _safe_iterdir,
-    _safe_rglob,
     record_check,
 )
 
@@ -37,6 +36,100 @@ ISOLATED_FORBIDDEN: dict[str, set[str]] = {
 CARGO_METADATA_TIMEOUT_SECONDS = 60
 
 _RUST_INCLUDE_MACRO_NAMES = frozenset({"include", "include_str", "include_bytes"})
+_WINDOWS_DRIVE_RE = re.compile(r"^[a-zA-Z]:")
+_CFG_ATTR_PATHS = frozenset({("cfg_attr",), ("core", "cfg_attr"), ("std", "cfg_attr")})
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_SKIP_WALK_DIRS = frozenset({".git", "target", "node_modules"})
+
+
+def _is_absolute_or_invalid_raw_path(raw: str) -> bool:
+    """Reject NUL bytes, POSIX/UNC/backslash roots, and Windows drive-prefixed paths on every OS."""
+    return (
+        "\x00" in raw
+        or raw.startswith(("/", "\\"))
+        or _WINDOWS_DRIVE_RE.match(raw) is not None
+        or Path(raw).is_absolute()
+    )
+
+
+def _has_symlink_component(start_dir: Path, raw_rel_posix: str, root_resolved: Path) -> bool:
+    """Return True if any traversed path component from `start_dir` along `raw_rel_posix` is a symlink."""
+    cur = start_dir
+    for seg in raw_rel_posix.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if cur == root_resolved:
+                return False
+            cur = cur.parent
+            if not cur.is_relative_to(root_resolved):
+                return False
+            continue
+        candidate = cur / seg
+        is_sym = _safe_is_symlink(candidate)
+        if is_sym is None or is_sym:
+            return True
+        cur = candidate
+    return False
+
+
+def _lexical_relative_target(base_dir: Path, rel_posix: str) -> Path | None:
+    """Resolve `.` and `..` purely lexically from `base_dir` without touching the filesystem."""
+    parts = list(base_dir.parts)
+    for seg in rel_posix.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if len(parts) <= 1:
+                return None
+            parts.pop()
+        else:
+            parts.append(seg)
+    return Path(*parts) if parts else None
+
+
+def _resolve_relative_repo_path_strict(
+    root_resolved: Path,
+    root: Path,
+    base_dir: Path,
+    raw_rel_path: str,
+    errors: list[str],
+    *,
+    label: str,
+    require_dir: bool,
+    symlink_cache: SymlinkCache,
+    symlink_budget: list[int],
+    dir_entries_cache: DirEntriesCache,
+    forbid_symlinks: bool = False,
+) -> Path | None:
+    """Resolve a relative manifest/config path component-by-component without `os.path.normpath`."""
+    if _is_absolute_or_invalid_raw_path(raw_rel_path):
+        errors.append(f"Boundary violation: absolute or invalid path in {label}: {raw_rel_path}")
+        return None
+    rel_posix = raw_rel_path.replace("\\", "/")
+    resolved, err_kind = _resolve_repo_path_strict(
+        root_resolved,
+        root,
+        base_dir,
+        rel_posix,
+        require_dir=require_dir,
+        symlink_cache=symlink_cache,
+        symlink_budget=symlink_budget,
+        dir_entries_cache=dir_entries_cache,
+    )
+    if err_kind == "symlink_budget":
+        errors.append(f"Symlink expansion budget exceeded while checking {label}: {raw_rel_path}")
+        return None
+    if err_kind == "escape":
+        errors.append(f"Boundary violation: {label} escapes repository root: {raw_rel_path}")
+        return None
+    if resolved is None:
+        errors.append(f"Invalid or missing {label}: {raw_rel_path}")
+        return None
+    if forbid_symlinks and _has_symlink_component(base_dir, rel_posix, root_resolved):
+        errors.append(f"Forbidden symlinked {label}: {raw_rel_path}")
+        return None
+    return resolved
 
 
 def find_cargo() -> str | None:
@@ -198,21 +291,109 @@ def _extract_manifest_deps(data: dict) -> list[tuple[str, str, dict]]:
     return deps
 
 
-def _normalize_repo_manifest_key(root_resolved: Path, root: Path, manifest_path: Path) -> Path:
-    norm = Path(os.path.normpath(str(manifest_path)))
-    if norm.is_relative_to(root_resolved):
-        return norm
-    if norm.is_relative_to(root):
-        return root_resolved / norm.relative_to(root)
-    return norm
+def _extract_workspace_deps(data: dict) -> dict[str, tuple[str, dict]]:
+    """Return `{dep_key: (target_pkg_name, spec_dict)}` from `[workspace.dependencies]`."""
+    out: dict[str, tuple[str, dict]] = {}
+    ws = data.get("workspace")
+    if not isinstance(ws, dict):
+        return out
+    ws_deps = ws.get("dependencies")
+    if not isinstance(ws_deps, dict):
+        return out
+    for key, raw_spec in ws_deps.items():
+        if isinstance(raw_spec, dict):
+            target_name = raw_spec.get("package") if isinstance(raw_spec.get("package"), str) else key
+            out[key] = (target_name, raw_spec)
+        elif isinstance(raw_spec, str):
+            out[key] = (key, {"version": raw_spec})
+    return out
 
 
-def _resolve_relative_manifest(base_dir: Path, raw_rel_path: str) -> Path:
-    p = Path(raw_rel_path)
-    if p.is_absolute():
-        return p / "Cargo.toml"
-    # Use os.path.normpath rather than Path.resolve() so symlink escapes remain detectable.
-    return Path(os.path.normpath(str(base_dir / p / "Cargo.toml")))
+def _validate_manifest_target_paths(
+    root_resolved: Path,
+    root: Path,
+    crate_dir: Path,
+    crate_resolved: Path,
+    manifest_data: dict,
+    rel_manifest: str,
+    errors: list[str],
+    *,
+    symlink_cache: SymlinkCache,
+    symlink_budget: list[int],
+    dir_entries_cache: DirEntriesCache,
+) -> None:
+    """Validate `[package].build`, `[lib].path`, and `[[bin|test|bench|example]][].path` stay inside the crate."""
+    entries: list[tuple[str, object]] = []
+    pkg_tbl = manifest_data.get("package")
+    if isinstance(pkg_tbl, dict) and "build" in pkg_tbl:
+        build_val = pkg_tbl["build"]
+        if not isinstance(build_val, bool):
+            entries.append(("[package].build", build_val))
+
+    lib_tbl = manifest_data.get("lib")
+    if isinstance(lib_tbl, dict) and "path" in lib_tbl:
+        entries.append(("[lib].path", lib_tbl["path"]))
+    elif lib_tbl is not None and not isinstance(lib_tbl, dict):
+        errors.append(f"Invalid [lib] section in {rel_manifest}: expected table")
+
+    for section in ("bin", "test", "bench", "example"):
+        raw_targets = manifest_data.get(section)
+        if raw_targets is None:
+            continue
+        if not isinstance(raw_targets, list):
+            errors.append(f"Invalid [[{section}]] section in {rel_manifest}: expected array of tables")
+            continue
+        for idx, item in enumerate(raw_targets):
+            if isinstance(item, dict) and "path" in item:
+                entries.append((f"[[{section}]][{idx}].path", item["path"]))
+
+    for field_label, raw_val in entries:
+        if not isinstance(raw_val, str):
+            errors.append(f"Invalid {field_label} in {rel_manifest}: expected string path")
+            continue
+        if _is_absolute_or_invalid_raw_path(raw_val):
+            errors.append(
+                f"Boundary violation: absolute or invalid {field_label} in {rel_manifest}: '{raw_val}'"
+            )
+            continue
+        target_posix = raw_val.replace("\\", "/")
+        resolved_target, err_kind = _resolve_repo_path_strict(
+            root_resolved,
+            root,
+            crate_resolved,
+            target_posix,
+            require_dir=False,
+            symlink_cache=symlink_cache,
+            symlink_budget=symlink_budget,
+            dir_entries_cache=dir_entries_cache,
+        )
+        if err_kind == "symlink_budget":
+            errors.append(f"Symlink expansion budget exceeded while checking {field_label} in {rel_manifest}")
+            return
+        if err_kind == "escape":
+            errors.append(
+                f"Boundary violation: {field_label} escapes repository root in {rel_manifest}: '{raw_val}'"
+            )
+            continue
+        if resolved_target is None:
+            lex_target = _lexical_relative_target(crate_resolved, target_posix)
+            if lex_target is None or not lex_target.is_relative_to(crate_resolved):
+                errors.append(
+                    f"Boundary violation: {field_label} escapes owning crate directory in {rel_manifest}: '{raw_val}'"
+                )
+            elif _has_symlink_component(crate_dir, target_posix, root_resolved):
+                errors.append(
+                    f"Forbidden symlinked {field_label} in {rel_manifest}: '{raw_val}'"
+                )
+            continue
+        if _has_symlink_component(crate_dir, target_posix, root_resolved):
+            errors.append(
+                f"Forbidden symlinked {field_label} in {rel_manifest}: '{raw_val}'"
+            )
+        elif not resolved_target.is_relative_to(crate_resolved):
+            errors.append(
+                f"Boundary violation: {field_label} escapes owning crate directory in {rel_manifest}: '{raw_val}'"
+            )
 
 
 def _check_cargo_lock(
@@ -222,6 +403,7 @@ def _check_cargo_lock(
     *,
     patch_redirect_nodes: dict[str, set[tuple[str, str, str]]],
     patch_edges: dict[tuple[str, str, str], set[tuple[str, str, str]]],
+    patch_dep_names: dict[tuple[str, str, str], set[str]],
     symlink_cache: SymlinkCache,
     symlink_budget: list[int],
     dir_entries_cache: DirEntriesCache,
@@ -290,6 +472,16 @@ def _check_cargo_lock(
     adj: dict[NodeKey, set[NodeKey]] = {k: set() for k in nodes}
     for k, targets in patch_edges.items():
         adj.setdefault(k, set()).update(targets)
+    for k, dep_names in patch_dep_names.items():
+        adj.setdefault(k, set())
+        for dep_name in dep_names:
+            known = by_name.get(dep_name, [])
+            if known:
+                adj[k].update(known)
+            else:
+                adj[k].add((dep_name, "*", ""))
+            if dep_name in patch_redirect_nodes:
+                adj[k].update(patch_redirect_nodes[dep_name])
 
     for key, deps in nodes.items():
         for dep_spec in deps:
@@ -327,7 +519,7 @@ def _check_cargo_lock(
                     queue.append(path + [nxt])
 
 
-def _inspect_patch_and_source_configs(
+def _discover_cargo_configs(
     root: Path,
     root_resolved: Path,
     errors: list[str],
@@ -335,22 +527,118 @@ def _inspect_patch_and_source_configs(
     symlink_cache: SymlinkCache,
     symlink_budget: list[int],
     dir_entries_cache: DirEntriesCache,
-) -> tuple[dict[str, set[tuple[str, str, str]]], dict[tuple[str, str, str], set[tuple[str, str, str]]]]:
-    """Inspect root Cargo.toml, .cargo/config.toml, and .cargo/config for [patch.*], [replace],
-    and [source.*.replace-with]. Returns `(patch_redirect_nodes, patch_edges)`."""
+) -> list[tuple[Path, str, Path]]:
+    """Discover root and nested `.cargo/config.toml` / `.cargo/config` files without following symlinks."""
+    candidates: list[tuple[Path, str, Path]] = [
+        (root / "Cargo.toml", "workspace Cargo.toml", root_resolved),
+    ]
+
+    def _on_walk_error(exc: OSError) -> None:
+        errors.append(f"Failed to scan repository directory for .cargo configs: {exc}")
+
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False, onerror=_on_walk_error):
+        cur_dir = Path(dirpath)
+        dirnames.sort()
+        filenames.sort()
+
+        if ".cargo" in filenames:
+            sym_cfg = cur_dir / ".cargo"
+            rel_cfg = sym_cfg.relative_to(root).as_posix()
+            if _safe_is_symlink(sym_cfg):
+                errors.append(f"Forbidden symlinked directory: {rel_cfg}")
+            else:
+                errors.append(f"Invalid .cargo entry (expected directory): {rel_cfg}")
+
+        kept_dirs: list[str] = []
+        for d in dirnames:
+            child = cur_dir / d
+            is_sym = _safe_is_symlink(child)
+            if is_sym is None:
+                errors.append(f"Unreadable directory: {child.relative_to(root).as_posix()}")
+                continue
+            if d == ".cargo":
+                rel_cargo = child.relative_to(root).as_posix()
+                if is_sym:
+                    errors.append(f"Forbidden symlinked directory: {rel_cargo}")
+                    continue
+                if symlink_budget[0] < 0:
+                    return candidates
+                safe_cargo_dir = _resolve_safe_repo_dir(
+                    root_resolved,
+                    root,
+                    rel_cargo,
+                    errors,
+                    f"Missing {rel_cargo}/",
+                    symlink_cache=symlink_cache,
+                    symlink_budget=symlink_budget,
+                    dir_entries_cache=dir_entries_cache,
+                )
+                if safe_cargo_dir is None:
+                    continue
+                if cur_dir == root:
+                    base_dir = root_resolved
+                else:
+                    rel_base = cur_dir.relative_to(root).as_posix()
+                    resolved_base, base_err = _resolve_repo_path_strict(
+                        root_resolved,
+                        root,
+                        root_resolved,
+                        rel_base,
+                        require_dir=True,
+                        symlink_cache=symlink_cache,
+                        symlink_budget=symlink_budget,
+                        dir_entries_cache=dir_entries_cache,
+                    )
+                    if base_err is not None or resolved_base is None:
+                        errors.append(f"Invalid parent directory for {rel_cargo}: {base_err or 'unresolvable'}")
+                        continue
+                    base_dir = resolved_base
+                for cfg_name in ("config.toml", "config"):
+                    cfg_path = child / cfg_name
+                    cfg_exists = _safe_exists_or_symlink(cfg_path)
+                    if cfg_exists is None:
+                        errors.append(f"Unreadable {rel_cargo}/{cfg_name}")
+                    elif cfg_exists:
+                        candidates.append((cfg_path, f"{rel_cargo}/{cfg_name}", base_dir))
+                continue
+            if d in _SKIP_WALK_DIRS and not is_sym:
+                continue
+            if is_sym:
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+    return candidates
+
+
+def _inspect_patch_and_source_configs(
+    root: Path,
+    root_resolved: Path,
+    errors: list[str],
+    *,
+    workspace_deps: dict[str, tuple[str, dict]],
+    symlink_cache: SymlinkCache,
+    symlink_budget: list[int],
+    dir_entries_cache: DirEntriesCache,
+) -> tuple[
+    dict[str, set[tuple[str, str, str]]],
+    dict[tuple[str, str, str], set[tuple[str, str, str]]],
+    dict[tuple[str, str, str], set[str]],
+]:
+    """Inspect root Cargo.toml and all nested `.cargo/config(.toml)` files for `[patch.*]`, `[replace]`,
+    and `[source.*.replace-with]`. Returns `(patch_redirect_nodes, patch_edges, patch_dep_names)`."""
     NodeKey = tuple[str, str, str]
     patch_redirect_nodes: dict[str, set[NodeKey]] = {}
     patch_edges: dict[NodeKey, set[NodeKey]] = {}
+    patch_dep_names: dict[NodeKey, set[str]] = {}
     visited_patch_manifests: dict[Path, NodeKey] = {}
 
     def _walk_local_manifest(manifest_path: Path, source_label: str) -> NodeKey | None:
-        norm = Path(os.path.normpath(str(manifest_path)))
-        if norm in visited_patch_manifests:
-            return visited_patch_manifests[norm]
+        if manifest_path in visited_patch_manifests:
+            return visited_patch_manifests[manifest_path]
         data = _read_toml_safe(
             root_resolved,
             root,
-            norm,
+            manifest_path,
             errors,
             label=source_label,
             symlink_cache=symlink_cache,
@@ -360,24 +648,67 @@ def _inspect_patch_and_source_configs(
         if data is None:
             return None
         pkg_tbl = data.get("package")
-        pkg_name = pkg_tbl.get("name") if isinstance(pkg_tbl, dict) and isinstance(pkg_tbl.get("name"), str) else norm.parent.name
-        pkg_ver = pkg_tbl.get("version") if isinstance(pkg_tbl, dict) and isinstance(pkg_tbl.get("version"), str) else "0.0.0"
-        node_key: NodeKey = (pkg_name, pkg_ver, f"path+{norm}")
-        visited_patch_manifests[norm] = node_key
+        pkg_name = (
+            pkg_tbl.get("name")
+            if isinstance(pkg_tbl, dict) and isinstance(pkg_tbl.get("name"), str)
+            else manifest_path.parent.name
+        )
+        pkg_ver = (
+            pkg_tbl.get("version")
+            if isinstance(pkg_tbl, dict) and isinstance(pkg_tbl.get("version"), str)
+            else "0.0.0"
+        )
+        node_key: NodeKey = (pkg_name, pkg_ver, f"path+{manifest_path}")
+        visited_patch_manifests[manifest_path] = node_key
         patch_edges.setdefault(node_key, set())
+        patch_dep_names.setdefault(node_key, set())
 
-        manifest_dir = norm.parent
-        for _dep_key, target_name, spec in _extract_manifest_deps(data):
+        manifest_dir = manifest_path.parent
+        for dep_key, target_name, spec in _extract_manifest_deps(data):
+            effective_target = target_name
             dep_path = spec.get("path")
+            dep_base_dir = manifest_dir
+
+            if spec.get("workspace") is True:
+                ws_entry = workspace_deps.get(dep_key)
+                if ws_entry is None:
+                    errors.append(
+                        f"Boundary violation: unresolved workspace dependency '{dep_key}' in {source_label} ({manifest_path})"
+                    )
+                    patch_dep_names[node_key].add(effective_target)
+                    continue
+                ws_target_name, ws_spec = ws_entry
+                if not isinstance(spec.get("package"), str):
+                    effective_target = ws_target_name
+                if not isinstance(dep_path, str) and isinstance(ws_spec.get("path"), str):
+                    dep_path = ws_spec["path"]
+                    dep_base_dir = root_resolved
+
             if isinstance(dep_path, str):
-                child_manifest = _resolve_relative_manifest(manifest_dir, dep_path)
-                child_key = _walk_local_manifest(child_manifest, f"patched local dependency ({dep_path})")
-                if child_key is not None:
-                    patch_edges[node_key].add(child_key)
+                child_rel = f"{dep_path}/Cargo.toml" if dep_path else "Cargo.toml"
+                child_manifest = _resolve_relative_repo_path_strict(
+                    root_resolved,
+                    root,
+                    dep_base_dir,
+                    child_rel,
+                    errors,
+                    label=f"patched local dependency ({dep_path})",
+                    require_dir=False,
+                    symlink_cache=symlink_cache,
+                    symlink_budget=symlink_budget,
+                    dir_entries_cache=dir_entries_cache,
+                    forbid_symlinks=True,
+                )
+                if child_manifest is not None:
+                    child_key = _walk_local_manifest(child_manifest, f"patched local dependency ({dep_path})")
+                    if child_key is not None:
+                        patch_edges[node_key].add(child_key)
+                    else:
+                        patch_dep_names[node_key].add(effective_target)
                 else:
-                    patch_edges[node_key].add((target_name, "*", f"path+{child_manifest}"))
+                    patch_dep_names[node_key].add(effective_target)
             else:
-                patch_edges[node_key].add((target_name, "*", ""))
+                patch_dep_names[node_key].add(effective_target)
         return node_key
 
     def _process_patch_entry(
@@ -404,49 +735,40 @@ def _inspect_patch_and_source_configs(
 
         rel_path = raw_spec.get("path")
         if isinstance(rel_path, str):
-            manifest_path = _resolve_relative_manifest(base_dir, rel_path)
+            manifest_rel = f"{rel_path}/Cargo.toml" if rel_path else "Cargo.toml"
+            manifest_path = _resolve_relative_repo_path_strict(
+                root_resolved,
+                root,
+                base_dir,
+                manifest_rel,
+                errors,
+                label=f"{section_label} manifest '{entry_key}'",
+                require_dir=False,
+                symlink_cache=symlink_cache,
+                symlink_budget=symlink_budget,
+                dir_entries_cache=dir_entries_cache,
+                forbid_symlinks=True,
+            )
+            if manifest_path is None:
+                return
             node_key = _walk_local_manifest(manifest_path, f"{section_label} manifest '{entry_key}'")
             if node_key is None:
                 return
             for alias in {raw_name, target_pkg, node_key[0]}:
                 patch_redirect_nodes.setdefault(alias, set()).add(node_key)
-            # Also directly check whether the patched crate is itself a forbidden crate target.
             if node_key[0] in ISOLATED_FORBIDDEN:
                 errors.append(
                     f"Boundary violation: {section_label} entry '{entry_key}' redirects to isolated crate '{node_key[0]}'"
                 )
 
-    config_candidates: list[tuple[Path, str, Path]] = [
-        (root / "Cargo.toml", "workspace Cargo.toml", root_resolved),
-    ]
-    cargo_dir = root / ".cargo"
-    cargo_dir_exists = _safe_exists_or_symlink(cargo_dir)
-    if cargo_dir_exists is None:
-        errors.append("Unreadable .cargo directory")
-    elif cargo_dir_exists:
-        safe_cargo_dir = _resolve_safe_repo_dir(
-            root_resolved,
-            root,
-            ".cargo",
-            errors,
-            "Missing .cargo/",
-            symlink_cache=symlink_cache,
-            symlink_budget=symlink_budget,
-            dir_entries_cache=dir_entries_cache,
-        )
-        if safe_cargo_dir is not None:
-            is_sym = _safe_is_symlink(cargo_dir)
-            if is_sym:
-                errors.append("Forbidden symlinked directory: .cargo")
-            else:
-                for cfg_name in ("config.toml", "config"):
-                    cfg_path = cargo_dir / cfg_name
-                    cfg_exists = _safe_exists_or_symlink(cfg_path)
-                    if cfg_exists is None:
-                        errors.append(f"Unreadable .cargo/{cfg_name}")
-                    elif cfg_exists:
-                        # Cargo resolves relative paths in .cargo/config*.toml [patch] against project root.
-                        config_candidates.append((cfg_path, f".cargo/{cfg_name}", root_resolved))
+    config_candidates = _discover_cargo_configs(
+        root,
+        root_resolved,
+        errors,
+        symlink_cache=symlink_cache,
+        symlink_budget=symlink_budget,
+        dir_entries_cache=dir_entries_cache,
+    )
 
     for toml_path, label, base_dir in config_candidates:
         data = _read_toml_safe(
@@ -496,43 +818,35 @@ def _inspect_patch_and_source_configs(
                         )
                     src_dir = src_spec.get("directory")
                     if isinstance(src_dir, str):
-                        dir_candidate = Path(os.path.normpath(str(base_dir / src_dir)))
-                        rel_try: str | None
-                        try:
-                            if dir_candidate.is_relative_to(root_resolved):
-                                rel_try = dir_candidate.relative_to(root_resolved).as_posix()
-                            else:
-                                rel_try = None
-                        except ValueError:
-                            rel_try = None
-                        if rel_try is None:
-                            errors.append(
-                                f"Boundary violation: [source.{src_name}].directory escapes repository root in {label}: {src_dir}"
-                            )
-                        else:
-                            resolved_dir, err_kind = _resolve_repo_path_strict(
-                                root_resolved,
-                                root,
-                                root_resolved,
-                                rel_try,
-                                require_dir=True,
-                                symlink_cache=symlink_cache,
-                                symlink_budget=symlink_budget,
-                                dir_entries_cache=dir_entries_cache,
-                            )
-                            if err_kind is not None or resolved_dir is None:
-                                errors.append(
-                                    f"Invalid [source.{src_name}].directory in {label}: {src_dir}"
-                                )
+                        _resolve_relative_repo_path_strict(
+                            root_resolved,
+                            root,
+                            base_dir,
+                            src_dir,
+                            errors,
+                            label=f"[source.{src_name}].directory in {label}",
+                            require_dir=True,
+                            symlink_cache=symlink_cache,
+                            symlink_budget=symlink_budget,
+                            dir_entries_cache=dir_entries_cache,
+                            forbid_symlinks=True,
+                        )
 
-    return patch_redirect_nodes, patch_edges
+    return patch_redirect_nodes, patch_edges, patch_dep_names
 
 
-def _parse_rust_normal_string(src: str, quote_pos: int) -> tuple[str | None, int]:
-    """Parse a Rust normal/byte string literal starting at `quote_pos` (`"`)."""
+def _parse_rust_normal_string(
+    src: str,
+    quote_pos: int,
+    *,
+    is_byte: bool = False,
+) -> tuple[str | None, int]:
+    """Parse a Rust normal/C/byte string literal starting at `quote_pos` (`"`).
+    Decodes `\\xHH` and `\\u{H...}` (1-6 hex digits) and fails closed on unknown/malformed escapes."""
     n = len(src)
     i = quote_pos + 1
     out: list[str] = []
+    failed = False
     while i < n:
         ch = src[i]
         if ch == "\\":
@@ -541,23 +855,71 @@ def _parse_rust_normal_string(src: str, quote_pos: int) -> tuple[str | None, int
             nxt = src[i + 1]
             if nxt == "n":
                 out.append("\n")
+                i += 2
             elif nxt == "r":
-                out.append("\r")
+                if i + 2 < n and src[i + 2] == "\n":
+                    i += 3
+                    while i < n and src[i] in (" ", "\t", "\r", "\n"):
+                        i += 1
+                else:
+                    failed = True
+                    i += 2
             elif nxt == "t":
                 out.append("\t")
+                i += 2
+            elif nxt == "0":
+                out.append("\x00")
+                i += 2
             elif nxt in ("\\", '"', "'"):
                 out.append(nxt)
+                i += 2
             elif nxt == "\n":
                 i += 2
-                while i < n and src[i] in (" ", "\t"):
+                while i < n and src[i] in (" ", "\t", "\r", "\n"):
                     i += 1
-                continue
+            elif nxt == "x":
+                if (
+                    i + 3 < n
+                    and src[i + 2] in _HEX_DIGITS
+                    and src[i + 3] in _HEX_DIGITS
+                ):
+                    val = int(src[i + 2 : i + 4], 16)
+                    if not is_byte and val > 0x7F:
+                        failed = True
+                    else:
+                        out.append(chr(val))
+                    i += 4
+                else:
+                    failed = True
+                    i += 2
+            elif nxt == "u":
+                if is_byte or i + 2 >= n or src[i + 2] != "{":
+                    failed = True
+                    i += 2
+                else:
+                    j = i + 3
+                    while j < n and src[j] not in ("}", '"', "\n") and (j - (i + 3)) <= 8:
+                        j += 1
+                    if j < n and src[j] == "}":
+                        hex_part = src[i + 3 : j]
+                        if 1 <= len(hex_part) <= 6 and all(c in _HEX_DIGITS for c in hex_part):
+                            code = int(hex_part, 16)
+                            if code <= 0x10FFFF and not (0xD800 <= code <= 0xDFFF):
+                                out.append(chr(code))
+                            else:
+                                failed = True
+                        else:
+                            failed = True
+                        i = j + 1
+                    else:
+                        failed = True
+                        i += 2
             else:
-                out.append(nxt)
-            i += 2
+                failed = True
+                i += 2
             continue
         if ch == '"':
-            return "".join(out), i + 1
+            return (None if failed else "".join(out)), i + 1
         out.append(ch)
         i += 1
     return None, n
@@ -580,51 +942,219 @@ def _parse_rust_raw_string(src: str, pos: int) -> tuple[str | None, int]:
     return src[i + 1 : end_idx], end_idx + len(closing)
 
 
-def _tokenize_rust_directives(src: str) -> list[tuple[str, str]]:
-    """Lex Rust source skipping comments and string/char literals, extracting `(kind, literal_path)`
-    for `#[path = "..."]`, `#![path = "..."]`, `include!("...")`, `include_str!("...")`, and
-    `include_bytes!("...")`."""
+def _skip_rust_ws_and_comments(src: str, idx: int, limit: int) -> int:
+    while idx < limit:
+        ch = src[idx]
+        if ch in (" ", "\t", "\r", "\n"):
+            idx += 1
+        elif ch == "/" and idx + 1 < limit and src[idx + 1] == "/":
+            nl = src.find("\n", idx + 2, limit)
+            idx = limit if nl == -1 else nl + 1
+        elif ch == "/" and idx + 1 < limit and src[idx + 1] == "*":
+            depth = 1
+            idx += 2
+            while idx < limit and depth > 0:
+                if src[idx] == "/" and idx + 1 < limit and src[idx + 1] == "*":
+                    depth += 1
+                    idx += 2
+                elif src[idx] == "*" and idx + 1 < limit and src[idx + 1] == "/":
+                    depth -= 1
+                    idx += 2
+                else:
+                    idx += 1
+        else:
+            break
+    return idx
+
+
+def _skip_rust_token_atom(src: str, i: int, limit: int) -> int:
+    """Advance past a single Rust comment, string, raw string, or char literal starting at `i`."""
+    ch = src[i]
+    if ch == "/" and i + 1 < limit and src[i + 1] == "/":
+        nl = src.find("\n", i + 2, limit)
+        return limit if nl == -1 else nl + 1
+    if ch == "/" and i + 1 < limit and src[i + 1] == "*":
+        depth = 1
+        i += 2
+        while i < limit and depth > 0:
+            if src[i] == "/" and i + 1 < limit and src[i + 1] == "*":
+                depth += 1
+                i += 2
+            elif src[i] == "*" and i + 1 < limit and src[i + 1] == "/":
+                depth -= 1
+                i += 2
+            else:
+                i += 1
+        return i
+    if ch == '"':
+        _, nxt = _parse_rust_normal_string(src, i)
+        return min(nxt, limit)
+    if ch in ("b", "c") and i + 1 < limit and src[i + 1] == '"':
+        _, nxt = _parse_rust_normal_string(src, i + 1, is_byte=(ch == "b"))
+        return min(nxt, limit)
+    if ch in ("b", "c") and i + 2 < limit and src[i + 1] == "r" and src[i + 2] in ('"', "#"):
+        _, nxt = _parse_rust_raw_string(src, i + 1)
+        return min(nxt, limit)
+    if ch == "r" and i + 1 < limit and src[i + 1] in ('"', "#"):
+        _, nxt = _parse_rust_raw_string(src, i)
+        return min(nxt, limit)
+    if ch == "'":
+        if i + 1 < limit and src[i + 1] == "\\":
+            end_q = src.find("'", i + 3, min(limit, i + 13))
+            if end_q != -1:
+                return end_q + 1
+        elif i + 2 < limit and src[i + 2] == "'":
+            return i + 3
+    return i + 1
+
+
+def _find_matching_delim(src: str, open_pos: int, open_ch: str, close_ch: str, limit: int | None = None) -> int | None:
+    end = len(src) if limit is None else limit
+    i = open_pos + 1
+    depth = 1
+    while i < end:
+        ch = src[i]
+        if ch == open_ch:
+            depth += 1
+            i += 1
+            continue
+        if ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+            i += 1
+            continue
+        i = _skip_rust_token_atom(src, i, end)
+    return None
+
+
+def _split_top_level_commas(src: str, start: int, end: int) -> list[tuple[int, int]]:
+    parts: list[tuple[int, int]] = []
+    seg_start = start
+    i = start
+    depth_paren = 0
+    depth_bracket = 0
+    depth_brace = 0
+    while i < end:
+        ch = src[i]
+        if ch == "(":
+            depth_paren += 1
+            i += 1
+        elif ch == ")":
+            depth_paren = max(0, depth_paren - 1)
+            i += 1
+        elif ch == "[":
+            depth_bracket += 1
+            i += 1
+        elif ch == "]":
+            depth_bracket = max(0, depth_bracket - 1)
+            i += 1
+        elif ch == "{":
+            depth_brace += 1
+            i += 1
+        elif ch == "}":
+            depth_brace = max(0, depth_brace - 1)
+            i += 1
+        elif ch == "," and depth_paren == 0 and depth_bracket == 0 and depth_brace == 0:
+            parts.append((seg_start, i))
+            seg_start = i + 1
+            i += 1
+        else:
+            i = _skip_rust_token_atom(src, i, end)
+    parts.append((seg_start, end))
+    return parts
+
+
+def _read_rust_string_literal(src: str, idx: int, limit: int) -> tuple[str | None, int]:
+    if idx >= limit:
+        return None, idx
+    if src[idx] == '"':
+        return _parse_rust_normal_string(src, idx)
+    if src[idx] == "r" and idx + 1 < limit and src[idx + 1] in ('"', "#"):
+        return _parse_rust_raw_string(src, idx)
+    if src[idx] in ("b", "c") and idx + 1 < limit:
+        if src[idx + 1] == '"':
+            return _parse_rust_normal_string(src, idx + 1, is_byte=(src[idx] == "b"))
+        if src[idx + 1] == "r" and idx + 2 < limit and src[idx + 2] in ('"', "#"):
+            return _parse_rust_raw_string(src, idx + 1)
+    return None, idx
+
+
+def _read_rust_attr_path(src: str, idx: int, limit: int) -> tuple[tuple[str, ...], int]:
+    segs: list[str] = []
+    j = _skip_rust_ws_and_comments(src, idx, limit)
+    if j + 1 < limit and src[j : j + 2] == "::":
+        j = _skip_rust_ws_and_comments(src, j + 2, limit)
+    while j < limit:
+        if src.startswith("r#", j) and j + 2 < limit and (src[j + 2].isalpha() or src[j + 2] == "_"):
+            j += 2
+        if j >= limit or not (src[j].isalpha() or src[j] == "_"):
+            break
+        start = j
+        j += 1
+        while j < limit and (src[j].isalnum() or src[j] == "_"):
+            j += 1
+        segs.append(src[start:j])
+        after = _skip_rust_ws_and_comments(src, j, limit)
+        if after + 1 < limit and src[after : after + 2] == "::":
+            j = _skip_rust_ws_and_comments(src, after + 2, limit)
+            continue
+        return tuple(segs), after
+    return tuple(segs), j
+
+
+def _inspect_rust_meta_item(
+    src: str,
+    start: int,
+    end: int,
+    findings: list[tuple[str, str]],
+    directive_errors: list[str],
+    *,
+    via_cfg_attr: bool = False,
+) -> None:
+    segs, j = _read_rust_attr_path(src, start, end)
+    if not segs:
+        return
+    if segs == ("path",):
+        if j < end and src[j] == "=":
+            kind = "#[cfg_attr(..., path)]" if via_cfg_attr else "#[path]"
+            val_start = _skip_rust_ws_and_comments(src, j + 1, end)
+            lit, after_lit = _read_rust_string_literal(src, val_start, end)
+            if lit is None or after_lit > end or _skip_rust_ws_and_comments(src, after_lit, end) < end:
+                directive_errors.append(f"non-literal or malformed {kind} directive")
+            else:
+                findings.append((kind, lit))
+        return
+    if segs in _CFG_ATTR_PATHS:
+        if j >= end or src[j] != "(":
+            directive_errors.append("malformed #[cfg_attr] directive")
+            return
+        close_p = _find_matching_delim(src, j, "(", ")", limit=end)
+        if close_p is None:
+            directive_errors.append("unclosed #[cfg_attr(...)] directive")
+            return
+        parts = _split_top_level_commas(src, j + 1, close_p)
+        for arg_start, arg_end in parts[1:]:
+            if _skip_rust_ws_and_comments(src, arg_start, arg_end) < arg_end:
+                _inspect_rust_meta_item(
+                    src,
+                    arg_start,
+                    arg_end,
+                    findings,
+                    directive_errors,
+                    via_cfg_attr=True,
+                )
+
+
+def _scan_rust_directives(src: str) -> tuple[list[tuple[str, str]], list[str]]:
+    """Lex Rust source skipping comments and string/char literals, extracting:
+    - `(kind, literal_path)` for `#[path = "..."]`, `#![path = "..."]`, `#[cfg_attr(..., path = "...")]`,
+      `include!("...")`, `include_str!("...")`, and `include_bytes!("...")`;
+    - fail-closed error messages for non-literal or malformed directives / escape sequences."""
     n = len(src)
     i = 0
     findings: list[tuple[str, str]] = []
-
-    def _skip_ws_and_comments(idx: int) -> int:
-        while idx < n:
-            ch = src[idx]
-            if ch in (" ", "\t", "\r", "\n"):
-                idx += 1
-            elif ch == "/" and idx + 1 < n and src[idx + 1] == "/":
-                nl = src.find("\n", idx + 2)
-                idx = n if nl == -1 else nl + 1
-            elif ch == "/" and idx + 1 < n and src[idx + 1] == "*":
-                depth = 1
-                idx += 2
-                while idx < n and depth > 0:
-                    if src[idx] == "/" and idx + 1 < n and src[idx + 1] == "*":
-                        depth += 1
-                        idx += 2
-                    elif src[idx] == "*" and idx + 1 < n and src[idx + 1] == "/":
-                        depth -= 1
-                        idx += 2
-                    else:
-                        idx += 1
-            else:
-                break
-        return idx
-
-    def _read_string_literal(idx: int) -> tuple[str | None, int]:
-        if idx >= n:
-            return None, idx
-        if src[idx] == '"':
-            return _parse_rust_normal_string(src, idx)
-        if src[idx] == "r" and idx + 1 < n and src[idx + 1] in ('"', "#"):
-            return _parse_rust_raw_string(src, idx)
-        if src[idx] in ("b", "c") and idx + 1 < n:
-            if src[idx + 1] == '"':
-                return _parse_rust_normal_string(src, idx + 1)
-            if src[idx + 1] == "r" and idx + 2 < n and src[idx + 2] in ('"', "#"):
-                return _parse_rust_raw_string(src, idx + 1)
-        return None, idx
+    directive_errors: list[str] = []
 
     while i < n:
         ch = src[i]
@@ -635,63 +1165,37 @@ def _tokenize_rust_directives(src: str) -> list[tuple[str, str]]:
             continue
         # Nested block comment.
         if ch == "/" and i + 1 < n and src[i + 1] == "*":
-            depth = 1
-            i += 2
-            while i < n and depth > 0:
-                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
-                    depth += 1
-                    i += 2
-                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
-                    depth -= 1
-                    i += 2
-                else:
-                    i += 1
+            i = _skip_rust_token_atom(src, i, n)
             continue
-        # Attribute `#[path = "..."]` / `#![path = "..."]`.
+        # Attribute `#[...]` / `#![...]`.
         if ch == "#":
             j = i + 1
             if j < n and src[j] == "!":
                 j += 1
-            j = _skip_ws_and_comments(j)
+            j = _skip_rust_ws_and_comments(src, j, n)
             if j < n and src[j] == "[":
-                j = _skip_ws_and_comments(j + 1)
-                if src.startswith("path", j) and (
-                    j + 4 >= n or not (src[j + 4].isalnum() or src[j + 4] == "_")
-                ):
-                    j = _skip_ws_and_comments(j + 4)
-                    if j < n and src[j] == "=":
-                        j = _skip_ws_and_comments(j + 1)
-                        lit, next_j = _read_string_literal(j)
-                        if lit is not None:
-                            findings.append(("#[path]", lit))
-                            i = next_j
-                            continue
+                close_b = _find_matching_delim(src, j, "[", "]")
+                if close_b is None:
+                    directive_errors.append("unclosed attribute '#[...]'")
+                    break
+                _inspect_rust_meta_item(src, j + 1, close_b, findings, directive_errors)
+                # Advance only past `[` so nested `include_str!(...)` (e.g. `#[doc = include_str!(...)]`) is still scanned.
+                i = j + 1
+                continue
             i += 1
             continue
         # String literals (normal, byte, C, raw).
-        if ch == '"':
-            _, i = _parse_rust_normal_string(src, i)
+        if (
+            ch == '"'
+            or (ch in ("b", "c") and i + 1 < n and src[i + 1] == '"')
+            or (ch in ("b", "c") and i + 2 < n and src[i + 1] == "r" and src[i + 2] in ('"', "#"))
+            or (ch == "r" and i + 1 < n and src[i + 1] in ('"', "#"))
+        ):
+            i = _skip_rust_token_atom(src, i, n)
             continue
-        if ch in ("b", "c") and i + 1 < n and src[i + 1] == '"':
-            _, i = _parse_rust_normal_string(src, i + 1)
-            continue
-        if ch in ("b", "c") and i + 2 < n and src[i + 1] == "r" and src[i + 2] in ('"', "#"):
-            _, i = _parse_rust_raw_string(src, i + 1)
-            continue
-        if ch == "r" and i + 1 < n and src[i + 1] in ('"', "#"):
-            _, i = _parse_rust_raw_string(src, i)
-            continue
-        # Char literal vs lifetime: `'x'`, `'\''`, `'\\'` vs `'a`.
+        # Char literal vs lifetime.
         if ch == "'":
-            if i + 1 < n and src[i + 1] == "\\":
-                end_q = src.find("'", i + 3)
-                if end_q != -1 and end_q - i <= 12:
-                    i = end_q + 1
-                    continue
-            elif i + 2 < n and src[i + 2] == "'":
-                i += 3
-                continue
-            i += 1
+            i = _skip_rust_token_atom(src, i, n)
             continue
         # Identifiers: check `include!` / `include_str!` / `include_bytes!`.
         if ch.isalpha() or ch == "_":
@@ -701,21 +1205,34 @@ def _tokenize_rust_directives(src: str) -> list[tuple[str, str]]:
                 i += 1
             ident = src[start:i]
             if ident in _RUST_INCLUDE_MACRO_NAMES:
-                # Ignore method/path calls preceded by `.` or `::`? Only `.` (e.g. s.include! invalid anyway).
-                j = _skip_ws_and_comments(i)
+                j = _skip_rust_ws_and_comments(src, i, n)
                 if j < n and src[j] == "!":
-                    j = _skip_ws_and_comments(j + 1)
+                    j = _skip_rust_ws_and_comments(src, j + 1, n)
                     if j < n and src[j] in ("(", "[", "{"):
-                        j = _skip_ws_and_comments(j + 1)
-                        lit, next_j = _read_string_literal(j)
-                        if lit is not None:
-                            findings.append((f"{ident}!", lit))
-                            i = next_j
-                            continue
+                        open_ch = src[j]
+                        close_ch = {"(": ")", "[": "]", "{": "}"}[open_ch]
+                        close_pos = _find_matching_delim(src, j, open_ch, close_ch)
+                        if close_pos is None:
+                            directive_errors.append(f"unclosed {ident}!(...) directive")
+                            break
+                        arg_pos = _skip_rust_ws_and_comments(src, j + 1, close_pos)
+                        lit, next_j = _read_rust_string_literal(src, arg_pos, close_pos)
+                        if lit is None or next_j > close_pos:
+                            directive_errors.append(f"non-literal or malformed {ident}!(...) directive")
+                        else:
+                            tail = _skip_rust_ws_and_comments(src, next_j, close_pos)
+                            if tail < close_pos and src[tail] == ",":
+                                tail = _skip_rust_ws_and_comments(src, tail + 1, close_pos)
+                            if tail < close_pos:
+                                directive_errors.append(f"non-literal or malformed {ident}!(...) directive")
+                            else:
+                                findings.append((f"{ident}!", lit))
+                        i = close_pos + 1
+                        continue
             continue
         i += 1
 
-    return findings
+    return findings, directive_errors
 
 
 def _check_rust_source_includes(
@@ -754,32 +1271,88 @@ def _check_rust_source_includes(
         if _safe_is_dir(entry):
             crate_dirs.append(entry)
 
-    source_subdirs = ("src", "tests", "benches", "examples")
     for crate_dir in crate_dirs:
         crate_name = crate_dir.name
         crate_resolved = crate_dir.resolve()
         rs_files: list[Path] = []
-        build_rs = crate_dir / "build.rs"
-        build_exists = _safe_exists_or_symlink(build_rs)
-        if build_exists is None:
-            errors.append(f"Unreadable build script: crates/{crate_name}/build.rs")
-        elif build_exists:
-            rs_files.append(build_rs)
+        manifest_files: list[Path] = []
 
-        for sub in source_subdirs:
-            sub_dir = crate_dir / sub
-            sub_exists = _safe_exists_or_symlink(sub_dir)
-            if sub_exists is None:
-                errors.append(f"Unreadable directory: crates/{crate_name}/{sub}")
+        def _on_crate_walk_error(exc: OSError, _name: str = crate_name) -> None:
+            errors.append(f"Failed to scan crate directory crates/{_name}/: {exc}")
+
+        for dirpath, dirnames, filenames in os.walk(
+            crate_dir,
+            topdown=True,
+            followlinks=False,
+            onerror=_on_crate_walk_error,
+        ):
+            cur_dir = Path(dirpath)
+            dirnames.sort()
+            filenames.sort()
+
+            kept_dirs: list[str] = []
+            for d in dirnames:
+                sub_path = cur_dir / d
+                rel_sub = sub_path.relative_to(root).as_posix()
+                is_sym = _safe_is_symlink(sub_path)
+                if is_sym is None:
+                    errors.append(f"Unreadable directory: {rel_sub}")
+                    continue
+                if is_sym:
+                    errors.append(f"Forbidden symlinked directory: {rel_sub}")
+                    continue
+                if cur_dir == crate_dir and d == "target":
+                    continue
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
+
+            for fname in filenames:
+                fpath = cur_dir / fname
+                rel_file = fpath.relative_to(root).as_posix()
+                is_sym = _safe_is_symlink(fpath)
+                if fname.lower().endswith(".rs"):
+                    if is_sym is None:
+                        errors.append(f"Unreadable Rust source file: {rel_file}")
+                    elif is_sym:
+                        errors.append(f"Forbidden symlinked Rust source file: {rel_file}")
+                    else:
+                        rs_files.append(fpath)
+                elif fname == "Cargo.toml":
+                    if is_sym is None:
+                        errors.append(f"Unreadable crate manifest: {rel_file}")
+                    elif is_sym:
+                        errors.append(f"Forbidden symlinked crate manifest: {rel_file}")
+                    else:
+                        manifest_files.append(fpath)
+
+        for manifest_path in sorted(manifest_files):
+            rel_manifest = manifest_path.relative_to(root).as_posix()
+            m_data = _read_toml_safe(
+                root_resolved,
+                root,
+                manifest_path,
+                errors,
+                label=f"crate manifest {rel_manifest}",
+                symlink_cache=symlink_cache,
+                symlink_budget=symlink_budget,
+                dir_entries_cache=dir_entries_cache,
+            )
+            if m_data is None:
                 continue
-            if not sub_exists:
-                continue
-            if _safe_is_symlink(sub_dir):
-                errors.append(f"Forbidden symlinked source directory: crates/{crate_name}/{sub}")
-                continue
-            found = _safe_rglob(sub_dir, "*.rs", errors, f"crates/{crate_name}/{sub}/")
-            if found is not None:
-                rs_files.extend(found)
+            m_crate_dir = manifest_path.parent
+            m_crate_resolved = m_crate_dir.resolve()
+            _validate_manifest_target_paths(
+                root_resolved,
+                root,
+                m_crate_dir,
+                m_crate_resolved,
+                m_data,
+                rel_manifest,
+                errors,
+                symlink_cache=symlink_cache,
+                symlink_budget=symlink_budget,
+                dir_entries_cache=dir_entries_cache,
+            )
 
         for rs_path in sorted(rs_files):
             rel_rs = rs_path.relative_to(root).as_posix()
@@ -802,8 +1375,12 @@ def _check_rust_source_includes(
                 continue
 
             parent_resolved = resolved_rs.parent
-            for kind, raw_target in _tokenize_rust_directives(src):
-                if "\x00" in raw_target or Path(raw_target).is_absolute():
+            findings, directive_errors = _scan_rust_directives(src)
+            for derr in directive_errors:
+                errors.append(f"Boundary violation: {derr} in {rel_rs}")
+
+            for kind, raw_target in findings:
+                if _is_absolute_or_invalid_raw_path(raw_target):
                     errors.append(
                         f"Boundary violation: absolute or invalid path in {kind} in {rel_rs}: '{raw_target}'"
                     )
@@ -829,12 +1406,12 @@ def _check_rust_source_includes(
                     continue
                 if resolved_target is None:
                     # Only flag unresolvable path if it lexically points outside owning crate dir or repo.
-                    norm_target = Path(os.path.normpath(str(parent_resolved / target_posix)))
-                    if not norm_target.is_relative_to(root_resolved):
+                    lex_target = _lexical_relative_target(parent_resolved, target_posix)
+                    if lex_target is None or not lex_target.is_relative_to(root_resolved):
                         errors.append(
                             f"Boundary violation: {kind} escapes repository root in {rel_rs}: '{raw_target}'"
                         )
-                    elif norm_target.is_relative_to(root_resolved / "crates") and not norm_target.is_relative_to(
+                    elif lex_target.is_relative_to(root_resolved / "crates") and not lex_target.is_relative_to(
                         crate_resolved
                     ):
                         errors.append(
@@ -889,10 +1466,23 @@ def check_crate_boundaries(
     if safe_root_manifest is None:
         return
 
-    patch_redirect_nodes, patch_edges = _inspect_patch_and_source_configs(
+    root_manifest_data = _read_toml_safe(
+        root_resolved,
+        root,
+        safe_root_manifest,
+        errors,
+        label="workspace Cargo.toml",
+        symlink_cache=symlink_cache,
+        symlink_budget=symlink_budget,
+        dir_entries_cache=dir_entries_cache,
+    )
+    workspace_deps = _extract_workspace_deps(root_manifest_data) if root_manifest_data is not None else {}
+
+    patch_redirect_nodes, patch_edges, patch_dep_names = _inspect_patch_and_source_configs(
         root,
         root_resolved,
         errors,
+        workspace_deps=workspace_deps,
         symlink_cache=symlink_cache,
         symlink_budget=symlink_budget,
         dir_entries_cache=dir_entries_cache,
@@ -903,6 +1493,7 @@ def check_crate_boundaries(
         errors,
         patch_redirect_nodes=patch_redirect_nodes,
         patch_edges=patch_edges,
+        patch_dep_names=patch_dep_names,
         symlink_cache=symlink_cache,
         symlink_budget=symlink_budget,
         dir_entries_cache=dir_entries_cache,
@@ -937,6 +1528,33 @@ def check_crate_boundaries(
     pending_paths: deque[Path] = deque()
     seen_manifests: set[Path] = {safe_root_manifest}
 
+    def _validate_abs_manifest(raw_manifest_path: str, label: str) -> Path | None:
+        raw_p = Path(raw_manifest_path)
+        if not raw_p.is_absolute():
+            return _resolve_relative_repo_path_strict(
+                root_resolved,
+                root,
+                root_resolved,
+                raw_manifest_path,
+                errors,
+                label=label,
+                require_dir=False,
+                symlink_cache=symlink_cache,
+                symlink_budget=symlink_budget,
+                dir_entries_cache=dir_entries_cache,
+                forbid_symlinks=True,
+            )
+        return _validate_manifest_contained(
+            root_resolved,
+            root,
+            raw_p,
+            errors,
+            label=label,
+            symlink_cache=symlink_cache,
+            symlink_budget=symlink_budget,
+            dir_entries_cache=dir_entries_cache,
+        )
+
     def _register_pkg(pkg: dict, expected_manifest: Path | None = None) -> NodeKey | None:
         if not isinstance(pkg, dict):
             return None
@@ -946,17 +1564,7 @@ def check_crate_boundaries(
             return None
         raw_mp = pkg.get("manifest_path")
         if isinstance(raw_mp, str) and raw_mp:
-            mp = Path(os.path.normpath(raw_mp))
-            safe_mp = _validate_manifest_contained(
-                root_resolved,
-                root,
-                mp,
-                errors,
-                label=f"package manifest for '{name}'",
-                symlink_cache=symlink_cache,
-                symlink_budget=symlink_budget,
-                dir_entries_cache=dir_entries_cache,
-            )
+            safe_mp = _validate_abs_manifest(raw_mp, f"package manifest for '{name}'")
             if safe_mp is None:
                 return None
         elif expected_manifest is not None:
@@ -981,22 +1589,14 @@ def check_crate_boundaries(
             dep_path = dep.get("path")
             if not dep_path:
                 continue
-            dep_manifest = _normalize_repo_manifest_key(root_resolved, root, Path(dep_path) / "Cargo.toml")
-            if dep_manifest in seen_manifests:
-                continue
-            seen_manifests.add(dep_manifest)
-            safe_dep_manifest = _validate_manifest_contained(
-                root_resolved,
-                root,
-                dep_manifest,
-                errors,
-                label=f"local path dependency manifest for '{dep.get('name', '?')}'",
-                symlink_cache=symlink_cache,
-                symlink_budget=symlink_budget,
-                dir_entries_cache=dir_entries_cache,
+            raw_dep_manifest = str(Path(dep_path) / "Cargo.toml")
+            safe_dep_manifest = _validate_abs_manifest(
+                raw_dep_manifest,
+                f"local path dependency manifest for '{dep.get('name', '?')}'",
             )
-            if safe_dep_manifest is None:
+            if safe_dep_manifest is None or safe_dep_manifest in seen_manifests:
                 continue
+            seen_manifests.add(safe_dep_manifest)
             if safe_dep_manifest not in nodes_by_manifest:
                 pending_paths.append(safe_dep_manifest)
 
@@ -1025,6 +1625,23 @@ def check_crate_boundaries(
         adj.setdefault(pk, set()).update(targets)
         for t in targets:
             all_nodes.setdefault(t, None)
+    for pk, dep_names in patch_dep_names.items():
+        all_nodes.setdefault(pk, None)
+        adj.setdefault(pk, set())
+        for dep_name in dep_names:
+            known = nodes_by_name.get(dep_name, [])
+            if known:
+                adj[pk].update(known)
+                for k in known:
+                    all_nodes.setdefault(k, None)
+            else:
+                leaf: NodeKey = (dep_name, "*", "")
+                adj[pk].add(leaf)
+                all_nodes.setdefault(leaf, None)
+            if dep_name in patch_redirect_nodes:
+                adj[pk].update(patch_redirect_nodes[dep_name])
+                for k in patch_redirect_nodes[dep_name]:
+                    all_nodes.setdefault(k, None)
 
     direct_violations: set[tuple[str, str]] = set()
     for node_key, pkg in nodes.items():
@@ -1045,7 +1662,11 @@ def check_crate_boundaries(
 
             dep_path = dep.get("path")
             if dep_path:
-                dep_manifest = _normalize_repo_manifest_key(root_resolved, root, Path(dep_path) / "Cargo.toml")
+                dep_p = Path(dep_path) / "Cargo.toml"
+                try:
+                    dep_manifest = dep_p.resolve(strict=True)
+                except OSError:
+                    dep_manifest = dep_p
                 matched = [k for k in nodes_by_manifest.get(dep_manifest, []) if k[0] == dep_name]
                 if matched:
                     adj[node_key].update(matched)

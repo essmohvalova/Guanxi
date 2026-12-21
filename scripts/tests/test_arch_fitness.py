@@ -923,14 +923,17 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 ws = pathlib.Path(tmp)
                 base = ws / rel_dir
-                (base / "sub").mkdir(parents=True)
+                chain_dir = ws / "chain"
+                (chain_dir / "sub").mkdir(parents=True)
+                base.mkdir(parents=True, exist_ok=True)
                 (base / target_name).write_text(target_body, encoding="utf-8")
 
+                rel_back = pathlib.PurePosixPath(*([".."] * len(pathlib.PurePosixPath(rel_dir).parts)))
                 for idx in range(10):
-                    nxt = target_name if idx == 9 else f"z{idx + 1}"
-                    self._create_symlink_or_skip(base / f"z{idx}", pathlib.Path("sub/../" * 20 + nxt))
+                    nxt = f"../{rel_dir}/{target_name}" if idx == 9 else f"z{idx + 1}"
+                    self._create_symlink_or_skip(chain_dir / f"z{idx}", pathlib.Path("sub/../" * 20 + nxt))
                 for idx in range(32):
-                    self._create_symlink_or_skip(base / f"alias{idx}.{ext}", pathlib.Path("z0"))
+                    self._create_symlink_or_skip(base / f"alias{idx}.{ext}", pathlib.Path(f"{rel_back}/chain/z0"))
 
                 ws_resolved_str = str(ws.resolve())
                 chain_readlinks = 0
@@ -1381,8 +1384,8 @@ class TestArchFitnessHardening(unittest.TestCase):
                 f"Expected safe v0.1.0 shim not to trigger violation for orchestrator, got: {errors}",
             )
 
-    def test_cargo_metadata_timeout_non_exec_cargo_and_rust_includes(self) -> None:
-        # find_cargo rejects non-executable file.
+    @unittest.skipIf(os.name == "nt", "POSIX execute bit unavailable on Windows")
+    def test_find_cargo_rejects_non_exec_posix(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_home = pathlib.Path(tmp)
             fake_cargo = fake_home / ".cargo" / "bin" / "cargo"
@@ -1395,18 +1398,30 @@ class TestArchFitnessHardening(unittest.TestCase):
             ):
                 self.assertIsNone(arch_fitness.find_cargo())
 
+    def test_find_cargo_rejects_non_exec_cross_os(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = pathlib.Path(tmp)
+            fake_cargo = fake_home / ".cargo" / "bin" / "cargo"
+            fake_cargo.parent.mkdir(parents=True)
+            fake_cargo.write_text("#!/bin/sh\necho nope\n", encoding="utf-8")
+            with (
+                mock.patch("fitness_lib.crate_boundaries.shutil.which", return_value=None),
+                mock.patch("fitness_lib.crate_boundaries.Path.home", return_value=fake_home),
+                mock.patch("fitness_lib.crate_boundaries.os.access", return_value=False),
+            ):
+                self.assertIsNone(arch_fitness.find_cargo())
+
+    def test_cargo_metadata_timeout_and_rust_includes(self) -> None:
         # TimeoutExpired fails closed.
-        with (
-            mock.patch(
-                "fitness_lib.crate_boundaries.subprocess.run",
-                side_effect=arch_fitness._crate_boundaries.subprocess.TimeoutExpired(cmd="cargo", timeout=1),
-            ),
+        with mock.patch(
+            "fitness_lib.crate_boundaries.subprocess.run",
+            side_effect=arch_fitness._crate_boundaries.subprocess.TimeoutExpired(cmd="cargo", timeout=1),
         ):
             errors: list[str] = []
             arch_fitness.check_crate_boundaries(ROOT, errors, cargo_bin="/bin/echo", timeout=1)
             self.assertTrue(any("timed out" in e for e in errors), f"Unexpected errors: {errors}")
 
-        # Rust #[path] / include_str! cross-crate & symlink detection (ignoring comments, raw strings, '\'').
+        # Rust #[path] / include_str! cross-crate & Windows absolute paths (ignoring comments, raw strings, '\'').
         with tempfile.TemporaryDirectory() as tmp:
             ws = copy_minimal_workspace(pathlib.Path(tmp))
             bad_rs = ws / "crates" / "guanxid" / "src" / "sneaky.rs"
@@ -1420,26 +1435,301 @@ class TestArchFitnessHardening(unittest.TestCase):
                         '#[path = "../../guanxi-dendrem/src/lib.rs"]',
                         "mod leaked;",
                         'pub const DATA: &str = include_str!("../../guanxi-dendrem/Cargo.toml");',
+                        'pub const WIN1: &str = include_str!(r"C:\\Windows\\secret.txt");',
+                        'pub const WIN2: &str = include_str!(r"\\\\server\\share\\secret.txt");',
+                        'pub const WIN3: &str = include_str!(r"\\etc\\passwd");',
                     ]
                 )
                 + "\n",
                 encoding="utf-8",
             )
+            errors = []
+            arch_fitness.check_crate_boundaries(ws, errors)
+            sneaky_errs = [e for e in errors if "sneaky.rs" in e]
+            joined = "\n".join(sneaky_errs)
+            self.assertIn("#[path]", joined)
+            self.assertIn("include_str!", joined)
+            self.assertIn("C:\\Windows\\secret.txt", joined)
+            self.assertIn("share\\secret.txt", joined)
+            self.assertIn("\\etc\\passwd", joined)
+            self.assertEqual(
+                len(sneaky_errs),
+                5,
+                f"Comments/raw strings/char literals should not false-positive: {errors}",
+            )
+
+    def test_rust_source_and_subdir_symlinks_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
             self._create_symlink_or_skip(
                 ws / "crates" / "guanxid" / "src" / "sym.rs",
                 ws / "crates" / "guanxi-dendrem" / "src" / "lib.rs",
             )
+            self._create_symlink_or_skip(
+                ws / "crates" / "guanxid" / "src" / "sym_sub",
+                ws / "crates" / "guanxi-dendrem" / "src",
+            )
+            errors: list[str] = []
+            arch_fitness.check_crate_boundaries(ws, errors)
+            joined = "\n".join(errors)
+            self.assertIn("sym.rs", joined)
+            self.assertIn("sym_sub", joined)
+
+    def test_crate_boundary_escapes_cfg_attr_non_literal_and_custom_subdirs(self) -> None:
+        # 1. Hex/Unicode escapes and malformed escapes fail closed.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            bad_rs = ws / "crates" / "guanxid" / "src" / "esc.rs"
+            bad_rs.write_text(
+                "\n".join(
+                    [
+                        r'#[path = "\x2e\x2e/\x2e\x2e/guanxi-dendrem/src/lib.rs"]',
+                        "mod hex_leak;",
+                        r'pub const UNI: &str = include_str!("\u{2e}\u{2e}/\u{2e}\u{2e}/guanxi-dendrem/Cargo.toml");',
+                        r'#[path = "\q"]',
+                        "mod bad_esc1;",
+                        r'pub const BAD2: &str = include_str!("\x2");',
+                        r'pub const BAD3: &str = include_str!("\u{}");',
+                        r'pub const BAD4: &str = include_str!("\u{1234567}");',
+                        r'pub const BAD5: &str = include_str!("\u{D800}");',
+                        'pub const OK: &str = "normal \\x2e \\u{2e} escape";',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            arch_fitness.check_crate_boundaries(ws, errors)
+            esc_errs = [e for e in errors if "esc.rs" in e]
+            self.assertEqual(len(esc_errs), 7, f"Expected 7 escape violations, got: {esc_errs}")
+
+        # 2. #[cfg_attr(..., path = ...)], nested cfg_attr, non-literal #[path] / include*!, and #[doc = include_str!(...)].
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            bad_rs = ws / "crates" / "guanxid" / "src" / "attrs.rs"
+            bad_rs.write_text(
+                "\n".join(
+                    [
+                        '#[cfg_attr(all(unix, not(windows), feature = "a,b"), path = "../../guanxi-dendrem/src/lib.rs")]',
+                        "mod cfg1;",
+                        '#[cfg_attr(unix, cfg_attr(any(), path = "../../guanxi-dendrem/src/lib.rs"))]',
+                        "mod cfg2;",
+                        '#[path = concat!("a", "b")]',
+                        "mod dyn_path;",
+                        'include!(concat!("..", "/x.rs"));',
+                        'pub const DYN_STR: &str = include_str!(env!("OUT_DIR"));',
+                        'pub const DYN_BYTES: &[u8] = include_bytes!(concat!("a", "b"));',
+                        '#[doc = include_str!("../../guanxi-dendrem/Cargo.toml")]',
+                        "pub fn doc_leak() {}",
+                        '#[cfg_attr(unix, doc = "#[path = \\"../../guanxi-dendrem/src/lib.rs\\"]")]',
+                        "pub fn safe_doc() {}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            errors = []
+            arch_fitness.check_crate_boundaries(ws, errors)
+            attr_errs = [e for e in errors if "attrs.rs" in e]
+            self.assertEqual(len(attr_errs), 7, f"Expected 7 cfg_attr/non-literal violations, got: {attr_errs}")
+
+        # 3. Custom in-crate source subdir (outside src/tests/benches/examples).
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            custom_dir = ws / "crates" / "guanxid" / "custom_mods"
+            custom_dir.mkdir(parents=True)
+            (custom_dir / "hidden.rs").write_text(
+                'pub const LEAK: &str = include_str!("../../guanxi-dendrem/Cargo.toml");\n',
+                encoding="utf-8",
+            )
+            errors = []
+            arch_fitness.check_crate_boundaries(ws, errors)
+            self.assertTrue(
+                any("custom_mods/hidden.rs" in e for e in errors),
+                f"Expected custom subdir scan violation, got: {errors}",
+            )
+
+    def test_cargo_toml_target_and_build_paths_contained(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            gx_cargo = ws / "crates" / "guanxid" / "Cargo.toml"
+            gx_cargo.write_text(
+                gx_cargo.read_text(encoding="utf-8")
+                + '\n[package.metadata]\nok = true\n'
+                + '[[bin]]\nname = "b1"\npath = "../guanxi-dendrem/src/lib.rs"\n'
+                + '[[test]]\nname = "t1"\npath = "C:\\\\evil.rs"\n'
+                + '[[bench]]\nname = "be1"\npath = "../nonexistent/bench.rs"\n'
+                + '[[example]]\nname = "ex1"\npath = "../../fixtures/x.rs"\n'
+                + '[lib]\npath = "../guanxi-dendrem/src/lib.rs"\n',
+                encoding="utf-8",
+            )
+            gx_cargo.write_text(
+                gx_cargo.read_text(encoding="utf-8").replace(
+                    '[package]\nname = "guanxid"',
+                    '[package]\nname = "guanxid"\nbuild = "../guanxi-dendrem/src/lib.rs"',
+                ),
+                encoding="utf-8",
+            )
+            # `[package].build = false` is allowed and must not false-positive.
+            contract_cargo = ws / "crates" / "guanxi-contract" / "Cargo.toml"
+            contract_cargo.write_text(
+                contract_cargo.read_text(encoding="utf-8").replace(
+                    '[package]\nname = "guanxi-contract"',
+                    '[package]\nname = "guanxi-contract"\nbuild = false',
+                ),
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="/bin/echo")
+            joined = "\n".join(errors)
+            for label in (
+                "[package].build",
+                "[lib].path",
+                "[[bin]][0].path",
+                "[[test]][0].path",
+                "[[bench]][0].path",
+                "[[example]][0].path",
+            ):
+                self.assertIn(label, joined, f"Expected {label} violation, got: {errors}")
+            self.assertFalse(
+                any("guanxi-contract/Cargo.toml" in e and "build" in e for e in errors),
+                f"build = false must not false-positive: {errors}",
+            )
+
+    def test_patched_crate_workspace_dep_non_path_and_nested_cargo_configs(self) -> None:
+        # 1. Patched crate with workspace = true (local path) AND non-path transitive dep in Cargo.lock.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            shim = ws / "crates" / "ws-shim"
+            (shim / "src").mkdir(parents=True)
+            (shim / "Cargo.toml").write_text(
+                '[package]\nname = "serde_json"\nversion = "1.0.99"\nedition = "2021"\n\n'
+                '[dependencies]\nmy_dendrem = { workspace = true }\n',
+                encoding="utf-8",
+            )
+            (shim / "src" / "lib.rs").write_text("", encoding="utf-8")
+            root_cargo = ws / "Cargo.toml"
+            root_cargo.write_text(
+                root_cargo.read_text(encoding="utf-8")
+                + '\n[workspace.dependencies]\n'
+                + 'my_dendrem = { package = "guanxi-dendrem", path = "crates/guanxi-dendrem" }\n'
+                + '\n[patch.crates-io]\nserde_json = { path = "crates/ws-shim" }\n',
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            arch_fitness.check_crate_boundaries(ws, errors)
+            self.assertTrue(
+                any("guanxi-dendrem" in e and "serde_json" in e for e in errors),
+                f"Expected workspace = true patch violation, got: {errors}",
+            )
+
+        # 2. Patched crate with non-path dep linking through Cargo.lock `by_name` (no dead-end leaf).
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            shim = ws / "crates" / "lock-shim"
+            (shim / "src").mkdir(parents=True)
+            (shim / "Cargo.toml").write_text(
+                '[package]\nname = "serde_json"\nversion = "1.0.99"\nedition = "2021"\n\n'
+                '[dependencies]\nmid-helper = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            (shim / "src" / "lib.rs").write_text("", encoding="utf-8")
+            root_cargo = ws / "Cargo.toml"
+            root_cargo.write_text(
+                root_cargo.read_text(encoding="utf-8")
+                + '\n[patch.crates-io]\nserde_json = { path = "crates/lock-shim" }\n',
+                encoding="utf-8",
+            )
+            (ws / "Cargo.lock").write_text(
+                "\n".join(
+                    [
+                        "version = 4",
+                        "",
+                        "[[package]]",
+                        'name = "guanxid"',
+                        'version = "0.1.0"',
+                        'dependencies = ["serde_json"]',
+                        "",
+                        "[[package]]",
+                        'name = "serde_json"',
+                        'version = "1.0.99"',
+                        "",
+                        "[[package]]",
+                        'name = "mid-helper"',
+                        'version = "0.1.0"',
+                        'dependencies = ["guanxi-dendrem"]',
+                        "",
+                        "[[package]]",
+                        'name = "guanxi-dendrem"',
+                        'version = "0.1.0"',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            errors = []
+            arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="/bin/echo")
+            self.assertTrue(
+                any("Cargo.lock" in e and "mid-helper@0.1.0" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected non-path patch dep to traverse Cargo.lock, got: {errors}",
+            )
+
+        # 3. Nested .cargo/config.toml and .cargo/config under crates/ and crate member.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            nested_shim = ws / "crates" / "nested-shim"
+            (nested_shim / "src").mkdir(parents=True)
+            (nested_shim / "Cargo.toml").write_text(
+                '[package]\nname = "serde_json"\nversion = "1.0.99"\nedition = "2021"\n\n'
+                '[dependencies]\nguanxi-dendrem = { path = "../guanxi-dendrem" }\n',
+                encoding="utf-8",
+            )
+            (nested_shim / "src" / "lib.rs").write_text("", encoding="utf-8")
+            (ws / "crates" / ".cargo").mkdir()
+            (ws / "crates" / ".cargo" / "config.toml").write_text(
+                '[patch.crates-io]\nserde_json = { path = "nested-shim" }\n',
+                encoding="utf-8",
+            )
+            (ws / "crates" / "guanxid" / ".cargo").mkdir()
+            (ws / "crates" / "guanxid" / ".cargo" / "config").write_text(
+                '[source.crates-io]\nreplace-with = "vendored"\n',
+                encoding="utf-8",
+            )
             errors = []
             arch_fitness.check_crate_boundaries(ws, errors)
             joined = "\n".join(errors)
-            self.assertIn("#[path]", joined)
-            self.assertIn("include_str!", joined)
-            self.assertIn("sym.rs", joined)
-            self.assertEqual(
-                len([e for e in errors if "sneaky.rs" in e]),
-                2,
-                f"Comments/raw strings/char literals should not false-positive: {errors}",
+            self.assertIn("serde_json@1.0.99", joined)
+            self.assertIn("guanxi-dendrem", joined)
+            self.assertIn("crates/guanxid/.cargo/config", joined)
+            self.assertIn("replace-with", joined)
+
+    def test_patch_and_source_symlink_collapse_bypass_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            outside = base / "outside"
+            outside.mkdir()
+            ws = base / "repo"
+            ws.mkdir()
+            copy_minimal_workspace(ws)
+            vendor = ws / "vendor"
+            (vendor / "decoy").mkdir(parents=True)
+            (vendor / "decoy" / "Cargo.toml").write_text(
+                '[package]\nname = "serde_json"\nversion = "1.0.0"\nedition = "2021"\n',
+                encoding="utf-8",
             )
+            self._create_symlink_or_skip(vendor / "sym", outside)
+            (ws / ".cargo").mkdir()
+            (ws / ".cargo" / "config.toml").write_text(
+                '[patch.crates-io]\nserde_json = { path = "vendor/sym/../decoy" }\n'
+                '[source.vendored]\ndirectory = "vendor/sym/../decoy"\n',
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="/bin/echo")
+            patch_errs = [e for e in errors if "[patch.crates-io]" in e and "escapes" in e]
+            src_errs = [e for e in errors if "[source.vendored]" in e and "escapes" in e]
+            self.assertTrue(patch_errs, f"Expected symlink-collapse escape for [patch], got: {errors}")
+            self.assertTrue(src_errs, f"Expected symlink-collapse escape for [source], got: {errors}")
 
     def test_contract_ts_artifacts_check(self) -> None:
         errors: list[str] = []
@@ -1674,6 +1964,107 @@ class TestArchFitnessHardening(unittest.TestCase):
             with mock.patch("pathlib.Path.glob", side_effect=PermissionError("denied")):
                 arch_fitness.check_golden_fixtures(ws, errors)
             self.assertTrue(any("denied" in e for e in errors), f"Unexpected errors: {errors}")
+
+    def test_checks_frontmatter_fixtures_html_comments_and_slugs(self) -> None:
+        # 1. _parse_skill_frontmatter: malformed lines, duplicates, unclosed quotes, inline comments.
+        parse_fm = arch_fitness._checks._parse_skill_frontmatter
+        self.assertIsNone(parse_fm("---\nname: s\ngarbage without colon\ndescription: ok\n---\n"))
+        self.assertIsNone(parse_fm("---\nname: s\nname: dup\ndescription: ok\n---\n"))
+        self.assertIsNone(parse_fm('---\nname: s\ndescription: "unclosed\n---\n'))
+        self.assertIsNone(parse_fm("---\nname: s\ndescription: 'unclosed\n---\n"))
+        fm_empty_desc = parse_fm("---\nname: s\ndescription: # just a comment\n---\n")
+        self.assertIsNotNone(fm_empty_desc)
+        self.assertEqual(fm_empty_desc["description"], "")
+        fm_quoted_hash = parse_fm('---\nname: s\ndescription: "ok # not comment" # trailing\n---\n')
+        self.assertIsNotNone(fm_quoted_hash)
+        self.assertEqual(fm_quoted_hash["description"], "ok # not comment")
+
+        # 2. _check_json_fixture_dir: unexpected subdir, nested invalid JSON, uppercase .JSON.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            gdir = ws / "fixtures" / "golden"
+            (gdir / "sub").mkdir(parents=True)
+            (gdir / "ok.json").write_text("{}\n", encoding="utf-8")
+            (gdir / "UPPER.JSON").write_text("{bad\n", encoding="utf-8")
+            (gdir / "sub" / "nested.json").write_text("{bad\n", encoding="utf-8")
+            errors: list[str] = []
+            arch_fitness.check_golden_fixtures(ws, errors)
+            joined = "\n".join(errors)
+            self.assertIn("Unexpected subdirectory", joined)
+            self.assertIn("UPPER.JSON", joined)
+            self.assertIn("sub/nested.json", joined)
+
+        # 3. _extract_h2_headings_outside_fences masks HTML comments including multiline and abrupt.
+        extract_h2 = arch_fitness._checks._extract_h2_headings_outside_fences
+        md = "\n".join(
+            [
+                "<!-- ## HiddenSingle -->",
+                "<!--",
+                "## HiddenMulti",
+                "-->",
+                "<!--> ## HiddenAfterAbrupt1",
+                "<!--->",
+                "## VisibleAfterAbrupt",
+                "<!-- pre -->## HiddenAfterInlineComment",
+                "`<!--`",
+                "## VisibleAfterInlineCode",
+                "<!--",
+                "## HiddenUnclosed",
+            ]
+        )
+        headings = extract_h2(md)
+        self.assertEqual(headings, {"## VisibleAfterAbrupt", "## VisibleAfterInlineCode"})
+
+        # 4. _check_doc_collection forbids '..', leading/trailing '.', and trailing '-' in slugs.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            adr_dir = ws / "docs" / "adrs"
+            adr_dir.mkdir(parents=True)
+            adr_body = (
+                "## Context\n## Decision\n## Rejected Alternatives\n"
+                "## Risks and Rollback\n## Acceptance Criteria\n## Independent Subagent Review\n"
+            )
+            names = [
+                "ADR-0001-a..b.md",
+                "ADR-0002-.hidden.md",
+                "ADR-0003-end..md",
+                "ADR-0004-end-.md",
+                "ADR-0005-v3.1-ok.md",
+            ]
+            for name in names:
+                (adr_dir / name).write_text(adr_body, encoding="utf-8")
+            (adr_dir / "README.md").write_text(
+                "\n".join(f"[{n}]({n})" for n in names) + "\n",
+                encoding="utf-8",
+            )
+            errors = []
+            arch_fitness.check_adrs_and_rfcs(ws, errors)
+            joined = "\n".join(errors)
+            for bad in ("ADR-0001-a..b.md", "ADR-0002-.hidden.md", "ADR-0003-end..md", "ADR-0004-end-.md"):
+                self.assertIn(f"Bad ADR filename: {bad}", joined, f"Expected bad slug error for {bad}: {errors}")
+            self.assertNotIn("Bad ADR filename: ADR-0005-v3.1-ok.md", joined)
+
+    def test_fixture_dir_rejects_symlink_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            gdir = ws / "fixtures" / "golden"
+            gdir.mkdir(parents=True)
+            (gdir / "ok.json").write_text("{}\n", encoding="utf-8")
+            ext = ws / "ext.json"
+            ext.write_text("{}\n", encoding="utf-8")
+            self._create_symlink_or_skip(gdir / "link.json", ext)
+            errors: list[str] = []
+            arch_fitness.check_golden_fixtures(ws, errors)
+            self.assertTrue(any("symlinked" in e and "link.json" in e for e in errors), f"Got: {errors}")
+
+    def test_pull_request_template_is_checked_for_links(self) -> None:
+        self.assertIn(
+            ".github/pull_request_template.md",
+            arch_fitness._markdown_links.NON_DOC_MARKDOWN_FILES,
+        )
+        errors: list[str] = []
+        arch_fitness.check_non_docs_relative_links(ROOT, errors)
+        self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":

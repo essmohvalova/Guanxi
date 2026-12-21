@@ -115,6 +115,47 @@ def _escape_md_cell(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>").replace("|", r"\|")
 
 
+def _sanitize_untrusted_md(text: object) -> str:
+    """Collapse newlines and neutralize Markdown/HTML metacharacters in untrusted API strings."""
+    s = str(text).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    for ch, repl in (
+        ("\\", r"\\"),
+        ("<", "&lt;"),
+        (">", "&gt;"),
+        ("`", r"\`"),
+        ("[", r"\["),
+        ("]", r"\]"),
+        ("|", r"\|"),
+        ("#", r"\#"),
+        ("*", r"\*"),
+    ):
+        s = s.replace(ch, repl)
+    return s
+
+
+def _sanitize_md_list_item(text: str) -> str:
+    """Guarantee a note/error bullet stays on a single line in GITHUB_STEP_SUMMARY."""
+    return text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+
+
+def _require_non_empty_str(value: object, field_label: str) -> tuple[str | None, str | None]:
+    if not isinstance(value, str) or not value.strip():
+        return None, f"В ответе PR отсутствует корректное непустое поле `{field_label}` ({_sanitize_untrusted_md(repr(value))})."
+    return value, None
+
+
+def _is_self_pr_policy_check(run: dict) -> bool:
+    """Skip only an active GitHub Actions self check-run named 'PR policy'."""
+    if run.get("name") != "PR policy":
+        return False
+    if run.get("status") == "completed":
+        return False
+    app = run.get("app")
+    if app is None:
+        return True
+    return isinstance(app, dict) and app.get("slug") == "github-actions"
+
+
 def _safe_login_list(raw_items: object) -> list[str]:
     if not isinstance(raw_items, list):
         return []
@@ -204,18 +245,42 @@ def is_excluded_size_path(path: str) -> bool:
 
 
 def inspect_pr_files(files: list[dict]) -> tuple[int, list[str]]:
-    """Compute net LOC (counted once per file entry) and critical hits (checking both new and old paths)."""
+    """Compute net LOC (counted once per file entry) and critical hits (checking both new and old paths).
+    Requires strict non-bool non-negative integers for `additions` and `deletions`."""
     net_loc = 0
     critical_hits: list[str] = []
     for entry in files:
-        fname = entry.get("filename") or ""
-        prev = entry.get("previous_filename") or ""
+        if not isinstance(entry, dict):
+            raise ValueError(f"Некорректный элемент в списке файлов PR: ожидался объект, получено {type(entry).__name__}")
+        raw_fname = entry.get("filename")
+        if not isinstance(raw_fname, str) or not raw_fname:
+            raise ValueError(f"Некорректное поле `filename` в списке файлов PR ({_sanitize_untrusted_md(repr(raw_fname))})")
+        raw_prev = entry.get("previous_filename")
+        if raw_prev is not None and not isinstance(raw_prev, str):
+            raise ValueError(
+                f"Некорректное поле `previous_filename` для файла {_sanitize_untrusted_md(raw_fname)} "
+                f"({_sanitize_untrusted_md(repr(raw_prev))})"
+            )
+        fname = raw_fname
+        prev = raw_prev or ""
+        additions = entry.get("additions")
+        deletions = entry.get("deletions")
+        if not _is_non_bool_int(additions) or additions < 0:
+            raise ValueError(
+                f"Некорректное поле `additions` ({_sanitize_untrusted_md(repr(additions))}) "
+                f"для файла {_sanitize_untrusted_md(fname)}"
+            )
+        if not _is_non_bool_int(deletions) or deletions < 0:
+            raise ValueError(
+                f"Некорректное поле `deletions` ({_sanitize_untrusted_md(repr(deletions))}) "
+                f"для файла {_sanitize_untrusted_md(fname)}"
+            )
         if is_critical_path(fname) or is_critical_path(prev):
             critical_hits.append(f"{prev} -> {fname}" if prev else fname)
         excluded = is_excluded_size_path(fname) and (not prev or is_excluded_size_path(prev))
         if excluded:
             continue
-        net_loc += int(entry.get("additions") or 0) + int(entry.get("deletions") or 0)
+        net_loc += additions + deletions
     return net_loc, critical_hits
 
 
@@ -323,17 +388,44 @@ def evaluate_pr(
     gh_api: GhApiFn = default_gh_api,
 ) -> PolicyResult:
     pr = _parse_json_object(gh_api([f"repos/{repo}/pulls/{pr_number}"], True).stdout, "PR")
-    node_id = pr["node_id"]
-    author = pr["user"]["login"]
+    user_obj = pr.get("user")
+    head_obj = pr.get("head")
+    node_id, node_err = _require_non_empty_str(pr.get("node_id"), "node_id")
+    author, author_err = _require_non_empty_str(
+        user_obj.get("login") if isinstance(user_obj, dict) else None,
+        "user.login",
+    )
+    head_sha, sha_err = _require_non_empty_str(
+        head_obj.get("sha") if isinstance(head_obj, dict) else None,
+        "head.sha",
+    )
+    field_errors = [e for e in (node_err, author_err, sha_err) if e is not None]
+    if field_errors or node_id is None or author is None or head_sha is None:
+        summary_lines = [
+            "## PR Policy Summary",
+            "",
+            "| Правило | Статус | Детали |",
+            "| --- | --- | --- |",
+            "| Метаданные PR | ❌ Ошибка проверки | не удалось достоверно прочитать обязательные поля PR |",
+            "",
+            "### Что нужно исправить",
+            *[f"- {_sanitize_md_list_item(e)}" for e in field_errors],
+        ]
+        return PolicyResult(
+            summary_lines=summary_lines,
+            errors=field_errors,
+            files_complete=False,
+        )
+
     is_draft = bool(pr.get("draft"))
-    head_sha = pr["head"]["sha"]
-    body = pr.get("body") or ""
+    body = pr.get("body") if isinstance(pr.get("body"), str) else ""
     assignees = _safe_login_list(pr.get("assignees"))
     labels = _safe_label_list(pr.get("labels"))
     requested_reviewers = _safe_login_list(pr.get("requested_reviewers"))
     milestone_obj = pr.get("milestone")
     milestone = milestone_obj.get("title") if isinstance(milestone_obj, dict) else None
     expected_changed_files = pr.get("changed_files")
+    safe_author = _sanitize_untrusted_md(author)
 
     notes: list[str] = []
     errors: list[str] = []
@@ -353,16 +445,16 @@ def evaluate_pr(
         converted = False
         convert_err = ""
         if res.returncode != 0:
-            convert_err = res.stderr.strip() or f"exit {res.returncode}"
+            convert_err = _sanitize_untrusted_md(res.stderr.strip() or f"exit {res.returncode}")
         else:
             try:
                 gql_payload = _parse_json_object(res.stdout, "convertPullRequestToDraft")
             except (json.JSONDecodeError, ValueError) as exc:
-                convert_err = f"некорректный JSON ответа GraphQL: {exc}"
+                convert_err = f"некорректный JSON ответа GraphQL: {_sanitize_untrusted_md(exc)}"
             else:
                 gql_errors = gql_payload.get("errors")
                 if gql_errors:
-                    convert_err = f"GraphQL errors: {gql_errors}"
+                    convert_err = f"GraphQL errors: {_sanitize_untrusted_md(gql_errors)}"
                 else:
                     data_obj = gql_payload.get("data")
                     conv_obj = data_obj.get("convertPullRequestToDraft") if isinstance(data_obj, dict) else None
@@ -393,13 +485,13 @@ def evaluate_pr(
             try:
                 updated = _parse_json_object(res.stdout, "assignees")
             except (json.JSONDecodeError, ValueError) as exc:
-                notes.append(f"Не удалось разобрать ответ назначения `@{author}`: {exc}")
+                notes.append(f"Не удалось разобрать ответ назначения `@{safe_author}`: {_sanitize_untrusted_md(exc)}")
             else:
                 assignees = _safe_login_list(updated.get("assignees"))
                 if assignees:
-                    notes.append(f"Автоматически назначен assignee: `@{author}`.")
+                    notes.append(f"Автоматически назначен assignee: `@{safe_author}`.")
         else:
-            notes.append(f"Не удалось автоматически назначить `@{author}`: {res.stderr.strip()}")
+            notes.append(f"Не удалось автоматически назначить `@{safe_author}`: {_sanitize_untrusted_md(res.stderr.strip())}")
 
     if not assignees:
         errors.append("Укажите хотя бы одного `assignee` (обычно автора PR).")
@@ -424,25 +516,29 @@ def evaluate_pr(
     files_complete = False
 
     if files_res.returncode != 0:
-        err_detail = files_res.stderr.strip() or f"exit {files_res.returncode}"
+        err_detail = _sanitize_untrusted_md(files_res.stderr.strip() or f"exit {files_res.returncode}")
         errors.append(f"Не удалось получить список файлов PR: {err_detail}.")
     else:
         try:
             chunks = parse_paginated_json_array(files_res.stdout)
         except (json.JSONDecodeError, ValueError) as exc:
-            errors.append(f"Не удалось разобрать список файлов PR: {exc}.")
+            errors.append(f"Не удалось разобрать список файлов PR: {_sanitize_untrusted_md(exc)}.")
         else:
             if not _is_non_bool_int(expected_changed_files) or expected_changed_files < 0:
                 errors.append(
-                    f"В ответе PR отсутствует корректное поле `changed_files` ({expected_changed_files!r})."
+                    f"В ответе PR отсутствует корректное поле `changed_files` ({_sanitize_untrusted_md(repr(expected_changed_files))})."
                 )
             elif len(chunks) != expected_changed_files:
                 errors.append(
                     f"Список файлов PR неполон: получено {len(chunks)}, ожидалось `changed_files={expected_changed_files}`."
                 )
             else:
-                files_complete = True
-                net_loc, critical_hits = inspect_pr_files(chunks)
+                try:
+                    net_loc, critical_hits = inspect_pr_files(chunks)
+                except ValueError as exc:
+                    errors.append(f"Некорректные данные файлов PR: {exc}.")
+                else:
+                    files_complete = True
 
     needs_partner_review = (
         "area:contract" in labels
@@ -474,7 +570,7 @@ def evaluate_pr(
             notes.append("Добавлен лейбл `needs:joint-review` (" + ", ".join(reasons) + ").")
         else:
             label_write_failed = True
-            label_write_err = res.stderr.strip() or f"exit {res.returncode}"
+            label_write_err = _sanitize_untrusted_md(res.stderr.strip() or f"exit {res.returncode}")
             notes.append(f"Не удалось автоматически добавить лейбл `needs:joint-review`: {label_write_err}")
 
     partner = TEAM_PARTNER.get(author.casefold())
@@ -504,7 +600,7 @@ def evaluate_pr(
                         notes.append(f"Запрошено обязательное человеческое ревью партнёра: `@{partner}`.")
                     else:
                         review_write_failed = True
-                        review_write_err = res.stderr.strip() or f"exit {res.returncode}"
+                        review_write_err = _sanitize_untrusted_md(res.stderr.strip() or f"exit {res.returncode}")
                         notes.append(f"Не удалось автоматически запросить ревью `@{partner}`: {review_write_err}")
         else:
             # 3rd-party / bot author on an internal Ready PR requiring joint review:
@@ -529,15 +625,15 @@ def evaluate_pr(
                         requested_reviewers.append(member)
                         requested_cf.add(member.casefold())
                     notes.append(
-                        f"Автор `@{author}` не входит в пару `TEAM_PARTNER`: запрошено обязательное ревью "
+                        f"Автор `@{safe_author}` не входит в пару `TEAM_PARTNER`: запрошено обязательное ревью "
                         + ", ".join(f"`@{m}`" for m in TEAM_MEMBERS_CANONICAL)
                         + "."
                     )
                 else:
                     review_write_failed = True
-                    review_write_err = res.stderr.strip() or f"exit {res.returncode}"
+                    review_write_err = _sanitize_untrusted_md(res.stderr.strip() or f"exit {res.returncode}")
                     notes.append(
-                        f"Автор `@{author}` не входит в пару `TEAM_PARTNER`; не удалось запросить резервных ревьюеров: {review_write_err}"
+                        f"Автор `@{safe_author}` не входит в пару `TEAM_PARTNER`; не удалось запросить резервных ревьюеров: {review_write_err}"
                     )
 
     # Re-verify joint-review requirements on write failure for internal Ready PRs.
@@ -550,9 +646,9 @@ def evaluate_pr(
                 requested_reviewers = _safe_login_list(latest_pr.get("requested_reviewers"))
                 requested_cf = {r.casefold() for r in requested_reviewers}
             except (json.JSONDecodeError, ValueError) as exc:
-                notes.append(f"Не удалось разобрать повторный ответ PR API: {exc}")
+                notes.append(f"Не удалось разобрать повторный ответ PR API: {_sanitize_untrusted_md(exc)}")
         else:
-            notes.append(f"Не удалось повторно получить состояние PR: {refetch_res.stderr.strip()}")
+            notes.append(f"Не удалось повторно получить состояние PR: {_sanitize_untrusted_md(refetch_res.stderr.strip())}")
 
         if label_write_failed and "needs:joint-review" not in labels:
             errors.append(
@@ -563,10 +659,10 @@ def evaluate_pr(
         if review_write_failed and partner is not None:
             approved_now, rev_err = has_current_partner_approval(repo, pr_number, partner, head_sha, gh_api)
             if partner.casefold() not in requested_cf and not approved_now:
-                extra = f" (ошибка проверки ревью: {rev_err})" if rev_err else ""
+                extra = f" (ошибка проверки ревью: {_sanitize_untrusted_md(rev_err)})" if rev_err else ""
                 errors.append(
                     f"Не удалось запросить обязательное ревью `@{partner}` ({review_write_err}); "
-                    f"после повторной проверки нет ни запроса ревью, ни актуального одобрения для `{head_sha[:7]}`{extra}."
+                    f"после повторной проверки нет ни запроса ревью, ни актуального одобрения для `{_sanitize_untrusted_md(head_sha[:7])}`{extra}."
                 )
         elif review_write_failed and fallback_review_needed:
             reviews, rev_err = _fetch_all_reviews(repo, pr_number, gh_api)
@@ -575,9 +671,9 @@ def evaluate_pr(
                 reviews and any(_is_approved_in_reviews(reviews, m, head_sha) for m in TEAM_MEMBERS_CANONICAL)
             )
             if not has_team_req_now and not has_team_app_now:
-                extra = f" (ошибка проверки ревью: {rev_err})" if rev_err else ""
+                extra = f" (ошибка проверки ревью: {_sanitize_untrusted_md(rev_err)})" if rev_err else ""
                 errors.append(
-                    f"Автор `@{author}` не входит в пару `TEAM_PARTNER`, и не удалось запросить обязательное ревью "
+                    f"Автор `@{safe_author}` не входит в пару `TEAM_PARTNER`, и не удалось запросить обязательное ревью "
                     f"({', '.join(f'@{m}' for m in TEAM_MEMBERS_CANONICAL)}): {review_write_err}{extra}."
                 )
 
@@ -587,16 +683,17 @@ def evaluate_pr(
         runs, checks_err = _fetch_all_check_runs(repo, head_sha, gh_api)
         if checks_err is not None or runs is None:
             errors.append(
-                f"Не удалось достоверно проверить статусы check-runs для `{head_sha[:7]}`: {checks_err}."
+                f"Не удалось достоверно проверить статусы check-runs для `{_sanitize_untrusted_md(head_sha[:7])}`: {_sanitize_untrusted_md(checks_err)}."
             )
         else:
             for run in runs:
-                run_name = run.get("name")
-                if run_name == "PR policy":
+                if _is_self_pr_policy_check(run):
                     continue
+                run_name = run.get("name")
                 conclusion = run.get("conclusion")
                 if conclusion in BLOCKING_CHECK_CONCLUSIONS:
-                    failed_checks.append(f"{run_name or '<unnamed>'} ({conclusion})")
+                    safe_run = _sanitize_untrusted_md(run_name) if isinstance(run_name, str) and run_name else "(unnamed)"
+                    failed_checks.append(f"{safe_run} ({_sanitize_untrusted_md(conclusion)})")
     if failed_checks:
         errors.append(
             "PR переведён в Ready for review при проваленных проверках CI: "
@@ -654,7 +751,7 @@ def evaluate_pr(
         "| Правило | Статус | Детали |",
         "| --- | --- | --- |",
         f"| Статус PR | {'📝 Draft' if is_draft else '✅ Ready for review'} | При открытии PR начинается в Draft до зелёных проверок |",
-        f"| Assignee | {'✅' if assignees else '❌'} | {_escape_md_cell(', '.join(f'`@{a}`' for a in assignees) if assignees else 'не задан')} |",
+        f"| Assignee | {'✅' if assignees else '❌'} | {_escape_md_cell(', '.join(f'`@{_sanitize_untrusted_md(a)}`' for a in assignees) if assignees else 'не задан')} |",
         f"| Лейбл `type:*` | {'✅' if matched_types else '❌'} | {_escape_md_cell(', '.join(f'`{lbl}`' for lbl in matched_types) if matched_types else 'не задан')} |",
         f"| Лейбл `area:*` | {'✅' if matched_areas else '❌'} | {_escape_md_cell(', '.join(f'`{lbl}`' for lbl in matched_areas) if matched_areas else 'не задан')} |",
         f"| Размер и критичные пути | {size_status} | {_escape_md_cell(size_details)} |",
@@ -662,9 +759,9 @@ def evaluate_pr(
         f"| Development / Issue (рекомендуется) | {'✅' if has_dev_ref else '⚠️'} | {'связан с Issue' if has_dev_ref else 'добавьте `Closes #N` / `Refs #N` или поясните в описании PR'} |",
     ]
     if notes:
-        summary_lines += ["", "### Автоматические действия", *[f"- {n}" for n in notes]]
+        summary_lines += ["", "### Автоматические действия", *[f"- {_sanitize_md_list_item(n)}" for n in notes]]
     if errors:
-        summary_lines += ["", "### Что нужно исправить", *[f"- {e}" for e in errors]]
+        summary_lines += ["", "### Что нужно исправить", *[f"- {_sanitize_md_list_item(e)}" for e in errors]]
 
     return PolicyResult(
         summary_lines=summary_lines,
