@@ -119,12 +119,16 @@ impl JsonSchema for TaskId {
         false
     }
 
-    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        String::json_schema(generator)
+    fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "minLength": 1,
+            "description": "Validated non-empty task identifier without leading/trailing whitespace or control characters."
+        })
     }
 }
 
-/// Role of the actor that emitted a [`TaskJournalEntry`].
+/// Role of the actor that emitted a TaskJournalEntry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ActorRole {
@@ -192,6 +196,7 @@ pub struct VerifierVerdict {
 pub struct CompactionSummary {
     pub original_tokens: u64,
     pub compacted_tokens: u64,
+    #[schemars(range(min = 0u32, max = u32::MAX))]
     pub preserved_requirements_count: u32,
     #[serde(default)]
     pub dropped_noise_notes: Vec<String>,
@@ -213,11 +218,31 @@ pub struct TaskJournalEntry {
     pub timestamp_ms: u64,
 }
 
+/// Validation error returned by `HandoffEnvelope::validate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandoffEnvelopeError {
+    InvalidCycleOrder,
+}
+
+impl fmt::Display for HandoffEnvelopeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidCycleOrder => {
+                f.write_str("handoff envelope to_cycle must be greater than or equal to from_cycle")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HandoffEnvelopeError {}
+
 /// Verifiable handoff payload transferring confirmed progress across cycles or nodes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HandoffEnvelope {
     pub task_id: TaskId,
+    #[schemars(range(min = 0u32, max = u32::MAX))]
     pub from_cycle: u32,
+    #[schemars(range(min = 0u32, max = u32::MAX))]
     pub to_cycle: u32,
     #[serde(default)]
     pub confirmed_progress: Vec<String>,
@@ -227,6 +252,19 @@ pub struct HandoffEnvelope {
     pub artifact_refs: Vec<String>,
     pub compaction: CompactionSummary,
     pub fencing_epoch: FencingEpoch,
+}
+
+impl HandoffEnvelope {
+    /// Validates monotonic cycle ordering (`to_cycle >= from_cycle`).
+    ///
+    /// Does not enforce `compacted_tokens <= original_tokens` because small summaries may expand
+    /// with structural framing metadata.
+    pub fn validate(&self) -> Result<(), HandoffEnvelopeError> {
+        if self.to_cycle < self.from_cycle {
+            return Err(HandoffEnvelopeError::InvalidCycleOrder);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -286,6 +324,14 @@ mod tests {
         let encoded = serde_json::to_string(&handoff).unwrap();
         let decoded: HandoffEnvelope = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, handoff);
+        assert!(decoded.validate().is_ok());
+        let mut bad_cycle = handoff;
+        bad_cycle.from_cycle = 3;
+        bad_cycle.to_cycle = 2;
+        assert_eq!(
+            bad_cycle.validate(),
+            Err(HandoffEnvelopeError::InvalidCycleOrder)
+        );
     }
 
     #[test]
