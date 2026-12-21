@@ -4,7 +4,7 @@ pub mod rpc_client;
 
 pub use rpc_client::{ClientError, GuanxidRpcClient};
 
-use guanxi_contract::{CONTRACT_VERSION, MemoryTier};
+use guanxi_contract::{MemoryTier, CONTRACT_VERSION};
 
 /// Returns the contract version supported by this orchestrator build.
 pub fn supported_contract_version() -> &'static str {
