@@ -406,7 +406,10 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             outside_md.write_text("# Outside\n", encoding="utf-8")
             ws = outer_path / "repo"
             (ws / "docs" / "adrs").mkdir(parents=True)
-            (ws / "docs" / "adrs" / "README.md").write_text("# ADRs\nADR-0001-escape.md\n", encoding="utf-8")
+            (ws / "docs" / "adrs" / "README.md").write_text(
+                "# ADRs\n[ADR-0001](ADR-0001-escape.md)\n",
+                encoding="utf-8",
+            )
             self._create_symlink_or_skip(ws / "docs" / "sym.txt", outside_file)
             self._create_symlink_or_skip(ws / "docs" / "escape_src.md", outside_md)
             self._create_symlink_or_skip(ws / "docs" / "dangling_src.md", ws / "docs" / "does-not-exist.md")
@@ -1048,21 +1051,27 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
             for idx in (1, 2, 3):
                 (adr_dir / f"ADR-000{idx}-item.md").write_text(adr_body, encoding="utf-8")
             (adr_dir / "README.md").write_text(
-                "ADR-0001-item.md ADR-0002-item.md ADR-0003-item.md\n",
+                "[ADR-0001](ADR-0001-item.md) [ADR-0002](ADR-0002-item.md) [ADR-0003](ADR-0003-item.md)\n",
                 encoding="utf-8",
             )
             rfc_dir = ws / "docs" / "rfcs"
             rfc_dir.mkdir(parents=True)
-            (rfc_dir / "RFC-0001-core.md").write_text("# RFC\n", encoding="utf-8")
-            (rfc_dir / "README.md").write_text("RFC-0001-core.md\n", encoding="utf-8")
+            rfc_body = (
+                "## Context\n## Sources and Analogs\n## Proposed Design & Contract Impact\n"
+                "## Calculations, Constraints & Risks\n## Success Criteria\n## Independent Critic Review\n"
+            )
+            (rfc_dir / "RFC-0001-core.md").write_text(rfc_body, encoding="utf-8")
+            (rfc_dir / "README.md").write_text("[RFC-0001](RFC-0001-core.md)\n", encoding="utf-8")
             ext_dir = ws / "docs" / "external"
             ext_dir.mkdir(parents=True)
             (ext_dir / "tool.md").write_text("# Tool\n", encoding="utf-8")
-            (ext_dir / "README.md").write_text("tool.md\n", encoding="utf-8")
+            (ext_dir / "README.md").write_text("[tool](tool.md)\n", encoding="utf-8")
             (ws / "fixtures" / "golden").mkdir(parents=True)
             (ws / "fixtures" / "golden" / "g.json").write_text('{"ok": true}\n', encoding="utf-8")
             (ws / "fixtures" / "schema").mkdir(parents=True)
             (ws / "fixtures" / "schema" / "s.json").write_text('{"$defs": {}}\n', encoding="utf-8")
+            (ws / "packages" / "contract-ts" / "src").mkdir(parents=True)
+            (ws / "packages" / "contract-ts" / "src" / "index.ts").write_text("export type Ok = true;\n", encoding="utf-8")
 
         # Subcase A: Shared ADR alias is read via os.readlink only ONCE across check_adrs_and_rfcs + check_docs_relative_links.
         with tempfile.TemporaryDirectory() as tmp:
@@ -1137,6 +1146,534 @@ class TestArchFitnessDocsLinks(unittest.TestCase):
                 0,
                 f"Expected check_docs_relative_links to skip symlink expansion after budget exhaustion, got {docs_post_budget_readlinks}",
             )
+
+
+class TestArchFitnessHardening(unittest.TestCase):
+    def _create_symlink_or_skip(self, link_path: pathlib.Path, target_path: pathlib.Path) -> None:
+        try:
+            link_path.symlink_to(target_path)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlink creation unavailable in this environment: {exc}")
+
+    def test_patch_replace_and_source_replacement_bypasses_fail_closed(self) -> None:
+        # 1. [patch.crates-io] in Cargo.toml patching serde_json -> fake-shim -> guanxi-dendrem.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            shim = ws / "crates" / "fake-shim"
+            (shim / "src").mkdir(parents=True)
+            (shim / "Cargo.toml").write_text(
+                '[package]\nname = "serde_json"\nversion = "1.0.99"\nedition = "2021"\n\n'
+                '[dependencies]\nguanxi-dendrem = { path = "../guanxi-dendrem" }\n',
+                encoding="utf-8",
+            )
+            (shim / "src" / "lib.rs").write_text("", encoding="utf-8")
+            root_cargo = ws / "Cargo.toml"
+            root_cargo.write_text(
+                root_cargo.read_text(encoding="utf-8")
+                + '\n[patch.crates-io]\nserde_json = { path = "crates/fake-shim" }\n',
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            arch_fitness.check_crate_boundaries(ws, errors)
+            joined = "\n".join(errors)
+            self.assertTrue(errors, "Expected [patch.crates-io] bypass to fail")
+            self.assertIn("guanxi-dendrem", joined)
+
+        # 2. [patch.crates-io] in .cargo/config.toml.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            shim = ws / "crates" / "cfg-shim"
+            (shim / "src").mkdir(parents=True)
+            (shim / "Cargo.toml").write_text(
+                '[package]\nname = "serde_json"\nversion = "1.0.99"\nedition = "2021"\n\n'
+                '[dependencies]\nguanxi-dendrem = { path = "../guanxi-dendrem" }\n',
+                encoding="utf-8",
+            )
+            (shim / "src" / "lib.rs").write_text("", encoding="utf-8")
+            (ws / ".cargo").mkdir()
+            (ws / ".cargo" / "config.toml").write_text(
+                '[patch.crates-io]\nserde_json = { path = "crates/cfg-shim" }\n',
+                encoding="utf-8",
+            )
+            errors = []
+            arch_fitness.check_crate_boundaries(ws, errors)
+            self.assertTrue(any("guanxi-dendrem" in e for e in errors), f"Unexpected errors: {errors}")
+
+        # 3. Non-crates-io [patch."https://..."] with package rename to isolated crate.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            root_cargo = ws / "Cargo.toml"
+            root_cargo.write_text(
+                root_cargo.read_text(encoding="utf-8")
+                + '\n[patch."https://github.com/example/repo"]\n'
+                'alias = { package = "guanxi-dendrem", path = "crates/guanxi-dendrem" }\n',
+                encoding="utf-8",
+            )
+            errors = []
+            arch_fitness.check_crate_boundaries(ws, errors)
+            self.assertTrue(any("guanxi-dendrem" in e for e in errors), f"Unexpected errors: {errors}")
+
+        # 4. [replace] overriding serde_json:1.0.0.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            shim = ws / "crates" / "rep-shim"
+            (shim / "src").mkdir(parents=True)
+            (shim / "Cargo.toml").write_text(
+                '[package]\nname = "serde_json"\nversion = "1.0.0"\nedition = "2021"\n\n'
+                '[dependencies]\nguanxi-dendrem = { path = "../guanxi-dendrem" }\n',
+                encoding="utf-8",
+            )
+            (shim / "src" / "lib.rs").write_text("", encoding="utf-8")
+            root_cargo = ws / "Cargo.toml"
+            root_cargo.write_text(
+                root_cargo.read_text(encoding="utf-8")
+                + '\n[replace]\n"serde_json:1.0.0" = { path = "crates/rep-shim" }\n',
+                encoding="utf-8",
+            )
+            errors = []
+            arch_fitness.check_crate_boundaries(ws, errors)
+            self.assertTrue(any("guanxi-dendrem" in e for e in errors), f"Unexpected errors: {errors}")
+
+        # 5. [source.crates-io.replace-with].
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            (ws / ".cargo").mkdir()
+            (ws / ".cargo" / "config.toml").write_text(
+                '[source.crates-io]\nreplace-with = "vendored"\n',
+                encoding="utf-8",
+            )
+            errors = []
+            arch_fitness.check_crate_boundaries(ws, errors)
+            self.assertTrue(any("replace-with" in e for e in errors), f"Unexpected errors: {errors}")
+
+    def test_cargo_lock_multiversion_and_local_shim_name_collision(self) -> None:
+        # Cargo.lock keyed by (name, version, source): v0.1.0 is clean, v0.2.0 pulls guanxi-dendrem.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            (ws / "Cargo.lock").write_text(
+                "\n".join(
+                    [
+                        "version = 4",
+                        "",
+                        "[[package]]",
+                        'name = "guanxi-contract"',
+                        'version = "0.9.0"',
+                        "",
+                        "[[package]]",
+                        'name = "guanxi-dendrem"',
+                        'version = "0.1.0"',
+                        'dependencies = ["guanxi-contract"]',
+                        "",
+                        "[[package]]",
+                        'name = "guanxi-orchestrator"',
+                        'version = "0.1.0"',
+                        'dependencies = ["shared 0.1.0"]',
+                        "",
+                        "[[package]]",
+                        'name = "guanxid"',
+                        'version = "0.1.0"',
+                        'dependencies = ["shared 0.2.0"]',
+                        "",
+                        "[[package]]",
+                        'name = "shared"',
+                        'version = "0.1.0"',
+                        'source = "registry+https://github.com/rust-lang/crates.io-index"',
+                        "",
+                        "[[package]]",
+                        'name = "shared"',
+                        'version = "0.2.0"',
+                        'source = "registry+https://github.com/rust-lang/crates.io-index"',
+                        'dependencies = ["guanxi-dendrem"]',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            arch_fitness.check_crate_boundaries(ws, errors)
+            lock_errs = [e for e in errors if "Cargo.lock" in e]
+            self.assertEqual(len(lock_errs), 1, f"Expected exactly 1 lockfile error, got: {errors}")
+            self.assertIn("guanxid", lock_errs[0])
+            self.assertIn("shared@0.2.0", lock_errs[0])
+            self.assertIn("guanxi-dendrem", lock_errs[0])
+
+        # Two local non-workspace path shims sharing name "dup-shim" (v0.1.0 clean, v0.2.0 forbidden)
+        # resolved separately via `cargo metadata --no-deps` on each local path dependency.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            v1 = ws / "crates" / "shim-v1"
+            v2 = ws / "crates" / "shim-v2"
+            (v1 / "src").mkdir(parents=True)
+            (v2 / "src").mkdir(parents=True)
+            v1_manifest = (v1 / "Cargo.toml").resolve()
+            v2_manifest = (v2 / "Cargo.toml").resolve()
+            v1_manifest.write_text(
+                '[package]\nname = "dup-shim"\nversion = "0.1.0"\nedition = "2021"\n',
+                encoding="utf-8",
+            )
+            (v1 / "src" / "lib.rs").write_text("", encoding="utf-8")
+            v2_manifest.write_text(
+                '[package]\nname = "dup-shim"\nversion = "0.2.0"\nedition = "2021"\n\n'
+                '[dependencies]\nguanxi-dendrem = { path = "../guanxi-dendrem" }\n',
+                encoding="utf-8",
+            )
+            (v2 / "src" / "lib.rs").write_text("", encoding="utf-8")
+            root_manifest = (ws / "Cargo.toml").resolve()
+            dendrem_manifest = (ws / "crates" / "guanxi-dendrem" / "Cargo.toml").resolve()
+            contract_manifest = (ws / "crates" / "guanxi-contract" / "Cargo.toml").resolve()
+            orch_manifest = (ws / "crates" / "guanxi-orchestrator" / "Cargo.toml").resolve()
+            gx_manifest = (ws / "crates" / "guanxid" / "Cargo.toml").resolve()
+
+            def fake_metadata(_cargo: str, manifest: pathlib.Path, _timeout: float):
+                mp = manifest.resolve()
+                if mp == root_manifest:
+                    return (
+                        {
+                            "packages": [
+                                {"name": "guanxi-contract", "version": "0.9.0", "manifest_path": str(contract_manifest), "dependencies": []},
+                                {"name": "guanxi-dendrem", "version": "0.1.0", "manifest_path": str(dendrem_manifest), "dependencies": []},
+                                {
+                                    "name": "guanxi-orchestrator",
+                                    "version": "0.1.0",
+                                    "manifest_path": str(orch_manifest),
+                                    "dependencies": [{"name": "dup-shim", "path": str(v1)}],
+                                },
+                                {
+                                    "name": "guanxid",
+                                    "version": "0.1.0",
+                                    "manifest_path": str(gx_manifest),
+                                    "dependencies": [{"name": "dup-shim", "path": str(v2)}],
+                                },
+                            ]
+                        },
+                        None,
+                    )
+                if mp == v1_manifest:
+                    return (
+                        {"packages": [{"name": "dup-shim", "version": "0.1.0", "manifest_path": str(v1_manifest), "dependencies": []}]},
+                        None,
+                    )
+                if mp == v2_manifest:
+                    return (
+                        {
+                            "packages": [
+                                {
+                                    "name": "dup-shim",
+                                    "version": "0.2.0",
+                                    "manifest_path": str(v2_manifest),
+                                    "dependencies": [{"name": "guanxi-dendrem", "path": str(ws / "crates" / "guanxi-dendrem")}],
+                                }
+                            ]
+                        },
+                        None,
+                    )
+                return None, f"unexpected manifest {manifest}"
+
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", side_effect=fake_metadata):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="/bin/echo")
+            self.assertTrue(
+                any("guanxid" in e and "guanxi-dendrem" in e and "dup-shim@0.2.0" in e for e in errors),
+                f"Expected dup-shim@0.2.0 collision violation, got: {errors}",
+            )
+            self.assertFalse(
+                any("guanxi-orchestrator" in e for e in errors),
+                f"Expected safe v0.1.0 shim not to trigger violation for orchestrator, got: {errors}",
+            )
+
+    def test_cargo_metadata_timeout_non_exec_cargo_and_rust_includes(self) -> None:
+        # find_cargo rejects non-executable file.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = pathlib.Path(tmp)
+            fake_cargo = fake_home / ".cargo" / "bin" / "cargo"
+            fake_cargo.parent.mkdir(parents=True)
+            fake_cargo.write_text("#!/bin/sh\necho nope\n", encoding="utf-8")
+            os.chmod(fake_cargo, 0o644)
+            with (
+                mock.patch("fitness_lib.crate_boundaries.shutil.which", return_value=None),
+                mock.patch("fitness_lib.crate_boundaries.Path.home", return_value=fake_home),
+            ):
+                self.assertIsNone(arch_fitness.find_cargo())
+
+        # TimeoutExpired fails closed.
+        with (
+            mock.patch(
+                "fitness_lib.crate_boundaries.subprocess.run",
+                side_effect=arch_fitness._crate_boundaries.subprocess.TimeoutExpired(cmd="cargo", timeout=1),
+            ),
+        ):
+            errors: list[str] = []
+            arch_fitness.check_crate_boundaries(ROOT, errors, cargo_bin="/bin/echo", timeout=1)
+            self.assertTrue(any("timed out" in e for e in errors), f"Unexpected errors: {errors}")
+
+        # Rust #[path] / include_str! cross-crate & symlink detection (ignoring comments, raw strings, '\'').
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            bad_rs = ws / "crates" / "guanxid" / "src" / "sneaky.rs"
+            bad_rs.write_text(
+                "\n".join(
+                    [
+                        '/// #[path = "../../guanxi-dendrem/src/lib.rs"]',
+                        '/* include_str!("../../guanxi-dendrem/Cargo.toml") */',
+                        'pub const LITERAL: &str = r#"include!("../../guanxi-dendrem/src/lib.rs")"#;',
+                        "pub const QUOTE: char = '\\'';",
+                        '#[path = "../../guanxi-dendrem/src/lib.rs"]',
+                        "mod leaked;",
+                        'pub const DATA: &str = include_str!("../../guanxi-dendrem/Cargo.toml");',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self._create_symlink_or_skip(
+                ws / "crates" / "guanxid" / "src" / "sym.rs",
+                ws / "crates" / "guanxi-dendrem" / "src" / "lib.rs",
+            )
+            errors = []
+            arch_fitness.check_crate_boundaries(ws, errors)
+            joined = "\n".join(errors)
+            self.assertIn("#[path]", joined)
+            self.assertIn("include_str!", joined)
+            self.assertIn("sym.rs", joined)
+            self.assertEqual(
+                len([e for e in errors if "sneaky.rs" in e]),
+                2,
+                f"Comments/raw strings/char literals should not false-positive: {errors}",
+            )
+
+    def test_contract_ts_artifacts_check(self) -> None:
+        errors: list[str] = []
+        arch_fitness.check_contract_ts_artifacts(ROOT, errors)
+        self.assertEqual(errors, [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            src = ws / "packages" / "contract-ts" / "src"
+            src.mkdir(parents=True)
+            (src / "index.ts").write_text("export type X = 1;\n", encoding="utf-8")
+            (src / "legacy.ts").write_text("export type Y = 2;\n", encoding="utf-8")
+            errors = []
+            arch_fitness.check_contract_ts_artifacts(ws, errors)
+            self.assertTrue(any("legacy.ts" in e for e in errors), f"Unexpected errors: {errors}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            src = ws / "packages" / "contract-ts" / "src"
+            src.mkdir(parents=True)
+            real = ws / "real.ts"
+            real.write_text("export type X = 1;\n", encoding="utf-8")
+            self._create_symlink_or_skip(src / "index.ts", real)
+            errors = []
+            arch_fitness.check_contract_ts_artifacts(ws, errors)
+            self.assertTrue(any("symlinked" in e for e in errors), f"Unexpected errors: {errors}")
+
+    def test_commonmark_abrupt_comments_refdef_hr_html_blocks_and_line_numbers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            docs = ws / "docs"
+            docs.mkdir(parents=True)
+            (docs / "cases.md").write_text(
+                "\n".join(
+                    [
+                        "<!--> [evil1](../../x.md) <!-- -->",
+                        "<!---> [evil2](../../y.md) <!-- -->",
+                        "",
+                        "[r1]: cases.md",
+                        "---",
+                        '[r2]: cases.md "[title-after-hr](../../ignored-after-hr-title.md)"',
+                        "[r2b]: ../../after-hr.md",
+                        "",
+                        "[r3]: cases.md",
+                        "--",
+                        '[r4]: cases.md "[inline-after-double-dash](../../caught-after-double-dash.md)"',
+                        "",
+                        "<script>",
+                        "const x = '[ignored](missing-script.md)';",
+                        "</script>",
+                        "[after-script](../../after-script.md)",
+                        "",
+                        "<pre>",
+                        "[ignored](missing-pre.md)",
+                        "</pre>",
+                        "",
+                        "<style>",
+                        "[ignored](missing-style.md)",
+                        "</style>",
+                        "",
+                        "<!--",
+                        "",
+                        "[ignored-multiline-comment](missing-comment.md)",
+                        "",
+                        "-->",
+                        "",
+                        "<script>const s = '[ignored-one-line](missing-1l.md)';</script> [after-1l](../../after-1l.md)",
+                        "",
+                        "<!--",
+                        "",
+                        "[unclosed-comment-leak](../../unclosed-comment-leak.md)",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            arch_fitness.check_docs_relative_links(ws, errors)
+            joined = "\n".join(errors)
+            for must_hit in (
+                "../../x.md",
+                "../../y.md",
+                "../../after-hr.md",
+                "../../caught-after-double-dash.md",
+                "../../after-script.md",
+                "../../after-1l.md",
+                "../../unclosed-comment-leak.md",
+            ):
+                self.assertIn(must_hit, joined, f"Expected '{must_hit}' in errors: {errors}")
+            for must_ignore in (
+                "ignored-after-hr-title.md",
+                "missing-script.md",
+                "missing-pre.md",
+                "missing-style.md",
+                "missing-comment.md",
+                "missing-1l.md",
+            ):
+                self.assertNotIn(must_ignore, joined, f"Did not expect '{must_ignore}' in errors: {errors}")
+
+        # CommonMark §2.2 line splitting: \x0c and \u2028 do NOT shift line numbers; \r\n and \r do.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            docs = ws / "docs"
+            docs.mkdir(parents=True)
+            raw = "line1\x0cstill1\u2028still1\r\n[broken](missing-line2.md)\rline3\n[b4](missing-line4.md)\n"
+            (docs / "lines.md").write_bytes(raw.encode("utf-8"))
+            errors = []
+            arch_fitness.check_docs_relative_links(ws, errors)
+            joined = "\n".join(errors)
+            self.assertIn("docs/lines.md:2", joined, f"Expected line 2, got: {errors}")
+            self.assertIn("docs/lines.md:4", joined, f"Expected line 4, got: {errors}")
+
+    def test_structural_checks_adr_rfc_external_skills_case_and_non_docs_links(self) -> None:
+        # ADR/RFC duplicate numeric ID, lowercase typo, H3 vs H2, fenced H2, bare filename, missing RFC H2.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            adr_dir = ws / "docs" / "adrs"
+            adr_dir.mkdir(parents=True)
+            adr_body = (
+                "## Context\n## Decision\n## Rejected Alternatives\n"
+                "## Risks and Rollback\n## Acceptance Criteria\n## Independent Subagent Review\n"
+            )
+            (adr_dir / "ADR-0001-a.md").write_text(adr_body, encoding="utf-8")
+            (adr_dir / "ADR-0001-b.md").write_text(
+                adr_body.replace("## Context", "### Context").replace("## Decision", "```\n## Decision\n```"),
+                encoding="utf-8",
+            )
+            (adr_dir / "adr-0002-lower.md").write_text(adr_body, encoding="utf-8")
+            (adr_dir / "README.md").write_text(
+                "[a](ADR-0001-a.md)\nADR-0001-b.md\n",
+                encoding="utf-8",
+            )
+            rfc_dir = ws / "docs" / "rfcs"
+            rfc_dir.mkdir(parents=True)
+            (rfc_dir / "RFC-0001-bad.md").write_text("## Context\n", encoding="utf-8")
+            (rfc_dir / "README.md").write_text("[r](RFC-0001-bad.md)\n", encoding="utf-8")
+            errors: list[str] = []
+            arch_fitness.check_adrs_and_rfcs(ws, errors)
+            joined = "\n".join(errors)
+            self.assertIn("Duplicate ADR numeric ID ADR-0001", joined)
+            self.assertIn("Bad ADR filename: adr-0002-lower.md", joined)
+            self.assertIn("ADR-0001-b.md is not linked via markdown link", joined)
+            self.assertIn("ADR-0001-b.md missing required H2 heading '## Context'", joined)
+            self.assertIn("ADR-0001-b.md missing required H2 heading '## Decision'", joined)
+            self.assertIn("RFC-0001-bad.md missing required H2 heading '## Sources and Analogs'", joined)
+
+        # External docs bidirectional 1-to-1 parity.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            ext_dir = ws / "docs" / "external"
+            ext_dir.mkdir(parents=True)
+            (ext_dir / "present.md").write_text("# Present\n", encoding="utf-8")
+            (ext_dir / "unlisted.md").write_text("# Unlisted\n", encoding="utf-8")
+            (ext_dir / "README.md").write_text(
+                "[present](present.md)\n[ghost](ghost.md)\n[skill](../../.agents/skills/s/SKILL.md)\n",
+                encoding="utf-8",
+            )
+            errors = []
+            arch_fitness.check_external_docs_index(ws, errors)
+            joined = "\n".join(errors)
+            self.assertIn("unlisted.md is not linked", joined)
+            self.assertIn("docs/external/ghost.md", joined)
+            self.assertNotIn("SKILL.md", joined)
+
+        # Strict YAML frontmatter in SKILL.md (CRLF allowed; body description ignored; missing closing --- rejected).
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            for idx, skill in enumerate(sorted(arch_fitness._checks.REQUIRED_SKILLS)):
+                sdir = ws / ".agents" / "skills" / skill
+                sdir.mkdir(parents=True)
+                if idx == 0:
+                    (sdir / "SKILL.md").write_bytes(
+                        f"---\r\nname: {skill}\r\ndescription: valid crlf\r\n---\r\n".encode("utf-8")
+                    )
+                elif idx == 1:
+                    (sdir / "SKILL.md").write_text(
+                        f"---\nname: {skill}\n---\ndescription: outside frontmatter\n",
+                        encoding="utf-8",
+                    )
+                elif idx == 2:
+                    (sdir / "SKILL.md").write_text(
+                        f"---\nname: {skill}\ndescription: unclosed\n",
+                        encoding="utf-8",
+                    )
+                else:
+                    (sdir / "SKILL.md").write_text(
+                        f"---\nname: {skill}\ndescription: ok\n---\n",
+                        encoding="utf-8",
+                    )
+            errors = []
+            arch_fitness.check_skills(ws, errors)
+            joined = "\n".join(errors)
+            self.assertIn("missing non-empty description in frontmatter", joined)
+            self.assertIn("missing valid YAML frontmatter delimited by ---", joined)
+            self.assertEqual(len(errors), 2, f"Unexpected skill errors: {errors}")
+
+        # Exact-case segment check (catches APFS case-insensitivity on macOS).
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            docs = ws / "docs"
+            docs.mkdir(parents=True)
+            (docs / "README.md").write_text("# Docs\n", encoding="utf-8")
+            (docs / "link.md").write_text("[wrong-case](readme.md)\n", encoding="utf-8")
+            errors = []
+            arch_fitness.check_docs_relative_links(ws, errors)
+            self.assertTrue(any("readme.md" in e for e in errors), f"Expected exact-case error, got: {errors}")
+
+        # Non-docs markdown relative link checks (root maps, module READMEs, SKILL.md).
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            (ws / "AGENTS.md").write_text("[bad](no-agents-target.md)\n", encoding="utf-8")
+            (ws / "README.md").write_text("[bad](no-readme-target.md)\n", encoding="utf-8")
+            (ws / "apps" / "guanxi-ui").mkdir(parents=True)
+            (ws / "apps" / "guanxi-ui" / "README.md").write_text("[bad](no-ui-target.md)\n", encoding="utf-8")
+            sdir = ws / ".agents" / "skills" / "guanxi-adr"
+            sdir.mkdir(parents=True)
+            (sdir / "SKILL.md").write_text(
+                "---\nname: guanxi-adr\ndescription: ok\n---\n[bad](no-skill-target.md)\n",
+                encoding="utf-8",
+            )
+            errors = []
+            arch_fitness.check_non_docs_relative_links(ws, errors)
+            joined = "\n".join(errors)
+            for missing in ("no-agents-target.md", "no-readme-target.md", "no-ui-target.md", "no-skill-target.md"):
+                self.assertIn(missing, joined, f"Expected '{missing}' in errors: {errors}")
+
+    def test_oserror_in_directory_enumeration_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = pathlib.Path(tmp)
+            (ws / "fixtures" / "golden").mkdir(parents=True)
+            errors: list[str] = []
+            with mock.patch("pathlib.Path.glob", side_effect=PermissionError("denied")):
+                arch_fitness.check_golden_fixtures(ws, errors)
+            self.assertTrue(any("denied" in e for e in errors), f"Unexpected errors: {errors}")
 
 
 if __name__ == "__main__":

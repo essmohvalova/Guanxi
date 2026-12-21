@@ -1,2 +1,7 @@
 fixtures/schema/*.json text eol=lf
+fixtures/golden/*.json text eol=lf
 packages/contract-ts/src/index.ts text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.mjs text eol=lf
+.agents/skills/*/SKILL.md text eol=lf
