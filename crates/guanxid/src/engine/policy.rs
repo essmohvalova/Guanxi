@@ -26,8 +26,7 @@ impl PolicyPort for MockEngine {
 
         // 1. Unconditional peer revocation (even during governor pause and with padded peer_id).
         if let Some(peer_id) = envelope.context.peer_id.as_deref() {
-            if state.revoked_peers.contains(peer_id) || state.revoked_peers.contains(peer_id.trim())
-            {
+            if state.is_peer_revoked(peer_id) {
                 return Ok(deny(
                     "PEER_REVOKED",
                     "Peer has been revoked by mesh.revoke_peer",
@@ -149,7 +148,6 @@ impl PolicyPort for MockEngine {
                 }
             }
             if envelope.context.canonical_target_path.is_none()
-                && envelope.context.worktree_path.is_none()
                 && envelope.target_resource.starts_with('/')
                 && !grant
                     .allowed_paths
@@ -199,11 +197,7 @@ impl PolicyPort for MockEngine {
                 if envelope.action_class == ActionClass::DraftLocal {
                     if let Some(wt) = envelope.context.worktree_path.as_deref() {
                         let wt_ok = is_non_root_posix_path(wt);
-                        let target_ok = envelope
-                            .context
-                            .canonical_target_path
-                            .as_deref()
-                            .is_none_or(|target| is_path_within_allowed(target, wt));
+                        let target_ok = target_within_worktree(envelope, wt);
                         if wt_ok && target_ok {
                             return Ok(allow(
                                 "WEB_TAINT_READ_ONLY_ALLOW",
@@ -221,11 +215,7 @@ impl PolicyPort for MockEngine {
             {
                 if let Some(wt) = envelope.context.worktree_path.as_deref() {
                     let wt_ok = is_non_root_posix_path(wt);
-                    let target_ok = envelope
-                        .context
-                        .canonical_target_path
-                        .as_deref()
-                        .is_none_or(|target| is_path_within_allowed(target, wt));
+                    let target_ok = target_within_worktree(envelope, wt);
                     if wt_ok && target_ok {
                         return Ok(allow(
                             "WEB_TAINT_L2_WORKTREE_ALLOW",
@@ -352,6 +342,16 @@ impl PolicyPort for MockEngine {
 
         state.grants.insert(child.grant_id.clone(), child.clone());
         Ok(child)
+    }
+}
+
+fn target_within_worktree(envelope: &ActionEnvelope, wt: &str) -> bool {
+    match envelope.context.canonical_target_path.as_deref() {
+        Some(target) => is_path_within_allowed(target, wt),
+        None if envelope.target_resource.starts_with('/') => {
+            is_path_within_allowed(&envelope.target_resource, wt)
+        }
+        None => true,
     }
 }
 

@@ -60,6 +60,7 @@ impl ShortTempDir {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.subsec_nanos());
             let dir = base.join(format!("gx-{pid}-{seq}-{nanos:x}-{tag}"));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             builder.mode(0o700);

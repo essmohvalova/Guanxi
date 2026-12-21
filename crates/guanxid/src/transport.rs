@@ -25,6 +25,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+#[cfg(unix)]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use guanxi_contract::rpc::{RpcErrorCode, MAX_FRAME_BYTES};
 use guanxi_contract::CONTRACT_VERSION;
@@ -114,13 +116,19 @@ struct IdleConnTracker {
 }
 
 impl IdleConnTracker {
-    fn register(&self) -> (u64, oneshot::Receiver<()>) {
+    fn register_owned(self: &Arc<Self>) -> (IdleRegistration, oneshot::Receiver<()>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         if let Ok(mut guard) = self.waiters.lock() {
             guard.push_back((id, tx));
         }
-        (id, rx)
+        (
+            IdleRegistration {
+                tracker: Arc::clone(self),
+                id,
+            },
+            rx,
+        )
     }
 
     fn unregister(&self, id: u64) {
@@ -145,12 +153,12 @@ impl IdleConnTracker {
     }
 }
 
-struct IdleRegistration<'a> {
-    tracker: &'a IdleConnTracker,
+struct IdleRegistration {
+    tracker: Arc<IdleConnTracker>,
     id: u64,
 }
 
-impl Drop for IdleRegistration<'_> {
+impl Drop for IdleRegistration {
     fn drop(&mut self) {
         self.tracker.unregister(self.id);
     }
@@ -325,7 +333,7 @@ fn acquire_socket_lock(lock_path: &Path, socket_path: &Path) -> io::Result<fs::F
         .write(true)
         .create(true)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(lock_path)?;
 
     // Post-open() fstat verification BEFORE flock: reject FIFOs/devices, hardlinks, wrong owner,
@@ -397,32 +405,111 @@ fn acquire_socket_lock(lock_path: &Path, socket_path: &Path) -> io::Result<fs::F
 }
 
 #[cfg(unix)]
+fn splitmix64_stage_suffix(seq: u64, attempt: u64) -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    let pid = u64::from(std::process::id());
+    let mut x = nanos
+        ^ pid.wrapping_mul(0xd1b5_4a32_d192_ed03)
+        ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ attempt.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[cfg(unix)]
+fn is_verified_private_dir(parent: &Path, canon_parent: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(parent) else {
+        return false;
+    };
+    let Ok(canon_meta) = fs::symlink_metadata(canon_parent) else {
+        return false;
+    };
+    // SAFETY: `geteuid()` takes no pointers and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    meta.file_type().is_dir()
+        && canon_meta.file_type().is_dir()
+        && meta.dev() == canon_meta.dev()
+        && meta.ino() == canon_meta.ino()
+        && meta.uid() == euid
+        && (meta.mode() & 0o077) == 0
+        && canon_meta.uid() == euid
+        && (canon_meta.mode() & 0o077) == 0
+}
+
+#[cfg(unix)]
+fn restrict_and_verify_socket(sock_path: &Path) -> io::Result<()> {
+    fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
+    let meta = fs::symlink_metadata(sock_path)?;
+    if !meta.file_type().is_socket() || (meta.mode() & 0o777) != 0o600 {
+        return Err(io::Error::other(format!(
+            "Unix socket {} failed type/permission check",
+            sock_path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn stage_dir_hex_digits(parent: &Path, canon_parent: &Path) -> Option<usize> {
+    for (hex_digits, sample) in [(6usize, ".g000000"), (4usize, ".g0000")] {
+        let stage_sock = parent.join(sample).join("s");
+        let canon_stage_sock = canon_parent.join(sample).join("s");
+        if stage_sock.as_os_str().as_bytes().len() < MAX_SUN_PATH_BYTES
+            && canon_stage_sock.as_os_str().as_bytes().len() < MAX_SUN_PATH_BYTES
+        {
+            return Some(hex_digits);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
 fn bind_private_unix_socket(
     parent: &Path,
     canon_parent: &Path,
     target_path: &Path,
 ) -> io::Result<StdUnixListener> {
+    let Some(hex_digits) = stage_dir_hex_digits(parent, canon_parent) else {
+        if is_verified_private_dir(parent, canon_parent) {
+            // Direct bind is safe inside an already-verified 0700 parent owned by euid (zero
+            // global umask mutation and zero other-user exposure), preserving exact sun_path limit.
+            let listener = StdUnixListener::bind(target_path)?;
+            if let Err(err) = restrict_and_verify_socket(target_path) {
+                if let Ok(meta) = fs::symlink_metadata(target_path) {
+                    if meta.file_type().is_socket() {
+                        let _ = fs::remove_file(target_path);
+                    }
+                }
+                return Err(err);
+            }
+            fsync_dir(parent);
+            return Ok(listener);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Unix socket staging path length exceeds sun_path limit {MAX_SUN_PATH_BYTES}; shared parent directory {} lacks staging-dir headroom (use a shorter path or a private 0700 parent directory)",
+                parent.display()
+            ),
+        ));
+    };
+
     let mut created: Option<(PathBuf, TempDirGuard)> = None;
     let mut last_err = None;
 
-    for _ in 0..64 {
+    for attempt in 0..64u64 {
         let seq = STAGE_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let stage_name = format!(".g{seq}");
+        let mixed = splitmix64_stage_suffix(seq, attempt);
+        let stage_name = if hex_digits == 6 {
+            format!(".g{:06x}", mixed & 0x00ff_ffff)
+        } else {
+            format!(".g{:04x}", mixed & 0xffff)
+        };
         let stage_dir = parent.join(&stage_name);
         let stage_sock = stage_dir.join("s");
-        let canon_stage_sock = canon_parent.join(&stage_name).join("s");
-
-        if stage_sock.as_os_str().as_bytes().len() >= MAX_SUN_PATH_BYTES
-            || canon_stage_sock.as_os_str().as_bytes().len() >= MAX_SUN_PATH_BYTES
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "Unix socket staging path length exceeds sun_path limit {}",
-                    MAX_SUN_PATH_BYTES
-                ),
-            ));
-        }
 
         match fs::DirBuilder::new().mode(0o700).create(&stage_dir) {
             Ok(()) => {
@@ -449,14 +536,7 @@ fn bind_private_unix_socket(
     // Bind strictly inside the freshly created 0700 staging dir, restrict socket mode to 0600,
     // and atomically rename into place (zero process-global umask mutation).
     let listener = StdUnixListener::bind(&stage_sock)?;
-    fs::set_permissions(&stage_sock, fs::Permissions::from_mode(0o600))?;
-    let staged_meta = fs::symlink_metadata(&stage_sock)?;
-    if !staged_meta.file_type().is_socket() || (staged_meta.mode() & 0o777) != 0o600 {
-        return Err(io::Error::other(format!(
-            "staged Unix socket {} failed type/permission check",
-            stage_sock.display()
-        )));
-    }
+    restrict_and_verify_socket(&stage_sock)?;
     fs::rename(&stage_sock, target_path)?;
     fsync_dir(parent);
     Ok(listener)
@@ -1047,6 +1127,9 @@ async fn run_accept_loop<L: AcceptListener>(
         let conn_engine = Arc::clone(&engine);
         let conn_tx = shutdown_tx.clone();
         let conn_rx = shutdown_rx.clone();
+        // Register in IdleConnTracker BEFORE spawning so burst accepts of `max_connections`
+        // sockets are immediately evictable with zero task-scheduling race window.
+        let initial_idle = idle_tracker.register_owned();
         let conn_idle = Arc::clone(&idle_tracker);
         tasks.spawn(async move {
             let _permit = permit;
@@ -1057,6 +1140,7 @@ async fn run_accept_loop<L: AcceptListener>(
                 conn_tx,
                 conn_rx,
                 Some(conn_idle),
+                Some(initial_idle),
             )
             .await;
         });
@@ -1090,23 +1174,25 @@ async fn read_next_frame<R: AsyncRead + Unpin>(
     idle_connection_timeout: Duration,
     mid_frame_timeout: Duration,
     shutdown_rx: &mut watch::Receiver<bool>,
-    idle_tracker: Option<&IdleConnTracker>,
+    idle_tracker: Option<&Arc<IdleConnTracker>>,
+    initial_idle: Option<(IdleRegistration, oneshot::Receiver<()>)>,
 ) -> io::Result<FrameRead> {
     // Stage 1: Idle wait for 1st byte, bounded by idle_connection_timeout and evictable when
-    // max_connections saturates with 0-byte sockets.
+    // max_connections saturates with 0-byte sockets. Ready buffered/socket data always wins over
+    // eviction so active connections are never spuriously dropped.
     let idle_deadline = tokio::time::Instant::now().checked_add(idle_connection_timeout);
-    let first_chunk_len = if let Some(tracker) = idle_tracker {
-        let (conn_id, mut evict_rx) = tracker.register();
-        let _reg = IdleRegistration {
-            tracker,
-            id: conn_id,
-        };
+    let first_chunk_len = if !reader.buffer().is_empty() {
+        drop(initial_idle);
+        reader.buffer().len()
+    } else if let Some((_reg, mut evict_rx)) =
+        initial_idle.or_else(|| idle_tracker.map(IdleConnTracker::register_owned))
+    {
         tokio::select! {
             biased;
             _ = wait_shutdown(shutdown_rx) => return Ok(FrameRead::Shutdown),
+            res = reader.fill_buf() => res?.len(),
             _ = &mut evict_rx => return Ok(FrameRead::Evicted),
             _ = sleep_until_opt(idle_deadline) => return Ok(FrameRead::IdleTimeout),
-            res = reader.fill_buf() => res?.len(),
         }
     } else {
         tokio::select! {
@@ -1223,6 +1309,7 @@ pub async fn serve_connection<R, W>(
         shutdown_tx,
         shutdown_rx,
         None,
+        None,
     )
     .await;
 }
@@ -1234,6 +1321,7 @@ async fn serve_connection_with_tracker<R, W>(
     shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
     idle_tracker: Option<Arc<IdleConnTracker>>,
+    mut initial_idle: Option<(IdleRegistration, oneshot::Receiver<()>)>,
 ) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -1248,7 +1336,8 @@ async fn serve_connection_with_tracker<R, W>(
             idle_connection_timeout,
             mid_frame_timeout,
             &mut shutdown_rx,
-            idle_tracker.as_deref(),
+            idle_tracker.as_ref(),
+            initial_idle.take(),
         )
         .await
         {
@@ -1547,6 +1636,7 @@ mod tests {
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| d.subsec_nanos());
                 let dir = base.join(format!("gx-{tag}-{pid}-{seq}-{nanos:x}"));
+                #[cfg_attr(not(unix), allow(unused_mut))]
                 let mut builder = fs::DirBuilder::new();
                 #[cfg(unix)]
                 builder.mode(0o700);
@@ -1649,6 +1739,7 @@ mod tests {
             tx2,
             rx2,
             Some(Arc::clone(&tracker)),
+            None,
         ));
         let (mut cr2, _cw2) = tokio::io::split(client2);
         // Wait until registration completes, then evict oldest.
@@ -1976,5 +2067,213 @@ mod tests {
                 .kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cr1_b01_precreated_g1_through_g64_staging_dirs_do_not_block_startup() {
+        let dir = PrivateTestDir::new("s");
+        for seq in 1..=64 {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(dir.path.join(format!(".g{seq}")))
+                .unwrap();
+        }
+        let sock_path = dir.path.join("ok.sock");
+        let (_prepared, guard) =
+            prepare_transport(&TransportMode::UnixSocket(sock_path.clone()), None)
+                .expect("pre-created .g1..=.g64 must not block UDS bind");
+        assert_eq!(
+            fs::symlink_metadata(&sock_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        drop(guard);
+        assert!(fs::symlink_metadata(&sock_path).is_err());
+        assert!(fs::symlink_metadata(dir.path.join(".g1")).is_ok());
+        assert!(fs::symlink_metadata(dir.path.join(".g64")).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cr1_b02_near_sun_path_limit_allows_private_parent_and_rejects_shared_parent() {
+        // Construct a directory whose canonical path has length MAX_SUN_PATH_BYTES - 7, so:
+        // - canonical socket `<dir>/s.sk` has length MAX_SUN_PATH_BYTES - 2 (< limit),
+        // - canonical socket `<dir>/s.sck` has length MAX_SUN_PATH_BYTES - 1 (< limit),
+        // - even compact staging socket `<dir>/.g0000/s` has length MAX_SUN_PATH_BYTES + 2 (>= limit).
+        let base = PrivateTestDir::new("b2");
+        let canon_base = fs::canonicalize(&base.path).unwrap();
+        let target_canon_parent_len = MAX_SUN_PATH_BYTES - 7;
+        let pad_len = target_canon_parent_len
+            .checked_sub(canon_base.as_os_str().as_bytes().len() + 1)
+            .expect("PrivateTestDir canonical path must leave room for padding");
+
+        let priv_parent = base.path.join("p".repeat(pad_len));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&priv_parent)
+            .unwrap();
+        let canon_priv = fs::canonicalize(&priv_parent).unwrap();
+        assert_eq!(
+            canon_priv.as_os_str().as_bytes().len(),
+            target_canon_parent_len
+        );
+        assert!(
+            canon_priv
+                .join(".g0000")
+                .join("s")
+                .as_os_str()
+                .as_bytes()
+                .len()
+                >= MAX_SUN_PATH_BYTES
+        );
+        let priv_sock = priv_parent.join("s.sck");
+        assert_eq!(
+            canon_priv.join("s.sck").as_os_str().as_bytes().len(),
+            MAX_SUN_PATH_BYTES - 1
+        );
+        let (_prepared, guard) =
+            prepare_transport(&TransportMode::UnixSocket(priv_sock.clone()), None)
+                .expect("private 0700 parent near MAX_SUN_PATH_BYTES - 1 must succeed");
+        assert_eq!(
+            fs::symlink_metadata(&priv_sock)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        drop(guard);
+
+        let shared_parent = base.path.join("w".repeat(pad_len));
+        fs::DirBuilder::new()
+            .mode(0o755)
+            .create(&shared_parent)
+            .unwrap();
+        // Ensure explicit mode 0755 regardless of process umask.
+        fs::set_permissions(&shared_parent, fs::Permissions::from_mode(0o755)).unwrap();
+        let shared_sock = shared_parent.join("s.sck");
+        let err = prepare_transport(&TransportMode::UnixSocket(shared_sock), None)
+            .err()
+            .expect("shared 0755 parent lacking staging-dir headroom must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("staging-dir headroom") && msg.contains("shared"),
+            "unexpected error message: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cr1_b03_ready_data_beats_eviction_and_burst_64_idle_allows_65th_health() {
+        // 1. Ready data on a connection MUST win over an already-signaled eviction token.
+        let tracker = Arc::new(IdleConnTracker::default());
+        let (reg, evict_rx) = tracker.register_owned();
+        assert!(
+            tracker.evict_oldest(),
+            "registered waiter must receive eviction signal"
+        );
+        let (mut client, server) = tokio::io::duplex(4096);
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"system.health\"}\n")
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        let (sr, _sw) = tokio::io::split(server);
+        let mut reader = BufReader::with_capacity(STREAM_BUF_CAPACITY, sr);
+        let (_tx, mut shutdown_rx) = watch::channel(false);
+        let frame = read_next_frame(
+            &mut reader,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            &mut shutdown_rx,
+            Some(&tracker),
+            Some((reg, evict_rx)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(frame, FrameRead::Frame { .. }),
+            "ready data must beat eviction without spurious drop"
+        );
+
+        // 2. Burst-accept of 64 idle connections via run_accept_loop immediately registers every
+        //    connection before spawning, so the 65th system.health request succeeds immediately.
+        struct ChannelAcceptListener {
+            rx: tokio::sync::Mutex<
+                mpsc::Receiver<(
+                    tokio::io::ReadHalf<tokio::io::DuplexStream>,
+                    tokio::io::WriteHalf<tokio::io::DuplexStream>,
+                )>,
+            >,
+        }
+        impl AcceptListener for ChannelAcceptListener {
+            type ReadHalf = tokio::io::ReadHalf<tokio::io::DuplexStream>;
+            type WriteHalf = tokio::io::WriteHalf<tokio::io::DuplexStream>;
+
+            async fn accept_split(&self) -> io::Result<(Self::ReadHalf, Self::WriteHalf)> {
+                let mut rx = self.rx.lock().await;
+                rx.recv()
+                    .await
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "closed"))
+            }
+        }
+
+        let (conn_tx, conn_rx) = mpsc::channel(128);
+        let listener = ChannelAcceptListener {
+            rx: tokio::sync::Mutex::new(conn_rx),
+        };
+        let cfg = MockServerConfig {
+            max_connections: 64,
+            idle_connection_timeout: Duration::from_secs(30),
+            mid_frame_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let engine = Arc::new(MockEngine::new(cfg));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(run_accept_loop(
+            listener,
+            engine,
+            shutdown_tx.clone(),
+            shutdown_rx,
+        ));
+
+        let mut idle_clients = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let (c, s) = tokio::io::duplex(4096);
+            conn_tx.send(tokio::io::split(s)).await.unwrap();
+            idle_clients.push(c);
+        }
+
+        let (mut health_client, health_server) = tokio::io::duplex(4096);
+        conn_tx.send(tokio::io::split(health_server)).await.unwrap();
+        health_client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":65,\"method\":\"system.health\"}\n")
+            .await
+            .unwrap();
+        health_client.flush().await.unwrap();
+
+        let mut health_reader = BufReader::new(health_client);
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(2), health_reader.read_line(&mut line))
+            .await
+            .expect("65th system.health must not stall behind 64 burst idle connections")
+            .unwrap();
+        assert!(n > 0);
+        let resp: RpcResponse = serde_json::from_str(&line).unwrap();
+        assert!(matches!(resp, RpcResponse::Ok(_)));
+
+        let _ = shutdown_tx.send(true);
+        drop(conn_tx);
+        drop(idle_clients);
+        drop(health_reader);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("accept loop shuts down cleanly")
+            .unwrap()
+            .unwrap();
     }
 }

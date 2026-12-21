@@ -372,12 +372,24 @@ impl GuanxidRpcClient {
         call_typed_with_params!(self, RpcMethod::PolicyEvaluate, envelope, PolicyDecision)
     }
 
-    /// Calls `policy.mint_subgrant`.
+    /// Calls `policy.mint_subgrant`, verifying `grant_id`, `parent_grant_id`, and `max_trust`
+    /// attenuation invariants.
     pub fn mint_subgrant(
         &mut self,
         params: &MintSubgrantParams,
     ) -> Result<GrantToken, ClientError> {
-        call_typed_with_params!(self, RpcMethod::PolicyMintSubgrant, params, GrantToken)
+        let grant: GrantToken =
+            call_typed_with_params!(self, RpcMethod::PolicyMintSubgrant, params, GrantToken)?;
+        if grant.grant_id != params.request.requested_grant_id
+            || grant.parent_grant_id.as_deref() != Some(params.parent_grant_id.as_str())
+            || grant.max_trust > params.request.max_trust
+        {
+            return Err(ClientError::Serialization(
+                "GrantToken violates grant_id, parent_grant_id, or max_trust attenuation invariant"
+                    .into(),
+            ));
+        }
+        Ok(grant)
     }
 
     // -------------------------------------------------------------------------
@@ -605,15 +617,23 @@ impl GuanxidRpcClient {
     // AG-UI port (2 methods)
     // -------------------------------------------------------------------------
 
-    /// Calls `agui.poll_events` and validates every returned [`guanxi_contract::agui::AgUiEnvelope`]
-    /// directly via [`guanxi_contract::agui::AgUiEnvelope::validate`] (relying on the contract's
-    /// linear `O(N)` HTML/event-handler sanitizer) plus `T2ProposalQueued` tier quarantine.
+    /// Calls `agui.poll_events`, enforcing requested `limit`, and validates every returned
+    /// [`guanxi_contract::agui::AgUiEnvelope`] directly via
+    /// [`guanxi_contract::agui::AgUiEnvelope::validate`] (relying on the contract's linear `O(N)`
+    /// HTML/event-handler sanitizer) plus `T2ProposalQueued` tier quarantine.
     pub fn poll_agui_events(
         &mut self,
         req: &PollEventsRequest,
     ) -> Result<PollEventsResponse, ClientError> {
         let resp: PollEventsResponse =
             call_typed_with_params!(self, RpcMethod::AgUiPollEvents, req, PollEventsResponse)?;
+        if let Some(limit) = req.limit {
+            if resp.events.len() > limit as usize {
+                return Err(ClientError::Serialization(
+                    "PollEventsResponse exceeded requested limit".into(),
+                ));
+            }
+        }
         for env in &resp.events {
             env.validate().map_err(|_| {
                 ClientError::Serialization("AgUiEnvelope failed contract safety validation".into())

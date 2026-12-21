@@ -44,6 +44,8 @@ pub const DEFAULT_MAX_GRANTS: usize = 4_096;
 pub const DEFAULT_MAX_REVOKED_PEERS: usize = 4_096;
 /// Default cap on tracked tasks in `MockState`.
 pub const DEFAULT_MAX_TASKS: usize = 4_096;
+/// Default cap on retained task and journal bytes in `MockState` (`64 MiB`).
+pub const DEFAULT_MAX_TASK_BYTES: usize = 64 * 1024 * 1024;
 /// Default cap on journal entries retained per task in `MockState`.
 pub const DEFAULT_MAX_JOURNAL_ENTRIES_PER_TASK: usize = 10_000;
 /// Default cap on retained memory bytes in `MockState` (`64 MiB`).
@@ -64,6 +66,7 @@ pub struct MockServerConfig {
     pub max_grants: usize,
     pub max_revoked_peers: usize,
     pub max_tasks: usize,
+    pub max_task_bytes: usize,
     pub max_journal_entries_per_task: usize,
     pub max_agui_events: usize,
     pub max_agui_event_bytes: usize,
@@ -80,6 +83,7 @@ impl Default for MockServerConfig {
             max_grants: DEFAULT_MAX_GRANTS,
             max_revoked_peers: DEFAULT_MAX_REVOKED_PEERS,
             max_tasks: DEFAULT_MAX_TASKS,
+            max_task_bytes: DEFAULT_MAX_TASK_BYTES,
             max_journal_entries_per_task: DEFAULT_MAX_JOURNAL_ENTRIES_PER_TASK,
             max_agui_events: DEFAULT_MAX_AGUI_EVENTS,
             max_agui_event_bytes: DEFAULT_MAX_AGUI_EVENT_BYTES,

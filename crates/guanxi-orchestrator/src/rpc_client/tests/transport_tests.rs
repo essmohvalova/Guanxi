@@ -43,20 +43,34 @@ impl TempSockDir {
     fn new(prefix: &str) -> Self {
         use std::os::unix::fs::DirBuilderExt;
         use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
 
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let dir_path = loop {
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let candidate = PathBuf::from(format!("/tmp/{prefix}-{}-{n}", std::process::id()));
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let pid = std::process::id();
+        for attempt in 0..64u64 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64;
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let mut x = nanos
+                ^ u64::from(pid).wrapping_mul(0xd1b5_4a32_d192_ed03)
+                ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ attempt.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            // SplitMix64 finalizer for short non-predictable directory suffixes.
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            let suffix = (x ^ (x >> 31)) as u32;
+            let candidate = PathBuf::from(format!("/tmp/{prefix}-{pid:x}-{suffix:08x}"));
             let mut builder = std::fs::DirBuilder::new();
             builder.mode(0o700);
             match builder.create(&candidate) {
-                Ok(()) => break candidate,
+                Ok(()) => return Self(candidate),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(err) => panic!("failed to create temp socket dir: {err}"),
             }
-        };
-        Self(dir_path)
+        }
+        panic!("exhausted unique temp socket dir attempts for {prefix}");
     }
 }
 

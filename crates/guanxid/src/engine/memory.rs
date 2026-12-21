@@ -105,12 +105,27 @@ impl MemoryPort for MockEngine {
         let quarantined = stored.entry.tier == MemoryTier::T2Proposed;
         let prepared_agui_event = if quarantined {
             let seq = state.peek_checked_event_seq(0)?;
-            state.prepare_checked_agui_event(
+            let ev = state.prepare_checked_agui_event(
                 AgUiEvent::T2ProposalQueued {
                     entry: (*stored.entry).clone(),
                 },
                 seq,
-            )?
+            )?;
+            // Reserve worst-case MAX_IDENTIFIER_LEN confirmed_by overhead so accepted T2_PROPOSED
+            // entries can always be confirmed via memory.confirm_t2 and read back via
+            // memory.query_prompt without hitting -32007 post-insert.
+            let mut probe_confirmed = (*stored.entry).clone();
+            probe_confirmed.tier = MemoryTier::T2Confirmed;
+            probe_confirmed.confirmed_by = Some("x".repeat(MAX_IDENTIFIER_LEN));
+            check_ok_response_fits(
+                |w| serde_json::to_writer(w, &probe_confirmed),
+                "confirmed T2 memory entry exceeds MAX_FRAME_BYTES for memory.confirm_t2",
+            )?;
+            check_ok_response_fits(
+                |w| write_single_query_response(w, &probe_confirmed),
+                "confirmed T2 memory entry exceeds MAX_FRAME_BYTES for memory.query_prompt",
+            )?;
+            ev
         } else {
             // Ensure accepted T0/T1 entries remain queryable individually via memory.query_prompt.
             let entry_ref = stored.entry.as_ref();

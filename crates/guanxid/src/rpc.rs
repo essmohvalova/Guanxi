@@ -328,7 +328,7 @@ pub(crate) fn encode_error_frame(
 
     // Last resort: drop oversized id to null. The static payload is ~80 bytes (<< MAX_FRAME_BYTES).
     try_encode_err_frame(None, code, compact_msg, None).unwrap_or_else(|| {
-        br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"internal error"}}"#
+        b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"internal error\"}}\n"
             .to_vec()
     })
 }
@@ -1505,7 +1505,8 @@ mod tests {
         assert!(page3.events.is_empty());
         assert_eq!(page3.next_seq, page2.next_seq);
 
-        // Single event borderline under u64::MAX numeric id reserve, oversized with 128-byte string id.
+        // Single event borderline under u64::MAX numeric id reserve (including worst-case 256-byte
+        // confirmed_by overhead for query_prompt), oversized when polled with a 320-byte string id.
         let engine_single = new_engine();
         let baseline_single = engine_single
             .poll_events(&PollEventsRequest {
@@ -1523,29 +1524,22 @@ mod tests {
             created_at_ms: 500,
             confirmed_by: None,
         };
-        let probe_env = AgUiEnvelope {
-            seq: baseline_single.next_seq + 1,
-            timestamp_ms: baseline_single
-                .events
-                .last()
-                .map_or(1_700_000_000_000, |e| e.timestamp_ms),
-            event: AgUiEvent::T2ProposalQueued {
-                entry: base_entry.clone(),
-            },
-        };
-        let probe_json = serde_json::to_vec(&probe_env).unwrap();
-        let base_wire = poll_events_wire_len_for_single(
-            Some(&MAX_NUMERIC_RPC_ID_FOR_SIZE_CHECK),
-            probe_json.len(),
-            probe_env.seq,
-        )
-        .expect("probe wire len");
+        let mut confirmed_probe = base_entry.clone();
+        confirmed_probe.tier = guanxi_contract::memory_otel::MemoryTier::T2Confirmed;
+        confirmed_probe.confirmed_by = Some("x".repeat(256));
+        let query_prefix = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"result":{{"entries":["#,
+            u64::MAX
+        );
+        let query_base_wire = query_prefix.len()
+            + serde_json::to_vec(&confirmed_probe).unwrap().len()
+            + "]}}\n".len();
         let mut borderline = base_entry;
-        borderline.content = "z".repeat(MAX_FRAME_BYTES - base_wire);
+        borderline.content = "z".repeat(MAX_FRAME_BYTES - query_base_wire);
         engine_single
             .put(borderline)
-            .expect("exact MAX_FRAME_BYTES under u64::MAX reserve must be accepted by put");
-        let long_str_id = "s".repeat(128);
+            .expect("exact MAX_FRAME_BYTES under u64::MAX + 256-byte confirmed_by reserve must be accepted by put");
+        let long_str_id = "s".repeat(320);
         let req_single = format!(
             r#"{{"jsonrpc":"2.0","id":"{long_str_id}","method":"agui.poll_events","params":{{"since_seq":{},"limit":10}}}}"#,
             baseline_single.next_seq
@@ -1683,19 +1677,31 @@ mod tests {
             },
         };
         let probe_json = serde_json::to_vec(&probe_env).unwrap();
-        let overhead = poll_events_wire_len_for_single(
+        let agui_overhead = poll_events_wire_len_for_single(
             Some(&MAX_NUMERIC_RPC_ID_FOR_SIZE_CHECK),
             probe_json.len(),
             probe_env.seq,
         )
-        .expect("probe overhead");
-        let max_exact_content_len = MAX_FRAME_BYTES - overhead;
+        .expect("agui probe overhead");
+        let max_confirmed_by = "x".repeat(256);
+        let mut confirmed_probe = template.clone();
+        confirmed_probe.tier = guanxi_contract::memory_otel::MemoryTier::T2Confirmed;
+        confirmed_probe.confirmed_by = Some(max_confirmed_by.clone());
+        let confirmed_json = serde_json::to_vec(&confirmed_probe).unwrap();
+        let rpc_prefix_len = format!(r#"{{"jsonrpc":"2.0","id":{},"result":"#, u64::MAX).len();
+        let confirm_overhead = rpc_prefix_len + confirmed_json.len() + "}\n".len();
+        let query_overhead =
+            rpc_prefix_len + r#"{"entries":["#.len() + confirmed_json.len() + "]}}\n".len();
+        // query_prompt with a 256-byte confirmed_by is the tightest of the three wire limits.
+        let binding_overhead = agui_overhead.max(confirm_overhead).max(query_overhead);
+        assert_eq!(binding_overhead, query_overhead);
+        let max_exact_content_len = MAX_FRAME_BYTES - binding_overhead;
 
         let mut over_entry = template.clone();
         over_entry.content = "x".repeat(max_exact_content_len + 1);
         let err = engine
             .put(over_entry)
-            .expect_err("MAX_FRAME_BYTES + 1 T2_PROPOSED must be rejected at put");
+            .expect_err("MAX_FRAME_BYTES + 1 confirmed T2 entry must be rejected at put");
         assert_eq!(err.code, RpcErrorCode::CAPACITY_LIMIT_EXCEEDED);
 
         let after_reject = engine
@@ -1732,8 +1738,9 @@ mod tests {
         exact_entry.content = "y".repeat(max_exact_content_len);
         engine_exact
             .put(exact_entry)
-            .expect("exact MAX_FRAME_BYTES T2_PROPOSED must be accepted");
+            .expect("exact MAX_FRAME_BYTES T2_PROPOSED (with 256-byte confirmed_by reserve) must be accepted");
 
+        // 1. Poll queued T2_PROPOSED via agui.poll_events (must fit <= MAX_FRAME_BYTES).
         let req_exact = format!(
             r#"{{"jsonrpc":"2.0","id":{},"method":"agui.poll_events","params":{{"since_seq":{},"limit":1}}}}"#,
             u64::MAX,
@@ -1741,7 +1748,7 @@ mod tests {
         );
         let out_exact = dispatch_frame_encoded(&engine_exact, req_exact.as_bytes());
         let wire_exact = out_exact.frame.expect("exact boundary wire frame");
-        assert_eq!(wire_exact.len(), MAX_FRAME_BYTES);
+        assert!(wire_exact.len() <= MAX_FRAME_BYTES);
         let resp_exact: RpcResponse = serde_json::from_slice(strip_crlf(&wire_exact)).unwrap();
         match resp_exact {
             RpcResponse::Ok(ok) => {
@@ -1750,7 +1757,43 @@ mod tests {
                 assert_eq!(page.events.len(), 1);
                 assert_eq!(page.events[0].seq, baseline_exact.next_seq + 1);
             }
-            other => panic!("expected Ok for exact MAX_FRAME_BYTES, got {other:?}"),
+            other => panic!("expected Ok for exact MAX_FRAME_BYTES poll, got {other:?}"),
+        }
+
+        // 2. Confirm with a full 256-byte confirmed_by (must fit <= MAX_FRAME_BYTES).
+        let req_confirm = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"method":"memory.confirm_t2","params":{{"memory_id":"t2-boundary","confirmed_by":"{max_confirmed_by}"}}}}"#,
+            u64::MAX
+        );
+        let wire_confirm = dispatch_frame_encoded(&engine_exact, req_confirm.as_bytes())
+            .frame
+            .expect("confirm wire frame");
+        assert!(wire_confirm.len() <= MAX_FRAME_BYTES);
+        assert!(matches!(
+            serde_json::from_slice::<RpcResponse>(strip_crlf(&wire_confirm)).unwrap(),
+            RpcResponse::Ok(_)
+        ));
+
+        // 3. Query back via memory.query_prompt (must hit exact MAX_FRAME_BYTES).
+        let req_query = format!(
+            r#"{{"jsonrpc":"2.0","id":{},"method":"memory.query_prompt","params":{{"query":"t2-boundary","limit":1}}}}"#,
+            u64::MAX
+        );
+        let wire_query = dispatch_frame_encoded(&engine_exact, req_query.as_bytes())
+            .frame
+            .expect("query wire frame");
+        assert_eq!(wire_query.len(), MAX_FRAME_BYTES);
+        match serde_json::from_slice::<RpcResponse>(strip_crlf(&wire_query)).unwrap() {
+            RpcResponse::Ok(ok) => {
+                let q: guanxi_contract::rpc::MemoryQueryResponse =
+                    serde_json::from_value(ok.result).expect("decode exact query");
+                assert_eq!(q.entries.len(), 1);
+                assert_eq!(
+                    q.entries[0].confirmed_by.as_deref(),
+                    Some(max_confirmed_by.as_str())
+                );
+            }
+            other => panic!("expected Ok for exact MAX_FRAME_BYTES query, got {other:?}"),
         }
 
         // Verify seq 9 -> 10 digit transition produces byte-exact MAX_FRAME_BYTES framing.

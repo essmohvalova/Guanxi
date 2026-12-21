@@ -1277,38 +1277,30 @@ fn f04_f06_f23_atomic_precommit_size_guards_and_revocation_idempotency() {
         })
         .is_ok());
 
-    // F-06: memory.confirm_t2 with long confirmed_by on borderline T2_PROPOSED fails atomically
+    // F-06 + CR1-B-07: memory.confirm_t2 with JSON-escaping confirmed_by on a borderline
+    // T2_PROPOSED (sized to the exact 256-byte ASCII confirmed_by reserve) fails atomically
     // WITHOUT flipping tier to T2_CONFIRMED, so shorter confirmed_by still succeeds & is queryable.
     let eng_mem = MockEngine::new(MockServerConfig::default());
     let base_entry = sample_memory("t2-atom", MemoryTier::T2Proposed, "");
-    let pre_mem = eng_mem
-        .poll_events(&PollEventsRequest {
-            since_seq: 0,
-            limit: Some(100),
-        })
-        .unwrap();
-    let probe_env = guanxi_contract::agui::AgUiEnvelope {
-        seq: pre_mem.next_seq + 1,
-        timestamp_ms: 1_734_437_202_000,
-        event: AgUiEvent::T2ProposalQueued {
-            entry: base_entry.clone(),
-        },
-    };
-    let probe_json = serde_json::to_vec(&probe_env).unwrap();
-    let overhead = crate::rpc::poll_events_wire_len_for_single(
-        Some(&crate::rpc::MAX_NUMERIC_RPC_ID_FOR_SIZE_CHECK),
-        probe_json.len(),
-        probe_env.seq,
+    let mut probe_confirmed = base_entry.clone();
+    probe_confirmed.tier = MemoryTier::T2Confirmed;
+    probe_confirmed.confirmed_by = Some("x".repeat(crate::engine::state::MAX_IDENTIFIER_LEN));
+    let query_prefix_len = format!(
+        r#"{{"jsonrpc":"2.0","id":{},"result":{{"entries":["#,
+        u64::MAX
     )
-    .unwrap();
+    .len();
+    let query_overhead =
+        query_prefix_len + serde_json::to_vec(&probe_confirmed).unwrap().len() + "]}}\n".len();
     let mut borderline = base_entry;
-    borderline.content = "z".repeat(MAX_FRAME_BYTES - overhead);
+    borderline.content = "z".repeat(MAX_FRAME_BYTES - query_overhead);
     eng_mem.put(borderline).unwrap();
 
+    // 200 quotes JSON-escape to 400 wire bytes, exceeding the 256-byte ASCII confirmed_by reserve.
     let err_confirm = eng_mem
         .confirm_t2(&ConfirmT2Request {
             memory_id: "t2-atom".to_owned(),
-            confirmed_by: "r".repeat(200),
+            confirmed_by: "\"".repeat(200),
         })
         .unwrap_err();
     assert_eq!(err_confirm.code, RpcErrorCode::CAPACITY_LIMIT_EXCEEDED);
@@ -1708,4 +1700,237 @@ fn mint_subgrant_enforces_expiry_parent_expiry_and_error_precedence() {
         .unwrap();
     assert_eq!(dec.effect, PolicyEffect::Deny);
     assert_eq!(dec.reason_code, "GRANT_EXPIRED");
+}
+
+#[test]
+fn cr1_b04_sha256_vectors_oversized_revoked_peer_hashes_and_max_task_bytes() {
+    fn to_hex(bytes: &[u8; 32]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+    // Standard FIPS 180-4 SHA-256 vectors.
+    assert_eq!(
+        to_hex(&crate::engine::state::sha256_bytes(b"")),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        to_hex(&crate::engine::state::sha256_bytes(b"abc")),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        to_hex(&crate::engine::state::sha256_bytes(
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+        )),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+
+    // Oversized peer_endpoint_id (100 KB) must be hashed (NOT stored raw in revoked_peers),
+    // idempotent on retry, block policy.evaluate with PEER_REVOKED (even with trailing space),
+    // and share max_revoked_peers cap with short IDs.
+    let cfg = MockServerConfig {
+        max_revoked_peers: 2,
+        ..Default::default()
+    };
+    let engine = MockEngine::new(cfg);
+    let oversized_peer = "q".repeat(100_000);
+    let pre = engine
+        .poll_events(&PollEventsRequest {
+            since_seq: 0,
+            limit: Some(100),
+        })
+        .unwrap();
+    let ack1 = engine
+        .revoke_peer(&PeerRevokeCommand {
+            peer_endpoint_id: oversized_peer.clone(),
+            reason: "ram-amp".to_owned(),
+            issued_at_ms: 1_734_437_202_000,
+            sla_ms: 500,
+        })
+        .unwrap();
+    assert!(ack1.revoked);
+    let ack2 = engine
+        .revoke_peer(&PeerRevokeCommand {
+            peer_endpoint_id: oversized_peer.clone(),
+            reason: "ram-amp-retry".to_owned(),
+            issued_at_ms: 1_734_437_202_000,
+            sla_ms: 500,
+        })
+        .unwrap();
+    assert!(ack2.revoked);
+    let post = engine
+        .poll_events(&PollEventsRequest {
+            since_seq: pre.next_seq,
+            limit: Some(100),
+        })
+        .unwrap();
+    assert_eq!(post.events.len(), 1);
+    {
+        let st = engine.lock_state().unwrap();
+        assert!(
+            st.revoked_peers.is_empty(),
+            "100 KB peer ID must NOT be stored raw in revoked_peers"
+        );
+        assert_eq!(st.revoked_peer_hashes.len(), 1);
+    }
+    for candidate in [oversized_peer.clone(), format!("{oversized_peer} ")] {
+        let mut ctx = base_context();
+        ctx.peer_id = Some(candidate);
+        let dec = engine
+            .evaluate(&base_envelope(ActionClass::ReadOnly, TrustLevel::L0, ctx))
+            .unwrap();
+        assert_eq!(dec.effect, PolicyEffect::Deny);
+        assert_eq!(dec.reason_code, "PEER_REVOKED");
+    }
+    // Second slot used by short peer ID; third distinct ID hits capacity limit.
+    assert!(engine
+        .revoke_peer(&PeerRevokeCommand {
+            peer_endpoint_id: "short-peer".to_owned(),
+            reason: "ok".to_owned(),
+            issued_at_ms: 1_734_437_202_000,
+            sla_ms: 500,
+        })
+        .is_ok());
+    assert_eq!(
+        engine
+            .revoke_peer(&PeerRevokeCommand {
+                peer_endpoint_id: "third-peer".to_owned(),
+                reason: "cap".to_owned(),
+                issued_at_ms: 1_734_437_202_000,
+                sla_ms: 500,
+            })
+            .unwrap_err()
+            .code,
+        RpcErrorCode::CAPACITY_LIMIT_EXCEEDED
+    );
+
+    // Explicit max_task_bytes cap on create_task and append_journal (atomic rollback).
+    let task_cap_engine = MockEngine::new(MockServerConfig {
+        max_task_bytes: 350,
+        ..Default::default()
+    });
+    let mut big_task = sample_task_spec("t-cap");
+    big_task.goal = "g".repeat(300);
+    assert_eq!(
+        task_cap_engine.create_task(big_task).unwrap_err().code,
+        RpcErrorCode::CAPACITY_LIMIT_EXCEEDED
+    );
+    let small_task = sample_task_spec("t-cap");
+    assert!(task_cap_engine.create_task(small_task).is_ok());
+
+    let tid = TaskId::new("t-cap").unwrap();
+    let big_journal = TaskJournalEntry {
+        entry_id: "j-cap".to_owned(),
+        task_id: tid.clone(),
+        step_index: 0,
+        fencing_epoch: FencingEpoch::new(1),
+        actor_role: ActorRole::Executor,
+        summary: "s".repeat(300),
+        artifacts: vec![],
+        verdict: None,
+        timestamp_ms: 1_734_437_202_000,
+    };
+    assert_eq!(
+        task_cap_engine
+            .append_journal(big_journal)
+            .unwrap_err()
+            .code,
+        RpcErrorCode::CAPACITY_LIMIT_EXCEEDED
+    );
+    let small_journal = TaskJournalEntry {
+        entry_id: "j-cap".to_owned(),
+        task_id: tid,
+        step_index: 0,
+        fencing_epoch: FencingEpoch::new(1),
+        actor_role: ActorRole::Executor,
+        summary: "ok".to_owned(),
+        artifacts: vec![],
+        verdict: None,
+        timestamp_ms: 1_734_437_202_000,
+    };
+    assert!(task_cap_engine.append_journal(small_journal).is_ok());
+}
+
+#[test]
+fn cr1_b05_target_resource_posix_containment_enforced_with_worktree_path() {
+    let engine = MockEngine::new(MockServerConfig::default());
+
+    // 1. DraftLocal (L1) + web_tainted + worktree_path + canonical_target_path: None + /etc/passwd.
+    let mut ctx_draft = base_context();
+    ctx_draft.web_tainted = true;
+    ctx_draft.worktree_path = Some("/tmp/wt".to_owned());
+    let mut env_draft = base_envelope(ActionClass::DraftLocal, TrustLevel::L1, ctx_draft.clone());
+    env_draft.target_resource = "/etc/passwd".to_owned();
+    assert_eq!(
+        engine.evaluate(&env_draft).unwrap().reason_code,
+        "WEB_TAINT_DENIED"
+    );
+
+    // 2. ReversibleWorktree (L2) + web_tainted + worktree_path + canonical_target_path: None + /etc/passwd.
+    let mut env_wt = base_envelope(
+        ActionClass::ReversibleWorktree,
+        TrustLevel::L2,
+        ctx_draft.clone(),
+    );
+    env_wt.target_resource = "/etc/passwd".to_owned();
+    assert_eq!(
+        engine.evaluate(&env_wt).unwrap().reason_code,
+        "WEB_TAINT_DENIED"
+    );
+
+    // 3. grant_id: "root" + worktree_path: Some("/workspace") + canonical_target_path: None + /etc/passwd.
+    let mut ctx_grant = base_context();
+    ctx_grant.grant_id = Some("root".to_owned());
+    ctx_grant.worktree_path = Some("/workspace".to_owned());
+    let mut env_grant = base_envelope(ActionClass::ReadOnly, TrustLevel::L0, ctx_grant.clone());
+    env_grant.target_resource = "/etc/passwd".to_owned();
+    assert_eq!(
+        engine.evaluate(&env_grant).unwrap().reason_code,
+        "PATH_OUTSIDE_GRANT"
+    );
+
+    // Positive controls: in-worktree POSIX path and non-absolute labels stay allowed.
+    let mut env_draft_ok = base_envelope(ActionClass::DraftLocal, TrustLevel::L1, ctx_draft);
+    env_draft_ok.target_resource = "/tmp/wt/notes.md".to_owned();
+    assert_eq!(
+        engine.evaluate(&env_draft_ok).unwrap().effect,
+        PolicyEffect::Allow
+    );
+
+    for label in [
+        "policy/update",
+        "https://example.com/api",
+        "vault://github/pat",
+    ] {
+        let mut env_label = base_envelope(ActionClass::ReadOnly, TrustLevel::L0, ctx_grant.clone());
+        env_label.target_resource = label.to_owned();
+        assert_eq!(
+            engine.evaluate(&env_label).unwrap().effect,
+            PolicyEffect::Allow,
+            "non-absolute target_resource {label:?} must stay allowed"
+        );
+    }
+}
+
+#[test]
+fn cr1_b06_vault_target_host_rejects_port_suffix() {
+    let engine = MockEngine::new(MockServerConfig::default());
+
+    for (host, origin) in [
+        ("api.github.com:8443", None),
+        ("api.github.com:8443", Some("https://api.github.com:8443")),
+    ] {
+        let err = engine
+            .resolve_ref(&VaultResolveRequest {
+                vault_ref: VaultRef::parse("vault://github/pat").unwrap(),
+                requested_mode: VaultMode::ReverseProxyOAuth2,
+                target_host: Some(host.to_owned()),
+                target_origin: origin.map(str::to_owned),
+                sensitivity_class: None,
+            })
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            RpcErrorCode::INVALID_PARAMS,
+            "target_host={host:?}, target_origin={origin:?} must fail with INVALID_PARAMS"
+        );
+    }
 }

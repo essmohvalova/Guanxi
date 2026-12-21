@@ -44,14 +44,14 @@ impl MeshOpsPort for MockEngine {
         let display_id = bounded_peer_display_id(&cmd.peer_endpoint_id);
         let mut state = self.lock_state()?;
 
-        if !state.revoked_peers.contains(&cmd.peer_endpoint_id) {
-            if state.revoked_peers.len() >= self.config.max_revoked_peers {
+        if !state.is_peer_revoked(&cmd.peer_endpoint_id) {
+            if state.revoked_peer_count() >= self.config.max_revoked_peers {
                 return Err(PortError::new(
                     RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
                     "revoked peer capacity limit exceeded",
                 ));
             }
-            if state.revoked_peers.insert(cmd.peer_endpoint_id.clone()) {
+            if state.insert_revoked_peer(&cmd.peer_endpoint_id) {
                 // Only bump quota sequence & emit PeerQuotaUpdated on first revocation (idempotent).
                 if let Ok(quota_seq) =
                     checked_next_seq(&mut state.next_quota_seq, "quota sequence counter")
@@ -78,6 +78,10 @@ impl MeshOpsPort for MockEngine {
             revoked: true,
             elapsed_ms,
         };
+        // Keep the exact peer_endpoint_id whenever the full JSON-RPC Ok frame fits under
+        // MAX_FRAME_BYTES with MAX_NUMERIC_RPC_ID_FOR_SIZE_CHECK. Ultra-long (~1 MiB) peer IDs
+        // fall back to the bounded deterministic `display_id` so the revocation ACK itself never
+        // fails with CAPACITY_LIMIT_EXCEEDED (-32007) after committing the fail-closed revocation.
         if !crate::rpc::fits_ok_response_with(
             Some(&crate::rpc::MAX_NUMERIC_RPC_ID_FOR_SIZE_CHECK),
             |w| serde_json::to_writer(w, &ack),

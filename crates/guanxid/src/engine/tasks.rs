@@ -16,8 +16,9 @@ use guanxi_contract::task_handoff::{
 use guanxi_contract::{is_js_safe_u64, MAX_SAFE_JS_INT};
 
 use super::state::{
-    check_ok_response_fits, fencing_conflict_error, governor_paused_error, now_unix_ms,
-    validate_identifier, MockState, MockTask, MAX_IDENTIFIER_LEN,
+    check_ok_response_fits, estimate_journal_entry_bytes, estimate_task_record_bytes,
+    fencing_conflict_error, governor_paused_error, now_unix_ms, validate_identifier, MockState,
+    MockTask, MAX_IDENTIFIER_LEN,
 };
 use super::MockEngine;
 
@@ -57,6 +58,19 @@ impl TaskHandoffPort for MockEngine {
             fencing_epoch: FencingEpoch::new(1),
             created_at_ms: now_unix_ms(),
         };
+        let record_bytes = estimate_task_record_bytes(&record);
+        let next_task_bytes = state.task_bytes.checked_add(record_bytes).ok_or_else(|| {
+            PortError::new(
+                RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
+                "task byte budget exceeded",
+            )
+        })?;
+        if next_task_bytes > self.config.max_task_bytes {
+            return Err(PortError::new(
+                RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
+                "task byte budget exceeded",
+            ));
+        }
 
         // Pre-check projected Ok response AND worst-case TaskStatusUpdated AG-UI events
         // (longest state `PausedByGovernor` + max JS-safe epoch) BEFORE mutating state.
@@ -82,6 +96,7 @@ impl TaskHandoffPort for MockEngine {
             event_seq,
         )?;
 
+        state.task_bytes = next_task_bytes;
         state.tasks.insert(
             task_id,
             MockTask {
@@ -155,6 +170,20 @@ impl TaskHandoffPort for MockEngine {
             (task.record.state == TaskState::Pending, ack)
         };
 
+        let entry_bytes = estimate_journal_entry_bytes(&entry);
+        let next_task_bytes = state.task_bytes.checked_add(entry_bytes).ok_or_else(|| {
+            PortError::new(
+                RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
+                "task byte budget exceeded",
+            )
+        })?;
+        if next_task_bytes > self.config.max_task_bytes {
+            return Err(PortError::new(
+                RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
+                "task byte budget exceeded",
+            ));
+        }
+
         // Pre-check ack response and ALL AG-UI events before mutating task or sequence counters.
         check_ok_response_fits(
             |w| serde_json::to_writer(w, &ack),
@@ -204,6 +233,7 @@ impl TaskHandoffPort for MockEngine {
         {
             let state_ref = &mut *state;
             if let Some(task) = state_ref.tasks.get_mut(&task_id) {
+                state_ref.task_bytes = next_task_bytes;
                 task.last_step_index = Some(step_index);
                 task.entry_ids.insert(entry_id);
                 if transitioned_to_running {

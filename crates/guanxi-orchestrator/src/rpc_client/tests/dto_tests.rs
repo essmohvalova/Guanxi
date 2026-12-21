@@ -268,7 +268,7 @@ fn tcp_rejects_array_shaped_typed_dto_responses_but_allows_call_raw() {
 #[test]
 fn tcp_rejects_nested_array_shaped_dto_fields_and_map_enums_while_preserving_unknown_fields() {
     let valid_grant = serde_json::json!({
-        "grant_id": "g-ok",
+        "grant_id": "g",
         "parent_grant_id": "root",
         "max_trust": "L2",
         "allowed_paths": ["/workspace"],
@@ -503,7 +503,7 @@ fn tcp_rejects_nested_array_shaped_dto_fields_and_map_enums_while_preserving_unk
     let ok_grant = client
         .mint_subgrant(&mint_params)
         .expect("valid object DTO with unknown extra fields must succeed");
-    assert_eq!(ok_grant.grant_id, "g-ok");
+    assert_eq!(ok_grant.grant_id, "g");
     assert_eq!(ok_grant.budget.max_steps, 2);
 
     handle.join().expect("server thread join");
@@ -1286,6 +1286,126 @@ fn tcp_typed_methods_enforce_contract_value_validators_without_leaking_or_poison
         )
         .expect("call_raw must stay unrestricted");
     assert_eq!(raw["entries"][0]["confidence"], serde_json::json!(2.0));
+
+    handle.join().expect("server thread join");
+}
+
+#[test]
+fn tcp_mint_subgrant_and_poll_agui_events_enforce_response_invariants() {
+    let make_grant = |id: &str, parent: serde_json::Value, trust: &str| {
+        serde_json::json!({
+            "grant_id": id,
+            "parent_grant_id": parent,
+            "max_trust": trust,
+            "allowed_paths": ["/workspace"],
+            "budget": {
+                "max_usd_micros": 100,
+                "max_tokens": 10,
+                "max_wall_time_ms": 50,
+                "max_steps": 2
+            },
+            "expires_at_ms": null
+        })
+    };
+    let make_event = |seq: u64| {
+        serde_json::json!({
+            "seq": seq,
+            "timestamp_ms": 100 + seq,
+            "event": {
+                "event_type": "task_status_updated",
+                "task_id": "task-1",
+                "state": "pending",
+                "fencing_epoch": 1
+            }
+        })
+    };
+
+    let (addr, handle) = spawn_scripted_results(vec![
+        // Wrong grant_id
+        make_grant("wrong-id", serde_json::json!("root"), "L2"),
+        // Wrong parent_grant_id (different string)
+        make_grant("child-g", serde_json::json!("other-parent"), "L2"),
+        // Missing parent_grant_id (null)
+        make_grant("child-g", serde_json::Value::Null, "L2"),
+        // Escalated max_trust (L3 > requested L2)
+        make_grant("child-g", serde_json::json!("root"), "L3"),
+        // Valid attenuated grant (L1 <= requested L2)
+        make_grant("child-g", serde_json::json!("root"), "L1"),
+        // poll_agui_events: limit=0 violated by 1 event
+        serde_json::json!({
+            "events": [make_event(1)],
+            "next_seq": 1
+        }),
+        // poll_agui_events: limit=1 violated by 2 events
+        serde_json::json!({
+            "events": [make_event(1), make_event(2)],
+            "next_seq": 2
+        }),
+        // poll_agui_events: limit=1 satisfied by 1 event
+        serde_json::json!({
+            "events": [make_event(1)],
+            "next_seq": 1
+        }),
+    ]);
+
+    let mut client = GuanxidRpcClient::connect_tcp(addr, Duration::from_secs(2)).expect("connect");
+    let mint_params = MintSubgrantParams {
+        parent_grant_id: "root".into(),
+        request: SubgrantRequest {
+            requested_grant_id: "child-g".into(),
+            max_trust: TrustLevel::L2,
+            allowed_paths: vec!["/workspace".into()],
+            budget: BudgetEnvelope {
+                max_usd_micros: 100,
+                max_tokens: 10,
+                max_wall_time_ms: 50,
+                max_steps: 2,
+            },
+            expires_at_ms: None,
+        },
+    };
+
+    for _ in 0..4 {
+        assert!(matches!(
+            client.mint_subgrant(&mint_params),
+            Err(ClientError::Serialization(_))
+        ));
+        assert!(client.is_open());
+    }
+
+    let ok_grant = client
+        .mint_subgrant(&mint_params)
+        .expect("matching attenuated GrantToken must succeed");
+    assert_eq!(ok_grant.grant_id, "child-g");
+    assert_eq!(ok_grant.parent_grant_id.as_deref(), Some("root"));
+    assert_eq!(ok_grant.max_trust, TrustLevel::L1);
+
+    assert!(matches!(
+        client.poll_agui_events(&PollEventsRequest {
+            since_seq: 0,
+            limit: Some(0),
+        }),
+        Err(ClientError::Serialization(_))
+    ));
+    assert!(client.is_open());
+
+    assert!(matches!(
+        client.poll_agui_events(&PollEventsRequest {
+            since_seq: 0,
+            limit: Some(1),
+        }),
+        Err(ClientError::Serialization(_))
+    ));
+    assert!(client.is_open());
+
+    let ok_poll = client
+        .poll_agui_events(&PollEventsRequest {
+            since_seq: 0,
+            limit: Some(1),
+        })
+        .expect("events.len() <= limit must succeed");
+    assert_eq!(ok_poll.events.len(), 1);
+    assert!(client.is_open());
 
     handle.join().expect("server thread join");
 }

@@ -106,6 +106,7 @@ fn is_valid_ascii_hostname(host: &str) -> bool {
         || host.len() > 253
         || host.trim() != host
         || !host.is_ascii()
+        || host.contains(':')
         || host.parse::<std::net::IpAddr>().is_ok()
     {
         return false;
