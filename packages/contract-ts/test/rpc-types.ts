@@ -38,7 +38,11 @@ export type Extension = Response<{ jsonrpc: "2.0"; id: "x"; result: null; trace:
 
 // @ts-expect-error a function cannot be sent as JSON
 export type FunctionParam = Request<{ jsonrpc: "2.0"; method: "future.run"; params: () => void }>;
-// @ts-expect-error a response cannot contain both keys, even if one is null
-export type Both = Response<{ jsonrpc: "2.0"; id: 1; result: null; error: C.RpcErrorObject }>;
+// @ts-expect-error a response cannot contain both keys, even if error is null
+export type BothResultAndNullError = Response<{ jsonrpc: "2.0"; id: 1; result: {}; error: null }>;
+// @ts-expect-error a response cannot contain both keys, even if both are null
+export type BothNull = Response<{ jsonrpc: "2.0"; id: 1; result: null; error: null }>;
+// @ts-expect-error a response cannot contain both keys, even if result is null
+export type BothNullResultAndError = Response<{ jsonrpc: "2.0"; id: 1; result: null; error: C.RpcErrorObject }>;
 // @ts-expect-error a response must contain one of the keys
 export type Neither = Response<{ jsonrpc: "2.0"; id: 1 }>;

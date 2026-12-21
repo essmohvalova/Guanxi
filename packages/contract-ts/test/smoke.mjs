@@ -48,6 +48,16 @@ function isIdentCont(ch) {
   return isIdentStart(ch) || (ch >= "0" && ch <= "9");
 }
 
+function isAsciiWhitespace(ch) {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v";
+}
+
+function isFollowedByColonOrOptColon(src, idx) {
+  let la = idx;
+  while (la < src.length && isAsciiWhitespace(src[la])) la += 1;
+  return src[la] === ":" || (src[la] === "?" && src[la + 1] === ":");
+}
+
 function stripCommentsAndStrings(src) {
   let out = "";
   let i = 0;
@@ -89,6 +99,12 @@ function stripCommentsAndStrings(src) {
       let closed = false;
       while (i < src.length) {
         if (src[i] === "\\") {
+          if (i + 1 >= src.length) {
+            throw new Error("Unterminated escape sequence in string literal");
+          }
+          if (src[i + 1] === "\n") {
+            out += "\n";
+          }
           i += 2;
           continue;
         }
@@ -113,6 +129,114 @@ function stripCommentsAndStrings(src) {
   return out;
 }
 
+function unescapeSingleQuotedKey(raw) {
+  if (raw.length < 2 || raw[0] !== "'" || raw[raw.length - 1] !== "'") {
+    throw new Error(`Malformed single-quoted property key: ${raw}`);
+  }
+  const inner = raw.slice(1, -1);
+  let out = "";
+  let i = 0;
+  while (i < inner.length) {
+    const ch = inner[i];
+    if (ch === "\n" || ch === "\r") {
+      throw new Error("Unescaped newline in single-quoted property key");
+    }
+    if (ch !== "\\") {
+      out += ch;
+      i += 1;
+      continue;
+    }
+    i += 1;
+    if (i >= inner.length) {
+      throw new Error("Unterminated escape sequence in single-quoted property key");
+    }
+    const esc = inner[i];
+    i += 1;
+    switch (esc) {
+      case "'":
+        out += "'";
+        break;
+      case '"':
+        out += '"';
+        break;
+      case "\\":
+        out += "\\";
+        break;
+      case "/":
+        out += "/";
+        break;
+      case "b":
+        out += "\b";
+        break;
+      case "f":
+        out += "\f";
+        break;
+      case "n":
+        out += "\n";
+        break;
+      case "r":
+        out += "\r";
+        break;
+      case "t":
+        out += "\t";
+        break;
+      case "v":
+        out += "\v";
+        break;
+      case "0":
+        out += "\0";
+        break;
+      case "\n":
+        break;
+      case "\r":
+        if (inner[i] === "\n") i += 1;
+        break;
+      case "x": {
+        const hex = inner.slice(i, i + 2);
+        if (!/^[0-9a-fA-F]{2}$/.test(hex)) {
+          throw new Error(`Invalid \\x escape in single-quoted property key: \\x${hex}`);
+        }
+        out += String.fromCharCode(Number.parseInt(hex, 16));
+        i += 2;
+        break;
+      }
+      case "u": {
+        if (inner[i] === "{") {
+          const closeIdx = inner.indexOf("}", i + 1);
+          if (closeIdx === -1) {
+            throw new Error("Unterminated \\u{...} escape in single-quoted property key");
+          }
+          const hex = inner.slice(i + 1, closeIdx);
+          if (!/^[0-9a-fA-F]{1,6}$/.test(hex)) {
+            throw new Error(`Invalid \\u{...} escape in single-quoted property key: \\u{${hex}}`);
+          }
+          const code = Number.parseInt(hex, 16);
+          if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+            throw new Error(`Invalid scalar value in \\u{...} escape: ${hex}`);
+          }
+          out += String.fromCodePoint(code);
+          i = closeIdx + 1;
+        } else {
+          const hex = inner.slice(i, i + 4);
+          if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
+            throw new Error(`Invalid \\u escape in single-quoted property key: \\u${hex}`);
+          }
+          const code = Number.parseInt(hex, 16);
+          if (code >= 0xd800 && code <= 0xdfff) {
+            throw new Error(`Surrogate code unit in \\u escape: ${hex}`);
+          }
+          out += String.fromCharCode(code);
+          i += 4;
+        }
+        break;
+      }
+      default:
+        throw new Error(`Unsupported escape sequence "\\${esc}" in single-quoted property key`);
+    }
+  }
+  return out;
+}
+
 function findDuplicateObjectPropertyKeys(src) {
   const errors = [];
   const stack = [];
@@ -129,11 +253,32 @@ function findDuplicateObjectPropertyKeys(src) {
     }
     if (ch === "/" && next === "*") {
       i += 2;
-      while (i + 1 < src.length && !(src[i] === "*" && src[i + 1] === "/")) i += 1;
-      i = Math.min(i + 2, src.length);
+      let closed = false;
+      while (i + 1 < src.length) {
+        if (src[i] === "*" && src[i + 1] === "/") {
+          i += 2;
+          closed = true;
+          break;
+        }
+        if (src[i] === "\n" && stack.length > 0 && stack[stack.length - 1].depth === 0) {
+          expectPropKey = true;
+        }
+        i += 1;
+      }
+      if (!closed) {
+        errors.push("Unterminated block comment");
+        return errors;
+      }
       continue;
     }
-    if (/\s/.test(ch)) {
+    if (ch === "\n") {
+      if (stack.length > 0 && stack[stack.length - 1].depth === 0) {
+        expectPropKey = true;
+      }
+      i += 1;
+      continue;
+    }
+    if (isAsciiWhitespace(ch)) {
       i += 1;
       continue;
     }
@@ -179,22 +324,36 @@ function findDuplicateObjectPropertyKeys(src) {
         const quote = ch;
         const start = i;
         i += 1;
+        let closed = false;
         while (i < src.length) {
           if (src[i] === "\\") {
+            if (i + 1 >= src.length) {
+              errors.push("Unterminated escape sequence in quoted property key");
+              return errors;
+            }
             i += 2;
             continue;
           }
           if (src[i] === quote) {
             i += 1;
+            closed = true;
             break;
           }
           i += 1;
         }
+        if (!closed) {
+          errors.push("Unterminated quoted property key");
+          return errors;
+        }
         const rawKey = src.slice(start, i);
-        const decoded = quote === '"' ? JSON.parse(rawKey) : rawKey.slice(1, -1);
-        let la = i;
-        while (la < src.length && /\s/.test(src[la])) la += 1;
-        if (src[la] === ":" || (src[la] === "?" && src[la + 1] === ":")) {
+        let decoded;
+        try {
+          decoded = quote === '"' ? JSON.parse(rawKey) : unescapeSingleQuotedKey(rawKey);
+        } catch (err) {
+          errors.push(`Invalid quoted property key ${rawKey}: ${err.message}`);
+          return errors;
+        }
+        if (isFollowedByColonOrOptColon(src, i)) {
           if (top.keys.has(decoded)) {
             errors.push(`duplicate property key "${decoded}"`);
           } else {
@@ -208,12 +367,12 @@ function findDuplicateObjectPropertyKeys(src) {
         i += 1;
         while (i < src.length && isIdentCont(src[i])) i += 1;
         const ident = src.slice(start, i);
-        if (ident === "readonly") {
+        const isPropKey = isFollowedByColonOrOptColon(src, i);
+        // Only treat `readonly` as a modifier when NOT followed by `:` or `?:`.
+        if (ident === "readonly" && !isPropKey) {
           continue;
         }
-        let la = i;
-        while (la < src.length && /\s/.test(src[la])) la += 1;
-        if (src[la] === ":" || (src[la] === "?" && src[la + 1] === ":")) {
+        if (isPropKey) {
           if (top.keys.has(ident)) {
             errors.push(`duplicate property key "${ident}"`);
           } else {
@@ -227,16 +386,126 @@ function findDuplicateObjectPropertyKeys(src) {
     if (ch === '"' || ch === "'" || ch === "`") {
       const quote = ch;
       i += 1;
+      let closed = false;
       while (i < src.length) {
         if (src[i] === "\\") {
+          if (i + 1 >= src.length) {
+            errors.push("Unterminated escape sequence in string literal");
+            return errors;
+          }
           i += 2;
           continue;
         }
         if (src[i] === quote) {
           i += 1;
+          closed = true;
           break;
         }
         i += 1;
+      }
+      if (!closed) {
+        errors.push("Unterminated string literal");
+        return errors;
+      }
+      continue;
+    }
+    i += 1;
+  }
+
+  return errors;
+}
+
+function findWordBoundaryKeyword(src, keyword) {
+  const hits = [];
+  let i = 0;
+  while (i < src.length) {
+    if (isIdentStart(src[i])) {
+      const start = i;
+      i += 1;
+      while (i < src.length && isIdentCont(src[i])) i += 1;
+      if (src.slice(start, i) === keyword) {
+        hits.push(start);
+      }
+    } else {
+      i += 1;
+    }
+  }
+  return hits;
+}
+
+function findForbiddenAnyTokens(stripped) {
+  const errors = [];
+  const stack = [];
+  let expectPropKey = false;
+  let i = 0;
+
+  while (i < stripped.length) {
+    const ch = stripped[i];
+    if (ch === "\n") {
+      if (stack.length > 0 && stack[stack.length - 1] === 0) {
+        expectPropKey = true;
+      }
+      i += 1;
+      continue;
+    }
+    if (isAsciiWhitespace(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === "{") {
+      stack.push(0);
+      expectPropKey = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "}") {
+      stack.pop();
+      expectPropKey = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      if (stack.length > 0) {
+        stack[stack.length - 1] += 1;
+      }
+      expectPropKey = false;
+      i += 1;
+      continue;
+    }
+    if (!expectPropKey && stack.length > 0) {
+      if (ch === "<" || ch === "(") {
+        stack[stack.length - 1] += 1;
+        i += 1;
+        continue;
+      }
+      if (ch === ">" || ch === ")" || ch === "]") {
+        stack[stack.length - 1] = Math.max(0, stack[stack.length - 1] - 1);
+        i += 1;
+        continue;
+      }
+    }
+    if ((ch === ";" || ch === ",") && stack.length > 0 && stack[stack.length - 1] === 0) {
+      expectPropKey = true;
+      i += 1;
+      continue;
+    }
+    if (isIdentStart(ch)) {
+      const start = i;
+      i += 1;
+      while (i < stripped.length && isIdentCont(stripped[i])) i += 1;
+      const ident = stripped.slice(start, i);
+      const atPropPos = expectPropKey && stack.length > 0 && stack[stack.length - 1] === 0;
+      const isPropKey = atPropPos && isFollowedByColonOrOptColon(stripped, i);
+      if (atPropPos && ident === "readonly" && !isPropKey) {
+        continue;
+      }
+      if (ident === "any" && !isPropKey) {
+        errors.push(`forbidden 'any' token at offset ${start}`);
+      }
+      if (atPropPos && isPropKey) {
+        expectPropKey = false;
+      } else if (ident === "type" || ident === "interface") {
+        expectPropKey = false;
       }
       continue;
     }
@@ -248,51 +517,87 @@ function findDuplicateObjectPropertyKeys(src) {
 
 function analyzeGeneratedTs(tsSource) {
   const errors = [];
+  const declaredTypes = new Set();
+  const allExports = new Set();
+
   const firstLine = tsSource.split("\n", 1)[0];
   if (firstLine !== EXPECTED_HEADER) {
     errors.push(`unexpected line 1 header: ${firstLine}`);
   }
 
+  // 1. Strip comments & strings FIRST so unclosed quotes/comments/escapes always fail closed.
+  let stripped;
+  try {
+    stripped = stripCommentsAndStrings(tsSource);
+  } catch (err) {
+    errors.push(err.message);
+    return { errors, declaredTypes, allExports };
+  }
+
+  // 2. Check duplicate object property keys (and malformed quoted keys).
   errors.push(...findDuplicateObjectPropertyKeys(tsSource));
 
-  const stripped = stripCommentsAndStrings(tsSource);
+  // 3. Check zero standalone `any` tokens outside object property key positions.
+  errors.push(...findForbiddenAnyTokens(stripped));
 
-  // 1. Check zero `any` tokens
-  for (const m of stripped.matchAll(/\bany\b/g)) {
-    errors.push(`forbidden 'any' token at offset ${m.index}`);
-  }
-
-  // 2. Collect top-level exports & check duplicates
-  const allExports = new Set();
-  const declaredTypes = new Set();
+  // 4. Collect top-level exports via word boundaries; reject multiple exports on one line,
+  //    unknown/non-erasable export kinds, and duplicate names.
   const typeBlocks = [];
+  const exportPositions = findWordBoundaryKeyword(stripped, "export");
+  let lastExportLine = -1;
 
-  const exportStarts = [];
-  for (const m of stripped.matchAll(/(?:^|\n)export\s+(type|interface|const|enum|namespace)\s+([A-Za-z_$][A-Za-z0-9_$]*)/g)) {
-    const declStart = m[0].startsWith("\n") ? m.index + 1 : m.index;
-    exportStarts.push({ start: declStart, kind: m[1], name: m[2] });
-  }
-
-  for (let idx = 0; idx < exportStarts.length; idx += 1) {
-    const { start, kind, name } = exportStarts[idx];
-    const end = idx + 1 < exportStarts.length ? exportStarts[idx + 1].start : stripped.length;
-    const block = stripped.slice(start, end);
-
-    if (kind === "enum" || kind === "namespace") {
-      errors.push(`non-erasable TS construct 'export ${kind} ${name}'`);
+  for (let idx = 0; idx < exportPositions.length; idx += 1) {
+    const start = exportPositions[idx];
+    const lineNo = stripped.slice(0, start).split("\n").length;
+    if (lineNo === lastExportLine) {
+      errors.push(`multiple export declarations on line ${lineNo}`);
     }
-    if (allExports.has(name)) {
-      errors.push(`duplicate export '${name}'`);
+    lastExportLine = lineNo;
+
+    const end = idx + 1 < exportPositions.length ? exportPositions[idx + 1] : stripped.length;
+    const block = stripped.slice(start, end).trim();
+    const afterExport = block.slice("export".length).trimStart();
+    if (afterExport.length === 0) {
+      errors.push(`malformed export declaration on line ${lineNo}`);
+      continue;
+    }
+
+    const kindMatch = /^([^\s{*();]*)/.exec(afterExport);
+    const kind = kindMatch ? kindMatch[1] : "";
+    const restAfterKind = afterExport.slice(kind.length).trimStart();
+
+    if (kind === "type" || kind === "interface" || kind === "const") {
+      const nameMatch = /^([A-Za-z_$][A-Za-z0-9_$]*)/.exec(restAfterKind);
+      if (!nameMatch) {
+        errors.push(`invalid or unsupported 'export ${kind}' declaration on line ${lineNo}`);
+        continue;
+      }
+      const name = nameMatch[1];
+      const nextChar = restAfterKind[name.length];
+      if (nextChar !== undefined && !/[\s={<;:]/.test(nextChar)) {
+        errors.push(`malformed identifier in 'export ${kind} ${name}' on line ${lineNo}`);
+        continue;
+      }
+      if (allExports.has(name)) {
+        errors.push(`duplicate export '${name}'`);
+      } else {
+        allExports.add(name);
+      }
+      if (kind === "type" || kind === "interface") {
+        declaredTypes.add(name);
+        typeBlocks.push({ name, block });
+      }
     } else {
-      allExports.add(name);
-    }
-    if (kind === "type" || kind === "interface") {
-      declaredTypes.add(name);
-      typeBlocks.push({ name, block });
+      const displayKind = kind || restAfterKind[0] || "";
+      errors.push(`non-erasable or unsupported export kind 'export ${displayKind}' on line ${lineNo}`);
     }
   }
 
-  // 3. Check zero dangling type references inside `export type` / `export interface`
+  if (declaredTypes.size === 0) {
+    errors.push("generated TypeScript exported zero types/interfaces");
+  }
+
+  // 5. Check zero dangling type references inside `export type` / `export interface`
   for (const { name, block } of typeBlocks) {
     let seenHeaderTokens = 0;
     let i = 0;
@@ -307,16 +612,13 @@ function analyzeGeneratedTs(tsSource) {
           seenHeaderTokens += 1;
           continue;
         }
+        // Check property/index-signature key BEFORE skipping `readonly` modifier.
+        if (isFollowedByColonOrOptColon(block, i)) {
+          continue;
+        }
         if (ident === "readonly") {
           continue;
         }
-
-        let la = i;
-        while (la < block.length && /\s/.test(block[la])) la += 1;
-        if (block[la] === ":" || (block[la] === "?" && block[la + 1] === ":")) {
-          continue;
-        }
-
         if (!TS_BUILTIN_TYPES.has(ident) && !declaredTypes.has(ident)) {
           errors.push(`dangling type reference '${ident}' in '${name}'`);
         }
@@ -361,14 +663,26 @@ test("static analysis of generated index.ts proves 0 any, 0 duplicates, 0 dangli
     assert.ok(declaredTypes.has(defName), `index.ts missing export for $defs/${defName}`);
   }
 
-  // Negative self-checks for the static TS analyzer itself
+  // Positive self-checks (including JSDoc, `any` property key, `readonly` key, `reexport` identifier)
   assert.deepEqual(
     analyzeGeneratedTs(`${EXPECTED_HEADER}\n\nexport const MSG = "any string literal" as const;\nexport type Ok = string;\n`).errors,
     [],
   );
-  assert.ok(
-    analyzeGeneratedTs(`${EXPECTED_HEADER}\n\nexport type Bad = Array<any>;\n`).errors.length > 0,
+  assert.deepEqual(
+    analyzeGeneratedTs(`${EXPECTED_HEADER}\n\n/** JSDoc with any FakeType { */\nexport type Ok = {\n  /** prop */\n  readonly x: string;\n  any: string;\n  readonly: number;\n};\n`).errors,
+    [],
   );
+  assert.deepEqual(
+    analyzeGeneratedTs(`${EXPECTED_HEADER}\n\nconst reexport = 1;\nexport type Ok = string;\n`).errors,
+    [],
+  );
+
+  // Negative self-checks for all 7 TS static analyzer invariants (F-51)
+  assert.ok(analyzeGeneratedTs(`${EXPECTED_HEADER}\n\nexport type Bad = Array<any>;\n`).errors.length > 0);
+  assert.ok(
+    analyzeGeneratedTs(`${EXPECTED_HEADER}\n\nexport type Bad = string extends number ? any : string;\n`).errors.length > 0,
+  );
+  assert.ok(analyzeGeneratedTs(`${EXPECTED_HEADER}\n\nexport type Bad = { [k: any]: string };\n`).errors.length > 0);
   assert.ok(
     analyzeGeneratedTs(`${EXPECTED_HEADER}\n\nexport type Dup = string;\nexport type Dup = number;\n`).errors.length > 0,
   );
@@ -376,8 +690,49 @@ test("static analysis of generated index.ts proves 0 any, 0 duplicates, 0 dangli
     analyzeGeneratedTs(`${EXPECTED_HEADER}\n\nexport type Broken = DoesNotExist;\n`).errors.length > 0,
   );
   assert.ok(
-    analyzeGeneratedTs(`${EXPECTED_HEADER}\n\nexport interface DupProp {\n  x: string;\n  x?: number;\n}\n`).errors.length > 0,
+    analyzeGeneratedTs(`${EXPECTED_HEADER}\n\nreexport type Only = string;\n`).errors.length > 0,
   );
+  for (const badExport of [
+    "export const X = 1; export enum E { A }",
+    "export type A = string; export type B = number;",
+    "export enum E { A }",
+    "export namespace N { }",
+    "export class C { }",
+    "export function f() { }",
+    "export default X;",
+    "export { X };",
+  ]) {
+    assert.ok(
+      analyzeGeneratedTs(`${EXPECTED_HEADER}\n\nexport type Ok = string;\n${badExport}\n`).errors.length > 0,
+      `expected failure for: ${badExport}`,
+    );
+  }
+  for (const badDup of [
+    "export interface DupProp {\n  x: string;\n  x?: number;\n}",
+    "export type DupRO = { readonly: string; readonly: number; };",
+    "export type DupSQ = { \"a'b\": string; 'a\\'b': number; };",
+    "export type DupHex = { '\\x61': string; a: number; };",
+    "export type DupNoSemi = { foo: string\n foo: number };",
+  ]) {
+    assert.ok(
+      analyzeGeneratedTs(`${EXPECTED_HEADER}\n\n${badDup}\n`).errors.length > 0,
+      `expected duplicate-key failure for: ${badDup}`,
+    );
+  }
+  for (const badLex of [
+    "export type A = string; /* unclosed",
+    'export type A = "unclosed;',
+    "export type A = 'unclosed;",
+    "export type A = `unclosed;",
+    'export type A = { "x\\',
+    'export type A = { "x\\z": string; };',
+    "export type A = { 'x\\u12': string; };",
+  ]) {
+    assert.ok(
+      analyzeGeneratedTs(`${EXPECTED_HEADER}\n\n${badLex}\n`).errors.length > 0,
+      `expected lexer fail-closed error for: ${badLex}`,
+    );
+  }
 });
 
 test("historical fixtures/golden/contract_v0_1_smoke.json remains N-1 valid against v0.9 JSON Schema", () => {

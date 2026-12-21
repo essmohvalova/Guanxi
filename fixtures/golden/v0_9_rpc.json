@@ -55,6 +55,120 @@
       }
     },
     {
+      "name": "rpc_request_task_create",
+      "def": "RpcRequest",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "task.create",
+        "params": {
+          "task_id": "task-demo-rpc-001",
+          "goal": "Create task over JSON-RPC",
+          "budget": {
+            "max_usd_micros": 100000,
+            "max_tokens": 20000,
+            "max_wall_time_ms": 60000,
+            "max_steps": 10
+          },
+          "locality": "migratable",
+          "lease_scope": "LocalSingleNode"
+        }
+      }
+    },
+    {
+      "name": "rpc_request_vault_resolve_ref",
+      "def": "RpcRequest",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "vault.resolve_ref",
+        "params": {
+          "vault_ref": "vault://demo/service_token",
+          "requested_mode": "reverse_proxy_oauth2",
+          "target_host": "api.example.com",
+          "target_origin": "https://api.example.com",
+          "sensitivity_class": "secret_credential"
+        }
+      }
+    },
+    {
+      "name": "rpc_request_memory_put",
+      "def": "RpcRequest",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 12,
+        "method": "memory.put",
+        "params": {
+          "memory_id": "mem-demo-rpc-001",
+          "tier": "T2_PROPOSED",
+          "decay_class": "semantic",
+          "content": "Record deterministic test output",
+          "source_task_id": "task-demo-rpc-001",
+          "confidence": 0.85,
+          "created_at_ms": 1734437210000
+        }
+      }
+    },
+    {
+      "name": "rpc_request_agui_poll_events",
+      "def": "RpcRequest",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 13,
+        "method": "agui.poll_events",
+        "params": {
+          "since_seq": 0,
+          "limit": 25
+        }
+      }
+    },
+    {
+      "name": "rpc_request_governor_pause_all",
+      "def": "RpcRequest",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 14,
+        "method": "governor.pause_all",
+        "params": {
+          "reason": "Scheduled maintenance pause",
+          "requested_by": "guanxi-ui",
+          "unload_vram": true,
+          "issued_at_ms": 1734437211000
+        }
+      }
+    },
+    {
+      "name": "rpc_request_mesh_revoke_peer",
+      "def": "RpcRequest",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 15,
+        "method": "mesh.revoke_peer",
+        "params": {
+          "peer_endpoint_id": "iroh-peer-demo-b",
+          "reason": "Quota threshold reached",
+          "issued_at_ms": 1734437212000,
+          "sla_ms": 500
+        }
+      }
+    },
+    {
+      "name": "rpc_request_capability_invoke",
+      "def": "RpcRequest",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 16,
+        "method": "capability.invoke",
+        "params": {
+          "kind": "typed_invoke",
+          "capability_id": "mock.echo",
+          "payload": {
+            "message": "ping"
+          }
+        }
+      }
+    },
+    {
       "name": "rpc_success_response_health",
       "def": "RpcSuccessResponse",
       "payload": {

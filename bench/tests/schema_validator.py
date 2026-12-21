@@ -1,0 +1,524 @@
+"""Zero-dependency fail-closed Draft 2020-12 JSON Schema subset validator (stdlib only).
+
+Matches the `schemars` v1 keyword surface emitted by `crates/guanxi-contract` and mirrors
+`packages/contract-ts/test/lib/validator.mjs`.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from typing import Any
+
+MAX_VALIDATION_DEPTH = 256
+
+ANNOTATION_KEYS = frozenset(
+    {
+        "$schema",
+        "$id",
+        "$defs",
+        "title",
+        "description",
+        "default",
+        "format",
+        "examples",
+        "deprecated",
+        "readOnly",
+        "writeOnly",
+        "$comment",
+    }
+)
+
+STRUCTURAL_KEYS = frozenset(
+    {
+        "$ref",
+        "type",
+        "const",
+        "enum",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "items",
+        "prefixItems",
+        "required",
+        "properties",
+        "additionalProperties",
+        "allOf",
+        "anyOf",
+        "oneOf",
+    }
+)
+
+VALID_TYPES = frozenset({"null", "boolean", "string", "array", "object", "number", "integer"})
+_BAD_POINTER_ESCAPE_RE = re.compile(r"~(?![01])")
+
+
+class SchemaError(ValueError):
+    """Raised when the schema graph contains unsupported or malformed constructs."""
+
+
+def is_non_bool_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
+
+
+def decode_json_pointer_segment(segment: str) -> str:
+    if _BAD_POINTER_ESCAPE_RE.search(segment):
+        raise SchemaError(f'Invalid JSON Pointer escape in segment "{segment}"')
+    return segment.replace("~1", "/").replace("~0", "~")
+
+
+def resolve_defs_ref(root_schema: dict[str, Any], ref_str: Any, path: str) -> tuple[str, Any]:
+    if not isinstance(ref_str, str) or not ref_str.startswith("#/$defs/"):
+        raise SchemaError(f'{path}: unsupported external or non-$defs $ref "{ref_str}"')
+    raw_name = ref_str[len("#/$defs/") :]
+    if not raw_name or "/" in raw_name:
+        raise SchemaError(f'{path}: unsupported $ref pointer "{ref_str}"')
+    def_name = decode_json_pointer_segment(raw_name)
+    defs = root_schema.get("$defs")
+    if not isinstance(defs, dict) or def_name not in defs:
+        raise SchemaError(f"{path}: dangling $ref to missing $defs/{def_name}")
+    return def_name, defs[def_name]
+
+
+def json_equal(a: Any, b: Any) -> bool:
+    """JSON-typed deep equality avoiding Python's `True == 1` and `False == 0` coercion."""
+    if a is None or b is None:
+        return a is None and b is None
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a is b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        if not (is_finite_number(a) and is_finite_number(b)):
+            return False
+        return a == b
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(json_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        if a.keys() != b.keys():
+            return False
+        return all(json_equal(a[k], b[k]) for k in a)
+    return a == b
+
+
+def _matches_single_type(type_name: str, instance: Any) -> bool:
+    if type_name == "null":
+        return instance is None
+    if type_name == "boolean":
+        return isinstance(instance, bool)
+    if type_name == "string":
+        return isinstance(instance, str)
+    if type_name == "array":
+        return isinstance(instance, list)
+    if type_name == "object":
+        return isinstance(instance, dict)
+    if type_name == "number":
+        return is_finite_number(instance)
+    if type_name == "integer":
+        return is_non_bool_int(instance)
+    raise SchemaError(f'Unsupported JSON Schema type "{type_name}"')
+
+
+def _compile_pattern(
+    pattern: str,
+    path: str,
+    pattern_cache: dict[str, tuple[re.Pattern[str], bool]],
+) -> tuple[re.Pattern[str], bool]:
+    cached = pattern_cache.get(pattern)
+    if cached is not None:
+        return cached
+    try:
+        compiled = re.compile(pattern)
+    except re.error as exc:
+        raise SchemaError(f'{path}: invalid regex pattern "{pattern}": {exc}') from exc
+    # Python `$` matches before a single trailing `\n`, unlike ECMA-262 / JSON Schema `$`.
+    strict_end_anchor = pattern.endswith("$") and not pattern.endswith(r"\$")
+    entry = (compiled, strict_end_anchor)
+    pattern_cache[pattern] = entry
+    return entry
+
+
+def assert_schema_supported(
+    root_schema: dict[str, Any],
+    schema: Any,
+    path: str = "$",
+    visited_defs: set[str] | None = None,
+    pattern_cache: dict[str, tuple[re.Pattern[str], bool]] | None = None,
+) -> dict[str, tuple[re.Pattern[str], bool]]:
+    if visited_defs is None:
+        visited_defs = set()
+    if pattern_cache is None:
+        pattern_cache = {}
+    if isinstance(schema, bool):
+        return pattern_cache
+    if not isinstance(schema, dict):
+        raise SchemaError(f"{path}: invalid JSON Schema node (expected bool or dict)")
+
+    for key in schema:
+        if key not in ANNOTATION_KEYS and key not in STRUCTURAL_KEYS:
+            raise SchemaError(f'{path}: unsupported JSON Schema keyword "{key}" (fail-closed)')
+
+    if "$ref" in schema:
+        def_name, target = resolve_defs_ref(root_schema, schema["$ref"], path)
+        if def_name not in visited_defs:
+            visited_defs.add(def_name)
+            assert_schema_supported(
+                root_schema,
+                target,
+                f"#/$defs/{def_name}",
+                visited_defs,
+                pattern_cache,
+            )
+
+    if "enum" in schema and not isinstance(schema["enum"], list):
+        raise SchemaError(f'{path}: "enum" must be a list')
+
+    if "type" in schema:
+        ty = schema["type"]
+        if isinstance(ty, str):
+            if ty not in VALID_TYPES:
+                raise SchemaError(f'{path}: unsupported JSON Schema type "{ty}"')
+        elif isinstance(ty, list):
+            if not ty:
+                raise SchemaError(f'{path}: "type" array must not be empty')
+            for entry in ty:
+                if not isinstance(entry, str):
+                    raise SchemaError(f'{path}: "type" array entries must be strings')
+                if entry not in VALID_TYPES:
+                    raise SchemaError(f'{path}: unsupported JSON Schema type "{entry}"')
+        else:
+            raise SchemaError(f'{path}: "type" must be a string or list of strings')
+
+    for bound_key in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"):
+        if bound_key in schema and not is_finite_number(schema[bound_key]):
+            raise SchemaError(f'{path}: "{bound_key}" must be a finite number')
+
+    for len_key in ("minLength", "maxLength", "minItems", "maxItems"):
+        if len_key in schema and (not is_non_bool_int(schema[len_key]) or schema[len_key] < 0):
+            raise SchemaError(f'{path}: "{len_key}" must be a non-negative integer')
+
+    if "pattern" in schema:
+        if not isinstance(schema["pattern"], str):
+            raise SchemaError(f'{path}: "pattern" must be a string')
+        _compile_pattern(schema["pattern"], path, pattern_cache)
+
+    if "uniqueItems" in schema and not isinstance(schema["uniqueItems"], bool):
+        raise SchemaError(f'{path}: "uniqueItems" must be a boolean')
+
+    if "prefixItems" in schema:
+        if not isinstance(schema["prefixItems"], list):
+            raise SchemaError(f'{path}: "prefixItems" must be a list')
+        for idx, sub in enumerate(schema["prefixItems"]):
+            assert_schema_supported(
+                root_schema, sub, f"{path}.prefixItems[{idx}]", visited_defs, pattern_cache
+            )
+
+    if "items" in schema:
+        if isinstance(schema["items"], list):
+            raise SchemaError(f'{path}: Draft-07 array-form "items" is unsupported')
+        assert_schema_supported(
+            root_schema, schema["items"], f"{path}.items", visited_defs, pattern_cache
+        )
+
+    if "required" in schema:
+        if not isinstance(schema["required"], list) or not all(
+            isinstance(k, str) for k in schema["required"]
+        ):
+            raise SchemaError(f'{path}: "required" must be a list of strings')
+
+    if "properties" in schema:
+        if not isinstance(schema["properties"], dict):
+            raise SchemaError(f'{path}: "properties" must be a dict')
+        for key, prop_schema in schema["properties"].items():
+            assert_schema_supported(
+                root_schema, prop_schema, f"{path}.properties.{key}", visited_defs, pattern_cache
+            )
+
+    if "additionalProperties" in schema:
+        assert_schema_supported(
+            root_schema,
+            schema["additionalProperties"],
+            f"{path}.additionalProperties",
+            visited_defs,
+            pattern_cache,
+        )
+
+    for comb_key in ("allOf", "anyOf", "oneOf"):
+        if comb_key in schema:
+            if not isinstance(schema[comb_key], list):
+                raise SchemaError(f'{path}: "{comb_key}" must be a list')
+            for idx, sub in enumerate(schema[comb_key]):
+                assert_schema_supported(
+                    root_schema, sub, f"{path}.{comb_key}[{idx}]", visited_defs, pattern_cache
+                )
+
+    return pattern_cache
+
+
+def _primitive_key(value: Any) -> tuple[str, Any] | None:
+    if value is None:
+        return ("null", None)
+    if isinstance(value, bool):
+        return ("bool", value)
+    if isinstance(value, int) or (isinstance(value, float) and math.isfinite(value)):
+        return ("num", value)
+    if isinstance(value, str):
+        return ("str", value)
+    return None
+
+
+def _unique_item_errors(items: list[Any], path: str) -> list[str]:
+    errors: list[str] = []
+    seen_primitives: dict[tuple[str, Any], int] = {}
+    seen_complex: list[tuple[int, Any]] = []
+
+    for idx, item in enumerate(items):
+        pkey = _primitive_key(item)
+        if pkey is not None:
+            if pkey in seen_primitives:
+                errors.append(
+                    f"{path}: duplicate array item at [{idx}] (matches [{seen_primitives[pkey]}])"
+                )
+            else:
+                seen_primitives[pkey] = idx
+        else:
+            dup_of = -1
+            for prev_idx, prev_val in seen_complex:
+                if json_equal(prev_val, item):
+                    dup_of = prev_idx
+                    break
+            if dup_of != -1:
+                errors.append(f"{path}: duplicate array item at [{idx}] (matches [{dup_of}])")
+            else:
+                seen_complex.append((idx, item))
+
+    return errors
+
+
+def _validate_instance(
+    root_schema: dict[str, Any],
+    schema: Any,
+    instance: Any,
+    path: str,
+    active_refs: dict[str, set[int]],
+    pattern_cache: dict[str, tuple[re.Pattern[str], bool]],
+    depth: int,
+) -> list[str]:
+    if depth > MAX_VALIDATION_DEPTH:
+        return [
+            f"{path}: validation depth {depth} exceeds MAX_VALIDATION_DEPTH ({MAX_VALIDATION_DEPTH})"
+        ]
+
+    if isinstance(schema, bool):
+        return [] if schema else [f"{path}: rejected by boolean schema false"]
+
+    errors: list[str] = []
+
+    if "$ref" in schema:
+        def_name, target = resolve_defs_ref(root_schema, schema["$ref"], path)
+        inst_id = id(instance)
+        seen = active_refs.get(def_name)
+        if seen is not None and inst_id in seen:
+            errors.append(f"{path}: cyclic $ref to #/$defs/{def_name} detected")
+        else:
+            if seen is None:
+                seen = set()
+                active_refs[def_name] = seen
+            seen.add(inst_id)
+            try:
+                errors.extend(
+                    _validate_instance(
+                        root_schema, target, instance, path, active_refs, pattern_cache, depth + 1
+                    )
+                )
+            finally:
+                seen.discard(inst_id)
+                if not seen:
+                    active_refs.pop(def_name, None)
+
+    if "const" in schema and not json_equal(instance, schema["const"]):
+        errors.append(f"{path}: value does not equal const {schema['const']!r}")
+
+    if "enum" in schema and not any(json_equal(instance, cand) for cand in schema["enum"]):
+        errors.append(f"{path}: value {instance!r} not in enum")
+
+    if "type" in schema:
+        ty = schema["type"]
+        matched = (
+            _matches_single_type(ty, instance)
+            if isinstance(ty, str)
+            else any(_matches_single_type(entry, instance) for entry in ty)
+        )
+        if not matched:
+            errors.append(f"{path}: expected type {ty!r}, got {instance!r}")
+
+    if is_finite_number(instance):
+        if "minimum" in schema and instance < schema["minimum"]:
+            errors.append(f"{path}: {instance} < minimum {schema['minimum']}")
+        if "maximum" in schema and instance > schema["maximum"]:
+            errors.append(f"{path}: {instance} > maximum {schema['maximum']}")
+        if "exclusiveMinimum" in schema and instance <= schema["exclusiveMinimum"]:
+            errors.append(
+                f"{path}: {instance} <= exclusiveMinimum {schema['exclusiveMinimum']}"
+            )
+        if "exclusiveMaximum" in schema and instance >= schema["exclusiveMaximum"]:
+            errors.append(
+                f"{path}: {instance} >= exclusiveMaximum {schema['exclusiveMaximum']}"
+            )
+
+    if isinstance(instance, str):
+        length = len(instance)
+        if "minLength" in schema and length < schema["minLength"]:
+            errors.append(f"{path}: string length {length} < minLength {schema['minLength']}")
+        if "maxLength" in schema and length > schema["maxLength"]:
+            errors.append(f"{path}: string length {length} > maxLength {schema['maxLength']}")
+        if "pattern" in schema:
+            compiled, strict_end = _compile_pattern(schema["pattern"], path, pattern_cache)
+            if (strict_end and instance.endswith("\n")) or compiled.search(instance) is None:
+                errors.append(f"{path}: string does not match pattern {schema['pattern']}")
+
+    if isinstance(instance, list):
+        if "minItems" in schema and len(instance) < schema["minItems"]:
+            errors.append(f"{path}: array length {len(instance)} < minItems {schema['minItems']}")
+        if "maxItems" in schema and len(instance) > schema["maxItems"]:
+            errors.append(f"{path}: array length {len(instance)} > maxItems {schema['maxItems']}")
+        if schema.get("uniqueItems") is True:
+            errors.extend(_unique_item_errors(instance, path))
+        start_items_at = 0
+        if "prefixItems" in schema:
+            prefix_items = schema["prefixItems"]
+            start_items_at = len(prefix_items)
+            for idx in range(min(len(instance), len(prefix_items))):
+                errors.extend(
+                    _validate_instance(
+                        root_schema,
+                        prefix_items[idx],
+                        instance[idx],
+                        f"{path}[{idx}]",
+                        active_refs,
+                        pattern_cache,
+                        depth + 1,
+                    )
+                )
+        if "items" in schema:
+            for idx in range(start_items_at, len(instance)):
+                errors.extend(
+                    _validate_instance(
+                        root_schema,
+                        schema["items"],
+                        instance[idx],
+                        f"{path}[{idx}]",
+                        active_refs,
+                        pattern_cache,
+                        depth + 1,
+                    )
+                )
+
+    if isinstance(instance, dict):
+        for req_key in schema.get("required", ()):
+            if req_key not in instance:
+                errors.append(f'{path}: missing required property "{req_key}"')
+        props = schema.get("properties")
+        if isinstance(props, dict):
+            for key, prop_schema in props.items():
+                if key in instance:
+                    errors.extend(
+                        _validate_instance(
+                            root_schema,
+                            prop_schema,
+                            instance[key],
+                            f"{path}.{key}",
+                            active_refs,
+                            pattern_cache,
+                            depth + 1,
+                        )
+                    )
+        if "additionalProperties" in schema:
+            addl = schema["additionalProperties"]
+            for key, val in instance.items():
+                if not (isinstance(props, dict) and key in props):
+                    errors.extend(
+                        _validate_instance(
+                            root_schema,
+                            addl,
+                            val,
+                            f"{path}.{key}",
+                            active_refs,
+                            pattern_cache,
+                            depth + 1,
+                        )
+                    )
+
+    if "allOf" in schema:
+        for sub in schema["allOf"]:
+            errors.extend(
+                _validate_instance(
+                    root_schema, sub, instance, path, active_refs, pattern_cache, depth + 1
+                )
+            )
+
+    if "anyOf" in schema:
+        any_pass = False
+        limit_errors: list[str] = []
+        for sub in schema["anyOf"]:
+            sub_errs = _validate_instance(
+                root_schema, sub, instance, path, active_refs, pattern_cache, depth + 1
+            )
+            if not sub_errs:
+                any_pass = True
+            else:
+                for err in sub_errs:
+                    if ("MAX_VALIDATION_DEPTH" in err or "cyclic $ref" in err) and err not in limit_errors:
+                        limit_errors.append(err)
+        if not any_pass:
+            errors.append(f"{path}: value matched 0 branches of anyOf")
+            errors.extend(limit_errors)
+
+    if "oneOf" in schema:
+        passing = 0
+        limit_errors = []
+        for sub in schema["oneOf"]:
+            sub_errs = _validate_instance(
+                root_schema, sub, instance, path, active_refs, pattern_cache, depth + 1
+            )
+            if not sub_errs:
+                passing += 1
+            else:
+                for err in sub_errs:
+                    if ("MAX_VALIDATION_DEPTH" in err or "cyclic $ref" in err) and err not in limit_errors:
+                        limit_errors.append(err)
+        if passing != 1:
+            errors.append(f"{path}: expected exactly 1 matching branch of oneOf, got {passing}")
+            if passing == 0:
+                errors.extend(limit_errors)
+
+    return errors
+
+
+def validate_against_schema(
+    root_schema: dict[str, Any], schema: Any, instance: Any, path: str = "$"
+) -> list[str]:
+    pattern_cache = assert_schema_supported(root_schema, schema, path, set(), {})
+    return _validate_instance(root_schema, schema, instance, path, {}, pattern_cache, 0)
+
+
+def validate_against_def(root_schema: dict[str, Any], def_name: str, instance: Any) -> list[str]:
+    encoded = def_name.replace("~", "~0").replace("/", "~1")
+    return validate_against_schema(
+        root_schema, {"$ref": f"#/$defs/{encoded}"}, instance, def_name
+    )

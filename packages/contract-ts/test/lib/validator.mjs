@@ -3,12 +3,18 @@
  * the `schemars` v1 keyword surface emitted by `crates/guanxi-contract`.
  *
  * - Validates the entire reachable schema graph up front (`assertSchemaSupported`) so
- *   unsupported keywords, unknown `type` entries, malformed bounds, or dangling `$ref`s
- *   inside omitted optional properties or unmatched branches always fail closed.
+ *   unsupported keywords, unknown `type` entries, malformed bounds, invalid regex
+ *   patterns, or dangling `$ref`s inside omitted optional properties or unmatched
+ *   branches always fail closed.
+ * - Compiles and caches `RegExp` patterns once per `validateAgainstSchema` call.
+ * - Enforces branch-local `$ref` cycle detection and `MAX_VALIDATION_DEPTH = 256`
+ *   returning `{ ok: false, errors }` instead of throwing `RangeError`.
  * - Evaluates `$ref` conjunctively alongside sibling structural keywords (`properties`,
  *   `required`, `additionalProperties`, `type`, `allOf`, `anyOf`, `oneOf`, etc.).
  * - Treats boolean schema `true` and annotation-only objects (0 structural keywords) as valid.
  */
+
+export const MAX_VALIDATION_DEPTH = 256;
 
 const ANNOTATION_KEYS = new Set([
   "$schema",
@@ -61,7 +67,34 @@ const VALID_JSON_SCHEMA_TYPES = new Set([
 ]);
 
 function isPlainObject(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+  if (value === null || typeof value !== "object") {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+export function decodeJsonPointerSegment(segment) {
+  if (/~(?![01])/.test(segment)) {
+    throw new Error(`Invalid JSON Pointer escape in segment "${segment}"`);
+  }
+  return segment.replace(/~1/g, "/").replace(/~0/g, "~");
+}
+
+function resolveDefsRef(rootSchema, refStr, path) {
+  if (typeof refStr !== "string" || !refStr.startsWith("#/$defs/")) {
+    throw new Error(`${path}: unsupported external or non-$defs $ref "${String(refStr)}"`);
+  }
+  const rawDefName = refStr.slice("#/$defs/".length);
+  if (rawDefName.length === 0 || rawDefName.includes("/")) {
+    throw new Error(`${path}: unsupported $ref pointer "${refStr}"`);
+  }
+  const defName = decodeJsonPointerSegment(rawDefName);
+  const defs = rootSchema && rootSchema.$defs;
+  if (!isPlainObject(defs) || !Object.prototype.hasOwnProperty.call(defs, defName)) {
+    throw new Error(`${path}: dangling $ref to missing $defs/${defName}`);
+  }
+  return { defName, target: defs[defName] };
 }
 
 export function deepEqual(a, b) {
@@ -119,9 +152,29 @@ function matchesSingleType(typeName, instance) {
   }
 }
 
-export function assertSchemaSupported(rootSchema, schema, path = "$", visitedDefs = new Set()) {
+function compileAndCachePattern(pattern, path, patternCache) {
+  if (patternCache.has(pattern)) {
+    return patternCache.get(pattern);
+  }
+  let re;
+  try {
+    re = new RegExp(pattern, "u");
+  } catch (err) {
+    throw new Error(`${path}: invalid regex pattern "${pattern}": ${err.message}`);
+  }
+  patternCache.set(pattern, re);
+  return re;
+}
+
+export function assertSchemaSupported(
+  rootSchema,
+  schema,
+  path = "$",
+  visitedDefs = new Set(),
+  patternCache = new Map(),
+) {
   if (typeof schema === "boolean") {
-    return;
+    return patternCache;
   }
   if (!isPlainObject(schema)) {
     throw new Error(`${path}: invalid JSON Schema node (expected boolean or object)`);
@@ -134,18 +187,10 @@ export function assertSchemaSupported(rootSchema, schema, path = "$", visitedDef
   }
 
   if (Object.prototype.hasOwnProperty.call(schema, "$ref")) {
-    const refStr = schema.$ref;
-    if (typeof refStr !== "string" || !refStr.startsWith("#/$defs/")) {
-      throw new Error(`${path}: unsupported external or non-$defs $ref "${String(refStr)}"`);
-    }
-    const defName = refStr.slice("#/$defs/".length);
-    const defs = rootSchema && rootSchema.$defs;
-    if (!isPlainObject(defs) || !Object.prototype.hasOwnProperty.call(defs, defName)) {
-      throw new Error(`${path}: dangling $ref to missing $defs/${defName}`);
-    }
+    const { defName, target } = resolveDefsRef(rootSchema, schema.$ref, path);
     if (!visitedDefs.has(defName)) {
       visitedDefs.add(defName);
-      assertSchemaSupported(rootSchema, defs[defName], `#/$defs/${defName}`, visitedDefs);
+      assertSchemaSupported(rootSchema, target, `#/$defs/${defName}`, visitedDefs, patternCache);
     }
   }
 
@@ -196,8 +241,11 @@ export function assertSchemaSupported(rootSchema, schema, path = "$", visitedDef
     }
   }
 
-  if (Object.prototype.hasOwnProperty.call(schema, "pattern") && typeof schema.pattern !== "string") {
-    throw new Error(`${path}: "pattern" must be a string`);
+  if (Object.prototype.hasOwnProperty.call(schema, "pattern")) {
+    if (typeof schema.pattern !== "string") {
+      throw new Error(`${path}: "pattern" must be a string`);
+    }
+    compileAndCachePattern(schema.pattern, path, patternCache);
   }
 
   if (
@@ -212,7 +260,13 @@ export function assertSchemaSupported(rootSchema, schema, path = "$", visitedDef
       throw new Error(`${path}: "prefixItems" must be an array`);
     }
     for (let i = 0; i < schema.prefixItems.length; i += 1) {
-      assertSchemaSupported(rootSchema, schema.prefixItems[i], `${path}.prefixItems[${i}]`, visitedDefs);
+      assertSchemaSupported(
+        rootSchema,
+        schema.prefixItems[i],
+        `${path}.prefixItems[${i}]`,
+        visitedDefs,
+        patternCache,
+      );
     }
   }
 
@@ -220,7 +274,7 @@ export function assertSchemaSupported(rootSchema, schema, path = "$", visitedDef
     if (Array.isArray(schema.items)) {
       throw new Error(`${path}: Draft-07 array-form "items" is unsupported`);
     }
-    assertSchemaSupported(rootSchema, schema.items, `${path}.items`, visitedDefs);
+    assertSchemaSupported(rootSchema, schema.items, `${path}.items`, visitedDefs, patternCache);
   }
 
   if (Object.prototype.hasOwnProperty.call(schema, "required")) {
@@ -234,7 +288,13 @@ export function assertSchemaSupported(rootSchema, schema, path = "$", visitedDef
       throw new Error(`${path}: "properties" must be an object`);
     }
     for (const [key, propSchema] of Object.entries(schema.properties)) {
-      assertSchemaSupported(rootSchema, propSchema, `${path}.properties.${key}`, visitedDefs);
+      assertSchemaSupported(
+        rootSchema,
+        propSchema,
+        `${path}.properties.${key}`,
+        visitedDefs,
+        patternCache,
+      );
     }
   }
 
@@ -244,6 +304,7 @@ export function assertSchemaSupported(rootSchema, schema, path = "$", visitedDef
       schema.additionalProperties,
       `${path}.additionalProperties`,
       visitedDefs,
+      patternCache,
     );
   }
 
@@ -253,13 +314,68 @@ export function assertSchemaSupported(rootSchema, schema, path = "$", visitedDef
         throw new Error(`${path}: "${combKey}" must be an array`);
       }
       for (let i = 0; i < schema[combKey].length; i += 1) {
-        assertSchemaSupported(rootSchema, schema[combKey][i], `${path}.${combKey}[${i}]`, visitedDefs);
+        assertSchemaSupported(
+          rootSchema,
+          schema[combKey][i],
+          `${path}.${combKey}[${i}]`,
+          visitedDefs,
+          patternCache,
+        );
       }
     }
   }
+
+  return patternCache;
 }
 
-function validateInstance(rootSchema, schema, instance, path) {
+function isPrimitive(value) {
+  return (
+    value === null ||
+    typeof value === "boolean" ||
+    typeof value === "number" ||
+    typeof value === "string"
+  );
+}
+
+function findUniqueItemErrors(instance, path) {
+  const errors = [];
+  const seenPrimitives = new Map();
+  const seenComplex = [];
+
+  for (let i = 0; i < instance.length; i += 1) {
+    const item = instance[i];
+    if (isPrimitive(item)) {
+      if (seenPrimitives.has(item)) {
+        errors.push(`${path}: duplicate array item at [${i}] (matches [${seenPrimitives.get(item)}])`);
+      } else {
+        seenPrimitives.set(item, i);
+      }
+    } else {
+      let dupOf = -1;
+      for (const prev of seenComplex) {
+        if (deepEqual(prev.value, item)) {
+          dupOf = prev.index;
+          break;
+        }
+      }
+      if (dupOf !== -1) {
+        errors.push(`${path}: duplicate array item at [${i}] (matches [${dupOf}])`);
+      } else {
+        seenComplex.push({ index: i, value: item });
+      }
+    }
+  }
+  return errors;
+}
+
+function validateInstance(rootSchema, schema, instance, path, activeRefs, patternCache, depth) {
+  if (depth > MAX_VALIDATION_DEPTH) {
+    return {
+      ok: false,
+      errors: [`${path}: validation depth ${depth} exceeds MAX_VALIDATION_DEPTH (${MAX_VALIDATION_DEPTH})`],
+    };
+  }
+
   if (typeof schema === "boolean") {
     return schema
       ? { ok: true, errors: [] }
@@ -269,11 +385,38 @@ function validateInstance(rootSchema, schema, instance, path) {
   const errors = [];
 
   // 1. $ref (evaluated conjunctively with all sibling keywords in Draft 2020-12)
+  //    Branch-local cycle guard removes (defName, instance) on exit so diamond $ref
+  //    and anyOf/oneOf branches never false-positive.
   if (Object.prototype.hasOwnProperty.call(schema, "$ref")) {
-    const defName = schema.$ref.slice("#/$defs/".length);
-    const refResult = validateInstance(rootSchema, rootSchema.$defs[defName], instance, path);
-    if (!refResult.ok) {
-      errors.push(...refResult.errors);
+    const { defName, target } = resolveDefsRef(rootSchema, schema.$ref, path);
+    let seenForDef = activeRefs.get(defName);
+    if (seenForDef && seenForDef.has(instance)) {
+      errors.push(`${path}: cyclic $ref to #/$defs/${defName} detected`);
+    } else {
+      if (!seenForDef) {
+        seenForDef = new Set();
+        activeRefs.set(defName, seenForDef);
+      }
+      seenForDef.add(instance);
+      try {
+        const refResult = validateInstance(
+          rootSchema,
+          target,
+          instance,
+          path,
+          activeRefs,
+          patternCache,
+          depth + 1,
+        );
+        if (!refResult.ok) {
+          errors.push(...refResult.errors);
+        }
+      } finally {
+        seenForDef.delete(instance);
+        if (seenForDef.size === 0) {
+          activeRefs.delete(defName);
+        }
+      }
     }
   }
 
@@ -319,7 +462,7 @@ function validateInstance(rootSchema, schema, instance, path) {
     }
   }
 
-  // 6. String bounds
+  // 6. String bounds (reuses precompiled RegExp from patternCache)
   if (typeof instance === "string") {
     const codePointLen = [...instance].length;
     if (typeof schema.minLength === "number" && codePointLen < schema.minLength) {
@@ -329,7 +472,7 @@ function validateInstance(rootSchema, schema, instance, path) {
       errors.push(`${path}: string length ${codePointLen} > maxLength ${schema.maxLength}`);
     }
     if (typeof schema.pattern === "string") {
-      const re = new RegExp(schema.pattern, "u");
+      const re = compileAndCachePattern(schema.pattern, path, patternCache);
       if (!re.test(instance)) {
         errors.push(`${path}: string does not match pattern ${schema.pattern}`);
       }
@@ -345,20 +488,22 @@ function validateInstance(rootSchema, schema, instance, path) {
       errors.push(`${path}: array length ${instance.length} > maxItems ${schema.maxItems}`);
     }
     if (schema.uniqueItems === true) {
-      for (let i = 0; i < instance.length; i += 1) {
-        for (let j = i + 1; j < instance.length; j += 1) {
-          if (deepEqual(instance[i], instance[j])) {
-            errors.push(`${path}: duplicate array items at [${i}] and [${j}]`);
-          }
-        }
-      }
+      errors.push(...findUniqueItemErrors(instance, path));
     }
     let startItemsAt = 0;
     if (Object.prototype.hasOwnProperty.call(schema, "prefixItems")) {
       startItemsAt = schema.prefixItems.length;
       const limit = Math.min(instance.length, schema.prefixItems.length);
       for (let i = 0; i < limit; i += 1) {
-        const res = validateInstance(rootSchema, schema.prefixItems[i], instance[i], `${path}[${i}]`);
+        const res = validateInstance(
+          rootSchema,
+          schema.prefixItems[i],
+          instance[i],
+          `${path}[${i}]`,
+          activeRefs,
+          patternCache,
+          depth + 1,
+        );
         if (!res.ok) {
           errors.push(...res.errors);
         }
@@ -366,7 +511,15 @@ function validateInstance(rootSchema, schema, instance, path) {
     }
     if (Object.prototype.hasOwnProperty.call(schema, "items")) {
       for (let i = startItemsAt; i < instance.length; i += 1) {
-        const res = validateInstance(rootSchema, schema.items, instance[i], `${path}[${i}]`);
+        const res = validateInstance(
+          rootSchema,
+          schema.items,
+          instance[i],
+          `${path}[${i}]`,
+          activeRefs,
+          patternCache,
+          depth + 1,
+        );
         if (!res.ok) {
           errors.push(...res.errors);
         }
@@ -390,7 +543,15 @@ function validateInstance(rootSchema, schema, instance, path) {
     if (props !== null) {
       for (const [key, propSchema] of Object.entries(props)) {
         if (Object.prototype.hasOwnProperty.call(instance, key)) {
-          const res = validateInstance(rootSchema, propSchema, instance[key], `${path}.${key}`);
+          const res = validateInstance(
+            rootSchema,
+            propSchema,
+            instance[key],
+            `${path}.${key}`,
+            activeRefs,
+            patternCache,
+            depth + 1,
+          );
           if (!res.ok) {
             errors.push(...res.errors);
           }
@@ -407,6 +568,9 @@ function validateInstance(rootSchema, schema, instance, path) {
             schema.additionalProperties,
             val,
             `${path}.${key}`,
+            activeRefs,
+            patternCache,
+            depth + 1,
           );
           if (!res.ok) {
             errors.push(...res.errors);
@@ -419,7 +583,15 @@ function validateInstance(rootSchema, schema, instance, path) {
   // 9. Combinators
   if (Object.prototype.hasOwnProperty.call(schema, "allOf")) {
     for (const sub of schema.allOf) {
-      const res = validateInstance(rootSchema, sub, instance, path);
+      const res = validateInstance(
+        rootSchema,
+        sub,
+        instance,
+        path,
+        activeRefs,
+        patternCache,
+        depth + 1,
+      );
       if (!res.ok) {
         errors.push(...res.errors);
       }
@@ -428,25 +600,61 @@ function validateInstance(rootSchema, schema, instance, path) {
 
   if (Object.prototype.hasOwnProperty.call(schema, "anyOf")) {
     let anyPass = false;
+    const limitErrors = [];
     for (const sub of schema.anyOf) {
-      if (validateInstance(rootSchema, sub, instance, path).ok) {
+      const res = validateInstance(
+        rootSchema,
+        sub,
+        instance,
+        path,
+        activeRefs,
+        patternCache,
+        depth + 1,
+      );
+      if (res.ok) {
         anyPass = true;
+      } else {
+        for (const err of res.errors) {
+          if (err.includes("MAX_VALIDATION_DEPTH") || err.includes("cyclic $ref")) {
+            limitErrors.push(err);
+          }
+        }
       }
     }
     if (!anyPass) {
       errors.push(`${path}: value matched 0 branches of anyOf`);
+      errors.push(...new Set(limitErrors));
     }
   }
 
   if (Object.prototype.hasOwnProperty.call(schema, "oneOf")) {
     let passing = 0;
+    const limitErrors = [];
     for (const sub of schema.oneOf) {
-      if (validateInstance(rootSchema, sub, instance, path).ok) {
+      const res = validateInstance(
+        rootSchema,
+        sub,
+        instance,
+        path,
+        activeRefs,
+        patternCache,
+        depth + 1,
+      );
+      if (res.ok) {
         passing += 1;
+      } else {
+        for (const err of res.errors) {
+          if (err.includes("MAX_VALIDATION_DEPTH") || err.includes("cyclic $ref")) {
+            limitErrors.push(err);
+          }
+        }
       }
     }
     if (passing !== 1) {
       errors.push(`${path}: expected exactly 1 matching branch of oneOf, got ${passing}`);
+      if (passing === 0) {
+        errors.push(...new Set(limitErrors));
+      }
     }
   }
 
@@ -454,10 +662,12 @@ function validateInstance(rootSchema, schema, instance, path) {
 }
 
 export function validateAgainstSchema(rootSchema, schema, instance, path = "$") {
-  assertSchemaSupported(rootSchema, schema, path, new Set());
-  return validateInstance(rootSchema, schema, instance, path);
+  const patternCache = new Map();
+  assertSchemaSupported(rootSchema, schema, path, new Set(), patternCache);
+  return validateInstance(rootSchema, schema, instance, path, new Map(), patternCache, 0);
 }
 
 export function validateAgainstDef(rootSchema, defName, instance) {
-  return validateAgainstSchema(rootSchema, { $ref: `#/$defs/${defName}` }, instance, defName);
+  const encodedDefName = defName.replace(/~/g, "~0").replace(/\//g, "~1");
+  return validateAgainstSchema(rootSchema, { $ref: `#/$defs/${encodedDefName}` }, instance, defName);
 }

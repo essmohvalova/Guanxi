@@ -85,22 +85,15 @@ where
 }
 
 fn validate_event(event: &agui::AgUiEvent) -> Result<(), String> {
-    match event {
-        agui::AgUiEvent::StructuredPanelRendered { panel } => panel
-            .validate()
-            .map_err(|e| format!("invalid panel in AG-UI event: {e}")),
-        agui::AgUiEvent::ResourceSnapshotUpdated { snapshot } => snapshot
-            .validate()
-            .map_err(|e| format!("invalid resource snapshot in AG-UI event: {e}")),
-        agui::AgUiEvent::T2ProposalQueued { entry } => entry
-            .validate()
-            .map_err(|e| format!("invalid memory entry in AG-UI event: {e}")),
-        _ => Ok(()),
-    }
+    event
+        .validate()
+        .map_err(|e| format!("invalid AG-UI event: {e}"))
 }
 
 fn validate_envelope(envelope: &agui::AgUiEnvelope) -> Result<(), String> {
-    validate_event(&envelope.event)
+    envelope
+        .validate()
+        .map_err(|e| format!("invalid AG-UI envelope: {e}"))
 }
 
 fn validate_poll_events_response(resp: &rpc::PollEventsResponse) -> Result<(), String> {
@@ -204,8 +197,9 @@ fn verify_canonical_case(case: &GoldenCase) {
         }
         "DomainTrustBinding" => {
             let b = round_trip_typed::<vault_ipc::DomainTrustBinding>(case);
-            b.validate()
-                .unwrap_or_else(|e| panic!("DomainTrustBinding `{}` failed validate: {e}", case.name));
+            b.validate().unwrap_or_else(|e| {
+                panic!("DomainTrustBinding `{}` failed validate: {e}", case.name)
+            });
         }
         "IpcPeerIdentity" => {
             let _ = round_trip_typed::<vault_ipc::IpcPeerIdentity>(case);
@@ -235,8 +229,9 @@ fn verify_canonical_case(case: &GoldenCase) {
         }
         "ResourceSnapshot" => {
             let snap = round_trip_typed::<governor::ResourceSnapshot>(case);
-            snap.validate()
-                .unwrap_or_else(|e| panic!("ResourceSnapshot `{}` failed validate: {e}", case.name));
+            snap.validate().unwrap_or_else(|e| {
+                panic!("ResourceSnapshot `{}` failed validate: {e}", case.name)
+            });
         }
 
         // 5. capability
@@ -274,8 +269,9 @@ fn verify_canonical_case(case: &GoldenCase) {
         }
         "ConnectorManifest" => {
             let m = round_trip_typed::<intake::ConnectorManifest>(case);
-            m.validate()
-                .unwrap_or_else(|e| panic!("ConnectorManifest `{}` failed validate: {e}", case.name));
+            m.validate().unwrap_or_else(|e| {
+                panic!("ConnectorManifest `{}` failed validate: {e}", case.name)
+            });
         }
 
         // 7. mesh_ops
@@ -356,9 +352,9 @@ fn verify_canonical_case(case: &GoldenCase) {
                 title: "Wrap Check".into(),
                 nodes: vec![node],
             };
-            wrapper
-                .validate()
-                .unwrap_or_else(|e| panic!("StructuredPanelNode `{}` failed validate: {e}", case.name));
+            wrapper.validate().unwrap_or_else(|e| {
+                panic!("StructuredPanelNode `{}` failed validate: {e}", case.name)
+            });
         }
         "StructuredPanel" => {
             let panel = round_trip_typed::<agui::StructuredPanel>(case);
@@ -401,8 +397,9 @@ fn verify_canonical_case(case: &GoldenCase) {
         "RpcSuccessResponse" => {
             let response = round_trip_typed::<rpc::RpcSuccessResponse>(case);
             if case.name == "rpc_success_response_health" {
-                let health: rpc::HealthResponse = serde_json::from_value(response.result)
-                    .expect("rpc_success_response_health result must deserialize as HealthResponse");
+                let health: rpc::HealthResponse = serde_json::from_value(response.result).expect(
+                    "rpc_success_response_health result must deserialize as HealthResponse",
+                );
                 assert_eq!(health.contract_version, CONTRACT_VERSION);
                 assert_eq!(health.schema_namespace, SCHEMA_NAMESPACE);
             }
@@ -545,7 +542,10 @@ fn nested_panel_limit_512_passes_and_513_fails_across_event_envelope_and_poll_re
             .collect(),
     };
 
-    for (count, expect_ok) in [(agui::MAX_PANEL_NODES, true), (agui::MAX_PANEL_NODES + 1, false)] {
+    for (count, expect_ok) in [
+        (agui::MAX_PANEL_NODES, true),
+        (agui::MAX_PANEL_NODES + 1, false),
+    ] {
         let event = agui::AgUiEvent::StructuredPanelRendered {
             panel: make_panel(count),
         };
@@ -581,10 +581,9 @@ fn nested_panel_limit_512_passes_and_513_fails_across_event_envelope_and_poll_re
 #[test]
 fn canonical_v0_9_golden_fixtures_round_trip_and_cover_all_defs() {
     let golden_dir = repo_root().join("fixtures/golden");
-    let schema_raw = fs::read_to_string(
-        repo_root().join("fixtures/schema/guanxi-contract-v0.9.schema.json"),
-    )
-    .expect("read schema");
+    let schema_raw =
+        fs::read_to_string(repo_root().join("fixtures/schema/guanxi-contract-v0.9.schema.json"))
+            .expect("read schema");
     let schema: Value = serde_json::from_str(&schema_raw).expect("parse schema");
     let expected_defs: BTreeSet<String> = schema["$defs"]
         .as_object()
@@ -614,8 +613,8 @@ fn canonical_v0_9_golden_fixtures_round_trip_and_cover_all_defs() {
         let raw = fs::read_to_string(golden_dir.join(fname))
             .unwrap_or_else(|e| panic!("failed to read {fname}: {e}"));
         check_fixture_for_card_signals(&raw, fname);
-        let env: GoldenEnvelope =
-            serde_json::from_str(&raw).unwrap_or_else(|e| panic!("invalid envelope in {fname}: {e}"));
+        let env: GoldenEnvelope = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("invalid envelope in {fname}: {e}"));
         assert_eq!(env.contract_version, CONTRACT_VERSION, "{fname}");
         assert!(!env.cases.is_empty(), "{fname} must have >= 1 case");
         if fname == "v0_9_rpc.json" {
@@ -651,37 +650,55 @@ fn canonical_v0_9_golden_fixtures_round_trip_and_cover_all_defs() {
     );
 }
 
+fn assert_compat_value_recursive(case_name: &str, path: &str, input: &Value, output: &Value) {
+    match input {
+        Value::Object(in_map) => {
+            let out_map = output.as_object().unwrap_or_else(|| {
+                panic!("expected JSON object at `{path}` after re-serialization in `{case_name}`")
+            });
+            for (field, value) in in_map {
+                let child_path = format!("{path}.{field}");
+                if field.starts_with("future_") {
+                    assert!(
+                        out_map.get(field).is_none(),
+                        "unknown extension field `{child_path}` was not ignored in `{case_name}`"
+                    );
+                } else {
+                    let serialized = out_map.get(field).unwrap_or_else(|| {
+                        panic!(
+                            "known legacy field `{child_path}` disappeared after re-serialization in `{case_name}`"
+                        )
+                    });
+                    assert_compat_value_recursive(case_name, &child_path, value, serialized);
+                }
+            }
+        }
+        Value::Array(in_items) => {
+            let out_items = output.as_array().unwrap_or_else(|| {
+                panic!("expected JSON array at `{path}` after re-serialization in `{case_name}`")
+            });
+            assert_eq!(
+                out_items.len(),
+                in_items.len(),
+                "array length mismatch at `{path}` in `{case_name}`"
+            );
+            for (idx, (in_el, out_el)) in in_items.iter().zip(out_items.iter()).enumerate() {
+                assert_compat_value_recursive(case_name, &format!("{path}[{idx}]"), in_el, out_el);
+            }
+        }
+        _ => assert_eq!(
+            output, input,
+            "known legacy value at `{path}` changed after round-trip in `{case_name}`"
+        ),
+    }
+}
+
 fn read_compat<T: DeserializeOwned + Serialize>(case: &GoldenCase) -> T {
     let parsed: T = serde_json::from_value(case.payload.clone())
         .unwrap_or_else(|e| panic!("failed to parse N-1 case `{}`: {e}", case.name));
     let output = serde_json::to_value(&parsed)
         .unwrap_or_else(|e| panic!("failed to re-serialize N-1 case `{}`: {e}", case.name));
-    for (field, value) in case
-        .payload
-        .as_object()
-        .expect("N-1 compat payload must be a JSON object")
-    {
-        // `future_*` is the fixture marker for an unknown peer extension that must be ignored.
-        if field.starts_with("future_") {
-            assert!(
-                output.get(field).is_none(),
-                "unknown extension field `{field}` was not ignored in `{}`",
-                case.name
-            );
-        } else {
-            let serialized = output.get(field).unwrap_or_else(|| {
-                panic!(
-                    "known legacy field `{field}` disappeared after re-serialization in `{}`",
-                    case.name
-                )
-            });
-            assert_eq!(
-                serialized, value,
-                "known legacy field `{field}` changed after round-trip in `{}`",
-                case.name
-            );
-        }
-    }
+    assert_compat_value_recursive(&case.name, "$", &case.payload, &output);
     parsed
 }
 
@@ -738,15 +755,16 @@ fn n_minus_1_compat_fixture_ignores_unknown_fields_and_fills_defaults() {
     }
 
     for case in &env.cases {
-        match case.def.as_str() {
-            "TaskSpec" => {
+        match case.name.as_str() {
+            "n_minus_1_task_spec_omitted_optionals_and_extra_field" => {
                 let parsed: task_handoff::TaskSpec = read_compat(case);
                 assert_eq!(parsed.task_id.as_str(), "task-compat-001");
                 assert_eq!(parsed.parent_task_id, None);
                 assert!(parsed.acceptance_criteria.is_empty());
                 assert!(parsed.constraints.is_empty());
             }
-            "PolicyRequestContext" => {
+            "n_minus_1_policy_context_legacy_web_tainted_without_taint_level"
+            | "n_minus_1_policy_context_contradictory_taint_fields" => {
                 let parsed: policy::PolicyRequestContext = read_compat(case);
                 assert!(parsed.web_tainted);
                 assert_eq!(parsed.taint_level, policy::TaintLevel::CleanUserIntent);
@@ -754,7 +772,7 @@ fn n_minus_1_compat_fixture_ignores_unknown_fields_and_fills_defaults() {
                 assert_eq!(parsed.target_origin, None);
                 assert_eq!(parsed.sensitivity_class, None);
             }
-            "VaultResolveRequest" => {
+            "n_minus_1_vault_resolve_request_omitted_origin_and_class" => {
                 let parsed: vault_ipc::VaultResolveRequest = read_compat(case);
                 assert_eq!(parsed.vault_ref.as_str(), "vault://demo/legacy_key");
                 assert_eq!(parsed.requested_mode, vault_ipc::VaultMode::SandboxMcpEnv);
@@ -762,37 +780,33 @@ fn n_minus_1_compat_fixture_ignores_unknown_fields_and_fills_defaults() {
                 assert_eq!(parsed.target_origin, None);
                 assert_eq!(parsed.sensitivity_class, None);
             }
-            "PeerRevokeCommand" => {
+            "n_minus_1_peer_revoke_command_default_sla_500ms" => {
                 let parsed: mesh_ops::PeerRevokeCommand = read_compat(case);
                 assert_eq!(parsed.peer_endpoint_id, "iroh-peer-compat");
                 assert_eq!(parsed.sla_ms, mesh_ops::DEFAULT_PEER_REVOKE_SLA_MS);
             }
-            "StructuredPanelNode" => {
+            "n_minus_1_structured_panel_node_card_defaults" => {
                 let parsed: agui::StructuredPanelNode = read_compat(case);
-                match case.name.as_str() {
-                    "n_minus_1_structured_panel_node_card_defaults" => {
-                        assert_eq!(
-                            parsed,
-                            agui::StructuredPanelNode::Card {
-                                title: "Compat Card".into(),
-                                children: vec![],
-                            }
-                        );
+                assert_eq!(
+                    parsed,
+                    agui::StructuredPanelNode::Card {
+                        title: "Compat Card".into(),
+                        children: vec![],
                     }
-                    "n_minus_1_structured_panel_node_action_button_default_style" => {
-                        assert_eq!(
-                            parsed,
-                            agui::StructuredPanelNode::ActionButton {
-                                action_id: "compat_confirm".into(),
-                                label: "Continue".into(),
-                                style: agui::ActionButtonStyle::Primary,
-                            }
-                        );
-                    }
-                    other => panic!("unexpected StructuredPanelNode compat case `{other}`"),
-                }
+                );
             }
-            "RpcResponse" => {
+            "n_minus_1_structured_panel_node_action_button_default_style" => {
+                let parsed: agui::StructuredPanelNode = read_compat(case);
+                assert_eq!(
+                    parsed,
+                    agui::StructuredPanelNode::ActionButton {
+                        action_id: "compat_confirm".into(),
+                        label: "Continue".into(),
+                        style: agui::ActionButtonStyle::Primary,
+                    }
+                );
+            }
+            "n_minus_1_rpc_response_ok_with_future_field" => {
                 let parsed: rpc::RpcResponse = read_compat(case);
                 match parsed {
                     rpc::RpcResponse::Ok(ok) => {
@@ -803,7 +817,19 @@ fn n_minus_1_compat_fixture_ignores_unknown_fields_and_fills_defaults() {
                     rpc::RpcResponse::Err(_) => panic!("expected Ok variant"),
                 }
             }
-            "DomainTrustBinding" => {
+            "n_minus_1_rpc_response_err_with_future_field" => {
+                let parsed: rpc::RpcResponse = read_compat(case);
+                match parsed {
+                    rpc::RpcResponse::Err(err) => {
+                        assert_eq!(err.jsonrpc, "2.0");
+                        assert_eq!(err.id, Some(rpc::RpcId::Number(100)));
+                        assert_eq!(err.error.code, rpc::RpcErrorCode::POLICY_DENIED);
+                        assert_eq!(err.error.message, "policy denied");
+                    }
+                    rpc::RpcResponse::Ok(_) => panic!("expected Err variant"),
+                }
+            }
+            "n_minus_1_domain_trust_binding_default_peer_scope_and_revoked" => {
                 let parsed: vault_ipc::DomainTrustBinding = read_compat(case);
                 assert_eq!(parsed.binding_id, "tofu-compat-001");
                 assert_eq!(parsed.peer_scope, vault_ipc::PeerTrustScope::OwnerLocalOnly);
@@ -812,7 +838,7 @@ fn n_minus_1_compat_fixture_ignores_unknown_fields_and_fills_defaults() {
                 assert!(!parsed.revoked);
                 assert!(parsed.validate().is_ok());
             }
-            other => panic!("unexpected compat def `{other}` in case `{}`", case.name),
+            other => panic!("unexpected compat case `{other}` (def=`{}`)", case.def),
         }
     }
 }
@@ -828,7 +854,10 @@ fn historical_v0_1_smoke_fixture_remains_unchanged_and_compatible() {
     assert_eq!(parsed.schema_namespace, SCHEMA_NAMESPACE);
     assert_eq!(
         parsed.ports,
-        CONTRACT_PORTS.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()
+        CONTRACT_PORTS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>()
     );
     assert_eq!(parsed.trust_levels.len(), 5);
     assert_eq!(parsed.lease_scopes.len(), 2);
