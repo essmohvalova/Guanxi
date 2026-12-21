@@ -262,8 +262,12 @@ fn is_valid_punycode_body(puny_body: &str) -> bool {
         output_len = len_plus_one;
     }
 
-    // RFC 5891 §4.2.3.1: decoded U-label must not start or end with '-'.
-    saw_non_ascii && output_len > 0 && decoded[0] != '-' && decoded[output_len - 1] != '-'
+    // RFC 5891 §4.2.3.1: decoded U-label must not start or end with '-' or have "--" at 3..=4.
+    saw_non_ascii
+        && output_len > 0
+        && decoded[0] != '-'
+        && decoded[output_len - 1] != '-'
+        && !(output_len >= 4 && decoded[2] == '-' && decoded[3] == '-')
 }
 
 #[cfg(test)]
@@ -335,6 +339,7 @@ mod tests {
             "https://xn---80aswg.com", // non-canonical empty basic part (RFC 3492 §3.1)
             "https://xn----eha.example", // decoded starts with '-' ("-ü")
             "https://xn--a--tda.example", // decoded ends with '-' ("a©-")
+            "https://xn--ab--c-ova.example", // decoded has "--" at positions 3-4 ("ab--cü")
             "https://xn--a1.com",
             "https://xn--foo-.com",
             "https://xn--999999999999.com",

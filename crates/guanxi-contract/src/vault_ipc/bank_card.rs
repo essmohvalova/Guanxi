@@ -72,7 +72,7 @@ fn tokens_are_sensitive(tokens: &[String]) -> bool {
                 "card",
                 "number" | "num" | "no" | "exp" | "cvv" | "cvc" | "csc" | "pan"
             ) | ("security", "code")
-                | ("c", "vv" | "vc" | "sc" | "vv2" | "vc2")
+                | ("c" | "\u{0441}", "vv" | "vc" | "sc" | "vv2" | "vc2")
         ) {
             return true;
         }
@@ -563,14 +563,14 @@ fn scan_pan_separator(text: &str, start: usize) -> (SepKind, usize, Option<char>
             saw_hyphen = true;
             last_ch = Some(ch);
             cursor += ch.len_utf8();
-        } else if matches!(ch, '.' | '_' | '/') {
+        } else if matches!(normalize_fullwidth_ascii(ch), '.' | '_' | '/') {
             saw_soft = saw_soft.saturating_add(1);
             if saw_soft > 1 {
                 return (SepKind::None, start, None);
             }
             saw_any = true;
             last_ch = Some(ch);
-            cursor += 1;
+            cursor += ch.len_utf8();
         } else {
             return (SepKind::None, start, None);
         }
@@ -768,7 +768,11 @@ fn match_cvv_keyword_at(text: &str, start: usize, kw: &str) -> Option<usize> {
         if expected == ' ' {
             let mut sep_count = 0usize;
             while let Some(ch) = text[cursor..].chars().next() {
-                if ch.is_whitespace() || is_cvv_zw_char(ch) {
+                if ch.is_whitespace()
+                    || is_cvv_zw_char(ch)
+                    || is_pan_hyphen_char(ch)
+                    || normalize_fullwidth_ascii(ch) == '_'
+                {
                     if sep_count >= MAX_CVV_SPACE_SKIP {
                         return None;
                     }
@@ -1433,6 +1437,16 @@ mod tests {
             "код\u{00A0}безопасности: 987".into(),
             "код\u{00A0}с\u{00A0}оборота: 123".into(),
             "security\u{200B}code: 321".into(),
+            // CR7-A-01: fullwidth '.', '_', '/' PAN separators
+            "4111\u{FF0E}1100\u{FF0E}0000\u{FF0E}0005".into(),
+            "4111\u{FF3F}1100\u{FF3F}0000\u{FF3F}0005".into(),
+            "4111\u{FF0F}1100\u{FF0F}0000\u{FF0F}0005".into(),
+            // CR7-A-06: hyphen/underscore separators in multi-word CVV labels
+            r#"{"security_code": "321"}"#.into(),
+            "security_code: 321".into(),
+            "security-code: 321".into(),
+            "security\u{2013}code: 321".into(),
+            "код\u{2013}безопасности: 987".into(),
         ] {
             assert!(
                 contains_bank_card_input(&pos),
@@ -1520,6 +1534,7 @@ mod tests {
             "acid\u{2212}123",
             "CVV check passed on step 123",
             "service code\u{200B}base 123",
+            "security_code_review 123",
             "cvv 12345",
             "cvv 12\u{200B}345",
             "12\u{200B}345 (cvv)",
@@ -1592,6 +1607,10 @@ mod tests {
             "card\u{200B}cvv",
             "cc\u{200B}cvv",
             "card\u{200B}pan",
+            // CR7-A-02: Cyrillic '\u{0441}' split from vv/vc/sc by invisible char
+            "my\u{200B}\u{0441}\u{200B}vv",
+            "my\u{200B}\u{0441}\u{200B}sc",
+            "card\u{200B}\u{0441}\u{200B}vv",
         ] {
             assert!(
                 is_sensitive_card_field(sensitive),

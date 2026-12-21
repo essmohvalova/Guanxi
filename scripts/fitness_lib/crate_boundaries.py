@@ -571,6 +571,19 @@ def _validate_manifest_target_paths(
             )
         elif _safe_is_file(resolved_target):
             referenced_targets.append(resolved_target)
+        in_crate = (
+            resolved_target.is_relative_to(crate_resolved)
+            and not (crate_resolved == root_resolved and resolved_target.is_relative_to(crates_resolved))
+        )
+        if in_crate:
+            if _has_ntfs_ads_segment(target_posix):
+                errors.append(
+                    f"Boundary violation: {field_label} contains NTFS alternate data stream / ':' in {rel_manifest}: '{raw_val}'"
+                )
+            if _has_trailing_dot_or_space_segment(target_posix):
+                errors.append(
+                    f"Boundary violation: {field_label} contains Windows-ambiguous trailing dot/space in {rel_manifest}: '{raw_val}'"
+                )
     return referenced_targets
 
 
@@ -1296,19 +1309,29 @@ def _read_rust_string_literal(src: str, idx: int, limit: int) -> tuple[str | Non
     return None, idx
 
 
+def _is_rust_ident_start(ch: str) -> bool:
+    """Return True if `ch` is a valid Rust identifier start (`_` or Unicode `XID_Start`)."""
+    return ch == "_" or ch.isidentifier()
+
+
+def _is_rust_ident_continue(ch: str) -> bool:
+    """Return True if `ch` is a valid Rust identifier continuation (`_` or Unicode `XID_Continue`)."""
+    return ch == "_" or ("a" + ch).isidentifier()
+
+
 def _read_rust_attr_path(src: str, idx: int, limit: int) -> tuple[tuple[str, ...], int]:
     segs: list[str] = []
     j = _skip_rust_ws_and_comments(src, idx, limit)
     if j + 1 < limit and src[j : j + 2] == "::":
         j = _skip_rust_ws_and_comments(src, j + 2, limit)
     while j < limit:
-        if src.startswith("r#", j) and j + 2 < limit and (src[j + 2].isalpha() or src[j + 2] == "_"):
+        if src.startswith("r#", j) and j + 2 < limit and _is_rust_ident_start(src[j + 2]):
             j += 2
-        if j >= limit or not (src[j].isalpha() or src[j] == "_"):
+        if j >= limit or not _is_rust_ident_start(src[j]):
             break
         start = j
         j += 1
-        while j < limit and (src[j].isalnum() or src[j] == "_"):
+        while j < limit and _is_rust_ident_continue(src[j]):
             j += 1
         segs.append(src[start:j])
         after = _skip_rust_ws_and_comments(src, j, limit)
@@ -1366,14 +1389,14 @@ def _read_rust_use_ident(src: str, idx: int, limit: int) -> tuple[str | None, bo
     """Read a Rust identifier (stripping optional `r#`) or `_`. Returns `(name, is_raw, next_idx)`."""
     j = _skip_rust_ws_and_comments(src, idx, limit)
     is_raw = False
-    if src.startswith("r#", j) and j + 2 < limit and (src[j + 2].isalpha() or src[j + 2] == "_"):
+    if src.startswith("r#", j) and j + 2 < limit and _is_rust_ident_start(src[j + 2]):
         is_raw = True
         j += 2
-    if j >= limit or not (src[j].isalpha() or src[j] == "_"):
+    if j >= limit or not _is_rust_ident_start(src[j]):
         return None, False, idx
     start = j
     j += 1
-    while j < limit and (src[j].isalnum() or src[j] == "_"):
+    while j < limit and _is_rust_ident_continue(src[j]):
         j += 1
     return src[start:j], is_raw, j
 
@@ -1511,10 +1534,10 @@ def _scan_rust_directives(src: str) -> tuple[list[tuple[str, str]], list[str]]:
             i = nxt
             continue
         # Identifiers: check `use` imports/aliases and `include!` / `include_str!` / `include_bytes!`.
-        if ch.isalpha() or ch == "_":
+        if _is_rust_ident_start(ch):
             start = i
             i += 1
-            while i < n and (src[i].isalnum() or src[i] == "_"):
+            while i < n and _is_rust_ident_continue(src[i]):
                 i += 1
             ident = src[start:i]
             is_raw_kw = start >= 2 and src[start - 2 : start] == "r#"
@@ -1892,8 +1915,21 @@ def _check_rust_source_includes(
                         errors.append(
                             f"Boundary violation: {kind} in {rel_rs} contains NTFS alternate data stream / ':' in fixtures/ path: '{raw_target}'"
                         )
-                elif not has_sym and kind in _RUST_CODE_INCLUDE_KINDS and _safe_is_file(resolved_target):
-                    _enqueue_file(resolved_target)
+                    elif _has_trailing_dot_or_space_segment(target_posix):
+                        errors.append(
+                            f"Boundary violation: {kind} in {rel_rs} contains Windows-ambiguous trailing dot/space in fixtures/ path: '{raw_target}'"
+                        )
+                else:
+                    if _has_ntfs_ads_segment(target_posix):
+                        errors.append(
+                            f"Boundary violation: {kind} contains NTFS alternate data stream / ':' in {rel_rs}: '{raw_target}'"
+                        )
+                    if _has_trailing_dot_or_space_segment(target_posix):
+                        errors.append(
+                            f"Boundary violation: {kind} contains Windows-ambiguous trailing dot/space in {rel_rs}: '{raw_target}'"
+                        )
+                    if not has_sym and kind in _RUST_CODE_INCLUDE_KINDS and _safe_is_file(resolved_target):
+                        _enqueue_file(resolved_target)
 
 
 def check_crate_boundaries(

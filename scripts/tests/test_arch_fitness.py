@@ -2930,6 +2930,146 @@ class TestArchFitnessHardening(unittest.TestCase):
         self.assertEqual(strip_fn("<!-- ` --> `<!--` ## Keep", False), ("  `<!--` ## Keep", False))
         self.assertEqual(strip_fn(r"`a \` b` <!-- hide", False), (r"`a \` b` ", True))
 
+    def test_round7_unicode_xid_identifiers_and_precise_capturing(self) -> None:
+        # CR7-C-01: Unicode XID_Start/XID_Continue identifiers across all 3 Rust lexer paths.
+        scan = arch_fitness._crate_boundaries._scan_rust_directives
+        read_attr_path = arch_fitness._crate_boundaries._read_rust_attr_path
+        unicode_idents = (
+            ("Mn_macOS_NFD", "a\u0301"),
+            ("Mc_spacing_mark", "\u0915\u093e"),
+            ("Pc_connector", "a\u203fb"),
+            ("Po_middle_dot", "a\u00b7b"),
+            ("Nl_runic_start", "\u16ee"),
+        )
+        for label, ident in unicode_idents:
+            with self.subTest(unicode_ident=label):
+                # _read_rust_use_ident: alias and raw alias and sibling inside brace group.
+                for snippet in (
+                    f"use core::include as {ident};",
+                    f"use core::include_str as r#{ident};",
+                    f"use core::{{{ident}, include as inc}};",
+                ):
+                    findings, derrs = scan(snippet)
+                    self.assertEqual(findings, [])
+                    self.assertTrue(
+                        any("forbidden use import/alias" in e for e in derrs),
+                        f"Expected rejection for {snippet!r} ({label}), got: {derrs}",
+                    )
+
+                # _scan_rust_directives: identifier must not split at Unicode continuation char.
+                benign_concat = (
+                    f'let x = {ident}include!("../../guanxi-dendrem/src/lib.rs");\n'
+                    f"let y = {ident}use core::include as inc;\n"
+                    f'#[{ident}path = "../../guanxi-dendrem/src/lib.rs"] mod m;\n'
+                )
+                self.assertEqual(
+                    scan(benign_concat),
+                    ([], []),
+                    f"Unicode ident {label} must not split into fake keyword/macro/attr",
+                )
+
+                # _read_rust_attr_path: full segment preserved for normal and raw identifiers.
+                attr_src = f"{ident}::path"
+                self.assertEqual(read_attr_path(attr_src, 0, len(attr_src))[0], (ident, "path"))
+                raw_attr_src = f"r#{ident}::path"
+                self.assertEqual(read_attr_path(raw_attr_src, 0, len(raw_attr_src))[0], (ident, "path"))
+
+        # Rust 1.82+ precise-capturing `use<'a, T>` / `use<>`, string prefixes, and `r#use` remain clean/accurate.
+        for snippet in (
+            "fn f<'a, T>() -> impl Sized + use<'a, T> { loop {} }",
+            "fn g() -> impl Sized + use<> { () }",
+            'let s1 = b"use core::include as inc;";',
+            'let s2 = br#"include!("../../guanxi-dendrem/src/lib.rs")"#;',
+            'let s3 = c"use core::include as inc;";',
+            'let s4 = cr#"include!("../../guanxi-dendrem/src/lib.rs")"#;',
+            'let s5 = r#"use core::include as inc;"#;',
+        ):
+            with self.subTest(benign_syntax=snippet):
+                self.assertEqual(scan(snippet), ([], []))
+
+        findings_raw, derrs_raw = scan("fn r#use() { use core::include as a\u0301; }")
+        self.assertEqual(findings_raw, [])
+        self.assertEqual(len(derrs_raw), 1)
+        self.assertIn("forbidden use import/alias", derrs_raw[0])
+
+    @unittest.skipIf(os.name == "nt", "Windows NTFS forbids literal trailing-dot/space and ':' filenames")
+    def test_round7_literal_ntfs_ads_and_trailing_dot_space_files_rejected(self) -> None:
+        # CR7-C-02: literal POSIX files with ':' or trailing '.' / ' ' must still be rejected without duplicates.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            fix_dir = ws / "fixtures"
+            src_dir = ws / "crates" / "guanxid" / "src"
+
+            # Literal fixtures/ files.
+            (fix_dir / "a.json.").write_text("{}\n", encoding="utf-8")
+            (fix_dir / "a.json ").write_text("{}\n", encoding="utf-8")
+            (fix_dir / "a:ads").write_text("{}\n", encoding="utf-8")
+
+            # Literal in-crate files (including transitive cross-crate include in lit.rs. and my_lib.rs.).
+            (src_dir / "lit.txt.").write_text("x\n", encoding="utf-8")
+            (src_dir / "lit.txt ").write_text("x\n", encoding="utf-8")
+            (src_dir / "lit:ads").write_text("x\n", encoding="utf-8")
+            (src_dir / "lit.rs.").write_text(
+                'include!("../../guanxi-dendrem/src/lib.rs");\n',
+                encoding="utf-8",
+            )
+            (src_dir / "my:lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+            (src_dir / "my_lib.rs.").write_text(
+                'include!("../../guanxi-dendrem/src/lib.rs");\nfn main() {}\n',
+                encoding="utf-8",
+            )
+
+            gx_cargo = ws / "crates" / "guanxid" / "Cargo.toml"
+            gx_cargo.write_text(
+                gx_cargo.read_text(encoding="utf-8")
+                + '\n[lib]\npath = "src/my:lib.rs"\n'
+                + '[[bin]]\nname = "b_dot"\npath = "src/my_lib.rs."\n',
+                encoding="utf-8",
+            )
+
+            source_cases = (
+                ("fix_dot.rs", 'pub const A: &str = include_str!("../../../fixtures/a.json.");', "trailing dot/space"),
+                ("fix_space.rs", 'pub const B: &str = include_str!("../../../fixtures/a.json ");', "trailing dot/space"),
+                ("fix_ads.rs", 'pub const C: &str = include_str!("../../../fixtures/a:ads");', "NTFS alternate data stream"),
+                ("inc_dot.rs", 'pub const D: &str = include_str!("lit.txt.");', "trailing dot/space"),
+                ("inc_space.rs", 'pub const E: &str = include_str!("lit.txt ");', "trailing dot/space"),
+                ("inc_ads.rs", 'pub const F: &str = include_str!("lit:ads");', "NTFS alternate data stream"),
+                ("inc_rs_dot.rs", 'include!("lit.rs.");', "trailing dot/space"),
+            )
+            for fname, body, _ in source_cases:
+                (src_dir / fname).write_text(body + "\n", encoding="utf-8")
+
+            errors: list[str] = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+
+            for fname, _, expected_phrase in source_cases:
+                matching = [e for e in errors if fname in e]
+                self.assertEqual(
+                    len(matching),
+                    1,
+                    f"Expected exactly 1 error for literal target in {fname}, got: {matching}",
+                )
+                self.assertIn(expected_phrase, matching[0])
+
+            lib_errs = [e for e in errors if "[lib].path" in e]
+            self.assertEqual(len(lib_errs), 1, f"Expected 1 [lib].path error, got: {lib_errs}")
+            self.assertIn("NTFS alternate data stream", lib_errs[0])
+
+            bin_errs = [e for e in errors if "[[bin]][0].path" in e]
+            self.assertEqual(len(bin_errs), 1, f"Expected 1 [[bin]][0].path error, got: {bin_errs}")
+            self.assertIn("trailing dot/space", bin_errs[0])
+
+            # Transitive cross-crate includes inside literal trailing-dot files are still scanned.
+            self.assertTrue(
+                any("crates/guanxid/src/lit.rs." in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected transitive scan of lit.rs., got: {errors}",
+            )
+            self.assertTrue(
+                any("crates/guanxid/src/my_lib.rs." in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected transitive scan of my_lib.rs., got: {errors}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

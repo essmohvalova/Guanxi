@@ -58,6 +58,11 @@ STRUCTURAL_KEYS = frozenset(
 
 VALID_TYPES = frozenset({"null", "boolean", "string", "array", "object", "number", "integer"})
 _BAD_POINTER_ESCAPE_RE = re.compile(r"~(?![01])")
+_SYNTAX_CHAR_ESCAPES = frozenset("^$\\.*+?()[]{}|/")
+_CLASS_CHAR_ESCAPES = _SYNTAX_CHAR_ESCAPES | frozenset("-")
+_OUTSIDE_CONTROL_ESCAPES = frozenset("fnrtv")
+_CLASS_CONTROL_ESCAPES = frozenset("bfnrtv")
+_ASCII_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
 class SchemaError(ValueError):
@@ -134,6 +139,39 @@ def _matches_single_type(type_name: str, instance: Any) -> bool:
     raise SchemaError(f'Unsupported JSON Schema type "{type_name}"')
 
 
+def _uint_str_gt(left: str, right: str) -> bool:
+    """Compares two non-empty ASCII decimal strings without calling `int()`."""
+    left_norm = left.lstrip("0") or "0"
+    right_norm = right.lstrip("0") or "0"
+    return (len(left_norm), left_norm) > (len(right_norm), right_norm)
+
+
+def _count_capturing_groups(pattern: str) -> int:
+    """Counts unescaped `(` outside `[...]` not followed by `?`."""
+    count = 0
+    in_char_class = False
+    i = 0
+    length = len(pattern)
+    while i < length:
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_char_class:
+            if ch == "]":
+                in_char_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_char_class = True
+            i += 1
+            continue
+        if ch == "(" and (i + 1 >= length or pattern[i + 1] != "?"):
+            count += 1
+        i += 1
+    return count
+
+
 def _parse_brace_quantifier(pattern: str, start: int, path: str) -> int:
     """Validates a `{m}`, `{m,}`, or `{m,n}` quantifier at `start` and returns the `}` index."""
     length = len(pattern)
@@ -151,7 +189,7 @@ def _parse_brace_quantifier(pattern: str, start: int, path: str) -> int:
         raise SchemaError(
             f'{path}: unsupported unescaped "{{" outside character class in pattern "{pattern}"'
         )
-    m_val = int(pattern[m_start:j])
+    m_str = pattern[m_start:j]
     j += 1
     if j >= length:
         raise SchemaError(
@@ -166,7 +204,7 @@ def _parse_brace_quantifier(pattern: str, start: int, path: str) -> int:
         raise SchemaError(
             f'{path}: unsupported unescaped "{{" outside character class in pattern "{pattern}"'
         )
-    if m_val > int(pattern[n_start:j]):
+    if _uint_str_gt(m_str, pattern[n_start:j]):
         raise SchemaError(
             f'{path}: invalid quantifier bounds "{pattern[start : j + 1]}" in pattern "{pattern}"'
         )
@@ -174,20 +212,26 @@ def _parse_brace_quantifier(pattern: str, start: int, path: str) -> int:
 
 
 def _rewrite_end_anchors(pattern: str, path: str = "$") -> str:
-    """Rewrites unescaped `$` outside `[...]` character classes to `\\Z` for ECMA-262 `/u` parity.
+    """Rewrites ECMA-262 `/u` patterns for Python `re` parity and fails closed on divergence.
 
-    Python's `$` matches before a single trailing `\\n`, unlike ECMA-262 / JSON Schema `$`.
-    Fails closed on Python inline regex flag groups (`(?[aiLmsux-]+...)`), Python-only
-    extension groups (`(?#...)`, `(?P...)`, `(?(...)...)`, `(?>...)`), Python-only escapes
-    (`\\a`, `\\N`, `\\A`, `\\Z`, `\\z`), multi-digit octal/decimal escapes (`\\0[0-9]`),
-    Unicode-divergent word boundaries (`\\b`, `\\B` outside `[...]`; `[\\b]` remains valid),
-    Unicode-divergent shorthands (`\\d`, `\\D`, `\\w`, `\\W`, `\\s`, `\\S`), possessive
-    quantifiers (`++`, `*+`, `?+`, `}+`), quantified assertions (`(?=...)`, `(?!...)`,
-    `(?<=...)`, `(?<!...)`, `^`, `$`), unescaped literal `]`, `{`, `}` outside `[...]`
-    (other than valid `{m}`, `{m,}`, `{m,n}` quantifiers with `m <= n`), and leading
-    unescaped `]` in `[...]` / `[^...]` character classes.
+    Rewrites unescaped `$` outside `[...]` to `\\Z` (Python `$` matches before a trailing `\\n`)
+    and unescaped `.` outside `[...]` to `[^\\n\\r\\u2028\\u2029]` (ECMA-262 LineTerminators).
+    Enforces a strict escape allowlist for the ECMA-262 `/u` ∩ Python `re` intersection:
+    - outside `[...]`: SyntaxCharacters (`^$\\.*+?()[]{}|/`), `\\f \\n \\r \\t \\v`,
+      `\\0` (not followed by an ASCII digit), backreferences `\\1`..`\\<group_count>`,
+      `\\xHH`, and `\\uHHHH`;
+    - inside `[...]`: SyntaxCharacters + `\\-`, `\\b \\f \\n \\r \\t \\v`,
+      `\\0` (not followed by an ASCII digit), and `\\xHH`.
+    Also fails closed on Python inline regex flag groups (`(?[aiLmsux-]+...)`), Python-only
+    extension groups (`(?#...)`, `(?P...)`, `(?(...)...)`, `(?>...)`), possessive quantifiers
+    (`++`, `*+`, `?+`, `}+`), quantified assertions (`(?=...)`, `(?!...)`, `(?<=...)`,
+    `(?<!...)`, `^`, `$`), unescaped literal `]`, `{`, `}` outside `[...]` (other than valid
+    `{m}`, `{m,}`, `{m,n}` quantifiers with `m <= n`), and leading unescaped `]` in `[...]` /
+    `[^...]` character classes.
     """
     out: list[str] = []
+    total_groups = _count_capturing_groups(pattern)
+    total_groups_str = str(total_groups)
     in_char_class = False
     prev_was_quantifier = False
     prev_was_assertion = False
@@ -197,33 +241,91 @@ def _rewrite_end_anchors(pattern: str, path: str = "$") -> str:
     while i < length:
         ch = pattern[i]
         if ch == "\\":
-            if i + 1 < length:
-                nxt = pattern[i + 1]
-                if nxt in ("a", "N", "A", "Z", "z"):
+            if i + 1 >= length:
+                raise SchemaError(f'{path}: trailing backslash in pattern "{pattern}"')
+            nxt = pattern[i + 1]
+            if in_char_class:
+                if nxt in _CLASS_CHAR_ESCAPES or nxt in _CLASS_CONTROL_ESCAPES:
+                    out.append(ch)
+                    out.append(nxt)
+                    i += 2
+                elif nxt == "0":
+                    if i + 2 < length and "0" <= pattern[i + 2] <= "9":
+                        raise SchemaError(
+                            f'{path}: unsupported multi-digit octal/decimal escape '
+                            f'"\\0{pattern[i + 2]}" in pattern "{pattern}"'
+                        )
+                    out.append("\\0")
+                    i += 2
+                elif nxt == "x":
+                    if (
+                        i + 3 < length
+                        and pattern[i + 2] in _ASCII_HEX_DIGITS
+                        and pattern[i + 3] in _ASCII_HEX_DIGITS
+                    ):
+                        out.append(pattern[i : i + 4])
+                        i += 4
+                    else:
+                        raise SchemaError(
+                            f'{path}: invalid hex escape "\\x" in pattern "{pattern}"'
+                        )
+                else:
                     raise SchemaError(
-                        f'{path}: unsupported Python regex escape "\\{nxt}" in pattern "{pattern}"'
-                    )
-                if not in_char_class and nxt in ("b", "B"):
-                    raise SchemaError(
-                        f'{path}: unsupported Unicode-divergent word boundary "\\{nxt}" '
+                        f'{path}: unsupported regex escape "\\{nxt}" inside character class '
                         f'in pattern "{pattern}"'
                     )
-                if nxt in ("d", "D", "w", "W", "s", "S"):
-                    raise SchemaError(
-                        f'{path}: unsupported Unicode-divergent regex shorthand "\\{nxt}" '
-                        f'(use explicit ASCII character class) in pattern "{pattern}"'
-                    )
-                if nxt == "0" and i + 2 < length and "0" <= pattern[i + 2] <= "9":
-                    raise SchemaError(
-                        f'{path}: unsupported multi-digit octal/decimal escape '
-                        f'"\\0{pattern[i + 2]}" in pattern "{pattern}"'
-                    )
-                out.append(ch)
-                out.append(nxt)
-                i += 2
             else:
-                out.append(ch)
-                i += 1
+                if nxt in _SYNTAX_CHAR_ESCAPES or nxt in _OUTSIDE_CONTROL_ESCAPES:
+                    out.append(ch)
+                    out.append(nxt)
+                    i += 2
+                elif nxt == "0":
+                    if i + 2 < length and "0" <= pattern[i + 2] <= "9":
+                        raise SchemaError(
+                            f'{path}: unsupported multi-digit octal/decimal escape '
+                            f'"\\0{pattern[i + 2]}" in pattern "{pattern}"'
+                        )
+                    out.append("\\0")
+                    i += 2
+                elif "1" <= nxt <= "9":
+                    j = i + 1
+                    while j < length and "0" <= pattern[j] <= "9":
+                        j += 1
+                    digits = pattern[i + 1 : j]
+                    if total_groups == 0 or _uint_str_gt(digits, total_groups_str):
+                        raise SchemaError(
+                            f'{path}: invalid backreference or octal escape "\\{digits}" '
+                            f'in pattern "{pattern}"'
+                        )
+                    out.append("\\")
+                    out.append(digits)
+                    i = j
+                elif nxt == "x":
+                    if (
+                        i + 3 < length
+                        and pattern[i + 2] in _ASCII_HEX_DIGITS
+                        and pattern[i + 3] in _ASCII_HEX_DIGITS
+                    ):
+                        out.append(pattern[i : i + 4])
+                        i += 4
+                    else:
+                        raise SchemaError(
+                            f'{path}: invalid hex escape "\\x" in pattern "{pattern}"'
+                        )
+                elif nxt == "u":
+                    if i + 5 < length and all(
+                        c in _ASCII_HEX_DIGITS for c in pattern[i + 2 : i + 6]
+                    ):
+                        out.append(pattern[i : i + 6])
+                        i += 6
+                    else:
+                        raise SchemaError(
+                            f'{path}: invalid unicode escape "\\u" in pattern "{pattern}"'
+                        )
+                else:
+                    raise SchemaError(
+                        f'{path}: unsupported regex escape "\\{nxt}" in pattern "{pattern}"'
+                    )
             prev_was_quantifier = False
             prev_was_assertion = False
             continue
@@ -342,6 +444,12 @@ def _rewrite_end_anchors(pattern: str, path: str = "$") -> str:
             prev_was_assertion = True
             i += 1
             continue
+        if ch == ".":
+            out.append(r"[^\n\r\u2028\u2029]")
+            prev_was_quantifier = False
+            prev_was_assertion = False
+            i += 1
+            continue
         out.append(ch)
         prev_was_quantifier = False
         prev_was_assertion = False
@@ -360,7 +468,7 @@ def _compile_pattern(
     rewritten = _rewrite_end_anchors(pattern, path)
     try:
         compiled = re.compile(rewritten)
-    except re.error as exc:
+    except (re.error, OverflowError, ValueError) as exc:
         raise SchemaError(f'{path}: invalid regex pattern "{pattern}": {exc}') from exc
     pattern_cache[pattern] = compiled
     return compiled

@@ -377,9 +377,39 @@ class TestGoldenContractV09(unittest.TestCase):
             "a{,3}+",
             "a{}",
             "a{3,1}",
+            # CR7-A-04: oversized brace quantifiers must raise SchemaError (not ValueError/OverflowError)
+            "a{9999999999999999999999999}",
+            "a{1,9999999999999999999999999}",
+            "a{" + "9" * 5000 + "}",
+            "a{1," + "9" * 5000 + "}",
+            # CR7-A-05: strict ECMA-262 /u ∩ Python re escape allowlist
+            r"[\1]",
+            r"[\7]",
+            r"[\10]",
+            r"\100",
+            r"\377",
+            r"(a)\100",
+            r"\1",
+            r"(a)\10",
+            r"\-",
+            r"\=",
+            r"\:",
+            r"\_",
+            r"\!",
+            r"\@",
+            r"\%",
+            r"\x4",
+            r"\xGG",
+            r"[\x4G]",
+            r"\u{41}",
+            r"\u004",
+            r"\u004G",
+            r"[\u0041]",
+            "\\",
         ):
-            with self.assertRaises(SchemaError, msg=f"expected rejection for {unsupported_pat!r}"):
+            with self.assertRaises(SchemaError, msg=f"expected rejection for {unsupported_pat!r}") as ctx:
                 validate_against_schema(self.schema, {"type": "string", "pattern": unsupported_pat}, "a")
+            self.assertIs(type(ctx.exception), SchemaError, f"raw exception leaked for {unsupported_pat!r}")
         for pattern, good, bad in (
             (r"^abc\\$", "abc\\", "abc\\\n"),
             ("^(a$|b$)", "a", "a\n"),
@@ -405,6 +435,16 @@ class TestGoldenContractV09(unittest.TestCase):
             (r"^a{2,}$", "aaa", "a"),
             (r"^(?:a)+$", "aaa", "b"),
             (r"^(a)+$", "aaa", "b"),
+            # CR7-A-05: allowed intersection escapes and `.` LineTerminator parity
+            (r"^[\-]+$", "--", "a"),
+            (r"^(a)\1$", "aa", "ab"),
+            (r"^a\/b$", "a/b", "axb"),
+            (r"^\x41$", "A", "B"),
+            (r"^\u0041$", "A", "B"),
+            (r"^a.b$", "axb", "a\rb"),
+            (r"^a.b$", "a\u0085b", "a\u2028b"),
+            (r"^a.b$", "axb", "a\u2029b"),
+            (r"^a.b$", "axb", "a\nb"),
         ):
             pat_schema = {"type": "string", "pattern": pattern}
             self.assertEqual(
