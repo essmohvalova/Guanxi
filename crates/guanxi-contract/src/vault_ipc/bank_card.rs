@@ -77,13 +77,8 @@ fn tokens_are_sensitive(tokens: &[String]) -> bool {
     for pair in alpha_tokens.windows(2) {
         if matches!(
             (pair[0], pair[1]),
-            (
-                "cc",
-                "number" | "csc" | "num" | "no" | "exp" | "cvv" | "cvc"
-            ) | (
-                "card",
-                "number" | "num" | "no" | "exp" | "cvv" | "cvc" | "csc" | "pan"
-            ) | ("security", "code")
+            ("cc" | "card", "number" | "num" | "no" | "exp")
+                | ("security", "code")
                 | ("c" | "\u{0441}", "vv" | "vc" | "sc")
         ) {
             return true;
