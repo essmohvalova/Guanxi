@@ -9,6 +9,7 @@ use guanxi_contract::governor::{
 };
 use guanxi_contract::ports::{GovernorPort, PortError};
 use guanxi_contract::task_handoff::TaskState;
+use guanxi_contract::MAX_SAFE_JS_INT;
 
 use super::state::{check_result_budget_fits, now_unix_ms, MockState};
 use super::MockEngine;
@@ -18,6 +19,22 @@ impl MockEngine {
         &self,
         cmd: &PauseCommand,
         result_budget: Option<usize>,
+    ) -> Result<PauseAck, PortError> {
+        #[cfg(test)]
+        {
+            self.pause_all_with_budget_inner(cmd, result_budget, None)
+        }
+        #[cfg(not(test))]
+        {
+            self.pause_all_with_budget_inner(cmd, result_budget)
+        }
+    }
+
+    fn pause_all_with_budget_inner(
+        &self,
+        cmd: &PauseCommand,
+        result_budget: Option<usize>,
+        #[cfg(test)] on_commit_hook: Option<&dyn Fn()>,
     ) -> Result<PauseAck, PortError> {
         let start = Instant::now();
         let mut state = self.lock_state()?;
@@ -33,16 +50,18 @@ impl MockEngine {
         } else {
             GovernorPhase::Gate
         };
-        let gate_latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
-        let ack = PauseAck {
+        // Pre-commit response-size check reserving worst-case `MAX_SAFE_JS_INT` width for
+        // `gate_latency_ms` so measuring after setting `governor_paused`, parking tasks, and
+        // recording AG-UI events can never exceed `result_budget`.
+        let probe_ack = PauseAck {
             paused: true,
             phase_reached,
-            gate_latency_ms,
+            gate_latency_ms: MAX_SAFE_JS_INT,
             active_leases_parked,
         };
         check_result_budget_fits(
             result_budget,
-            |w| serde_json::to_writer(w, &ack),
+            |w| serde_json::to_writer(w, &probe_ack),
             "governor.pause_all response exceeds MAX_FRAME_BYTES",
         )?;
 
@@ -68,7 +87,20 @@ impl MockEngine {
         let snapshot = state.current_resource_snapshot();
         state.push_agui_event_best_effort(AgUiEvent::ResourceSnapshotUpdated { snapshot });
 
-        Ok(ack)
+        #[cfg(test)]
+        if let Some(hook) = on_commit_hook {
+            hook();
+        }
+
+        let gate_latency_ms = u64::try_from(start.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .min(MAX_SAFE_JS_INT);
+        Ok(PauseAck {
+            paused: true,
+            phase_reached,
+            gate_latency_ms,
+            active_leases_parked,
+        })
     }
 
     pub(crate) fn resume_with_budget(
@@ -76,13 +108,13 @@ impl MockEngine {
         result_budget: Option<usize>,
     ) -> Result<ResumeAck, PortError> {
         let mut state = self.lock_state()?;
-        let ack = ResumeAck {
+        let probe_ack = ResumeAck {
             paused: false,
-            resumed_at_ms: now_unix_ms(),
+            resumed_at_ms: MAX_SAFE_JS_INT,
         };
         check_result_budget_fits(
             result_budget,
-            |w| serde_json::to_writer(w, &ack),
+            |w| serde_json::to_writer(w, &probe_ack),
             "governor.resume response exceeds MAX_FRAME_BYTES",
         )?;
 
@@ -108,7 +140,10 @@ impl MockEngine {
         let snapshot = state.current_resource_snapshot();
         state.push_agui_event_best_effort(AgUiEvent::ResourceSnapshotUpdated { snapshot });
 
-        Ok(ack)
+        Ok(ResumeAck {
+            paused: false,
+            resumed_at_ms: now_unix_ms().min(MAX_SAFE_JS_INT),
+        })
     }
 }
 
@@ -124,5 +159,59 @@ impl GovernorPort for MockEngine {
     fn snapshot(&self) -> Result<ResourceSnapshot, PortError> {
         let state = self.lock_state()?;
         Ok(state.current_resource_snapshot())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use guanxi_contract::is_js_safe_u64;
+    use guanxi_contract::rpc::RpcErrorCode;
+
+    use super::*;
+    use crate::engine::MockServerConfig;
+
+    #[test]
+    fn pause_all_measures_gate_latency_after_state_mutation_while_preserving_precommit_budget() {
+        let engine = MockEngine::new(MockServerConfig::default());
+        let cmd = PauseCommand {
+            reason: "latency order regression".to_owned(),
+            requested_by: "test".to_owned(),
+            unload_vram: false,
+            issued_at_ms: 1_734_437_202_000,
+        };
+        let probe_len = serde_json::to_vec(&PauseAck {
+            paused: true,
+            phase_reached: GovernorPhase::Gate,
+            gate_latency_ms: MAX_SAFE_JS_INT,
+            active_leases_parked: 0,
+        })
+        .unwrap()
+        .len();
+
+        // 1. Tight budget 1 byte below worst-case PauseAck probe must fail BEFORE setting governor_paused.
+        let err = engine
+            .pause_all_with_budget(&cmd, Some(probe_len.saturating_sub(1)))
+            .expect_err("budget below worst-case PauseAck probe must fail pre-commit");
+        assert_eq!(err.code, RpcErrorCode::CAPACITY_LIMIT_EXCEEDED);
+        assert!(!engine.lock_state().unwrap().governor_paused);
+
+        // 2. At exact worst-case budget, a 25ms delay after setting governor_paused must be
+        //    measured in `ack.gate_latency_ms`, and the final serialized ACK must fit the budget.
+        let delay = || std::thread::sleep(Duration::from_millis(25));
+        let ack = engine
+            .pause_all_with_budget_inner(&cmd, Some(probe_len), Some(&delay))
+            .expect("pause_all at exact worst-case budget must succeed");
+        assert!(ack.paused);
+        assert_eq!(ack.phase_reached, GovernorPhase::Gate);
+        assert!(
+            ack.gate_latency_ms >= 20,
+            "gate_latency_ms ({}) must measure work performed while pausing governor",
+            ack.gate_latency_ms
+        );
+        assert!(is_js_safe_u64(ack.gate_latency_ms));
+        assert!(serde_json::to_vec(&ack).unwrap().len() <= probe_len);
+        assert!(engine.lock_state().unwrap().governor_paused);
     }
 }

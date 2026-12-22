@@ -12,7 +12,7 @@ use guanxi_contract::mesh_ops::{
 };
 use guanxi_contract::ports::{AgUiPort, MeshOpsPort, PortError};
 use guanxi_contract::rpc::{PollEventsRequest, PollEventsResponse, RpcErrorCode};
-use guanxi_contract::{is_js_safe_u64, CONTRACT_VERSION, SCHEMA_NAMESPACE};
+use guanxi_contract::{is_js_safe_u64, CONTRACT_VERSION, MAX_SAFE_JS_INT, SCHEMA_NAMESPACE};
 
 use super::state::{
     bounded_peer_display_id, check_result_budget_fits, checked_next_seq, governor_paused_error,
@@ -25,6 +25,22 @@ impl MockEngine {
         &self,
         cmd: &PeerRevokeCommand,
         result_budget: Option<usize>,
+    ) -> Result<PeerRevokeAck, PortError> {
+        #[cfg(test)]
+        {
+            self.revoke_peer_with_budget_inner(cmd, result_budget, None)
+        }
+        #[cfg(not(test))]
+        {
+            self.revoke_peer_with_budget_inner(cmd, result_budget)
+        }
+    }
+
+    fn revoke_peer_with_budget_inner(
+        &self,
+        cmd: &PeerRevokeCommand,
+        result_budget: Option<usize>,
+        #[cfg(test)] on_commit_hook: Option<&dyn Fn()>,
     ) -> Result<PeerRevokeAck, PortError> {
         let start = Instant::now();
         // Enforce non-empty, trimmed, control-free peer ID — but NEVER reject an oversized ID
@@ -48,21 +64,29 @@ impl MockEngine {
         let display_id = bounded_peer_display_id(&cmd.peer_endpoint_id);
         let mut state = self.lock_state()?;
 
-        // Compute the exact ACK and check response framing BEFORE committing state.
-        // Keep the exact peer_endpoint_id whenever it fits in `result_budget`, falling back to
-        // bounded deterministic `display_id` so ultra-long peer IDs or long string RPC IDs still
-        // succeed cleanly without stranding revocation behind -32007.
-        let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
-        let mut ack = PeerRevokeAck {
-            peer_endpoint_id: cmd.peer_endpoint_id.clone(),
+        // Check response framing BEFORE committing state while reserving the maximum serialized
+        // width of `elapsed_ms` (`MAX_SAFE_JS_INT`) so measuring latency AFTER revocation can
+        // never cause the final ACK to exceed `result_budget`. Keep the exact `peer_endpoint_id`
+        // whenever it fits, falling back to deterministic `display_id` so ultra-long peer IDs or
+        // long string RPC IDs still revoke cleanly without stranding behind -32007.
+        let mut ack_peer_id = cmd.peer_endpoint_id.clone();
+        let probe_ack = PeerRevokeAck {
+            peer_endpoint_id: ack_peer_id.clone(),
             revoked: true,
-            elapsed_ms,
+            elapsed_ms: MAX_SAFE_JS_INT,
         };
-        if !crate::rpc::fits_result_budget_with(result_budget, |w| serde_json::to_writer(w, &ack)) {
-            ack.peer_endpoint_id = display_id.clone();
+        if !crate::rpc::fits_result_budget_with(result_budget, |w| {
+            serde_json::to_writer(w, &probe_ack)
+        }) {
+            ack_peer_id = display_id.clone();
+            let fallback_probe = PeerRevokeAck {
+                peer_endpoint_id: ack_peer_id.clone(),
+                revoked: true,
+                elapsed_ms: MAX_SAFE_JS_INT,
+            };
             check_result_budget_fits(
                 result_budget,
-                |w| serde_json::to_writer(w, &ack),
+                |w| serde_json::to_writer(w, &fallback_probe),
                 "mesh.revoke_peer response exceeds MAX_FRAME_BYTES",
             )?;
         }
@@ -95,7 +119,20 @@ impl MockEngine {
             }
         }
 
-        Ok(ack)
+        #[cfg(test)]
+        if let Some(hook) = on_commit_hook {
+            hook();
+        }
+
+        // Measure elapsed_ms AFTER actual revocation, hashing, and state update complete.
+        let elapsed_ms = u64::try_from(start.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .min(MAX_SAFE_JS_INT);
+        Ok(PeerRevokeAck {
+            peer_endpoint_id: ack_peer_id,
+            revoked: true,
+            elapsed_ms,
+        })
     }
 }
 
@@ -203,5 +240,105 @@ pub(crate) fn default_welcome_panel() -> StructuredPanel {
                 },
             ],
         }],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::engine::MockServerConfig;
+
+    #[test]
+    fn revoke_peer_measures_elapsed_ms_after_revocation_while_preserving_precommit_budget() {
+        let engine = MockEngine::new(MockServerConfig::default());
+        let cmd = PeerRevokeCommand {
+            peer_endpoint_id: "peer-latency-check".to_owned(),
+            reason: "sla verification".to_owned(),
+            issued_at_ms: 1_734_437_202_000,
+            sla_ms: 500,
+        };
+
+        // Exact worst-case probe size for both direct peer ID and bounded display ID fallback.
+        let direct_probe_len = serde_json::to_vec(&PeerRevokeAck {
+            peer_endpoint_id: cmd.peer_endpoint_id.clone(),
+            revoked: true,
+            elapsed_ms: MAX_SAFE_JS_INT,
+        })
+        .unwrap()
+        .len();
+        let display_probe_len = serde_json::to_vec(&PeerRevokeAck {
+            peer_endpoint_id: bounded_peer_display_id(&cmd.peer_endpoint_id),
+            revoked: true,
+            elapsed_ms: MAX_SAFE_JS_INT,
+        })
+        .unwrap()
+        .len();
+
+        // 1. Tight budget 1 byte below the worst-case display_id probe must reject BEFORE committing.
+        let initial_events = engine.lock_state().unwrap().agui_events.len();
+        let err = engine
+            .revoke_peer_with_budget(&cmd, Some(display_probe_len.saturating_sub(1)))
+            .expect_err("budget below worst-case ACK probe must fail pre-commit");
+        assert_eq!(err.code, RpcErrorCode::CAPACITY_LIMIT_EXCEEDED);
+        {
+            let state = engine.lock_state().unwrap();
+            assert!(!state.is_peer_revoked(&cmd.peer_endpoint_id));
+            assert_eq!(state.revoked_peer_count(), 0);
+            assert_eq!(state.agui_events.len(), initial_events);
+        }
+
+        // 2. At exact direct worst-case budget, a 25ms delay during revocation commit must be
+        //    reflected in `ack.elapsed_ms` AND the serialized ACK must remain within budget.
+        let delay = || std::thread::sleep(Duration::from_millis(25));
+        let ack = engine
+            .revoke_peer_with_budget_inner(&cmd, Some(direct_probe_len), Some(&delay))
+            .expect("revocation at exact worst-case budget must succeed");
+        assert!(ack.revoked);
+        assert_eq!(ack.peer_endpoint_id, cmd.peer_endpoint_id);
+        assert!(
+            ack.elapsed_ms >= 20,
+            "elapsed_ms ({}) must measure work performed during revocation commit",
+            ack.elapsed_ms
+        );
+        assert!(is_js_safe_u64(ack.elapsed_ms));
+        assert!(serde_json::to_vec(&ack).unwrap().len() <= direct_probe_len);
+        assert!(engine
+            .lock_state()
+            .unwrap()
+            .is_peer_revoked(&cmd.peer_endpoint_id));
+
+        // 3. Oversized peer ID falls back to bounded display_id with worst-case budget reservation
+        //    and still measures post-commit latency accurately.
+        let long_cmd = PeerRevokeCommand {
+            peer_endpoint_id: format!("peer-{}", "x".repeat(4_096)),
+            reason: "long peer id".to_owned(),
+            issued_at_ms: 1_734_437_202_000,
+            sla_ms: 500,
+        };
+        let long_display_id = bounded_peer_display_id(&long_cmd.peer_endpoint_id);
+        let long_display_probe_len = serde_json::to_vec(&PeerRevokeAck {
+            peer_endpoint_id: long_display_id.clone(),
+            revoked: true,
+            elapsed_ms: MAX_SAFE_JS_INT,
+        })
+        .unwrap()
+        .len();
+        let long_ack = engine
+            .revoke_peer_with_budget_inner(&long_cmd, Some(long_display_probe_len), Some(&delay))
+            .expect("oversized peer revocation must succeed via display_id fallback");
+        assert!(long_ack.revoked);
+        assert_eq!(long_ack.peer_endpoint_id, long_display_id);
+        assert!(
+            long_ack.elapsed_ms >= 20,
+            "oversized peer elapsed_ms ({}) must include revocation + hashing work",
+            long_ack.elapsed_ms
+        );
+        assert!(serde_json::to_vec(&long_ack).unwrap().len() <= long_display_probe_len);
+        assert!(engine
+            .lock_state()
+            .unwrap()
+            .is_peer_revoked(&long_cmd.peer_endpoint_id));
     }
 }

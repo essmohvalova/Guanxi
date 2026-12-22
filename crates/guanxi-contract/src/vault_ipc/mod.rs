@@ -3,6 +3,7 @@
 
 mod bank_card;
 mod idna_tables;
+mod idna_tables_data;
 mod origin;
 
 pub use bank_card::{contains_bank_card_input, is_sensitive_card_field};

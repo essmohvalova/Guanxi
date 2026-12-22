@@ -19,6 +19,7 @@ SPEC.loader.exec_module(arch_fitness)
 
 
 def copy_minimal_workspace(dst: pathlib.Path) -> pathlib.Path:
+    dst.mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / "Cargo.toml", dst / "Cargo.toml")
     shutil.copytree(ROOT / "crates", dst / "crates")
     shutil.copytree(ROOT / "fixtures", dst / "fixtures")
@@ -4202,6 +4203,16 @@ class TestArchFitnessHardening(unittest.TestCase):
                 any("apps/guanxi-ui/node_modules/pkg/leak.rs" in e and "guanxi-dendrem" in e for e in errors),
                 f"Expected nested node_modules bin target sibling leak.rs caught, got: {errors}",
             )
+
+    def test_copy_minimal_workspace_creates_missing_nested_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            nested = pathlib.Path(tmp) / "nested" / "ws"
+            self.assertFalse(nested.exists())
+            ws = copy_minimal_workspace(nested)
+            self.assertEqual(ws, nested)
+            self.assertTrue((ws / "Cargo.toml").is_file())
+            self.assertTrue((ws / "crates").is_dir())
+            self.assertTrue((ws / "fixtures").is_dir())
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ use guanxi_contract::parse_json_unique;
 use guanxi_contract::ports::{CapabilityPort, PortError};
 use guanxi_contract::rpc::{CapabilityListResponse, RpcErrorCode};
 use guanxi_contract::vault_ipc::contains_bank_card_input;
+use guanxi_contract::MAX_SAFE_JS_INT;
 
 use super::state::{
     check_result_budget_fits, governor_paused_error, text_triggers_bank_card, validate_identifier,
@@ -74,7 +75,9 @@ impl MockEngine {
             _ => serde_json::json!({ "mock": true }),
         };
 
-        let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
+        let duration_ms = u64::try_from(start.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .min(MAX_SAFE_JS_INT);
         let result = CapabilityInvocationResult {
             capability_id: capability_id.to_owned(),
             ok: true,
