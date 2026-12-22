@@ -20,14 +20,19 @@ def record_check(errors: list[str], cond: bool, msg: str) -> None:
 
 
 def _strip_windows_extended_drive_prefix(raw_target: str) -> str:
-    """Strip Win32 extended-length prefix (`\\\\?\\X:\\...`) from NTFS readlink targets."""
+    """Strip Win32 extended-length prefix (`\\\\?\\X:\\...`) from NTFS readlink targets.
+
+    In Win32's `\\\\?\\` namespace `/` is not normalized to a separator, so targets containing `/`
+    are left unstripped to fail closed.
+    """
     if (
         len(raw_target) >= 7
         and raw_target.startswith("\\\\?\\")
         and raw_target[4].isascii()
         and raw_target[4].isalpha()
         and raw_target[5] == ":"
-        and raw_target[6] in ("\\", "/")
+        and raw_target[6] == "\\"
+        and "/" not in raw_target[4:]
     ):
         return raw_target[4:]
     return raw_target

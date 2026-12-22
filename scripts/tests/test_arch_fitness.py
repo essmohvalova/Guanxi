@@ -2252,9 +2252,15 @@ class TestArchFitnessHardening(unittest.TestCase):
 
         strip_prefix = fitness_paths._strip_windows_extended_drive_prefix
         self.assertEqual(strip_prefix(r"\\?\C:\repo\ext.json"), r"C:\repo\ext.json")
+        self.assertEqual(strip_prefix(r"\\?\c:\repo\ext.json"), r"c:\repo\ext.json")
+        self.assertEqual(strip_prefix(r"\\?\C:/repo/ext.json"), r"\\?\C:/repo/ext.json")
+        self.assertEqual(strip_prefix(r"\\?\C:\repo/ext.json"), r"\\?\C:\repo/ext.json")
+        self.assertEqual(strip_prefix(r"\\.\C:\repo\ext.json"), r"\\.\C:\repo\ext.json")
         self.assertEqual(strip_prefix(r"\\?\UNC\server\share\ext.json"), r"\\?\UNC\server\share\ext.json")
         self.assertEqual(strip_prefix(r"\\?\Volume{1234}\ext.json"), r"\\?\Volume{1234}\ext.json")
         self.assertEqual(strip_prefix(r"\\?\C:rel.json"), r"\\?\C:rel.json")
+        self.assertEqual(strip_prefix(r"\\?\C:"), r"\\?\C:")
+        self.assertEqual(strip_prefix("\\\\?\\\u212a:\\repo\\ext.json"), "\\\\?\\\u212a:\\repo\\ext.json")
         with tempfile.TemporaryDirectory() as tmp:
             ws = pathlib.Path(tmp)
             gdir = ws / "fixtures" / "golden"
