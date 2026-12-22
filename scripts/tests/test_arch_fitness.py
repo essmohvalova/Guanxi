@@ -2248,6 +2248,13 @@ class TestArchFitnessHardening(unittest.TestCase):
         self.assertEqual(fm_block["description"], "line one line two")
 
     def test_fixture_dir_rejects_symlink_entry(self) -> None:
+        from fitness_lib import paths as fitness_paths
+
+        strip_prefix = fitness_paths._strip_windows_extended_drive_prefix
+        self.assertEqual(strip_prefix(r"\\?\C:\repo\ext.json"), r"C:\repo\ext.json")
+        self.assertEqual(strip_prefix(r"\\?\UNC\server\share\ext.json"), r"\\?\UNC\server\share\ext.json")
+        self.assertEqual(strip_prefix(r"\\?\Volume{1234}\ext.json"), r"\\?\Volume{1234}\ext.json")
+        self.assertEqual(strip_prefix(r"\\?\C:rel.json"), r"\\?\C:rel.json")
         with tempfile.TemporaryDirectory() as tmp:
             ws = pathlib.Path(tmp)
             gdir = ws / "fixtures" / "golden"
@@ -2648,9 +2655,12 @@ class TestArchFitnessHardening(unittest.TestCase):
 
     def test_round6_data_includes_noncanonical_casing_trailing_dot_ads_and_symlinks_rejected(self) -> None:
         # CR6-C-01 (a): root crate (root_is_virtual=False) include_str!/include_bytes! non-canonical casing/trailing dot/ADS.
+        # On Windows, WindowsPath.is_relative_to is case-insensitive so '../CRATES/...' is caught immediately
+        # as a cross-crate violation; on POSIX it falls through to the non-canonical path casing check.
+        root_case_phrase = "crosses into another crate" if os.name == "nt" else "non-canonical path casing"
         root_cases = [
-            ('pub const A: &str = include_str!("../CRATES/guanxi-dendrem/src/lib.rs");', "non-canonical path casing"),
-            ('pub const B: &[u8] = include_bytes!("../CRATES/guanxi-dendrem/src/lib.rs");', "non-canonical path casing"),
+            ('pub const A: &str = include_str!("../CRATES/guanxi-dendrem/src/lib.rs");', root_case_phrase),
+            ('pub const B: &[u8] = include_bytes!("../CRATES/guanxi-dendrem/src/lib.rs");', root_case_phrase),
             ('pub const C: &str = include_str!("../crates./guanxi-dendrem/src/lib.rs");', "trailing dot/space"),
             ('pub const D: &str = include_str!("../crates::$DATA/guanxi-dendrem/src/lib.rs");', "NTFS alternate data stream"),
         ]

@@ -19,6 +19,20 @@ def record_check(errors: list[str], cond: bool, msg: str) -> None:
         errors.append(msg)
 
 
+def _strip_windows_extended_drive_prefix(raw_target: str) -> str:
+    """Strip Win32 extended-length prefix (`\\\\?\\X:\\...`) from NTFS readlink targets."""
+    if (
+        len(raw_target) >= 7
+        and raw_target.startswith("\\\\?\\")
+        and raw_target[4].isascii()
+        and raw_target[4].isalpha()
+        and raw_target[5] == ":"
+        and raw_target[6] in ("\\", "/")
+    ):
+        return raw_target[4:]
+    return raw_target
+
+
 def _has_trailing_dir_syntax(raw_path: str) -> bool:
     """Return True if a raw POSIX/Windows path string requires its target to be a directory."""
     normalized = raw_path.replace("\\", "/")
@@ -193,6 +207,8 @@ def _resolve_repo_path_strict_counted(
             if not link_target:
                 return None, "broken", symlinks_followed + 1, None, False
 
+            if os.name == "nt":
+                link_target = _strip_windows_extended_drive_prefix(link_target)
             target_requires_dir = _has_trailing_dir_syntax(link_target)
             link_path = Path(link_target)
             if link_path.is_absolute():
