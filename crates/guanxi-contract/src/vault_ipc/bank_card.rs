@@ -32,18 +32,20 @@ fn tokens_are_sensitive(tokens: &[String]) -> bool {
         return false;
     }
 
+    // Note: `tokenize_field_hint_inner` splits at ASCII letter/digit boundaries, so `*2`
+    // suffixes (`cvv2`, `cvc2`, `cardcvv2`, `c_vv2`, etc.) normalize to their base alpha
+    // tokens before matching here.
     for token in tokens {
         if matches!(
             token.as_str(),
             "cvv"
                 | "cvc"
-                | "cvv2"
-                | "cvc2"
                 | "csc"
                 | "pan"
                 | "cardnumber"
                 | "cardnum"
                 | "cardno"
+                | "cardexp"
                 | "cardcvv"
                 | "cardcvc"
                 | "cardcsc"
@@ -56,11 +58,10 @@ fn tokens_are_sensitive(tokens: &[String]) -> bool {
                 | "cccvv"
                 | "cccvc"
                 | "ccpan"
-                | "cardcvv2"
-                | "cardcvc2"
-                | "cccvv2"
-                | "cccvc2"
                 | "securitycode"
+                | "cardsecuritycode"
+                | "ccsecuritycode"
+                | "primaryaccountnumber"
         ) {
             return true;
         }
@@ -83,7 +84,7 @@ fn tokens_are_sensitive(tokens: &[String]) -> bool {
                 "card",
                 "number" | "num" | "no" | "exp" | "cvv" | "cvc" | "csc" | "pan"
             ) | ("security", "code")
-                | ("c" | "\u{0441}", "vv" | "vc" | "sc" | "vv2" | "vc2")
+                | ("c" | "\u{0441}", "vv" | "vc" | "sc")
         ) {
             return true;
         }
@@ -1622,7 +1623,8 @@ mod tests {
             "my\u{200B}\u{0441}\u{200B}vv",
             "my\u{200B}\u{0441}\u{200B}sc",
             "card\u{200B}\u{0441}\u{200B}vv",
-            // CR8-A-03: concatenated compound card-field tokens
+            // CR8-A-03 / CR9-A-01 / CR9-A-02: concatenated compound card-field tokens
+            "cardexp",
             "cardcvv",
             "cardcvc",
             "cardcsc",
@@ -1634,6 +1636,11 @@ mod tests {
             "cardcvc2",
             "cccvv2",
             "cccvc2",
+            "cardsecuritycode",
+            "ccsecuritycode",
+            "primaryaccountnumber",
+            "c_vv2",
+            "c_vc2",
         ] {
             assert!(
                 is_sensitive_card_field(sensitive),
