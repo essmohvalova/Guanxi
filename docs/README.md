@@ -26,10 +26,11 @@
 
 ### 3. RFC, ADR и реестр внешней документации
 - [RFC (исследования и предложения)](rfcs/README.md) — [RFC-0001: Архитектура Guanxi v3.1](rfcs/RFC-0001-guanxi-v3.1-architecture.md), [RFC-0002: Tier-0 DLP/TOFU, усиленный StructuredPanel и путь миграции UI](rfcs/RFC-0002-tier0-dlp-tofu-panel-bounds-and-ui-path.md).
-- [ADR (архитектурные решения и отклонённые гипотезы)](adrs/README.md) — [ADR-0001](adrs/ADR-0001-monorepo-stack-and-agent-harness.md), [ADR-0002](adrs/ADR-0002-tier0-tcb-cedar-and-drop-ebpf-ml.md), [ADR-0003](adrs/ADR-0003-guanxi-v3.1-frozen-contract-and-scope.md), [ADR-0004](adrs/ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md), [ADR-0005](adrs/ADR-0005-evals-budget-and-gate1-freeze.md).
+- [ADR (архитектурные решения и отклонённые гипотезы)](adrs/README.md) — [ADR-0001](adrs/ADR-0001-monorepo-stack-and-agent-harness.md), [ADR-0002](adrs/ADR-0002-tier0-tcb-cedar-and-drop-ebpf-ml.md), [ADR-0003](adrs/ADR-0003-guanxi-v3.1-frozen-contract-and-scope.md), [ADR-0004](adrs/ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md), [ADR-0005](adrs/ADR-0005-evals-budget-and-gate1-freeze.md), [ADR-0006](adrs/ADR-0006-gate1-rpc-and-contract-hardening.md).
 - [Реестр внешней документации](external/README.md) — официальные ссылки, версии и грабли всех используемых технологий.
 
 ### 4. Эксперименты и предпроектные исследования
 - [Методология evals, статистика и честный бюджет](experiments/evals-methodology-and-budget.md) — Вариант A (`$155–220`) vs B (`$450–650`), `N=80`, `T3-TTC`, `LongMemEval`, `Chaos C1–C7`, DuckDB Replication Package.
 - [Лог 3-раундового ревью v2 → v3 → v3.1](research/v3.1-architecture-review-log.md) — сводка 9 исправленных расчётов, 7 разблокированных швов и 6 закрытых P0/P1 багов.
+- [Лог глубокого аудита и харденинга Gate 1 (PR #65)](research/gate1-deep-audit-review-log.md) — реестр 65 находок (`F-01..F-65`), 4 декомпозиций монолитов, 16 раундов критика и совместного ревью.
 - [Валидация пользовательских болей](research/user-pains-validation.md) · [Тренды 2024–2026](research/industry-trends-2024-2026.md) · [Кандидаты микроядра](research/microkernel-candidates.md) · [Анализ харнессов](research/coding-agent-harnesses/README.md).

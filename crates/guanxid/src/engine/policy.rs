@@ -14,14 +14,18 @@ use guanxi_contract::vault_ipc::{
 use guanxi_contract::BANK_CARD_DENY;
 
 use super::state::{
-    check_ok_response_fits, checked_next_seq, governor_paused_error, now_unix_ms,
+    check_result_budget_fits, checked_next_seq, governor_paused_error, now_unix_ms,
     safe_approval_reason, text_triggers_bank_card, validate_identifier, MAX_IDENTIFIER_LEN,
     MAX_TARGET_RESOURCE_LEN,
 };
 use super::MockEngine;
 
-impl PolicyPort for MockEngine {
-    fn evaluate(&self, envelope: &ActionEnvelope) -> Result<PolicyDecision, PortError> {
+impl MockEngine {
+    pub(crate) fn evaluate_with_budget(
+        &self,
+        envelope: &ActionEnvelope,
+        result_budget: Option<usize>,
+    ) -> Result<PolicyDecision, PortError> {
         let mut state = self.lock_state()?;
 
         // 1. Unconditional peer revocation (even during governor pause and with padded peer_id).
@@ -276,6 +280,17 @@ impl PolicyPort for MockEngine {
         if envelope.required_trust == TrustLevel::L4
             || envelope.action_class == ActionClass::CriticalBiometric
         {
+            let decision = PolicyDecision {
+                effect: PolicyEffect::RequireSecUiApproval,
+                reason_code: "L4_REQUIRES_SECUI".to_owned(),
+                explanation: "L4 action requires native SecUI biometric or PIN approval".to_owned(),
+                matched_rule: Some("L4_REQUIRES_SECUI".to_owned()),
+            };
+            check_result_budget_fits(
+                result_budget,
+                |w| serde_json::to_writer(w, &decision),
+                "policy.evaluate response exceeds MAX_FRAME_BYTES",
+            )?;
             let approval_seq = state.next_approval_seq;
             let event_seq = state.peek_checked_event_seq(0)?;
             let approval_id = format!("mock-approval-{approval_seq}");
@@ -294,12 +309,7 @@ impl PolicyPort for MockEngine {
             if let Some(stored) = prepared {
                 state.push_prepared_agui_event(stored);
             }
-            return Ok(PolicyDecision {
-                effect: PolicyEffect::RequireSecUiApproval,
-                reason_code: "L4_REQUIRES_SECUI".to_owned(),
-                explanation: "L4 action requires native SecUI biometric or PIN approval".to_owned(),
-                matched_rule: Some("L4_REQUIRES_SECUI".to_owned()),
-            });
+            return Ok(decision);
         }
 
         // 9. Default allow for clean in-scope actions in mock mode.
@@ -310,7 +320,11 @@ impl PolicyPort for MockEngine {
         ))
     }
 
-    fn mint_subgrant(&self, params: &MintSubgrantParams) -> Result<GrantToken, PortError> {
+    pub(crate) fn mint_subgrant_with_budget(
+        &self,
+        params: &MintSubgrantParams,
+        result_budget: Option<usize>,
+    ) -> Result<GrantToken, PortError> {
         let mut state = self.lock_state()?;
         if state.governor_paused {
             return Err(governor_paused_error());
@@ -354,13 +368,24 @@ impl PolicyPort for MockEngine {
                 "grant capacity limit exceeded",
             ));
         }
-        check_ok_response_fits(
+        check_result_budget_fits(
+            result_budget,
             |w| serde_json::to_writer(w, &child),
             "mint_subgrant response exceeds MAX_FRAME_BYTES",
         )?;
 
         state.grants.insert(child.grant_id.clone(), child.clone());
         Ok(child)
+    }
+}
+
+impl PolicyPort for MockEngine {
+    fn evaluate(&self, envelope: &ActionEnvelope) -> Result<PolicyDecision, PortError> {
+        self.evaluate_with_budget(envelope, crate::rpc::default_ok_result_byte_budget())
+    }
+
+    fn mint_subgrant(&self, params: &MintSubgrantParams) -> Result<GrantToken, PortError> {
+        self.mint_subgrant_with_budget(params, crate::rpc::default_ok_result_byte_budget())
     }
 }
 

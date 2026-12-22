@@ -15,13 +15,17 @@ use guanxi_contract::rpc::{PollEventsRequest, PollEventsResponse, RpcErrorCode};
 use guanxi_contract::{is_js_safe_u64, CONTRACT_VERSION, SCHEMA_NAMESPACE};
 
 use super::state::{
-    bounded_peer_display_id, checked_next_seq, governor_paused_error, now_unix_ms,
-    validate_identifier, MAX_IDENTIFIER_LEN,
+    bounded_peer_display_id, check_result_budget_fits, checked_next_seq, governor_paused_error,
+    now_unix_ms, validate_identifier, MAX_IDENTIFIER_LEN,
 };
 use super::{MockEngine, DEFAULT_AGUI_POLL_LIMIT, MAX_PAGE_LIMIT};
 
-impl MeshOpsPort for MockEngine {
-    fn revoke_peer(&self, cmd: &PeerRevokeCommand) -> Result<PeerRevokeAck, PortError> {
+impl MockEngine {
+    pub(crate) fn revoke_peer_with_budget(
+        &self,
+        cmd: &PeerRevokeCommand,
+        result_budget: Option<usize>,
+    ) -> Result<PeerRevokeAck, PortError> {
         let start = Instant::now();
         // Enforce non-empty, trimmed, control-free peer ID — but NEVER reject an oversized ID
         // (doing so would fail open and leave a peer unrevoked).
@@ -44,6 +48,25 @@ impl MeshOpsPort for MockEngine {
         let display_id = bounded_peer_display_id(&cmd.peer_endpoint_id);
         let mut state = self.lock_state()?;
 
+        // Compute the exact ACK and check response framing BEFORE committing state.
+        // Keep the exact peer_endpoint_id whenever it fits in `result_budget`, falling back to
+        // bounded deterministic `display_id` so ultra-long peer IDs or long string RPC IDs still
+        // succeed cleanly without stranding revocation behind -32007.
+        let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
+        let mut ack = PeerRevokeAck {
+            peer_endpoint_id: cmd.peer_endpoint_id.clone(),
+            revoked: true,
+            elapsed_ms,
+        };
+        if !crate::rpc::fits_result_budget_with(result_budget, |w| serde_json::to_writer(w, &ack)) {
+            ack.peer_endpoint_id = display_id.clone();
+            check_result_budget_fits(
+                result_budget,
+                |w| serde_json::to_writer(w, &ack),
+                "mesh.revoke_peer response exceeds MAX_FRAME_BYTES",
+            )?;
+        }
+
         if !state.is_peer_revoked(&cmd.peer_endpoint_id) {
             if state.revoked_peer_count() >= self.config.max_revoked_peers {
                 return Err(PortError::new(
@@ -59,7 +82,7 @@ impl MeshOpsPort for MockEngine {
                     state.push_agui_event_best_effort(AgUiEvent::PeerQuotaUpdated {
                         entry: PeerQuotaLedgerEntry {
                             entry_id: format!("mock-quota-{quota_seq}"),
-                            peer_endpoint_id: display_id.clone(),
+                            peer_endpoint_id: display_id,
                             task_id: None,
                             state: QuotaEntryState::Revoked,
                             tokens_reserved: 0,
@@ -72,23 +95,13 @@ impl MeshOpsPort for MockEngine {
             }
         }
 
-        let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(0);
-        let mut ack = PeerRevokeAck {
-            peer_endpoint_id: cmd.peer_endpoint_id.clone(),
-            revoked: true,
-            elapsed_ms,
-        };
-        // Keep the exact peer_endpoint_id whenever the full JSON-RPC Ok frame fits under
-        // MAX_FRAME_BYTES with MAX_NUMERIC_RPC_ID_FOR_SIZE_CHECK. Ultra-long (~1 MiB) peer IDs
-        // fall back to the bounded deterministic `display_id` so the revocation ACK itself never
-        // fails with CAPACITY_LIMIT_EXCEEDED (-32007) after committing the fail-closed revocation.
-        if !crate::rpc::fits_ok_response_with(
-            Some(&crate::rpc::MAX_NUMERIC_RPC_ID_FOR_SIZE_CHECK),
-            |w| serde_json::to_writer(w, &ack),
-        ) {
-            ack.peer_endpoint_id = display_id;
-        }
         Ok(ack)
+    }
+}
+
+impl MeshOpsPort for MockEngine {
+    fn revoke_peer(&self, cmd: &PeerRevokeCommand) -> Result<PeerRevokeAck, PortError> {
+        self.revoke_peer_with_budget(cmd, crate::rpc::default_ok_result_byte_budget())
     }
 }
 

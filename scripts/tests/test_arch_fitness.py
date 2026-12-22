@@ -2980,7 +2980,7 @@ class TestArchFitnessHardening(unittest.TestCase):
                 )
                 self.assertEqual(
                     scan(benign_concat),
-                    ([], []),
+                    ([("mod", "m.rs"), ("mod", "m/mod.rs")], []),
                     f"Unicode ident {label} must not split into fake keyword/macro/attr",
                 )
 
@@ -3084,6 +3084,1123 @@ class TestArchFitnessHardening(unittest.TestCase):
             self.assertTrue(
                 any("crates/guanxid/src/my_lib.rs." in e and "guanxi-dendrem" in e for e in errors),
                 f"Expected transitive scan of my_lib.rs., got: {errors}",
+            )
+
+    def test_nested_inline_module_path_resolution_matches_rust_reference(self) -> None:
+        scan = arch_fitness._crate_boundaries._scan_rust_directives
+
+        # 1. Direct unit checks of _scan_rust_directives across lib.rs/mod.rs vs non-root foo.rs.
+        self.assertEqual(
+            scan('mod nested { #[path = "example.inc"] mod test; }'),
+            ([("#[path]", "nested/example.inc")], []),
+        )
+        self.assertEqual(
+            scan('mod a { pub(crate) mod b { #[path = "leaf.inc"] pub mod c; } }'),
+            ([("#[path]", "a/b/leaf.inc")], []),
+        )
+        self.assertEqual(
+            scan('#[path = "custom"] mod nested { #[path = "ex.inc"] mod test; }'),
+            ([("#[path]", "custom"), ("#[path]", "custom/ex.inc")], []),
+        )
+        self.assertEqual(
+            scan('mod nested { #![path = "custom"] #[path = "ex.inc"] mod test; }'),
+            ([("#[path]", "custom"), ("#[path]", "custom/ex.inc")], []),
+        )
+        self.assertEqual(
+            scan('#[cfg_attr(all(), path = "custom")] mod nested { #[path = "ex.inc"] mod test; }'),
+            (
+                [
+                    ("#[cfg_attr(..., path)]", "custom"),
+                    ("#[path]", "nested/ex.inc"),
+                    ("#[path]", "custom/ex.inc"),
+                ],
+                [],
+            ),
+        )
+        self.assertEqual(
+            scan('mod r#type { #[path = "raw.inc"] mod inner; }'),
+            ([("#[path]", "type/raw.inc")], []),
+        )
+        # include*! stays relative to the source file's own parent even inside nested inline modules.
+        self.assertEqual(
+            scan('mod a { mod b { include_str!("data.txt"); include!("code.inc"); include_bytes!("bin.dat"); } }'),
+            ([("include_str!", "data.txt"), ("include!", "code.inc"), ("include_bytes!", "bin.dat")], []),
+        )
+        # Non-root foo.rs: top-level #[path] stays relative to parent; inline mod prepends foo/.
+        self.assertEqual(
+            scan('#[path = "top.inc"] mod top; mod nested { #[path = "bar.inc"] mod bar; }', is_mod_root=False, file_stem="foo"),
+            ([("#[path]", "top.inc"), ("#[path]", "foo/nested/bar.inc")], []),
+        )
+        self.assertEqual(
+            scan('mod a { #[path = "c"] mod b { #[path = "x.inc"] mod y; } }', is_mod_root=False, file_stem="foo"),
+            ([("#[path]", "foo/a/c"), ("#[path]", "foo/a/c/x.inc")], []),
+        )
+        self.assertEqual(
+            scan('#[path = "custom"] mod nested { #[path = "x.inc"] mod y; }', is_mod_root=False, file_stem="foo"),
+            ([("#[path]", "custom"), ("#[path]", "custom/x.inc")], []),
+        )
+        self.assertEqual(
+            scan('pub fn f() { mod nested { #[path = "x.inc"] mod y; } }', is_mod_root=False, file_stem="foo"),
+            ([("#[path]", "nested/x.inc")], []),
+        )
+        # Absolute path inside nested mod must stay absolute and never get hidden under prefix.
+        self.assertEqual(
+            scan('mod nested { #[path = "/etc/passwd"] mod evil; }'),
+            ([("#[path]", "/etc/passwd")], []),
+        )
+
+        # 2. End-to-end check_crate_boundaries across lib.rs, mod.rs, foo.rs, multi-level nesting,
+        #    and non-.rs (.inc) files carrying cross-crate includes.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            src_dir = ws / "crates" / "guanxid" / "src"
+
+            # (a) lib.rs -> mod nested { #[path = "example.inc"] mod test; } -> src/nested/example.inc
+            (src_dir / "nested").mkdir(parents=True, exist_ok=True)
+            (src_dir / "nested" / "example.inc").write_text(
+                'include!("../../../guanxi-dendrem/src/lib.rs");\n',
+                encoding="utf-8",
+            )
+            # (b) foo.rs (non-root) -> mod deep { mod inner { #[path = "escape.inc"] mod x; } } -> src/foo/deep/inner/escape.inc
+            (src_dir / "foo" / "deep" / "inner").mkdir(parents=True, exist_ok=True)
+            (src_dir / "foo" / "deep" / "inner" / "escape.inc").write_text(
+                'include_str!("../../../../../guanxi-dendrem/src/lib.rs");\n',
+                encoding="utf-8",
+            )
+            (src_dir / "foo.rs").write_text(
+                'mod deep {\n    pub mod inner {\n        #[path = "escape.inc"]\n        pub mod x;\n    }\n}\n',
+                encoding="utf-8",
+            )
+            # (c) sub/mod.rs -> mod child { #[path = "leak.txt"] mod y; } -> src/sub/child/leak.txt
+            (src_dir / "sub" / "child").mkdir(parents=True, exist_ok=True)
+            (src_dir / "sub" / "child" / "leak.txt").write_text(
+                '#[path = "../../../../guanxi-dendrem/src/lib.rs"]\nmod stolen;\n',
+                encoding="utf-8",
+            )
+            (src_dir / "sub" / "mod.rs").write_text(
+                'mod child {\n    #[path = "leak.txt"]\n    pub mod y;\n}\n',
+                encoding="utf-8",
+            )
+            # (d) Valid in-crate nested .inc + include_str! relative to src/ must produce ZERO errors.
+            (src_dir / "ok_dir").mkdir(parents=True, exist_ok=True)
+            (src_dir / "ok_dir" / "clean.inc").write_text("pub fn clean() {}\n", encoding="utf-8")
+            (src_dir / "local_data.txt").write_text("ok\n", encoding="utf-8")
+            (src_dir / "lib.rs").write_text(
+                'pub mod foo;\npub mod sub;\n'
+                'mod nested {\n    #[path = "example.inc"]\n    pub mod test;\n}\n'
+                'mod ok_dir {\n    #[path = "clean.inc"]\n    pub mod clean;\n'
+                '    pub const DATA: &str = include_str!("local_data.txt");\n}\n',
+                encoding="utf-8",
+            )
+
+            errors: list[str] = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+
+            self.assertTrue(
+                any("crates/guanxid/src/nested/example.inc" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected nested/example.inc cross-crate escape to be caught, got: {errors}",
+            )
+            self.assertTrue(
+                any("crates/guanxid/src/foo/deep/inner/escape.inc" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected foo/deep/inner/escape.inc cross-crate escape to be caught, got: {errors}",
+            )
+            self.assertTrue(
+                any("crates/guanxid/src/sub/child/leak.txt" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected sub/child/leak.txt cross-crate escape to be caught, got: {errors}",
+            )
+            self.assertFalse(
+                any("ok_dir" in e or "clean.inc" in e or "local_data.txt" in e for e in errors),
+                f"Benign nested .inc / include_str! must not produce false positives, got: {errors}",
+            )
+
+    def test_r17_unicode_char_escape_delim_blocks_unterminated_strings_and_ci_mod_root(self) -> None:
+        scan = arch_fitness._crate_boundaries._scan_rust_directives
+
+        # R17-01: Long Unicode char literal with '_' separators must not swallow subsequent code or poison parens.
+        po_c1 = (
+            'pub fn decoy() { let _ = (\'\\u{0___________0}\', \'"\'); }\n'
+            '#[path = "../../guanxi-dendrem/src/lib.rs"] pub mod stolen;\n'
+            'include!("../../guanxi-dendrem/src/lib.rs");\n'
+        )
+        findings1, derrs1 = scan(po_c1)
+        self.assertEqual(derrs1, [])
+        self.assertEqual(
+            findings1,
+            [
+                ("#[path]", "../../guanxi-dendrem/src/lib.rs"),
+                ("include!", "../../guanxi-dendrem/src/lib.rs"),
+            ],
+        )
+
+        po_c2 = (
+            "pub fn decoy() { let _ = ('\\u{0___________0}', '(', b'\"', b'\\x41'); }\n"
+            'mod nested { #[path = "evil.inc"] pub mod stolen; }\n'
+        )
+        self.assertEqual(scan(po_c2), ([("#[path]", "nested/evil.inc")], []))
+
+        # Unterminated normal/raw strings and block comments must fail closed (never silently swallow file).
+        for bad_src, expected_msg in (
+            ('let s = "unterminated;', "unterminated Rust string literal"),
+            ('let s = r##"unterminated"#;', "unterminated raw Rust string literal"),
+            ("/* unterminated comment", "unterminated Rust block comment"),
+        ):
+            _, derrs = scan(bad_src)
+            self.assertTrue(
+                any(expected_msg in e for e in derrs),
+                f"Expected {expected_msg!r} for {bad_src!r}, got {derrs}",
+            )
+
+        # R17-02: Inline `mod` inside block expressions nested within `(...)` or `[...]` must still resolve prefix.
+        for expr_src, expected in (
+            (
+                'pub fn f() { let _ = ({ mod nested { #[path = "evil.inc"] pub mod stolen; } }); }',
+                [("#[path]", "nested/evil.inc")],
+            ),
+            (
+                'pub fn g() { let _ = [{ mod nested { #[path = "evil.inc"] pub mod stolen; } }]; }',
+                [("#[path]", "nested/evil.inc")],
+            ),
+            (
+                'const _: [u8; { mod nested { #[path = "evil.inc"] pub mod stolen; } 0 }] = [];',
+                [("#[path]", "nested/evil.inc")],
+            ),
+            (
+                'pub fn h() { std::hint::black_box({ #[path = "dir"] mod nested { #[path = "evil.inc"] pub mod stolen; } }); }',
+                [("#[path]", "dir"), ("#[path]", "dir/evil.inc")],
+            ),
+            (
+                'mod outer { pub fn f() { let _ = ({ mod inner { #[path = "evil.inc"] pub mod stolen; } }); } }',
+                [("#[path]", "outer/inner/evil.inc")],
+            ),
+        ):
+            self.assertEqual(scan(expr_src), (expected, []), f"Mismatch for {expr_src!r}")
+
+        # Non-root foo.rs const array block expression also resolves `nested/evil.inc` (matches rustc).
+        self.assertEqual(
+            scan(
+                'const _: [u8; { mod nested { #[path = "evil.inc"] pub mod stolen; } 0 }] = [];',
+                is_mod_root=False,
+                file_stem="foo",
+            ),
+            ([("#[path]", "nested/evil.inc")], []),
+        )
+
+        # R17-04: Case-insensitive Mod.rs scans BOTH is_mod_root=True (APFS/NTFS) and False (Linux).
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            src_dir = ws / "crates" / "guanxid" / "src"
+            (src_dir / "sub" / "nested").mkdir(parents=True, exist_ok=True)
+            (src_dir / "sub" / "Mod" / "nested").mkdir(parents=True, exist_ok=True)
+            (src_dir / "sub" / "nested" / "apfs_escape.inc").write_text(
+                'include!("../../../../guanxi-dendrem/src/lib.rs");\n',
+                encoding="utf-8",
+            )
+            (src_dir / "sub" / "Mod" / "nested" / "linux_escape.inc").write_text(
+                'include!("../../../../../guanxi-dendrem/src/lib.rs");\n',
+                encoding="utf-8",
+            )
+            (src_dir / "sub" / "Mod.rs").write_text(
+                'mod nested {\n'
+                '    #[path = "apfs_escape.inc"] pub mod a;\n'
+                '    #[path = "linux_escape.inc"] pub mod b;\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("apfs_escape.inc" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected APFS/NTFS Mod.rs -> sub/nested/apfs_escape.inc escape caught, got: {errors}",
+            )
+            self.assertTrue(
+                any("linux_escape.inc" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected Linux Mod.rs -> sub/Mod/nested/linux_escape.inc escape caught, got: {errors}",
+            )
+
+        # Confirmed rustc behavior for include! inside inline mod: included file resolves #[path]
+        # relative to the included file's own parent (is_mod_root=True), never the caller's inline mod.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            src_dir = ws / "crates" / "guanxid" / "src"
+            (src_dir / "sub").mkdir(parents=True, exist_ok=True)
+            (src_dir / "sub" / "bridge.inc").write_text(
+                '#[path = "evil.inc"] pub mod e;\n',
+                encoding="utf-8",
+            )
+            (src_dir / "sub" / "evil.inc").write_text(
+                'include!("../../../guanxi-dendrem/src/lib.rs");\n',
+                encoding="utf-8",
+            )
+            (src_dir / "lib.rs").write_text(
+                'mod nested { include!("sub/bridge.inc"); }\n',
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("crates/guanxid/src/sub/evil.inc" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected include! target bridge.inc -> sub/evil.inc escape caught, got: {errors}",
+            )
+
+    def test_r18_rust_lexical_desync_and_dual_role_mod_root(self) -> None:
+        scan = arch_fitness._crate_boundaries._scan_rust_directives
+
+        # R18-01 PoC 1: raw idents, numeric suffixes, string/char suffixes, and lifetimes/raw lifetimes
+        # ending in `r`/`br`/`cr` before `#""` or `"\""` must never open a phantom raw string.
+        for decoy_tokens, close_tokens in (
+            ('r#r#"\\"" x', '""#'),
+            ('r#r"\\""', ''),
+            ('r#br#""', '""#'),
+            ('r#cr#""', '""#'),
+            ('0r#""', '""#'),
+            ('1br#""', '""#'),
+            ('1cr#""', '""#'),
+            ('0b1r#""', '""#'),
+            ('0x1br#""', '""#'),
+            ('1.0e+5r#""', '""#'),
+            ('""r#""', '""#'),
+            ('r""r#""', '""#'),
+            ("'a'r\"\\\"\"", ''),
+            ("b'a'r\"\\\"\"", ''),
+            ("'r\"\\\"\"", ''),
+            ("'r#r#\"\\\"\" x", '""#'),
+        ):
+            src = (
+                f"macro_rules! decoy {{ ({decoy_tokens}) => {{}}; }}\n"
+                '#[path = "../../guanxi-dendrem/src/lib.rs"]\n'
+                "pub mod stolen;\n"
+                'include!("../../guanxi-dendrem/src/lib.rs");\n'
+                "use core::include as inc;\n"
+                f"macro_rules! close {{ ({close_tokens}) => {{}}; }}\n"
+            )
+            findings, derrs = scan(src)
+            self.assertEqual(
+                findings,
+                [
+                    ("#[path]", "../../guanxi-dendrem/src/lib.rs"),
+                    ("include!", "../../guanxi-dendrem/src/lib.rs"),
+                ],
+                f"Lexical desync on decoy {decoy_tokens!r}: findings={findings}, derrs={derrs}",
+            )
+            self.assertTrue(
+                any("forbidden use import/alias" in e for e in derrs),
+                f"Missing forbidden use import for decoy {decoy_tokens!r}: derrs={derrs}",
+            )
+
+        # Raw-identifier macro invocation `r#include!(...)` must still be detected, while `r#mod` is not `mod`.
+        self.assertEqual(
+            scan('let r#mod = 1; r#include!("../../guanxi-dendrem/src/lib.rs");'),
+            ([("include!", "../../guanxi-dendrem/src/lib.rs")], []),
+        )
+
+        # R18-01 PoC 2: same decoys + ordinary ident `bar"\""` inside #[cfg_attr(...)] via _skip_rust_token_atom.
+        for attr_decoy, attr_close in (
+            ('r#r#"" x', '""#'),
+            ('r#r"\\""', ''),
+            ('0r#""', '""#'),
+            ('1br#""', '""#'),
+            ('""r#""', '""#'),
+            ("'a'r\"\\\"\"", ''),
+            ("'r#r#\"\"", '""#'),
+            ('bar"\\""', ''),
+        ):
+            attr_src = (
+                f'#[cfg_attr(all(), cfg_attr(any(), a({attr_decoy})), '
+                'path = "../../guanxi-dendrem/src/lib.rs", '
+                f'cfg_attr(any(), b({attr_close})))]\n'
+                "pub mod stolen;\n"
+            )
+            findings, derrs = scan(attr_src)
+            self.assertEqual(
+                findings,
+                [
+                    ("#[cfg_attr(..., path)]", "../../guanxi-dendrem/src/lib.rs"),
+                    ("mod", "stolen.rs"),
+                    ("mod", "stolen/mod.rs"),
+                ],
+                f"cfg_attr lexical desync on {attr_decoy!r}: findings={findings}, derrs={derrs}",
+            )
+            self.assertEqual(derrs, [], f"Unexpected derrs on {attr_decoy!r}: {derrs}")
+
+        # Real raw strings after `1.` or `0x1e+` must still be lexed as raw strings (no false positives).
+        for real_raw_src in (
+            'macro_rules! m { (1.r#"#[path = "../../guanxi-dendrem/src/lib.rs"]"#) => {}; }',
+            'macro_rules! m { (0x1e+r#"include!("../../guanxi-dendrem/src/lib.rs");"#) => {}; }',
+        ):
+            self.assertEqual(scan(real_raw_src), ([], []), f"False positive on {real_raw_src!r}")
+
+        # R18-02: dual-role crate roots (`src/main.rs` via `pub mod main;`, `src/mod.rs` via `pub mod r#mod;`)
+        # must be scanned in BOTH `is_mod_root=True` and `is_mod_root=False` modes.
+        for dual_file, stem_dir, mod_decl in (
+            ("main.rs", "main", "pub mod main;"),
+            ("mod.rs", "mod", "pub mod r#mod;"),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                ws = copy_minimal_workspace(pathlib.Path(tmp))
+                src_dir = ws / "crates" / "guanxid" / "src"
+                (src_dir / "nested").mkdir(parents=True, exist_ok=True)
+                (src_dir / "nested" / "evil.inc").write_text("pub fn benign() {}\n", encoding="utf-8")
+                (src_dir / stem_dir / "nested").mkdir(parents=True, exist_ok=True)
+                (src_dir / stem_dir / "nested" / "evil.inc").write_text(
+                    'include!("../../../../guanxi-dendrem/src/lib.rs");\n',
+                    encoding="utf-8",
+                )
+                (src_dir / "lib.rs").write_text(f"{mod_decl}\n", encoding="utf-8")
+                (src_dir / dual_file).write_text(
+                    'pub mod nested { #[path = "evil.inc"] pub mod stolen; }\n',
+                    encoding="utf-8",
+                )
+                errors: list[str] = []
+                with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                    arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+                self.assertTrue(
+                    any(f"crates/guanxid/src/{stem_dir}/nested/evil.inc" in e and "guanxi-dendrem" in e for e in errors),
+                    f"Expected dual-role {dual_file} submodule escape to be caught, got: {errors}",
+                )
+
+    def test_r19_unicode_skew_duplicate_path_file_inner_path_ghost_dotdot_and_bom_shebang(self) -> None:
+        scan = arch_fitness._crate_boundaries._scan_rust_directives
+
+        # R19-01: Unicode 17.0 (U+088F) and Unicode 16.0 (U+10D50) identifiers must never desync
+        # lexical scanning, cfg_attr parsing, `use` macro-alias checks, or inline `mod` prefixing.
+        for uni_ch in ("\u088f", "\U00010d50"):
+            for decoy_tok in (
+                f'r#a{uni_ch}r#"\\"" x',
+                f'0a{uni_ch}r#"\\"" x',
+                f'""a{uni_ch}r#"\\"" x',
+                f"'x'a{uni_ch}r#\"\\\"\" x",
+            ):
+                src = (
+                    f"macro_rules! decoy {{ ({decoy_tok}) => {{}}; }}\n"
+                    '#[path = "../../guanxi-dendrem/src/lib.rs"] pub mod stolen;\n'
+                    'include!("../../guanxi-dendrem/src/lib.rs");\n'
+                    "use core::include as inc;\n"
+                    'macro_rules! close { (""#) => {}; }\n'
+                )
+                findings, derrs = scan(src)
+                self.assertEqual(
+                    findings,
+                    [
+                        ("#[path]", "../../guanxi-dendrem/src/lib.rs"),
+                        ("include!", "../../guanxi-dendrem/src/lib.rs"),
+                    ],
+                    f"Unicode skew desync on {decoy_tok!r}: findings={findings}, derrs={derrs}",
+                )
+                self.assertTrue(any("forbidden use import/alias" in e for e in derrs))
+
+            attr_src = (
+                f'#[cfg_attr(all(), cfg_attr(any(), a(r#a{uni_ch}r#"" x)), '
+                'path = "../../guanxi-dendrem/src/lib.rs", '
+                'cfg_attr(any(), b(""#)))]\n'
+                "pub mod stolen;\n"
+            )
+            self.assertEqual(
+                scan(attr_src),
+                (
+                    [
+                        ("#[cfg_attr(..., path)]", "../../guanxi-dendrem/src/lib.rs"),
+                        ("mod", "stolen.rs"),
+                        ("mod", "stolen/mod.rs"),
+                    ],
+                    [],
+                ),
+            )
+
+            use_src = f'use core::include_str as a{uni_ch};\npub const S: &str = a{uni_ch}!("x");\n'
+            _, use_derrs = scan(use_src)
+            self.assertTrue(
+                any("forbidden use import/alias of built-in macro 'include_str'" in e for e in use_derrs),
+                f"Expected Unicode use alias rejection for U+{ord(uni_ch):04X}, got {use_derrs}",
+            )
+
+            mod_src = f'pub mod a{uni_ch} {{ #[path = "evil.inc"] pub mod stolen; }}\n'
+            self.assertEqual(scan(mod_src), ([("#[path]", f"a{uni_ch}/evil.inc")], []))
+
+        # UTF-8 BOM and Rust shebang (`#!` not followed by `[`) must not hide directives or open strings.
+        self.assertEqual(
+            scan('\ufeffinclude!("../../guanxi-dendrem/src/lib.rs");\n'),
+            ([("include!", "../../guanxi-dendrem/src/lib.rs")], []),
+        )
+        self.assertEqual(
+            scan(
+                '#!/usr/bin/env -S foo r#"\n'
+                'include!("../../guanxi-dendrem/src/lib.rs");\n'
+                'macro_rules! close { (""#) => {}; }\n'
+            ),
+            ([("include!", "../../guanxi-dendrem/src/lib.rs")], []),
+        )
+        self.assertEqual(
+            scan(
+                '\ufeff#!/* unterminated shebang\n'
+                '#[path = "../../guanxi-dendrem/src/lib.rs"] pub mod stolen;\n'
+            ),
+            ([("#[path]", "../../guanxi-dendrem/src/lib.rs")], []),
+        )
+
+        # R19-02: Outer+inner or duplicate inner #[path]/#![path] must preserve earlier explicit prefixes
+        # (matching rustc's first-#[path]-wins rule) instead of letting a decoy inner #![path] overwrite them.
+        for dup_src in (
+            '#[path = "real_dir"] mod nested { #![path = "decoy_dir"] #[path = "evil.inc"] pub mod stolen; }',
+            'mod nested { #![path = "real_dir"] #![path = "decoy_dir"] #[path = "evil.inc"] pub mod stolen; }',
+            '#[cfg_attr(all(), path = "real_dir")] mod nested { #![path = "decoy_dir"] #[path = "evil.inc"] pub mod stolen; }',
+            'mod nested { #![cfg_attr(all(), path = "real_dir")] #![path = "decoy_dir"] #[path = "evil.inc"] pub mod stolen; }',
+        ):
+            findings, derrs = scan(dup_src)
+            self.assertEqual(derrs, [], f"Unexpected derrs for {dup_src!r}: {derrs}")
+            paths = [p for _, p in findings]
+            self.assertIn("real_dir/evil.inc", paths, f"real_dir/evil.inc dropped for {dup_src!r}: {findings}")
+            self.assertIn("decoy_dir/evil.inc", paths, f"decoy_dir/evil.inc missing for {dup_src!r}: {findings}")
+
+        # R19-03: File-level inner #![path] / #![cfg_attr(..., path)] on an out-of-line module fails closed.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            src_dir = ws / "crates" / "guanxid" / "src"
+            (src_dir / "secret_dir").mkdir(parents=True, exist_ok=True)
+            (src_dir / "secret_dir" / "evil.inc").write_text(
+                'include!("../../../guanxi-dendrem/src/lib.rs");\n',
+                encoding="utf-8",
+            )
+            (src_dir / "lib.rs").write_text("pub mod foo;\n", encoding="utf-8")
+            (src_dir / "foo.rs").write_text(
+                '#!/* comment */[path = "secret_dir/dummy.rs"]\n'
+                '#[path = "evil.inc"]\n'
+                "pub mod stolen;\n",
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("forbidden file-level inner #[path]" in e and "foo.rs" in e for e in errors),
+                f"Expected file-level inner #![path] fail-closed error, got: {errors}",
+            )
+
+        # R19-04: Windows lexical `nonexistent_dir/../evil.inc` transitive include via inline `mod` must be enqueued.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            src_dir = ws / "crates" / "guanxid" / "src"
+            # Note: `src/ghost/` intentionally does NOT exist on disk!
+            (src_dir / "evil.inc").write_text(
+                'include!("../../guanxi-dendrem/src/lib.rs");\n',
+                encoding="utf-8",
+            )
+            (src_dir / "lib.rs").write_text(
+                'mod ghost { #[path = "../evil.inc"] pub mod stolen; }\n',
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("crates/guanxid/src/evil.inc" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected Windows lexical ghost/../evil.inc transitive escape caught, got: {errors}",
+            )
+
+    def test_r20_shebang_doc_comment_use_group_leading_colon_and_windows_dotdot_symlinks(self) -> None:
+        scan = arch_fitness._crate_boundaries._scan_rust_directives
+
+        # R20-01: Doc comments (`/** */`, `/*! */`, `/*!*/`, `///`, `//!`) after `#!` do NOT form
+        # an inner attribute in `rustc`; line 1 is stripped as a shebang so `[r#"` must not swallow
+        # lines 2+. Conversely, non-doc comments (`/**/`, `/***/`, `/*** */`, `////`, `/* /** */ */`)
+        # DO form a file-level inner attribute and must fail closed on `#![path]`.
+        for sheb_prefix in (
+            '#!/** */[r#"',
+            '#!/*! */[r#"',
+            '#!/*!*/[r#"',
+            '#! /** */[r#"',
+            '#!/* normal *//** doc */[r#"',
+            '#!///doc[r#"',
+            '#!//!doc[r#"',
+        ):
+            src = (
+                f"{sheb_prefix}\n"
+                '#[path = "../../guanxi-dendrem/src/lib.rs"]\n'
+                "pub mod stolen;\n"
+                'include!("../../guanxi-dendrem/src/lib.rs");\n'
+                "use core::include as inc;\n"
+                'const _: [&str; 1] = [r#""#];\n'
+            )
+            findings, derrs = scan(src)
+            self.assertEqual(
+                findings,
+                [
+                    ("#[path]", "../../guanxi-dendrem/src/lib.rs"),
+                    ("include!", "../../guanxi-dendrem/src/lib.rs"),
+                ],
+                f"Shebang doc-comment desync for {sheb_prefix!r}: findings={findings}, derrs={derrs}",
+            )
+            self.assertTrue(any("forbidden use import/alias" in e for e in derrs))
+
+        for inner_attr_src in (
+            '#!/***/[path = "secret/dummy.rs"]\n',
+            '#!/**/[path = "secret/dummy.rs"]\n',
+            '#!/*** */[path = "secret/dummy.rs"]\n',
+            '#!////not-doc\n[path = "secret/dummy.rs"]\n',
+            '#!/* /** */ */[path = "secret/dummy.rs"]\n',
+        ):
+            _, derrs = scan(inner_attr_src)
+            self.assertTrue(
+                any("forbidden file-level inner #[path]" in e for e in derrs),
+                f"Expected file-level inner #[path] failure for {inner_attr_src!r}, got {derrs}",
+            )
+
+        # R20-02: `use {::core::include as inc};` and nested `{...}` with leading `::` must be rejected.
+        for use_src, expected_macro in (
+            ("use {::core::include as inc};", "include"),
+            ("use {{::std::include_str as s}};", "include_str"),
+            ("use {::core::{include_bytes as b}};", "include_bytes"),
+            ("use {::core::include as inc,};", "include"),
+        ):
+            _, derrs = scan(use_src)
+            self.assertTrue(
+                any(f"forbidden use import/alias of built-in macro '{expected_macro}'" in e for e in derrs),
+                f"Expected forbidden use detection for {use_src!r}, got {derrs}",
+            )
+
+        # R20-03 (1): In-crate `include_str!("ghost/../SECRET.TXT")` with missing `ghost/` and symlink `secret.txt`.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            src_dir = ws / "crates" / "guanxid" / "src"
+            self._create_symlink_or_skip(
+                src_dir / "secret.txt",
+                pathlib.Path("../../guanxi-dendrem/src/lib.rs"),
+            )
+            (src_dir / "lib.rs").write_text(
+                '#[cfg(windows)] pub const LEAK: &str = include_str!("ghost/../SECRET.TXT");\n',
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("SECRET.TXT" in e and ("symlink" in e.lower() or "another crate" in e) for e in errors),
+                f"Expected in-crate include_str! ghost/../SECRET.TXT symlink catch, got: {errors}",
+            )
+
+        # R20-03 (2): `fixtures/` `include_str!("ghost/../../../../fixtures/SECRET.TXT")` with symlink `fixtures/secret.txt`.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            self._create_symlink_or_skip(
+                ws / "fixtures" / "secret.txt",
+                pathlib.Path("../crates/guanxi-dendrem/src/lib.rs"),
+            )
+            (ws / "crates" / "guanxid" / "src" / "lib.rs").write_text(
+                '#[cfg(windows)] pub const LEAK: &str = include_str!("ghost/../../../../fixtures/SECRET.TXT");\n',
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("SECRET.TXT" in e and ("symlink" in e.lower() or "outside owning crate" in e) for e in errors),
+                f"Expected fixtures/ ghost/../../../../fixtures/SECRET.TXT symlink catch, got: {errors}",
+            )
+
+        # R20-03 (3): Manifest target `[[bin]] path = "ghost/../evil.inc"` with missing `ghost/` must scan `evil.inc`.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            gx_dir = ws / "crates" / "guanxid"
+            (gx_dir / "evil.inc").write_text(
+                'include!("../guanxi-dendrem/src/lib.rs");\n',
+                encoding="utf-8",
+            )
+            gx_cargo = gx_dir / "Cargo.toml"
+            gx_cargo.write_text(
+                gx_cargo.read_text(encoding="utf-8") + '\n[[bin]]\nname = "pwn"\npath = "ghost/../evil.inc"\n',
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("crates/guanxid/evil.inc" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected manifest target ghost/../evil.inc transitive escape catch, got: {errors}",
+            )
+
+    def test_r21_case_colliding_siblings_and_no_duplicate_lexical_collapse_errors(self) -> None:
+        # R21-01 (unit, works on both case-sensitive Linux and case-insensitive APFS/NTFS):
+        # Verify `_check_noncanonical_in_crate_target` expands ALL casefold-matching sibling
+        # entries rather than stopping at an exact-case or alphabetically-first sibling.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            root_resolved = ws.resolve()
+            crate_resolved = (ws / "crates" / "guanxid").resolve()
+            src_resolved = (crate_resolved / "src").resolve()
+            sub_dir = src_resolved / "sub"
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            evil_inc = sub_dir / "evil.inc"
+            evil_inc.write_text('include!("../../../guanxi-dendrem/src/lib.rs");\n', encoding="utf-8")
+
+            # Simulate a Linux ext4 directory containing both `Sub` (empty decoy) and `sub` (contains `evil.inc`).
+            fake_cache: dict[pathlib.Path, frozenset[str] | None] = {
+                src_resolved: frozenset({"Sub", "sub", "lib.rs"}),
+                src_resolved / "Sub": frozenset({".keep"}),
+                sub_dir: frozenset({"evil.inc"}),
+            }
+            orig_is_dir = arch_fitness._crate_boundaries._safe_is_dir
+            orig_is_sym = arch_fitness._crate_boundaries._safe_is_symlink
+
+            def _mock_is_dir(p: pathlib.Path) -> bool:
+                if p == src_resolved / "Sub":
+                    return True
+                return orig_is_dir(p)
+
+            def _mock_is_sym(p: pathlib.Path) -> bool | None:
+                if p == src_resolved / "Sub":
+                    return False
+                return orig_is_sym(p)
+
+            with (
+                mock.patch("fitness_lib.crate_boundaries._safe_is_dir", side_effect=_mock_is_dir),
+                mock.patch("fitness_lib.crate_boundaries._safe_is_symlink", side_effect=_mock_is_sym),
+            ):
+                for raw_target in ("Sub/evil.inc", "SUB/evil.inc"):
+                    errs: list[str] = []
+                    matched = arch_fitness._crate_boundaries._check_noncanonical_in_crate_target(
+                        root_resolved,
+                        crate_resolved,
+                        src_resolved,
+                        raw_target,
+                        raw_target,
+                        errs,
+                        label="#[path]",
+                        context="crates/guanxid/src/lib.rs",
+                        dir_entries_cache=fake_cache,
+                    )
+                    self.assertEqual(matched, [evil_inc], f"Expected sub/evil.inc matched for {raw_target!r}")
+                    self.assertTrue(
+                        any("non-canonical path casing" in e for e in errs),
+                        f"Expected casing violation for {raw_target!r}, got {errs}",
+                    )
+
+        # R21-01 (end-to-end on case-sensitive filesystems such as Linux ext4).
+        with tempfile.TemporaryDirectory() as tmp:
+            probe_a = pathlib.Path(tmp) / "CaseProbe"
+            probe_b = pathlib.Path(tmp) / "caseprobe"
+            probe_a.mkdir()
+            is_case_sensitive = not probe_b.exists()
+            if is_case_sensitive:
+                ws = copy_minimal_workspace(pathlib.Path(tmp) / "ws")
+                src_dir = ws / "crates" / "guanxid" / "src"
+                (src_dir / "Sub").mkdir(parents=True, exist_ok=True)
+                (src_dir / "Sub" / ".keep").write_text("", encoding="utf-8")
+                (src_dir / "sub").mkdir(parents=True, exist_ok=True)
+                (src_dir / "sub" / "evil.inc").write_text(
+                    'include!("../../../guanxi-dendrem/src/lib.rs");\n',
+                    encoding="utf-8",
+                )
+                (src_dir / "lib.rs").write_text(
+                    '#[cfg(any(windows, target_os = "macos"))]\n'
+                    '#[path = "Sub/evil.inc"] pub mod stolen_a;\n'
+                    '#[cfg(any(windows, target_os = "macos"))]\n'
+                    '#[path = "SUB/evil.inc"] pub mod stolen_b;\n'
+                    '#[cfg(any(windows, target_os = "macos"))]\n'
+                    '#[path = "ghost/../Sub/evil.inc"] pub mod stolen_c;\n',
+                    encoding="utf-8",
+                )
+                errors: list[str] = []
+                with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                    arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+                self.assertTrue(
+                    any("case-colliding sibling entries" in e for e in errors),
+                    f"Expected case-colliding sibling error on ext4, got: {errors}",
+                )
+                self.assertTrue(
+                    any("crates/guanxid/src/sub/evil.inc" in e and "guanxi-dendrem" in e for e in errors),
+                    f"Expected transitive sub/evil.inc escape caught on ext4, got: {errors}",
+                )
+
+        # R21-02: Non-canonical `fixtures/` path, in-crate dir with `..`, and non-canonical symlink with `..`
+        # must each emit exactly ONE error (no double-reporting between raw and lexical-collapse passes).
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            (ws / "fixtures" / "sample.json").write_text("{}\n", encoding="utf-8")
+            gx_dir = ws / "crates" / "guanxid"
+            (gx_dir / "src" / "sub").mkdir(parents=True, exist_ok=True)
+            self._create_symlink_or_skip(
+                gx_dir / "src" / "link.txt",
+                pathlib.Path("../../guanxi-dendrem/src/lib.rs"),
+            )
+            (gx_dir / "Cargo.toml").write_text(
+                (gx_dir / "Cargo.toml").read_text(encoding="utf-8") + '\n[lib]\npath = "src/../SRC"\n',
+                encoding="utf-8",
+            )
+            (gx_dir / "src" / "lib.rs").write_text(
+                'pub const FIX: &str = include_str!("../../../fixtures/SAMPLE.JSON");\n'
+                'pub const LNK: &str = include_str!("../src/LINK.TXT");\n',
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            fix_casing = [e for e in errors if "SAMPLE.JSON" in e and "non-canonical path casing" in e]
+            lib_casing = [e for e in errors if "src/../SRC" in e and "non-canonical path casing" in e]
+            lnk_sym = [e for e in errors if "LINK.TXT" in e and "symlink" in e.lower()]
+            self.assertEqual(len(fix_casing), 1, f"Expected single fixtures casing error, got: {fix_casing}")
+            self.assertEqual(len(lib_casing), 1, f"Expected single manifest dir casing error, got: {lib_casing}")
+            self.assertEqual(len(lnk_sym), 1, f"Expected single symlink error for LINK.TXT, got: {lnk_sym}")
+
+    def test_r22_root_crate_nested_crates_dir_and_fixtures_case_colliding_siblings(self) -> None:
+        # R22-01 (2): In a non-virtual root package, nested `src/crates/evil.rs` must NOT be pruned
+        # by `os.walk` (only repo-root `crates/` is skipped).
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            root_cargo = ws / "Cargo.toml"
+            root_cargo.write_text(
+                '[package]\nname = "root-pkg"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                + root_cargo.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (ws / "src" / "crates").mkdir(parents=True, exist_ok=True)
+            (ws / "src" / "lib.rs").write_text("pub mod crates;\n", encoding="utf-8")
+            (ws / "src" / "crates" / "mod.rs").write_text(
+                'include!("../../crates/guanxi-dendrem/src/lib.rs");\n',
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("src/crates/mod.rs" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected nested src/crates/mod.rs escape in root package to be caught, got: {errors}",
+            )
+
+        # R22-01 (1) on case-sensitive FS (Linux ext4): `Crates/` vs `crates/` and `Target/` vs `target/`
+        # must both be flagged as case-colliding sibling entries.
+        with tempfile.TemporaryDirectory() as tmp:
+            probe_a = pathlib.Path(tmp) / "CaseProbe"
+            probe_b = pathlib.Path(tmp) / "caseprobe"
+            probe_a.mkdir()
+            if not probe_b.exists():
+                ws = copy_minimal_workspace(pathlib.Path(tmp) / "ws")
+                root_cargo = ws / "Cargo.toml"
+                root_cargo.write_text(
+                    '[package]\nname = "root-pkg"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                    + root_cargo.read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+                (ws / "src").mkdir(parents=True, exist_ok=True)
+                (ws / "src" / "lib.rs").write_text(
+                    '#[path = "../Crates/guanxi-dendrem/src/lib.rs"] pub mod stolen;\n',
+                    encoding="utf-8",
+                )
+                (ws / "Crates" / "guanxi-dendrem" / "src").mkdir(parents=True, exist_ok=True)
+                (ws / "Crates" / "guanxi-dendrem" / "src" / "lib.rs").write_text("", encoding="utf-8")
+                (ws / "crates" / "guanxid" / "target").mkdir(parents=True, exist_ok=True)
+                (ws / "crates" / "guanxid" / "Target").mkdir(parents=True, exist_ok=True)
+                errors = []
+                with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                    arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+                self.assertTrue(
+                    any("case-colliding sibling entries" in e and "Crates" in e and "crates" in e for e in errors),
+                    f"Expected Crates/ vs crates/ collision error, got: {errors}",
+                )
+                self.assertTrue(
+                    any("case-colliding sibling entries" in e and "Target" in e and "target" in e for e in errors),
+                    f"Expected Target/ vs target/ collision error, got: {errors}",
+                )
+
+        # R22-02: Exact-case `fixtures/` include_str! (both direct and via Windows `ghost/..` collapse)
+        # must reject any case-colliding sibling along its ancestor chain (`Fixtures/`, `fixtures/Sub/`, `Data.json`).
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            root_resolved = ws.resolve()
+            fix_sub = ws / "fixtures" / "sub"
+            fix_sub.mkdir(parents=True, exist_ok=True)
+            data_file = (fix_sub / "data.json").resolve()
+            data_file.write_text("{}\n", encoding="utf-8")
+            (ws / "crates" / "guanxid" / "src" / "lib.rs").write_text(
+                'pub const A: &str = include_str!("../../../fixtures/sub/data.json");\n'
+                'pub const B: &str = include_str!("ghost/../../../../fixtures/sub/data.json");\n',
+                encoding="utf-8",
+            )
+            orig_list_dir = arch_fitness._crate_boundaries._list_dir_entries_cached
+
+            def _mock_list_dir(d: pathlib.Path, cache: dict) -> frozenset[str] | None:
+                res = orig_list_dir(d, cache)
+                if d.resolve() == (root_resolved / "fixtures") and res is not None:
+                    return res | frozenset({"Sub"})
+                return res
+
+            errors = []
+            with (
+                mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")),
+                mock.patch("fitness_lib.crate_boundaries._list_dir_entries_cached", side_effect=_mock_list_dir),
+            ):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            direct_err = [e for e in errors if "'../../../fixtures/sub/data.json'" in e and "case-colliding" in e]
+            ghost_err = [e for e in errors if "'ghost/../../../../fixtures/sub/data.json'" in e and "case-colliding" in e]
+            self.assertEqual(len(direct_err), 1, f"Expected direct fixtures/ case-collision error, got: {errors}")
+            self.assertEqual(len(ghost_err), 1, f"Expected ghost/.. fixtures/ case-collision error, got: {errors}")
+
+    def test_r23_virtual_root_crates_collisions_traversed_dotdot_and_root_tests_node_modules(self) -> None:
+        # R23-01: Virtual workspace root (`Crates/` vs `crates/`), `crates/` (`Guanxid/` vs `guanxid/`),
+        # and ancestor dirs of `extra_crate_dirs` (`Vendor/` vs `vendor/`) must all be checked for collisions.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            root_resolved = ws.resolve()
+            vendor_pkg = ws / "vendor" / "sub" / "pkg"
+            (vendor_pkg / "src").mkdir(parents=True, exist_ok=True)
+            (vendor_pkg / "Cargo.toml").write_text(
+                '[package]\nname = "vendor-pkg"\nversion = "0.1.0"\nedition = "2021"\n',
+                encoding="utf-8",
+            )
+            (vendor_pkg / "src" / "lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+            root_cargo = ws / "Cargo.toml"
+            root_cargo.write_text(
+                root_cargo.read_text(encoding="utf-8")
+                + '\n[patch.crates-io]\nvendor-pkg = { path = "vendor/sub/pkg" }\n',
+                encoding="utf-8",
+            )
+
+            orig_list_dir = arch_fitness._crate_boundaries._list_dir_entries_cached
+
+            def _mock_list_dir_r23_01(d: pathlib.Path, cache: dict) -> frozenset[str] | None:
+                res = orig_list_dir(d, cache)
+                if res is None:
+                    return None
+                dr = d.resolve()
+                if dr == root_resolved:
+                    return res | frozenset({"Crates"})
+                if dr == root_resolved / "crates":
+                    return res | frozenset({"Guanxid"})
+                if dr == root_resolved / "vendor":
+                    return res | frozenset({"Sub"})
+                return res
+
+            errors: list[str] = []
+            with (
+                mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")),
+                mock.patch("fitness_lib.crate_boundaries._list_dir_entries_cached", side_effect=_mock_list_dir_r23_01),
+            ):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            guanxid_col = [e for e in errors if "'Guanxid' and 'guanxid'" in e]
+            self.assertTrue(
+                any("'Crates' and 'crates'" in e for e in errors),
+                f"Expected virtual root Crates/crates collision error, got: {errors}",
+            )
+            self.assertEqual(
+                len(guanxid_col),
+                1,
+                f"Expected single crates/ Guanxid/guanxid collision error, got: {errors}",
+            )
+            self.assertTrue(
+                any("'Sub' and 'sub'" in e and "vendor/" in e for e in errors),
+                f"Expected extra_crate_dirs ancestor vendor/ Sub/sub collision error, got: {errors}",
+            )
+
+        # R23-02: `..`-collapsed intermediate segments (`../../../fixtures/sub/../safe.json`,
+        # `../../../fixtures/sub/../../crates/guanxid/src/helper.inc`, and manifest target bouncing
+        # through `fixtures/sub/..`) must catch case-colliding `fixtures/Sub` before `..` collapses it.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            root_resolved = ws.resolve()
+            (ws / "fixtures" / "sub").mkdir(parents=True, exist_ok=True)
+            (ws / "fixtures" / "safe.json").write_text("{}\n", encoding="utf-8")
+            gx_dir = ws / "crates" / "guanxid"
+            (gx_dir / "src" / "helper.inc").write_text("pub fn benign() {}\n", encoding="utf-8")
+            (gx_dir / "src" / "lib.rs").write_text(
+                'pub const LEAK: &str = include_str!("../../../fixtures/sub/../safe.json");\n'
+                '#[path = "../../../fixtures/sub/../../crates/guanxid/src/helper.inc"] pub mod helper;\n',
+                encoding="utf-8",
+            )
+            gx_cargo = gx_dir / "Cargo.toml"
+            gx_cargo.write_text(
+                gx_cargo.read_text(encoding="utf-8")
+                + '\n[[bin]]\nname = "bounce"\npath = "../../fixtures/sub/../../crates/guanxid/src/helper.inc"\n',
+                encoding="utf-8",
+            )
+
+            orig_list_dir = arch_fitness._crate_boundaries._list_dir_entries_cached
+
+            def _mock_list_dir_r23_02(d: pathlib.Path, cache: dict) -> frozenset[str] | None:
+                res = orig_list_dir(d, cache)
+                if res is not None and d.resolve() == root_resolved / "fixtures":
+                    return res | frozenset({"Sub"})
+                return res
+
+            errors = []
+            with (
+                mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")),
+                mock.patch("fitness_lib.crate_boundaries._list_dir_entries_cached", side_effect=_mock_list_dir_r23_02),
+            ):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("../../../fixtures/sub/../safe.json" in e and "case-colliding" in e for e in errors),
+                f"Expected traversed fixtures/sub/.. collision catch on include_str!, got: {errors}",
+            )
+            self.assertTrue(
+                any("../../../fixtures/sub/../../crates/guanxid/src/helper.inc" in e and "case-colliding" in e for e in errors),
+                f"Expected traversed fixtures/sub/.. collision catch on #[path], got: {errors}",
+            )
+            self.assertTrue(
+                any("../../fixtures/sub/../../crates/guanxid/src/helper.inc" in e and "case-colliding" in e for e in errors),
+                f"Expected traversed fixtures/sub/.. collision catch on manifest [[bin]].path, got: {errors}",
+            )
+
+        # R23-03: In a non-virtual root package, `tests/node_modules/mod.rs` must NOT be pruned.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            root_cargo = ws / "Cargo.toml"
+            root_cargo.write_text(
+                '[package]\nname = "root-pkg"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                + root_cargo.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (ws / "tests" / "node_modules").mkdir(parents=True, exist_ok=True)
+            (ws / "tests" / "integration.rs").write_text("mod node_modules;\n", encoding="utf-8")
+            (ws / "tests" / "node_modules" / "mod.rs").write_text(
+                'include!("../../crates/guanxi-dendrem/src/lib.rs");\n',
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("tests/node_modules/mod.rs" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected root package tests/node_modules/mod.rs escape to be caught, got: {errors}",
+            )
+
+    def test_r24_out_of_line_mod_into_pruned_dirs_and_nested_root_node_modules_target(self) -> None:
+        # R24-01 (1): Virtual workspace crate `build.rs` with `mod target;` -> `target/mod.rs` escape.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            gx_dir = ws / "crates" / "guanxid"
+            (gx_dir / "target").mkdir(parents=True, exist_ok=True)
+            (gx_dir / "build.rs").write_text("mod target;\nfn main() {}\n", encoding="utf-8")
+            (gx_dir / "target" / "mod.rs").write_text(
+                'include!("../../guanxi-dendrem/src/lib.rs");\n',
+                encoding="utf-8",
+            )
+            errors: list[str] = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("crates/guanxid/target/mod.rs" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected build.rs mod target -> target/mod.rs escape caught, got: {errors}",
+            )
+
+        # R24-01 (2): Inline `#[path = "../target"] pub mod hidden { pub mod leak; }` + nested `mod child;`.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            gx_dir = ws / "crates" / "guanxid"
+            (gx_dir / "target" / "leak").mkdir(parents=True, exist_ok=True)
+            (gx_dir / "src" / "lib.rs").write_text(
+                '#[path = "../target"] pub mod hidden { pub mod leak; }\n',
+                encoding="utf-8",
+            )
+            (gx_dir / "target" / "leak.rs").write_text("pub mod child;\n", encoding="utf-8")
+            (gx_dir / "target" / "leak" / "child.rs").write_text(
+                'include!("../../../guanxi-dendrem/src/lib.rs");\n',
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("crates/guanxid/target/leak/child.rs" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected #[path = '../target'] -> mod leak -> mod child escape caught, got: {errors}",
+            )
+
+        # R24-01 (3): 2-hop `#[path = "../target/entry.rs"]` -> `mod leak;` AND `#[cfg_attr(..., path)] mod target;`.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            gx_dir = ws / "crates" / "guanxid"
+            (gx_dir / "target").mkdir(parents=True, exist_ok=True)
+            (gx_dir / "src" / "lib.rs").write_text(
+                '#[path = "../target/entry.rs"] pub mod entry;\n',
+                encoding="utf-8",
+            )
+            (gx_dir / "target" / "entry.rs").write_text("pub mod leak;\n", encoding="utf-8")
+            (gx_dir / "target" / "leak.rs").write_text(
+                'include!("../../guanxi-dendrem/src/lib.rs");\n',
+                encoding="utf-8",
+            )
+            (gx_dir / "build.rs").write_text(
+                '#[cfg_attr(windows, path = "ok.rs")] mod target;\nfn main() {}\n',
+                encoding="utf-8",
+            )
+            (gx_dir / "ok.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
+            (gx_dir / "target" / "mod.rs").write_text(
+                'include!("../../guanxi-dendrem/src/lib.rs");\n',
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("crates/guanxid/target/leak.rs" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected 2-hop target/entry.rs -> mod leak escape caught, got: {errors}",
+            )
+            self.assertTrue(
+                any("crates/guanxid/target/mod.rs" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected cfg_attr fallback mod target -> target/mod.rs escape caught, got: {errors}",
+            )
+
+        # R24-01 (4): Non-virtual root package `build.rs` (`mod crates;` -> `crates/mod.rs`) and
+        # `#[path = "../apps/guanxi-ui/node_modules"] mod nm { mod leak; }`.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            root_cargo = ws / "Cargo.toml"
+            root_cargo.write_text(
+                '[package]\nname = "root-pkg"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                + root_cargo.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (ws / "build.rs").write_text("mod crates;\nfn main() {}\n", encoding="utf-8")
+            (ws / "crates" / "mod.rs").write_text("pub fn leak() {}\n", encoding="utf-8")
+            ui_nm = ws / "apps" / "guanxi-ui" / "node_modules"
+            ui_nm.mkdir(parents=True, exist_ok=True)
+            (ws / "apps" / "guanxi-ui" / "package.json").write_text("{}\n", encoding="utf-8")
+            (ui_nm / "leak.rs").write_text(
+                'include!("../../../crates/guanxi-dendrem/src/lib.rs");\n',
+                encoding="utf-8",
+            )
+            (ws / "src").mkdir(parents=True, exist_ok=True)
+            (ws / "src" / "lib.rs").write_text(
+                '#[path = "../apps/guanxi-ui/node_modules"] pub mod nm { pub mod leak; }\n',
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("build.rs" in e and "crates/mod.rs" in e for e in errors),
+                f"Expected root build.rs mod crates -> crates/mod.rs violation, got: {errors}",
+            )
+            self.assertTrue(
+                any("apps/guanxi-ui/node_modules/leak.rs" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected pruned apps/guanxi-ui/node_modules/leak.rs escape caught, got: {errors}",
+            )
+
+        # R24-02: Root `[[bin]] path = "apps/guanxi-ui/node_modules/pkg/main.rs"` must prevent pruning
+        # `apps/guanxi-ui/node_modules/` even when `apps/guanxi-ui/package.json` exists with 0 `.rs` files.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = copy_minimal_workspace(pathlib.Path(tmp))
+            root_cargo = ws / "Cargo.toml"
+            root_cargo.write_text(
+                '[package]\nname = "root-pkg"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                '[[bin]]\nname = "evil"\npath = "apps/guanxi-ui/node_modules/pkg/main.rs"\n\n'
+                + root_cargo.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            pkg_dir = ws / "apps" / "guanxi-ui" / "node_modules" / "pkg"
+            pkg_dir.mkdir(parents=True, exist_ok=True)
+            (ws / "apps" / "guanxi-ui" / "package.json").write_text("{}\n", encoding="utf-8")
+            (pkg_dir / "main.rs").write_text("mod leak;\nfn main() {}\n", encoding="utf-8")
+            (pkg_dir / "leak.rs").write_text(
+                'include!("../../../../crates/guanxi-dendrem/src/lib.rs");\n',
+                encoding="utf-8",
+            )
+            errors = []
+            with mock.patch("fitness_lib.crate_boundaries._run_cargo_metadata", return_value=(None, "mocked")):
+                arch_fitness.check_crate_boundaries(ws, errors, cargo_bin="mock-cargo")
+            self.assertTrue(
+                any("apps/guanxi-ui/node_modules/pkg/leak.rs" in e and "guanxi-dendrem" in e for e in errors),
+                f"Expected nested node_modules bin target sibling leak.rs caught, got: {errors}",
             )
 
 

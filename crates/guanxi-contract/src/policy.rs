@@ -1,5 +1,6 @@
 //! Tier-0 policy types (`L0..L4`), monotonic `mint_subgrant`, web taint, and POSIX path helpers.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use schemars::JsonSchema;
@@ -206,6 +207,97 @@ pub fn is_path_within_allowed(target: &str, base: &str) -> bool {
         }
     }
     true
+}
+
+#[derive(Default)]
+struct TrieNode<'a> {
+    children: HashMap<&'a str, usize>,
+    terminal: bool,
+}
+
+/// Iterative arena-backed POSIX segment trie for `O(total_bytes)` path containment checks
+/// with `O(1)` stack usage on insert, lookup, and drop.
+struct AllowedPathTrie<'a> {
+    nodes: Vec<TrieNode<'a>>,
+}
+
+impl<'a> AllowedPathTrie<'a> {
+    fn from_allowed_paths(paths: &'a [String]) -> Self {
+        let mut trie = Self {
+            nodes: vec![TrieNode::default()],
+        };
+        for path in paths {
+            trie.insert(path.as_str());
+        }
+        trie
+    }
+
+    fn insert(&mut self, path: &'a str) {
+        if !is_non_root_posix_path(path) {
+            return;
+        }
+        let mut node_idx = 0usize;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let Some(node) = self.nodes.get(node_idx) else {
+                return;
+            };
+            if node.terminal {
+                return;
+            }
+            let next_idx = match node.children.get(seg) {
+                Some(&existing) => existing,
+                None => {
+                    let idx = self.nodes.len();
+                    self.nodes.push(TrieNode::default());
+                    if let Some(parent) = self.nodes.get_mut(node_idx) {
+                        parent.children.insert(seg, idx);
+                    }
+                    idx
+                }
+            };
+            node_idx = next_idx;
+        }
+        if let Some(node) = self.nodes.get_mut(node_idx) {
+            node.terminal = true;
+        }
+    }
+
+    fn allows(&self, path: &str) -> bool {
+        if !is_non_root_posix_path(path) {
+            return false;
+        }
+        let mut node_idx = 0usize;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let Some(node) = self.nodes.get(node_idx) else {
+                return false;
+            };
+            let Some(&next_idx) = node.children.get(seg) else {
+                return false;
+            };
+            let Some(next) = self.nodes.get(next_idx) else {
+                return false;
+            };
+            if next.terminal {
+                return true;
+            }
+            node_idx = next_idx;
+        }
+        false
+    }
+}
+
+/// Returns `true` iff every path in `child_paths` satisfies [`is_non_root_posix_path`] and lies
+/// within some non-root POSIX path in `parent_paths`, matching pairwise [`is_path_within_allowed`]
+/// in linear `O(total_bytes)` time with `O(1)` stack usage.
+///
+/// Empty `child_paths` always returns `true` (strictest attenuation); empty `parent_paths` allows
+/// only empty `child_paths` (never wildcard).
+pub fn allowed_paths_are_attenuated(child_paths: &[String], parent_paths: &[String]) -> bool {
+    if child_paths.is_empty() {
+        return true;
+    }
+    let trie = AllowedPathTrie::from_allowed_paths(parent_paths);
+    child_paths.iter().all(|p| trie.allows(p.as_str()))
 }
 
 /// Action evaluation envelope submitted to Tier-0 `policy.evaluate`.
@@ -418,15 +510,16 @@ pub fn mint_subgrant(
         }
     }
     // Fail-closed: empty parent.allowed_paths allows only empty req.allowed_paths (never wildcard).
-    for c in &req.allowed_paths {
-        if !parent
-            .allowed_paths
-            .iter()
-            .any(|p| is_path_within_allowed(c, p))
-        {
-            return Err(PolicyError::PathOutsideParentScope {
-                requested_path: c.clone(),
-            });
+    // Uses the shared iterative POSIX segment trie so server-side checks run in O(total_bytes)
+    // time rather than O(P * C) under the guanxid state lock.
+    if !req.allowed_paths.is_empty() {
+        let allowed_trie = AllowedPathTrie::from_allowed_paths(&parent.allowed_paths);
+        for c in &req.allowed_paths {
+            if !allowed_trie.allows(c) {
+                return Err(PolicyError::PathOutsideParentScope {
+                    requested_path: c.clone(),
+                });
+            }
         }
     }
 
@@ -739,6 +832,131 @@ mod tests {
             mint_subgrant(&no_path_parent, &ok_req),
             Err(PolicyError::PathOutsideParentScope { .. })
         ));
+    }
+
+    #[test]
+    fn allowed_paths_trie_matches_pairwise_reference_and_scales_linearly_in_mint_subgrant() {
+        use std::time::{Duration, Instant};
+
+        fn reference_attenuated(child: &[String], parent: &[String]) -> bool {
+            child
+                .iter()
+                .all(|c| parent.iter().any(|p| is_path_within_allowed(c, p)))
+        }
+
+        let parent_sets: Vec<Vec<String>> = vec![
+            vec![],
+            vec!["/".into()],
+            vec!["/repo".into()],
+            vec!["/repo/".into(), "/repo//sub".into()],
+            vec!["/repo/sub".into(), "/repo".into()],
+            vec!["/a/b".into(), "/a/b/c".into(), "/x/y/".into()],
+            vec!["/repo".into(), "/invalid/../path".into()],
+        ];
+        let child_sets: Vec<Vec<String>> = vec![
+            vec![],
+            vec!["/".into()],
+            vec!["/repo".into()],
+            vec!["/repo/".into(), "/repo//sub/file.rs".into()],
+            vec!["/repo-evil".into()],
+            vec!["/repo/sub".into(), "/repo-evil/sub".into()],
+            vec!["/a/b/c/d".into(), "/x/y/z".into()],
+            vec!["/a".into()],
+            vec!["/repo/../etc".into()],
+        ];
+
+        for p_set in &parent_sets {
+            let p_all_valid = p_set.iter().all(|p| is_non_root_posix_path(p));
+            for c_set in &child_sets {
+                let c_all_valid = c_set.iter().all(|c| is_non_root_posix_path(c));
+                let expected = reference_attenuated(c_set, p_set);
+                assert_eq!(
+                    allowed_paths_are_attenuated(c_set, p_set),
+                    expected,
+                    "trie vs pairwise mismatch for child={c_set:?} parent={p_set:?}"
+                );
+
+                // Verify mint_subgrant matches pairwise reference whenever all paths are valid
+                // and rejects symmetrically with InvalidPath when either side has an invalid path.
+                let mut parent_grant = sample_parent_grant();
+                parent_grant.allowed_paths = p_set.clone();
+                let req = SubgrantRequest {
+                    requested_grant_id: "grant-equiv".into(),
+                    max_trust: TrustLevel::L2,
+                    allowed_paths: c_set.clone(),
+                    budget: sample_budget(),
+                    expires_at_ms: parent_grant.expires_at_ms,
+                };
+                match mint_subgrant(&parent_grant, &req) {
+                    Ok(_) => assert!(
+                        p_all_valid && c_all_valid && expected,
+                        "mint_subgrant unexpectedly accepted child={c_set:?} parent={p_set:?}"
+                    ),
+                    Err(PolicyError::InvalidPath { side, .. }) => {
+                        if !p_all_valid {
+                            assert_eq!(side, "parent.allowed_paths");
+                        } else {
+                            assert!(!c_all_valid);
+                            assert_eq!(side, "request.allowed_paths");
+                        }
+                    }
+                    Err(PolicyError::PathOutsideParentScope { requested_path }) => {
+                        assert!(p_all_valid && c_all_valid && !expected);
+                        assert!(
+                            !p_set
+                                .iter()
+                                .any(|p| is_path_within_allowed(&requested_path, p)),
+                            "reported path must actually be outside parent scope"
+                        );
+                    }
+                    Err(other) => panic!("unexpected PolicyError: {other:?}"),
+                }
+            }
+        }
+
+        // Large directory stress test directly through mint_subgrant: 2,000 parent dirs x 50,000
+        // child dirs hitting the last parent entry (worst case for O(P * C) pairwise loops).
+        let parent_2k: Vec<String> = (0..2_000)
+            .map(|i| format!("/workspace/svc-{i:04}"))
+            .collect();
+        let mut child_50k: Vec<String> = vec!["/workspace/svc-1999/sub/file".to_owned(); 50_000];
+        let mut big_parent = sample_parent_grant();
+        big_parent.allowed_paths = parent_2k;
+        let big_req = SubgrantRequest {
+            requested_grant_id: "grant-big-ok".into(),
+            max_trust: TrustLevel::L2,
+            allowed_paths: child_50k.clone(),
+            budget: sample_budget(),
+            expires_at_ms: big_parent.expires_at_ms,
+        };
+        let t0 = Instant::now();
+        assert!(mint_subgrant(&big_parent, &big_req).is_ok());
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "2k x 50k mint_subgrant took too long: {:?}",
+            t0.elapsed()
+        );
+
+        if let Some(last) = child_50k.last_mut() {
+            *last = "/workspace/svc-2000/sub/file".to_owned();
+        }
+        let big_req_err = SubgrantRequest {
+            requested_grant_id: "grant-big-err".into(),
+            max_trust: TrustLevel::L2,
+            allowed_paths: child_50k,
+            budget: sample_budget(),
+            expires_at_ms: big_parent.expires_at_ms,
+        };
+        let t1 = Instant::now();
+        assert!(matches!(
+            mint_subgrant(&big_parent, &big_req_err),
+            Err(PolicyError::PathOutsideParentScope { .. })
+        ));
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "2k x 50k negative mint_subgrant took too long: {:?}",
+            t1.elapsed()
+        );
     }
 
     #[test]

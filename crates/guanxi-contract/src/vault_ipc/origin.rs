@@ -1,5 +1,31 @@
 //! Canonical lowercase HTTPS DNS origin validation with RFC 6761/6762/8375 special-use TLD
-//! rejection and pure-`std` RFC 3492 Punycode label checking.
+//! rejection and pure-`std` RFC 3492 + RFC 5891 IDNA subset validation (Unicode 16.0.0).
+//!
+//! # Supported IDNA subset (Gate 1, pure-`std`)
+//! - Exact RFC 3492 bootstring decoding of `xn--<body>` A-labels (`<= 63` decoded scalars,
+//!   non-empty basic prefix before `-`, at least one non-ASCII scalar, overflow-safe arithmetic).
+//! - RFC 5891 §4.2.3.1 hyphen rules: rejects leading/trailing `-` and `--` at positions 3..=4
+//!   on both raw non-`xn--` ASCII labels and decoded Unicode U-labels.
+//! - RFC 5891 §4.2.3.2 leading combining marks: rejects any decoded U-label whose first scalar
+//!   is in Unicode 16.0.0 General Category `M` (`Mn`, `Mc`, `Me`, e.g. `xn--a-wbb.example`).
+//! - RFC 5891 §4.2.3.1 Unicode Normalization Form C (UAX #15): rejects non-NFC U-labels
+//!   (decomposed combining sequences like `xn--e-xbb.example`, canonical singletons/exclusions
+//!   like `U+212B`, non-canonically-ordered marks, decomposed Hangul Jamo, and re-orderable
+//!   precomposed+mark pairs such as `é + U+0323`).
+//! - Rejects decoded DNS label separators (`.`, `U+3002`, `U+FF0E`, `U+FF61`), uppercase /
+//!   titlecase / case-folding non-canonical code points (`ch.is_uppercase() || ch.to_lowercase() != ch`),
+//!   control/whitespace characters, Unicode non-characters, Private Use Area, `170/170 Cf` format
+//!   characters, variation selectors, tag characters, and invisible fillers.
+//!
+//! # Explicit non-goals / deferred checks (tracked for S1 full IDNA evaluation)
+//! - Full RFC 5892 `DISALLOWED`/`UNASSIGNED` character class tables (beyond the blocked
+//!   control/invisible/PUA/uppercase/non-NFC/label-separator sets), full Unicode `CaseFolding`
+//!   edge cases not caught by `is_uppercase() || to_lowercase() != ch` (e.g., lowercase Cherokee
+//!   `U+13F8..=U+13FD` / `U+AB70..=U+ABBF`, `U+017F`, `U+00B5`; note uppercase Cherokee
+//!   `U+13A0..=U+13F5` is already rejected by `is_uppercase()`), RFC 5893 Bidi mixing rules
+//!   within a single label, and RFC 5892 Appendix A `CONTEXTO` rules (`CONTEXTJ` ZWJ/ZWNJ are
+//!   already unconditionally rejected as `Cf`, stricter than RFC 5892).
+//! - Public Suffix List (PSL) registrable-domain boundaries (belongs to Tier-0 `guanxid`).
 
 /// Special-use DNS suffixes forbidden as canonical Vault/TOFU destinations.
 ///
@@ -25,7 +51,12 @@ const FORBIDDEN_SPECIAL_TLDS: [&str; 6] = [
 ///   `.example` and `.example.com` valid;
 /// - strict RFC 3696 / ICANN TLD rule (all-alpha `>= 2` or valid Punycode `xn--...`), blocking
 ///   decimal/octal/hex IPv4 smuggling (`127.0.0.1`, `0177.0.0.1`, `0x7f.0x0.0x0.0x1`) and IPv6
-///   literals (`[::1]`).
+///   literals (`[::1]`);
+/// - pure-`std` Unicode 16.0.0 IDNA subset on `xn--` labels: RFC 3492 decoding, RFC 5891
+///   edge-hyphen/R-LDH rules, RFC 5891 §4.2.3.2 leading combining mark (`Mn`/`Mc`/`Me`) rejection,
+///   exact UAX #15 NFC normalization check, lowercase/label-separator enforcement, and blocking of
+///   controls, whitespace, non-characters, PUA, `Cf`, variation selectors, and invisible fillers
+///   (full RFC 5892/5893/PSL deferred to S1).
 ///
 /// ```
 /// use guanxi_contract::vault_ipc::is_canonical_https_origin;
@@ -240,9 +271,14 @@ fn is_valid_punycode_body(puny_body: &str) -> bool {
             || (0xFDD0..=0xFDEF).contains(&n)
             || (n & 0xFFFE) == 0xFFFE
             || super::is_invisible_or_format_char(ch)
+            || ch.is_uppercase()
+            || ch.to_lowercase().ne(std::iter::once(ch))
             || matches!(
                 ch,
-                '\u{2065}'
+                '.' | '\u{2065}'
+                    | '\u{3002}'
+                    | '\u{FF0E}'
+                    | '\u{FF61}'
                     | '\u{E000}'..='\u{F8FF}'
                     | '\u{FFFC}'..='\u{FFFD}'
                     | '\u{F0000}'..='\u{FFFFD}'
@@ -262,12 +298,15 @@ fn is_valid_punycode_body(puny_body: &str) -> bool {
         output_len = len_plus_one;
     }
 
-    // RFC 5891 §4.2.3.1: decoded U-label must not start or end with '-' or have "--" at 3..=4.
+    // RFC 5891 §4.2.3.1 (edge hyphens, R-LDH "--" at 3..=4, NFC) & §4.2.3.2 (leading combining mark).
+    let label_chars = &decoded[..output_len];
     saw_non_ascii
         && output_len > 0
-        && decoded[0] != '-'
-        && decoded[output_len - 1] != '-'
-        && !(output_len >= 4 && decoded[2] == '-' && decoded[3] == '-')
+        && label_chars[0] != '-'
+        && label_chars[output_len - 1] != '-'
+        && !(output_len >= 4 && label_chars[2] == '-' && label_chars[3] == '-')
+        && !super::idna_tables::is_combining_mark(label_chars[0])
+        && super::idna_tables::is_nfc_label(label_chars)
 }
 
 #[cfg(test)]
@@ -289,6 +328,11 @@ mod tests {
             "https://xn---1-kmcq.example",   // рф-1 (leading basic '-')
             "https://xn---1-pt3c.example",   // 例-1 (leading basic '-')
             "https://xn---1-0p7k.example",   // 한-1 (leading basic '-')
+            "https://xn--9ca.example",       // é.example (canonical NFC U+00E9)
+            "https://xn--qlg.example",       // ệ.example (canonical NFC U+1EC7)
+            "https://xn--o39a.example",      // 가.example (canonical NFC Hangul syllable)
+            "https://xn--3e0b707e.example",  // 한국.example (canonical NFC Hangul)
+            "https://xn--strae-oqa.example", // straße.example (IDNA2008 lowercase ß)
         ] {
             assert!(
                 is_canonical_https_origin(good),
@@ -350,39 +394,51 @@ mod tests {
             "https://xn--cbs0qw.com",
             "https://xn--wkx0bs9js.com",
             long_puny_bad.as_str(),
-            "https://xn--a.com",        // U+0080 control char
-            "https://xn--aa.com",       // control char
-            "https://xn--1ug.com",      // U+200D ZWJ
-            "https://xn--a-dmc.com",    // U+061C Arabic Letter Mark
-            "https://xn--a-vca.com",    // U+00AD Soft Hyphen
-            "https://xn--a-4ba.com",    // U+00A0 NBSP
-            "https://xn--a-egb.com",    // U+034F Combining Grapheme Joiner
-            "https://xn--a-3bh.com",    // U+115F Hangul Choseong Filler
-            "https://xn--a-5bh.com",    // U+1160 Hangul Jungseong Filler
-            "https://xn--a-qyj.com",    // U+17B4 Khmer Vowel Inherent Aq
-            "https://xn--a-syj.com",    // U+17B5 Khmer Vowel Inherent Aa
-            "https://xn--a-v3j.com",    // U+180E Mongolian Vowel Separator
-            "https://xn--a-ein.com",    // U+2028 Line Separator
-            "https://xn--a-53t.com",    // U+3000 Ideographic Space
-            "https://xn--a-ipu.com",    // U+3164 Hangul Filler
-            "https://xn--a-fw0i.com",   // U+FFA0 Halfwidth Hangul Filler
-            "https://xn--a-w49h.com",   // U+FDD0 non-character
-            "https://xn--a-s10i.com",   // U+FFFE non-character
-            "https://xn--a-p17s.com",   // U+1FFFE non-character
-            "https://xn--a-4rq.com",    // U+2800 Braille Pattern Blank
-            "https://xn--a-i89h.com",   // U+FE0F Variation Selector-16
-            "https://xn--a-u011m.com",  // U+E0001 Language Tag
-            "https://xn--a-m211m.com",  // U+E0020 Tag Space
-            "https://xn--a-fg21m.com",  // U+E0100 Variation Selector-17
-            "https://xn--a-i10i.com",   // U+FFF9 Interlinear Annotation Anchor
-            "https://xn--a-q10i.com",   // U+FFFD Replacement Character
-            "https://xn--a-rkc.com",    // U+0600 Arabic Number Sign
-            "https://xn--a-dk8q.com",   // U+1D159 Musical Symbol Null Notehead
-            "https://xn--a-so7g.com",   // U+E000 Private Use Area
-            "https://xn--a-g47h.com",   // U+F8FF Private Use Area
-            "https://xn--a-p081n.com",  // U+F0000 Supplementary Private Use Area-A
-            "https://xn--a-d023p.com",  // U+10FFFD Supplementary Private Use Area-B
-            "https://\u{0430}pple.com", // Cyrillic 'а' homoglyph
+            "https://xn--a.com",              // U+0080 control char
+            "https://xn--aa.com",             // control char
+            "https://xn--1ug.com",            // U+200D ZWJ
+            "https://xn--a-dmc.com",          // U+061C Arabic Letter Mark
+            "https://xn--a-vca.com",          // U+00AD Soft Hyphen
+            "https://xn--a-4ba.com",          // U+00A0 NBSP
+            "https://xn--a-egb.com",          // U+034F Combining Grapheme Joiner
+            "https://xn--a-3bh.com",          // U+115F Hangul Choseong Filler
+            "https://xn--a-5bh.com",          // U+1160 Hangul Jungseong Filler
+            "https://xn--a-qyj.com",          // U+17B4 Khmer Vowel Inherent Aq
+            "https://xn--a-syj.com",          // U+17B5 Khmer Vowel Inherent Aa
+            "https://xn--a-v3j.com",          // U+180E Mongolian Vowel Separator
+            "https://xn--a-ein.com",          // U+2028 Line Separator
+            "https://xn--a-53t.com",          // U+3000 Ideographic Space
+            "https://xn--a-ipu.com",          // U+3164 Hangul Filler
+            "https://xn--a-fw0i.com",         // U+FFA0 Halfwidth Hangul Filler
+            "https://xn--a-w49h.com",         // U+FDD0 non-character
+            "https://xn--a-s10i.com",         // U+FFFE non-character
+            "https://xn--a-p17s.com",         // U+1FFFE non-character
+            "https://xn--a-4rq.com",          // U+2800 Braille Pattern Blank
+            "https://xn--a-i89h.com",         // U+FE0F Variation Selector-16
+            "https://xn--a-u011m.com",        // U+E0001 Language Tag
+            "https://xn--a-m211m.com",        // U+E0020 Tag Space
+            "https://xn--a-fg21m.com",        // U+E0100 Variation Selector-17
+            "https://xn--a-i10i.com",         // U+FFF9 Interlinear Annotation Anchor
+            "https://xn--a-q10i.com",         // U+FFFD Replacement Character
+            "https://xn--a-rkc.com",          // U+0600 Arabic Number Sign
+            "https://xn--a-dk8q.com",         // U+1D159 Musical Symbol Null Notehead
+            "https://xn--a-so7g.com",         // U+E000 Private Use Area
+            "https://xn--a-g47h.com",         // U+F8FF Private Use Area
+            "https://xn--a-p081n.com",        // U+F0000 Supplementary Private Use Area-A
+            "https://xn--a-d023p.com",        // U+10FFFD Supplementary Private Use Area-B
+            "https://\u{0430}pple.com",       // Cyrillic 'а' homoglyph
+            "https://xn--a-wbb.example", // leading Mn combining mark U+0301 + 'a' (RFC 5891 §4.2.3.2)
+            "https://xn--a-5wd.example", // leading Mc spacing combining mark U+093E + 'a'
+            "https://xn--a-psn.example", // leading Me enclosing combining mark U+20DD + 'a'
+            "https://xn--e-xbb.example", // non-NFC decomposed 'e' + U+0301 (RFC 5891 §4.2.3.1)
+            "https://xn--9ca45i.example", // non-NFC precomposed 'é' + U+0323 (reorders to ẹ + U+0301)
+            "https://xn--72g.example",    // non-NFC singleton U+212B ANGSTROM SIGN
+            "https://xn--ypd8q.example",  // non-NFC decomposed Hangul Jamo U+1100 + U+1161
+            "https://xn--dca.example",    // uppercase U+00C9 ('É') in Punycode U-label
+            "https://xn--pple-fr20c.example", // Unicode Lu mathematical bold '𝐀' + "pple"
+            "https://xn--a-tun.example",  // Unicode Lu double-struck capital 'ℂ' + 'a'
+            "https://xn--a-unb.example",  // Unicode Lu Greek upsilon with hook 'ϒ' + 'a'
+            "https://xn--ab-r13a.example", // ideographic full stop U+3002 inside label
         ] {
             assert!(
                 !is_canonical_https_origin(bad),

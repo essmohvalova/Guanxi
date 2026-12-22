@@ -7,7 +7,8 @@ use guanxi_contract::capability::CapabilityInvocation;
 use guanxi_contract::memory_otel::{MemoryDecayClass, MemoryEntry, MemoryTier};
 use guanxi_contract::mesh_ops::{FencingEpoch, LeaseScope, PeerRevokeCommand};
 use guanxi_contract::policy::{
-    is_non_root_posix_path, is_path_within_allowed, BudgetEnvelope, SubgrantRequest, TrustLevel,
+    allowed_paths_are_attenuated, is_non_root_posix_path, is_path_within_allowed, BudgetEnvelope,
+    SubgrantRequest, TrustLevel,
 };
 use guanxi_contract::rpc::{
     AcquireLeaseRequest, ConfirmT2Request, MemoryQueryRequest, MintSubgrantParams,
@@ -18,7 +19,6 @@ use guanxi_contract::vault_ipc::{VaultMode, VaultRef, VaultResolveRequest};
 use guanxi_contract::MAX_SAFE_JS_INT;
 
 use super::{sample_action_envelope, sample_task_spec, spawn_scripted_results};
-use crate::rpc_client::client::allowed_paths_are_attenuated;
 use crate::rpc_client::error::ClientError;
 use crate::rpc_client::validation::validate_result_shape;
 use crate::rpc_client::GuanxidRpcClient;
@@ -1780,4 +1780,115 @@ fn allowed_path_trie_matches_reference_edge_cases_and_scales_linearly() {
         elapsed_err < Duration::from_secs(2),
         "2k x 50k negative allowed_paths_are_attenuated took too long: {elapsed_err:?}"
     );
+}
+
+#[test]
+fn tcp_get_handoff_and_list_capabilities_enforce_contract_validators() {
+    let valid_equal_cycles = serde_json::json!({
+        "task_id": "task-cycles",
+        "from_cycle": 2,
+        "to_cycle": 2,
+        "compaction": {"original_tokens": 100, "compacted_tokens": 50, "preserved_requirements_count": 1},
+        "fencing_epoch": 1
+    });
+    let valid_increasing_cycles = serde_json::json!({
+        "task_id": "task-cycles",
+        "from_cycle": 2,
+        "to_cycle": 3,
+        "compaction": {"original_tokens": 100, "compacted_tokens": 50, "preserved_requirements_count": 1},
+        "fencing_epoch": 1
+    });
+    let invalid_decreasing_cycles = serde_json::json!({
+        "task_id": "task-cycles",
+        "from_cycle": 3,
+        "to_cycle": 2,
+        "compaction": {"original_tokens": 100, "compacted_tokens": 50, "preserved_requirements_count": 1},
+        "fencing_epoch": 1
+    });
+    let invalid_cap_id = serde_json::json!({
+        "capabilities": [{
+            "capability_id": "--exec-CANARY-CAP",
+            "version": "0.9.0",
+            "description": "bad flag-like id",
+            "scope": "user_plugin",
+            "required_trust": "L0",
+            "egress_allowlist": [],
+            "entrypoint": "guanxi cap run bad"
+        }]
+    });
+    let invalid_cap_egress = serde_json::json!({
+        "capabilities": [{
+            "capability_id": "mock.ok",
+            "version": "0.9.0",
+            "description": "bad egress entry",
+            "scope": "user_plugin",
+            "required_trust": "L0",
+            "egress_allowlist": ["  CANARY-EGRESS  "],
+            "entrypoint": "guanxi cap run mock.ok"
+        }]
+    });
+    let valid_caps = serde_json::json!({
+        "capabilities": [{
+            "capability_id": "mock.echo",
+            "version": "0.9.0",
+            "description": "valid cap",
+            "scope": "user_plugin",
+            "required_trust": "L0",
+            "egress_allowlist": ["api.example.com"],
+            "entrypoint": "guanxi cap run mock.echo --json"
+        }]
+    });
+
+    let (addr, handle) = spawn_scripted_results(vec![
+        valid_equal_cycles,
+        valid_increasing_cycles,
+        invalid_decreasing_cycles,
+        invalid_cap_id,
+        invalid_cap_egress,
+        valid_caps,
+    ]);
+
+    let mut client = GuanxidRpcClient::connect_tcp(addr, Duration::from_secs(2)).expect("connect");
+    let task_id = TaskId::new("task-cycles").expect("task id");
+
+    let eq = client
+        .get_handoff(&task_id)
+        .expect("from_cycle == to_cycle must be accepted");
+    assert_eq!(eq.from_cycle, 2);
+    assert_eq!(eq.to_cycle, 2);
+
+    let inc = client
+        .get_handoff(&task_id)
+        .expect("from_cycle < to_cycle must be accepted");
+    assert_eq!(inc.from_cycle, 2);
+    assert_eq!(inc.to_cycle, 3);
+
+    let err_cycles = client
+        .get_handoff(&task_id)
+        .expect_err("from_cycle > to_cycle must be rejected by HandoffEnvelope::validate()");
+    assert!(matches!(err_cycles, ClientError::Serialization(_)));
+    assert!(client.is_open());
+
+    let err_cap_id = client
+        .list_capabilities()
+        .expect_err("flag-like capability_id must fail CapabilityManifest::validate()");
+    assert!(matches!(err_cap_id, ClientError::Serialization(_)));
+    assert!(!format!("{err_cap_id} | {err_cap_id:?}").contains("CANARY-CAP"));
+    assert!(client.is_open());
+
+    let err_cap_egress = client
+        .list_capabilities()
+        .expect_err("untrimmed egress_allowlist entry must fail CapabilityManifest::validate()");
+    assert!(matches!(err_cap_egress, ClientError::Serialization(_)));
+    assert!(!format!("{err_cap_egress} | {err_cap_egress:?}").contains("CANARY-EGRESS"));
+    assert!(client.is_open());
+
+    let ok_caps = client
+        .list_capabilities()
+        .expect("valid capabilities list must succeed");
+    assert_eq!(ok_caps.capabilities.len(), 1);
+    assert_eq!(ok_caps.capabilities[0].capability_id, "mock.echo");
+    assert!(client.is_open());
+
+    handle.join().expect("server thread join");
 }

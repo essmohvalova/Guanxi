@@ -2,6 +2,7 @@
 //! and deterministic `BANK_CARD_DENY` detection (`ADR-0002`, `ADR-0004`).
 
 mod bank_card;
+mod idna_tables;
 mod origin;
 
 pub use bank_card::{contains_bank_card_input, is_sensitive_card_field};

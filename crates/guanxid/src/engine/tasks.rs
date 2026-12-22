@@ -16,14 +16,18 @@ use guanxi_contract::task_handoff::{
 use guanxi_contract::{is_js_safe_u64, MAX_SAFE_JS_INT};
 
 use super::state::{
-    check_ok_response_fits, estimate_journal_entry_bytes, estimate_task_record_bytes,
+    check_result_budget_fits, estimate_journal_entry_bytes, estimate_task_record_bytes,
     fencing_conflict_error, governor_paused_error, now_unix_ms, validate_identifier, MockState,
     MockTask, MAX_IDENTIFIER_LEN,
 };
 use super::MockEngine;
 
-impl TaskHandoffPort for MockEngine {
-    fn create_task(&self, spec: TaskSpec) -> Result<TaskRecord, PortError> {
+impl MockEngine {
+    pub(crate) fn create_task_with_budget(
+        &self,
+        spec: TaskSpec,
+        result_budget: Option<usize>,
+    ) -> Result<TaskRecord, PortError> {
         let mut state = self.lock_state()?;
         if state.governor_paused {
             return Err(governor_paused_error());
@@ -74,7 +78,8 @@ impl TaskHandoffPort for MockEngine {
 
         // Pre-check projected Ok response AND worst-case TaskStatusUpdated AG-UI events
         // (longest state `PausedByGovernor` + max JS-safe epoch) BEFORE mutating state.
-        check_ok_response_fits(
+        check_result_budget_fits(
+            result_budget,
             |w| serde_json::to_writer(w, &record),
             "task.create response exceeds MAX_FRAME_BYTES",
         )?;
@@ -112,7 +117,11 @@ impl TaskHandoffPort for MockEngine {
         Ok(record)
     }
 
-    fn append_journal(&self, entry: TaskJournalEntry) -> Result<AppendJournalAck, PortError> {
+    pub(crate) fn append_journal_with_budget(
+        &self,
+        entry: TaskJournalEntry,
+        result_budget: Option<usize>,
+    ) -> Result<AppendJournalAck, PortError> {
         let mut state = self.lock_state()?;
         if state.governor_paused {
             return Err(governor_paused_error());
@@ -185,7 +194,8 @@ impl TaskHandoffPort for MockEngine {
         }
 
         // Pre-check ack response and ALL AG-UI events before mutating task or sequence counters.
-        check_ok_response_fits(
+        check_result_budget_fits(
+            result_budget,
             |w| serde_json::to_writer(w, &ack),
             "task.append_journal response exceeds MAX_FRAME_BYTES",
         )?;
@@ -258,6 +268,113 @@ impl TaskHandoffPort for MockEngine {
         }
 
         Ok(ack)
+    }
+
+    pub(crate) fn acquire_lease_with_budget(
+        &self,
+        req: &AcquireLeaseRequest,
+        result_budget: Option<usize>,
+    ) -> Result<LeaseGrant, PortError> {
+        let mut state = self.lock_state()?;
+        if state.governor_paused {
+            return Err(governor_paused_error());
+        }
+        validate_identifier("task_id", req.task_id.as_str(), MAX_IDENTIFIER_LEN)?;
+
+        let (grant, next_state, next_epoch, should_emit) = {
+            let task = state
+                .tasks
+                .get(&req.task_id)
+                .ok_or_else(|| PortError::new(RpcErrorCode::NOT_FOUND, "task not found"))?;
+            let prev_state = task.record.state;
+            let next_state =
+                if matches!(prev_state, TaskState::Pending | TaskState::PausedByGovernor) {
+                    TaskState::Running
+                } else {
+                    prev_state
+                };
+
+            match req.scope {
+                LeaseScope::LocalSingleNode => {
+                    let epoch = task.record.fencing_epoch;
+                    (
+                        LeaseGrant {
+                            task_id: req.task_id.clone(),
+                            scope: req.scope,
+                            fencing_epoch: epoch,
+                            granted_at_ms: now_unix_ms(),
+                        },
+                        next_state,
+                        epoch,
+                        next_state != prev_state,
+                    )
+                }
+                LeaseScope::FleetLinearizable => {
+                    if req.expected_epoch != Some(task.record.fencing_epoch) {
+                        return Err(fencing_conflict_error(task.record.fencing_epoch));
+                    }
+                    let next_epoch = task.record.fencing_epoch.next().ok_or_else(|| {
+                        PortError::new(
+                            RpcErrorCode::INTERNAL_ERROR,
+                            "fencing epoch counter overflow",
+                        )
+                    })?;
+                    (
+                        LeaseGrant {
+                            task_id: req.task_id.clone(),
+                            scope: req.scope,
+                            fencing_epoch: next_epoch,
+                            granted_at_ms: now_unix_ms(),
+                        },
+                        next_state,
+                        next_epoch,
+                        true,
+                    )
+                }
+            }
+        };
+
+        check_result_budget_fits(
+            result_budget,
+            |w| serde_json::to_writer(w, &grant),
+            "task.acquire_lease response exceeds MAX_FRAME_BYTES",
+        )?;
+        let prepared_event = if should_emit {
+            let seq = state.peek_checked_event_seq(0)?;
+            state.prepare_checked_agui_event(
+                AgUiEvent::TaskStatusUpdated {
+                    task_id: req.task_id.clone(),
+                    state: next_state,
+                    fencing_epoch: next_epoch,
+                },
+                seq,
+            )?
+        } else {
+            None
+        };
+
+        {
+            let state_ref = &mut *state;
+            if let Some(task) = state_ref.tasks.get_mut(&req.task_id) {
+                task.record.fencing_epoch = next_epoch;
+                MockState::set_task_state(&mut state_ref.active_workers, task, next_state);
+            }
+        }
+        if let Some(stored) = prepared_event {
+            state.push_prepared_agui_event(stored);
+        }
+
+        Ok(grant)
+    }
+}
+
+impl TaskHandoffPort for MockEngine {
+    fn create_task(&self, spec: TaskSpec) -> Result<TaskRecord, PortError> {
+        self.create_task_with_budget(spec, crate::rpc::default_ok_result_byte_budget())
+    }
+
+    fn append_journal(&self, entry: TaskJournalEntry) -> Result<AppendJournalAck, PortError> {
+        self.append_journal_with_budget(entry, crate::rpc::default_ok_result_byte_budget())
     }
 
     fn get_handoff(&self, task_id: &TaskId) -> Result<HandoffEnvelope, PortError> {
@@ -369,94 +486,6 @@ impl TaskHandoffPort for MockEngine {
     }
 
     fn acquire_lease(&self, req: &AcquireLeaseRequest) -> Result<LeaseGrant, PortError> {
-        let mut state = self.lock_state()?;
-        if state.governor_paused {
-            return Err(governor_paused_error());
-        }
-        validate_identifier("task_id", req.task_id.as_str(), MAX_IDENTIFIER_LEN)?;
-
-        let (grant, next_state, next_epoch, should_emit) = {
-            let task = state
-                .tasks
-                .get(&req.task_id)
-                .ok_or_else(|| PortError::new(RpcErrorCode::NOT_FOUND, "task not found"))?;
-            let prev_state = task.record.state;
-            let next_state =
-                if matches!(prev_state, TaskState::Pending | TaskState::PausedByGovernor) {
-                    TaskState::Running
-                } else {
-                    prev_state
-                };
-
-            match req.scope {
-                LeaseScope::LocalSingleNode => {
-                    let epoch = task.record.fencing_epoch;
-                    (
-                        LeaseGrant {
-                            task_id: req.task_id.clone(),
-                            scope: req.scope,
-                            fencing_epoch: epoch,
-                            granted_at_ms: now_unix_ms(),
-                        },
-                        next_state,
-                        epoch,
-                        next_state != prev_state,
-                    )
-                }
-                LeaseScope::FleetLinearizable => {
-                    if req.expected_epoch != Some(task.record.fencing_epoch) {
-                        return Err(fencing_conflict_error(task.record.fencing_epoch));
-                    }
-                    let next_epoch = task.record.fencing_epoch.next().ok_or_else(|| {
-                        PortError::new(
-                            RpcErrorCode::INTERNAL_ERROR,
-                            "fencing epoch counter overflow",
-                        )
-                    })?;
-                    (
-                        LeaseGrant {
-                            task_id: req.task_id.clone(),
-                            scope: req.scope,
-                            fencing_epoch: next_epoch,
-                            granted_at_ms: now_unix_ms(),
-                        },
-                        next_state,
-                        next_epoch,
-                        true,
-                    )
-                }
-            }
-        };
-
-        check_ok_response_fits(
-            |w| serde_json::to_writer(w, &grant),
-            "task.acquire_lease response exceeds MAX_FRAME_BYTES",
-        )?;
-        let prepared_event = if should_emit {
-            let seq = state.peek_checked_event_seq(0)?;
-            state.prepare_checked_agui_event(
-                AgUiEvent::TaskStatusUpdated {
-                    task_id: req.task_id.clone(),
-                    state: next_state,
-                    fencing_epoch: next_epoch,
-                },
-                seq,
-            )?
-        } else {
-            None
-        };
-
-        {
-            let state_ref = &mut *state;
-            if let Some(task) = state_ref.tasks.get_mut(&req.task_id) {
-                task.record.fencing_epoch = next_epoch;
-                MockState::set_task_state(&mut state_ref.active_workers, task, next_state);
-            }
-        }
-        if let Some(stored) = prepared_event {
-            state.push_prepared_agui_event(stored);
-        }
-
-        Ok(grant)
+        self.acquire_lease_with_budget(req, crate::rpc::default_ok_result_byte_budget())
     }
 }

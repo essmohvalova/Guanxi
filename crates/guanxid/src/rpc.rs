@@ -19,8 +19,7 @@ use guanxi_contract::mesh_ops::PeerRevokeCommand;
 use guanxi_contract::parse_json_unique;
 use guanxi_contract::policy::ActionEnvelope;
 use guanxi_contract::ports::{
-    AgUiPort, CapabilityPort, GovernorPort, MemoryPort, MeshOpsPort, PolicyPort, PortError,
-    TaskHandoffPort, VaultPort,
+    AgUiPort, CapabilityPort, GovernorPort, MemoryPort, PortError, TaskHandoffPort,
 };
 use guanxi_contract::rpc::{
     validate_method_params_shape, AcquireLeaseRequest, ConfirmT2Request, MemoryQueryRequest,
@@ -157,20 +156,39 @@ where
     Some(writer.into_vec())
 }
 
-/// Returns `true` iff `{"jsonrpc":"2.0","id":<id>,"result":<result>}\n` fits in `MAX_FRAME_BYTES`
+/// Computes the exact remaining byte budget for the serialized JSON `"result"` value inside
+/// `{"jsonrpc":"2.0","id":<id>,"result":<result>}\n` under [`MAX_FRAME_BYTES`].
+///
+/// Accounts for JSON-escaping of `RpcId::String`, the JSON-RPC 2.0 envelope, and trailing `\n`.
+/// Returns `None` if the envelope alone already exceeds `MAX_FRAME_BYTES`.
+pub(crate) fn ok_result_byte_budget(id: Option<&RpcId>) -> Option<usize> {
+    let mut counter = CountWriter::new(MAX_FRAME_BYTES);
+    counter.write_all(br#"{"jsonrpc":""#).ok()?;
+    counter.write_all(JSONRPC_VERSION.as_bytes()).ok()?;
+    counter.write_all(br#"","id":"#).ok()?;
+    serde_json::to_writer(&mut counter, &id).ok()?;
+    counter.write_all(br#","result":"#).ok()?;
+    counter.write_all(b"}\n").ok()?;
+    Some(MAX_FRAME_BYTES - counter.len())
+}
+
+/// Default `"result"` byte budget reserving worst-case numeric `id` (`u64::MAX`, 20 digits)
+/// for direct Rust port trait calls, notifications, and future readback viability checks.
+pub(crate) fn default_ok_result_byte_budget() -> Option<usize> {
+    ok_result_byte_budget(Some(&MAX_NUMERIC_RPC_ID_FOR_SIZE_CHECK))
+}
+
+/// Returns `true` iff `write_result` serializes into at most `result_budget` bytes
 /// (zero heap allocation via [`CountWriter`]).
-pub(crate) fn fits_ok_response_with<F>(id: Option<&RpcId>, write_result: F) -> bool
+pub(crate) fn fits_result_budget_with<F>(result_budget: Option<usize>, write_result: F) -> bool
 where
     F: FnOnce(&mut CountWriter) -> serde_json::Result<()>,
 {
-    let mut writer = CountWriter::new(MAX_FRAME_BYTES);
-    writer.write_all(br#"{"jsonrpc":""#).is_ok()
-        && writer.write_all(JSONRPC_VERSION.as_bytes()).is_ok()
-        && writer.write_all(br#"","id":"#).is_ok()
-        && serde_json::to_writer(&mut writer, &id).is_ok()
-        && writer.write_all(br#","result":"#).is_ok()
-        && write_result(&mut writer).is_ok()
-        && writer.write_all(b"}\n").is_ok()
+    let Some(limit) = result_budget else {
+        return false;
+    };
+    let mut writer = CountWriter::new(limit);
+    write_result(&mut writer).is_ok()
 }
 
 /// Returns the decimal digit count of `n` (`>= 1`).
@@ -557,7 +575,8 @@ pub fn dispatch_value_encoded(
         );
     }
 
-    let (frame, shutdown_requested) = dispatch_method_encoded(engine, method, params, resp_id);
+    let (frame, shutdown_requested) =
+        dispatch_method_encoded(engine, method, params, resp_id, is_notification);
 
     if is_notification {
         return EncodedDispatchOutcome {
@@ -646,7 +665,16 @@ fn dispatch_method_encoded(
     method: RpcMethod,
     params: Option<serde_json::Value>,
     resp_id: Option<RpcId>,
+    is_notification: bool,
 ) -> (Vec<u8>, bool) {
+    // Notifications emit no wire response, so reserve the default numeric-ID budget; normal
+    // requests use the exact serialized `resp_id` budget so pre-commit size checks match
+    // `encode_ok_frame_with` byte-for-byte (including long or JSON-escaped string IDs).
+    let result_budget = if is_notification {
+        default_ok_result_byte_budget()
+    } else {
+        ok_result_byte_budget(resp_id.as_ref())
+    };
     match method {
         RpcMethod::SystemHealth => (
             encode_port_result_with(
@@ -670,10 +698,24 @@ fn dispatch_method_encoded(
                 let ack = ShutdownAck {
                     shutting_down: true,
                 };
-                (
-                    encode_ok_frame_with(resp_id, method, |w| serde_json::to_writer(w, &ack)),
-                    true,
-                )
+                if is_notification
+                    || fits_result_budget_with(result_budget, |w| serde_json::to_writer(w, &ack))
+                {
+                    (
+                        encode_ok_frame_with(resp_id, method, |w| serde_json::to_writer(w, &ack)),
+                        true,
+                    )
+                } else {
+                    (
+                        encode_error_frame(
+                            resp_id,
+                            RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
+                            "system.shutdown response exceeds MAX_FRAME_BYTES".to_owned(),
+                            None,
+                        ),
+                        false,
+                    )
+                }
             }
             Err(e) => (
                 encode_error_frame(resp_id, e.code, e.message, e.data),
@@ -686,7 +728,7 @@ fn dispatch_method_encoded(
                     resp_id,
                     method,
                     engine
-                        .evaluate(&env)
+                        .evaluate_with_budget(&env, result_budget)
                         .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
                 ),
                 false,
@@ -702,7 +744,7 @@ fn dispatch_method_encoded(
                     resp_id,
                     method,
                     engine
-                        .mint_subgrant(&req)
+                        .mint_subgrant_with_budget(&req, result_budget)
                         .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
                 ),
                 false,
@@ -718,7 +760,7 @@ fn dispatch_method_encoded(
                     resp_id,
                     method,
                     engine
-                        .resolve_ref(&req)
+                        .resolve_ref_with_budget(&req, result_budget)
                         .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
                 ),
                 false,
@@ -734,7 +776,7 @@ fn dispatch_method_encoded(
                     resp_id,
                     method,
                     engine
-                        .create_task(spec)
+                        .create_task_with_budget(spec, result_budget)
                         .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
                 ),
                 false,
@@ -750,7 +792,7 @@ fn dispatch_method_encoded(
                     resp_id,
                     method,
                     engine
-                        .append_journal(entry)
+                        .append_journal_with_budget(entry, result_budget)
                         .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
                 ),
                 false,
@@ -782,7 +824,7 @@ fn dispatch_method_encoded(
                     resp_id,
                     method,
                     engine
-                        .acquire_lease(&req)
+                        .acquire_lease_with_budget(&req, result_budget)
                         .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
                 ),
                 false,
@@ -798,7 +840,7 @@ fn dispatch_method_encoded(
                     resp_id,
                     method,
                     engine
-                        .put(entry)
+                        .put_with_budget(entry, result_budget)
                         .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
                 ),
                 false,
@@ -830,7 +872,7 @@ fn dispatch_method_encoded(
                     resp_id,
                     method,
                     engine
-                        .confirm_t2(&req)
+                        .confirm_t2_with_budget(&req, result_budget)
                         .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
                 ),
                 false,
@@ -846,7 +888,7 @@ fn dispatch_method_encoded(
                     resp_id,
                     method,
                     engine
-                        .pause_all(&cmd)
+                        .pause_all_with_budget(&cmd, result_budget)
                         .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
                 ),
                 false,
@@ -861,7 +903,7 @@ fn dispatch_method_encoded(
                 resp_id,
                 method,
                 engine
-                    .resume()
+                    .resume_with_budget(result_budget)
                     .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
             ),
             false,
@@ -892,7 +934,7 @@ fn dispatch_method_encoded(
                     resp_id,
                     method,
                     engine
-                        .invoke(&inv)
+                        .invoke_with_budget(&inv, result_budget)
                         .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
                 ),
                 false,
@@ -908,7 +950,7 @@ fn dispatch_method_encoded(
                     resp_id,
                     method,
                     engine
-                        .revoke_peer(&cmd)
+                        .revoke_peer_with_budget(&cmd, result_budget)
                         .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
                 ),
                 false,
@@ -1012,6 +1054,7 @@ mod tests {
     use super::*;
     use crate::engine::MockServerConfig;
     use guanxi_contract::agui::{AgUiEnvelope, AgUiEvent};
+    use guanxi_contract::ports::{PolicyPort, VaultPort};
     use guanxi_contract::rpc::PollEventsResponse;
 
     fn new_engine() -> MockEngine {
@@ -1912,5 +1955,527 @@ mod tests {
             v
         };
         assert_eq!(encoded_10, expected_10);
+    }
+
+    #[test]
+    fn confirm_t2_with_long_and_escaped_string_ids_is_atomic_at_exact_max_frame_bytes_boundary() {
+        use guanxi_contract::memory_otel::{MemoryDecayClass, MemoryEntry, MemoryTier};
+        use guanxi_contract::rpc::MemoryQueryRequest;
+
+        let make_t2_entry = |id: &str, content_len: usize| MemoryEntry {
+            memory_id: id.to_owned(),
+            tier: MemoryTier::T2Proposed,
+            decay_class: MemoryDecayClass::Episodic,
+            content: "a".repeat(content_len),
+            confidence: 0.9,
+            source_task_id: None,
+            created_at_ms: 1_734_437_202_000,
+            confirmed_by: None,
+        };
+
+        // 1. Katya's repro: 600 KB T2_PROPOSED entry + 500 KB string RPC ID -> pre-commit check
+        //    must reject with -32007 and leave the entry in T2_PROPOSED (invisible to query_prompt).
+        let engine = new_engine();
+        engine
+            .put(make_t2_entry("t2-big-id", 600_000))
+            .expect("600 KB T2_PROPOSED entry must fit under normal numeric ID");
+        let long_id = "k".repeat(500_000);
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": long_id,
+            "method": "memory.confirm_t2",
+            "params": {
+                "memory_id": "t2-big-id",
+                "confirmed_by": "owner"
+            }
+        });
+        let out = dispatch_value_encoded(&engine, req);
+        let frame = out.frame.expect("error frame");
+        assert!(frame.len() <= MAX_FRAME_BYTES);
+        match serde_json::from_slice::<RpcResponse>(strip_crlf(&frame)).unwrap() {
+            RpcResponse::Err(err) => {
+                assert_eq!(err.error.code, RpcErrorCode::CAPACITY_LIMIT_EXCEEDED);
+            }
+            other => panic!("expected CAPACITY_LIMIT_EXCEEDED, got {other:?}"),
+        }
+        // Entry MUST still be T2_PROPOSED (not visible in prompt queries).
+        let q_after_fail = engine
+            .query_prompt(&MemoryQueryRequest {
+                query: "t2-big-id".into(),
+                limit: Some(5),
+            })
+            .unwrap();
+        assert!(
+            q_after_fail.entries.is_empty(),
+            "rejected memory.confirm_t2 must not mutate entry to T2_CONFIRMED"
+        );
+        // Subsequent confirmation with a normal numeric ID succeeds cleanly.
+        let confirmed = engine
+            .confirm_t2(&ConfirmT2Request {
+                memory_id: "t2-big-id".into(),
+                confirmed_by: "owner".into(),
+            })
+            .expect("confirm_t2 with normal ID must succeed after rejected oversized-ID attempt");
+        assert_eq!(confirmed.tier, MemoryTier::T2Confirmed);
+
+        // 2. JSON-escaped string ID (`"`, `\`, `\u{0001}` expanding 2x/6x on wire) at exact
+        //    MAX_FRAME_BYTES - 1, MAX_FRAME_BYTES, and MAX_FRAME_BYTES + 1.
+        let probe_entry = make_t2_entry("t2-esc", 10_000);
+        let mut expected_confirmed = probe_entry.clone();
+        expected_confirmed.tier = MemoryTier::T2Confirmed;
+        expected_confirmed.confirmed_by = Some("owner".into());
+        let confirmed_json_len = serde_json::to_vec(&expected_confirmed).unwrap().len();
+
+        // Build a string ID containing quotes, backslashes, and control characters so raw byte
+        // length is far smaller than JSON-serialized byte length:
+        // each `\"` is 2 bytes, `\\` is 2 bytes, `\u0001` is 6 bytes -> 10 bytes per 3-char block.
+        let esc_unit = "\"\\\u{0001}";
+        assert_eq!(esc_unit.len(), 3);
+        assert_eq!(serde_json::to_string(esc_unit).unwrap().len(), 2 + 10);
+
+        // Compute exact overhead for empty string id `""`:
+        // `{"jsonrpc":"2.0","id":"","result":}\n`
+        let base_budget = ok_result_byte_budget(Some(&RpcId::String(String::new()))).unwrap();
+        let target_escaped_id_inner_bytes = base_budget - confirmed_json_len;
+        let blocks = target_escaped_id_inner_bytes / 10;
+        let rem = target_escaped_id_inner_bytes % 10;
+        let exact_id = format!("{}{}", esc_unit.repeat(blocks), "x".repeat(rem));
+        assert!(
+            exact_id.len() < target_escaped_id_inner_bytes / 2,
+            "escaped ID must expand significantly when JSON-serialized"
+        );
+        assert_eq!(
+            ok_result_byte_budget(Some(&RpcId::String(exact_id.clone()))),
+            Some(confirmed_json_len)
+        );
+
+        // MAX_FRAME_BYTES + 1: fails atomically with -32007 and preserves T2_PROPOSED.
+        let over_id = format!("{exact_id}z");
+        let engine_over = new_engine();
+        engine_over.put(probe_entry.clone()).unwrap();
+        let over_out = dispatch_value_encoded(
+            &engine_over,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": over_id,
+                "method": "memory.confirm_t2",
+                "params": {"memory_id": "t2-esc", "confirmed_by": "owner"}
+            }),
+        );
+        let over_frame = over_out.frame.expect("over frame");
+        assert!(over_frame.len() <= MAX_FRAME_BYTES);
+        match serde_json::from_slice::<RpcResponse>(strip_crlf(&over_frame)).unwrap() {
+            RpcResponse::Err(err) => {
+                assert_eq!(err.error.code, RpcErrorCode::CAPACITY_LIMIT_EXCEEDED);
+            }
+            other => panic!("MAX_FRAME_BYTES + 1 must fail with -32007, got {other:?}"),
+        }
+        assert!(
+            engine_over
+                .query_prompt(&MemoryQueryRequest {
+                    query: "t2-esc".into(),
+                    limit: Some(5),
+                })
+                .unwrap()
+                .entries
+                .is_empty(),
+            "MAX_FRAME_BYTES + 1 must preserve T2_PROPOSED"
+        );
+
+        // Exact MAX_FRAME_BYTES: succeeds and emits an exact MAX_FRAME_BYTES wire frame.
+        let exact_out = dispatch_value_encoded(
+            &engine_over,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": exact_id,
+                "method": "memory.confirm_t2",
+                "params": {"memory_id": "t2-esc", "confirmed_by": "owner"}
+            }),
+        );
+        let exact_frame = exact_out.frame.expect("exact frame");
+        assert_eq!(exact_frame.len(), MAX_FRAME_BYTES);
+        assert!(matches!(
+            serde_json::from_slice::<RpcResponse>(strip_crlf(&exact_frame)).unwrap(),
+            RpcResponse::Ok(_)
+        ));
+        assert_eq!(
+            engine_over
+                .query_prompt(&MemoryQueryRequest {
+                    query: "t2-esc".into(),
+                    limit: Some(5),
+                })
+                .unwrap()
+                .entries
+                .len(),
+            1
+        );
+
+        // MAX_FRAME_BYTES - 1: succeeds and emits an exact MAX_FRAME_BYTES - 1 wire frame.
+        let under_id = if rem > 0 {
+            format!("{}{}", esc_unit.repeat(blocks), "x".repeat(rem - 1))
+        } else {
+            format!("{}{}", esc_unit.repeat(blocks - 1), "x".repeat(9))
+        };
+        let engine_under = new_engine();
+        engine_under.put(probe_entry).unwrap();
+        let under_out = dispatch_value_encoded(
+            &engine_under,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": under_id,
+                "method": "memory.confirm_t2",
+                "params": {"memory_id": "t2-esc", "confirmed_by": "owner"}
+            }),
+        );
+        let under_frame = under_out.frame.expect("under frame");
+        assert_eq!(under_frame.len(), MAX_FRAME_BYTES - 1);
+        assert!(matches!(
+            serde_json::from_slice::<RpcResponse>(strip_crlf(&under_frame)).unwrap(),
+            RpcResponse::Ok(_)
+        ));
+    }
+
+    #[test]
+    fn all_mutating_rpc_methods_are_atomic_under_oversized_string_rpc_ids() {
+        use guanxi_contract::mesh_ops::{LeaseScope, TaskLocality};
+        use guanxi_contract::policy::BudgetEnvelope;
+        use guanxi_contract::rpc::MemoryQueryRequest;
+        use guanxi_contract::task_handoff::TaskId;
+
+        let engine = new_engine();
+        // Seed one task so task.append_journal and task.acquire_lease have a target.
+        let seeded_task = TaskId::new("t-seed").unwrap();
+        engine
+            .create_task(TaskSpec {
+                task_id: seeded_task.clone(),
+                parent_task_id: None,
+                goal: "seed".into(),
+                acceptance_criteria: vec![],
+                budget: BudgetEnvelope {
+                    max_usd_micros: 1_000,
+                    max_tokens: 1_000,
+                    max_wall_time_ms: 1_000,
+                    max_steps: 4,
+                },
+                locality: TaskLocality::LocalBound,
+                lease_scope: LeaseScope::FleetLinearizable,
+                constraints: vec![],
+            })
+            .unwrap();
+        let events_before = engine
+            .poll_events(&PollEventsRequest {
+                since_seq: 0,
+                limit: Some(100),
+            })
+            .unwrap()
+            .next_seq;
+
+        // Huge string ID leaving only 8 bytes for `"result"` (smaller than any mutator ACK).
+        let huge_id = "i".repeat(MAX_FRAME_BYTES - 46);
+        assert!(
+            ok_result_byte_budget(Some(&RpcId::String(huge_id.clone()))).is_some_and(|b| b < 20)
+        );
+
+        let assert_err_32007 = |out: EncodedDispatchOutcome, label: &str| {
+            let frame = out.frame.expect("error frame");
+            assert!(frame.len() <= MAX_FRAME_BYTES, "{label}: frame > MAX");
+            match serde_json::from_slice::<RpcResponse>(strip_crlf(&frame)).unwrap() {
+                RpcResponse::Err(err) => {
+                    assert_eq!(
+                        err.error.code,
+                        RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
+                        "{label}: expected -32007"
+                    );
+                }
+                other => panic!("{label}: expected Err(-32007), got {other:?}"),
+            }
+            assert!(!out.shutdown_requested, "{label}: unexpected shutdown");
+        };
+
+        // 1. memory.put
+        assert_err_32007(
+            dispatch_value_encoded(
+                &engine,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": huge_id,
+                    "method": "memory.put",
+                    "params": {
+                        "memory_id": "m-atomic",
+                        "tier": "T1",
+                        "decay_class": "semantic",
+                        "content": "hello",
+                        "confidence": 0.9,
+                        "created_at_ms": 100
+                    }
+                }),
+            ),
+            "memory.put",
+        );
+        assert!(engine
+            .query_prompt(&MemoryQueryRequest {
+                query: "m-atomic".into(),
+                limit: Some(5)
+            })
+            .unwrap()
+            .entries
+            .is_empty());
+
+        // 2. task.create
+        assert_err_32007(
+            dispatch_value_encoded(
+                &engine,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": huge_id,
+                    "method": "task.create",
+                    "params": {
+                        "task_id": "t-atomic",
+                        "goal": "g",
+                        "locality": "local_bound",
+                        "lease_scope": "LocalSingleNode",
+                        "budget": {"max_usd_micros": 1, "max_tokens": 1, "max_wall_time_ms": 1, "max_steps": 1}
+                    }
+                }),
+            ),
+            "task.create",
+        );
+        assert_eq!(
+            engine
+                .get_handoff(&TaskId::new("t-atomic").unwrap())
+                .unwrap_err()
+                .code,
+            RpcErrorCode::NOT_FOUND
+        );
+
+        // 3. task.append_journal
+        assert_err_32007(
+            dispatch_value_encoded(
+                &engine,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": huge_id,
+                    "method": "task.append_journal",
+                    "params": {
+                        "entry_id": "e-atomic",
+                        "task_id": "t-seed",
+                        "step_index": 1,
+                        "fencing_epoch": 1,
+                        "actor_role": "executor",
+                        "summary": "step",
+                        "timestamp_ms": 100
+                    }
+                }),
+            ),
+            "task.append_journal",
+        );
+        assert_eq!(engine.get_handoff(&seeded_task).unwrap().from_cycle, 0);
+
+        // 4. task.acquire_lease (FleetLinearizable must not bump epoch on rejection)
+        assert_err_32007(
+            dispatch_value_encoded(
+                &engine,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": huge_id,
+                    "method": "task.acquire_lease",
+                    "params": {
+                        "task_id": "t-seed",
+                        "scope": "FleetLinearizable",
+                        "expected_epoch": 1
+                    }
+                }),
+            ),
+            "task.acquire_lease",
+        );
+        assert_eq!(
+            engine
+                .get_handoff(&seeded_task)
+                .unwrap()
+                .fencing_epoch
+                .get(),
+            1
+        );
+
+        // 5. policy.mint_subgrant
+        assert_err_32007(
+            dispatch_value_encoded(
+                &engine,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": huge_id,
+                    "method": "policy.mint_subgrant",
+                    "params": {
+                        "parent_grant_id": "root",
+                        "request": {
+                            "requested_grant_id": "g-atomic",
+                            "max_trust": "L1",
+                            "allowed_paths": ["/workspace"],
+                            "budget": {"max_usd_micros": 1, "max_tokens": 1, "max_wall_time_ms": 1, "max_steps": 1}
+                        }
+                    }
+                }),
+            ),
+            "policy.mint_subgrant",
+        );
+        // Grant was not inserted, so a valid normal call with the same ID still succeeds.
+        assert!(engine
+            .mint_subgrant(&MintSubgrantParams {
+                parent_grant_id: "root".into(),
+                request: guanxi_contract::policy::SubgrantRequest {
+                    requested_grant_id: "g-atomic".into(),
+                    max_trust: guanxi_contract::policy::TrustLevel::L1,
+                    allowed_paths: vec!["/workspace".into()],
+                    budget: BudgetEnvelope {
+                        max_usd_micros: 1,
+                        max_tokens: 1,
+                        max_wall_time_ms: 1,
+                        max_steps: 1,
+                    },
+                    expires_at_ms: None,
+                },
+            })
+            .is_ok());
+
+        // 6. policy.evaluate (L4 SecUI must not enqueue ApprovalRequested on rejection)
+        assert_err_32007(
+            dispatch_value_encoded(
+                &engine,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": huge_id,
+                    "method": "policy.evaluate",
+                    "params": {
+                        "action_id": "act-l4-atomic",
+                        "task_id": "t-seed",
+                        "action_class": "critical_biometric",
+                        "required_trust": "L4",
+                        "target_resource": "/workspace/file",
+                        "context": {"egress_zone": "zero_egress"},
+                        "action_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    }
+                }),
+            ),
+            "policy.evaluate L4",
+        );
+
+        // 7. vault.resolve_ref (must not bump mock_handle_seq on rejection)
+        assert_err_32007(
+            dispatch_value_encoded(
+                &engine,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": huge_id,
+                    "method": "vault.resolve_ref",
+                    "params": {
+                        "vault_ref": "vault://github/pat",
+                        "requested_mode": "reverse_proxy_oauth2"
+                    }
+                }),
+            ),
+            "vault.resolve_ref",
+        );
+        let first_handle = engine
+            .resolve_ref(&VaultResolveRequest {
+                vault_ref: VaultRef::parse("vault://github/pat").unwrap(),
+                requested_mode: VaultMode::ReverseProxyOAuth2,
+                target_host: None,
+                target_origin: None,
+                sensitivity_class: None,
+            })
+            .unwrap();
+        assert_eq!(first_handle.handle_id, "mock_handle_1");
+
+        // Verify none of the rejected non-governor mutators emitted stray AG-UI events.
+        let events_after_non_gov = engine
+            .poll_events(&PollEventsRequest {
+                since_seq: 0,
+                limit: Some(100),
+            })
+            .unwrap()
+            .next_seq;
+        assert_eq!(
+            events_after_non_gov, events_before,
+            "rejected mutators must not enqueue AG-UI events"
+        );
+
+        // 8. governor.pause_all & governor.resume
+        assert_err_32007(
+            dispatch_value_encoded(
+                &engine,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": huge_id,
+                    "method": "governor.pause_all",
+                    "params": {"reason": "r", "requested_by": "u", "unload_vram": false, "issued_at_ms": 1}
+                }),
+            ),
+            "governor.pause_all",
+        );
+        assert!(!engine.system_health().unwrap().governor_paused);
+
+        engine
+            .pause_all(&PauseCommand {
+                reason: "r".into(),
+                requested_by: "u".into(),
+                unload_vram: false,
+                issued_at_ms: 1,
+            })
+            .unwrap();
+        assert_err_32007(
+            dispatch_value_encoded(
+                &engine,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": huge_id,
+                    "method": "governor.resume"
+                }),
+            ),
+            "governor.resume",
+        );
+        assert!(engine.system_health().unwrap().governor_paused);
+        engine.resume().unwrap();
+
+        // 9. system.shutdown with oversized string ID must not flip shutdown_requested.
+        assert_err_32007(
+            dispatch_value_encoded(
+                &engine,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": huge_id,
+                    "method": "system.shutdown"
+                }),
+            ),
+            "system.shutdown",
+        );
+
+        // 10. mesh.revoke_peer: 600 KB peer_id + 500 KB string ID falls back cleanly to bounded
+        //     display_id using the actual RPC ID budget and succeeds without -32007.
+        let long_peer = "p".repeat(600_000);
+        let half_meg_id = "r".repeat(500_000);
+        let rev_out = dispatch_value_encoded(
+            &engine,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": half_meg_id,
+                "method": "mesh.revoke_peer",
+                "params": {
+                    "peer_endpoint_id": long_peer,
+                    "reason": "compromised",
+                    "issued_at_ms": 100
+                }
+            }),
+        );
+        let rev_frame = rev_out.frame.expect("revoke ok frame");
+        assert!(rev_frame.len() <= MAX_FRAME_BYTES);
+        match serde_json::from_slice::<RpcResponse>(strip_crlf(&rev_frame)).unwrap() {
+            RpcResponse::Ok(ok) => {
+                let ack: guanxi_contract::mesh_ops::PeerRevokeAck =
+                    serde_json::from_value(ok.result).unwrap();
+                assert!(ack.revoked);
+                assert!(ack.peer_endpoint_id.contains("#h:"));
+            }
+            other => panic!("mesh.revoke_peer must fall back to display_id, got {other:?}"),
+        }
     }
 }

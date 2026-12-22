@@ -7,12 +7,16 @@ use guanxi_contract::vault_ipc::{
 };
 
 use super::state::{
-    check_ok_response_fits, checked_next_seq, governor_paused_error, text_triggers_bank_card,
+    check_result_budget_fits, checked_next_seq, governor_paused_error, text_triggers_bank_card,
 };
 use super::MockEngine;
 
-impl VaultPort for MockEngine {
-    fn resolve_ref(&self, req: &VaultResolveRequest) -> Result<VaultResolveResult, PortError> {
+impl MockEngine {
+    pub(crate) fn resolve_ref_with_budget(
+        &self,
+        req: &VaultResolveRequest,
+        result_budget: Option<usize>,
+    ) -> Result<VaultResolveResult, PortError> {
         // 1. Unconditional BANK_CARD_DENY strictly BEFORE canonical origin checks & governor_paused.
         let bank_card_detected = req.sensitivity_class == Some(DataSensitivityClass::BankCard)
             || text_triggers_bank_card(req.vault_ref.as_str())
@@ -92,12 +96,19 @@ impl VaultPort for MockEngine {
             egress_allowlist,
             redacted_hint: "vault-mock:***".to_owned(),
         };
-        check_ok_response_fits(
+        check_result_budget_fits(
+            result_budget,
             |w| serde_json::to_writer(w, &result),
             "vault.resolve_ref response exceeds MAX_FRAME_BYTES",
         )?;
         let _ = checked_next_seq(&mut state.next_handle_seq, "vault handle sequence counter")?;
         Ok(result)
+    }
+}
+
+impl VaultPort for MockEngine {
+    fn resolve_ref(&self, req: &VaultResolveRequest) -> Result<VaultResolveResult, PortError> {
+        self.resolve_ref_with_budget(req, crate::rpc::default_ok_result_byte_budget())
     }
 }
 

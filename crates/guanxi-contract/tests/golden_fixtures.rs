@@ -863,3 +863,37 @@ fn historical_v0_1_smoke_fixture_remains_unchanged_and_compatible() {
     assert_eq!(parsed.lease_scopes.len(), 2);
     assert_eq!(parsed.memory_tiers.len(), 4);
 }
+
+#[derive(Debug, Deserialize)]
+struct IdnaParityFixture {
+    cases: Vec<IdnaParityCase>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IdnaParityCase {
+    origin: String,
+    expected_valid: bool,
+    note: String,
+}
+
+#[test]
+fn shared_idna_origin_parity_dataset_matches_contract_validator() {
+    let raw = fs::read_to_string(repo_root().join("fixtures/idna_origin_parity.json"))
+        .expect("read fixtures/idna_origin_parity.json");
+    check_fixture_for_card_signals(&raw, "idna_origin_parity.json");
+    let fixture: IdnaParityFixture =
+        serde_json::from_str(&raw).expect("parse fixtures/idna_origin_parity.json");
+    assert!(
+        !fixture.cases.is_empty(),
+        "idna_origin_parity.json must contain parity test cases"
+    );
+    for case in &fixture.cases {
+        assert_eq!(
+            vault_ipc::is_canonical_https_origin(&case.origin),
+            case.expected_valid,
+            "IDNA origin parity mismatch for {:?} ({})",
+            case.origin,
+            case.note
+        );
+    }
+}

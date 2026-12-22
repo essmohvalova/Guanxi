@@ -14,8 +14,8 @@ use guanxi_contract::rpc::{
 use guanxi_contract::vault_ipc::contains_bank_card_input;
 
 use super::state::{
-    check_ok_response_fits, governor_paused_error, validate_identifier, StoredMemoryEntry,
-    MAX_IDENTIFIER_LEN,
+    check_ok_response_fits, check_result_budget_fits, governor_paused_error, validate_identifier,
+    StoredMemoryEntry, MAX_IDENTIFIER_LEN,
 };
 use super::{MockEngine, DEFAULT_MEMORY_QUERY_LIMIT, MAX_PAGE_LIMIT};
 
@@ -29,8 +29,12 @@ fn write_single_query_response(
     w.write_all(b"]}").map_err(serde_json::Error::io)
 }
 
-impl MemoryPort for MockEngine {
-    fn put(&self, entry: MemoryEntry) -> Result<MemoryPutAck, PortError> {
+impl MockEngine {
+    pub(crate) fn put_with_budget(
+        &self,
+        entry: MemoryEntry,
+        result_budget: Option<usize>,
+    ) -> Result<MemoryPutAck, PortError> {
         // 1. Unconditional BANK_CARD_DENY strictly BEFORE governor_paused.
         //    Uses ONLY `contains_bank_card_input` (never `is_sensitive_card_field`) so notes
         //    referencing e.g. `pan.rs` or `company` are not false-banned.
@@ -142,7 +146,8 @@ impl MemoryPort for MockEngine {
             tier: stored.entry.tier,
             quarantined,
         };
-        check_ok_response_fits(
+        check_result_budget_fits(
+            result_budget,
             |w| serde_json::to_writer(w, &ack),
             "memory.put response exceeds MAX_FRAME_BYTES",
         )?;
@@ -155,6 +160,82 @@ impl MemoryPort for MockEngine {
             .memories
             .insert(stored.entry.memory_id.clone(), stored);
         Ok(ack)
+    }
+
+    pub(crate) fn confirm_t2_with_budget(
+        &self,
+        req: &ConfirmT2Request,
+        result_budget: Option<usize>,
+    ) -> Result<MemoryEntry, PortError> {
+        let mut state = self.lock_state()?;
+        if state.governor_paused {
+            return Err(governor_paused_error());
+        }
+        validate_identifier("memory_id", &req.memory_id, MAX_IDENTIFIER_LEN)?;
+        validate_identifier("confirmed_by", &req.confirmed_by, MAX_IDENTIFIER_LEN)?;
+
+        let (candidate, extra_bytes, should_commit) = {
+            let stored = state
+                .memories
+                .get(&req.memory_id)
+                .ok_or_else(|| PortError::new(RpcErrorCode::NOT_FOUND, "memory not found"))?;
+            match stored.entry.tier {
+                MemoryTier::T2Proposed => {
+                    let mut updated = (*stored.entry).clone();
+                    updated.tier = MemoryTier::T2Confirmed;
+                    updated.confirmed_by = Some(req.confirmed_by.clone());
+                    (updated, req.confirmed_by.len(), true)
+                }
+                MemoryTier::T2Confirmed => ((*stored.entry).clone(), 0, false),
+                MemoryTier::T0 | MemoryTier::T1 => {
+                    return Err(PortError::new(
+                        RpcErrorCode::INVALID_PARAMS,
+                        "only T2_PROPOSED or T2_CONFIRMED entries can be confirmed",
+                    ));
+                }
+            }
+        };
+
+        // Pre-check BOTH THIS call's confirm_t2 response (using the exact serialized RpcId budget)
+        // AND future single-entry query_prompt readback BEFORE mutating state so a T2_PROPOSED
+        // entry can never be mutated when this response would overflow MAX_FRAME_BYTES.
+        check_result_budget_fits(
+            result_budget,
+            |w| serde_json::to_writer(w, &candidate),
+            "memory.confirm_t2 response exceeds MAX_FRAME_BYTES",
+        )?;
+        check_ok_response_fits(
+            |w| write_single_query_response(w, &candidate),
+            "confirmed memory entry exceeds MAX_FRAME_BYTES for memory.query_prompt",
+        )?;
+
+        if should_commit {
+            let next_bytes = state.memory_bytes.checked_add(extra_bytes).ok_or_else(|| {
+                PortError::new(
+                    RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
+                    "memory byte budget exceeded",
+                )
+            })?;
+            if next_bytes > self.config.max_memory_bytes {
+                return Err(PortError::new(
+                    RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
+                    "memory byte budget exceeded",
+                ));
+            }
+            if let Some(stored) = state.memories.get_mut(&req.memory_id) {
+                stored.entry = Arc::new(candidate.clone());
+                stored.accounted_bytes = stored.accounted_bytes.saturating_add(extra_bytes);
+                state.memory_bytes = next_bytes;
+            }
+        }
+
+        Ok(candidate)
+    }
+}
+
+impl MemoryPort for MockEngine {
+    fn put(&self, entry: MemoryEntry) -> Result<MemoryPutAck, PortError> {
+        self.put_with_budget(entry, crate::rpc::default_ok_result_byte_budget())
     }
 
     fn query_prompt(&self, req: &MemoryQueryRequest) -> Result<MemoryQueryResponse, PortError> {
@@ -196,66 +277,6 @@ impl MemoryPort for MockEngine {
     }
 
     fn confirm_t2(&self, req: &ConfirmT2Request) -> Result<MemoryEntry, PortError> {
-        let mut state = self.lock_state()?;
-        if state.governor_paused {
-            return Err(governor_paused_error());
-        }
-        validate_identifier("memory_id", &req.memory_id, MAX_IDENTIFIER_LEN)?;
-        validate_identifier("confirmed_by", &req.confirmed_by, MAX_IDENTIFIER_LEN)?;
-
-        let (candidate, extra_bytes, should_commit) = {
-            let stored = state
-                .memories
-                .get(&req.memory_id)
-                .ok_or_else(|| PortError::new(RpcErrorCode::NOT_FOUND, "memory not found"))?;
-            match stored.entry.tier {
-                MemoryTier::T2Proposed => {
-                    let mut updated = (*stored.entry).clone();
-                    updated.tier = MemoryTier::T2Confirmed;
-                    updated.confirmed_by = Some(req.confirmed_by.clone());
-                    (updated, req.confirmed_by.len(), true)
-                }
-                MemoryTier::T2Confirmed => ((*stored.entry).clone(), 0, false),
-                MemoryTier::T0 | MemoryTier::T1 => {
-                    return Err(PortError::new(
-                        RpcErrorCode::INVALID_PARAMS,
-                        "only T2_PROPOSED or T2_CONFIRMED entries can be confirmed",
-                    ));
-                }
-            }
-        };
-
-        // Pre-check BOTH confirm_t2 response AND single-entry query_prompt response BEFORE
-        // mutating state so a T2_PROPOSED entry can never be stranded in an unreadable state.
-        check_ok_response_fits(
-            |w| serde_json::to_writer(w, &candidate),
-            "memory.confirm_t2 response exceeds MAX_FRAME_BYTES",
-        )?;
-        check_ok_response_fits(
-            |w| write_single_query_response(w, &candidate),
-            "confirmed memory entry exceeds MAX_FRAME_BYTES for memory.query_prompt",
-        )?;
-
-        if should_commit {
-            let next_bytes = state.memory_bytes.checked_add(extra_bytes).ok_or_else(|| {
-                PortError::new(
-                    RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
-                    "memory byte budget exceeded",
-                )
-            })?;
-            if next_bytes > self.config.max_memory_bytes {
-                return Err(PortError::new(
-                    RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
-                    "memory byte budget exceeded",
-                ));
-            }
-            if let Some(stored) = state.memories.get_mut(&req.memory_id) {
-                stored.entry = Arc::new(candidate.clone());
-                stored.accounted_bytes = stored.accounted_bytes.saturating_add(extra_bytes);
-                state.memory_bytes = next_bytes;
-            }
-        }
-
-        Ok(candidate)
+        self.confirm_t2_with_budget(req, crate::rpc::default_ok_result_byte_budget())
     }
 }

@@ -10,22 +10,16 @@ use guanxi_contract::rpc::{CapabilityListResponse, RpcErrorCode};
 use guanxi_contract::vault_ipc::contains_bank_card_input;
 
 use super::state::{
-    check_ok_response_fits, governor_paused_error, text_triggers_bank_card, validate_identifier,
+    check_result_budget_fits, governor_paused_error, text_triggers_bank_card, validate_identifier,
     MAX_IDENTIFIER_LEN,
 };
 use super::MockEngine;
 
-impl CapabilityPort for MockEngine {
-    fn list(&self) -> Result<CapabilityListResponse, PortError> {
-        let state = self.lock_state()?;
-        Ok(CapabilityListResponse {
-            capabilities: state.capabilities.values().cloned().collect(),
-        })
-    }
-
-    fn invoke(
+impl MockEngine {
+    pub(crate) fn invoke_with_budget(
         &self,
         invocation: &CapabilityInvocation,
+        result_budget: Option<usize>,
     ) -> Result<CapabilityInvocationResult, PortError> {
         let start = Instant::now();
         let capability_id = match invocation {
@@ -88,11 +82,28 @@ impl CapabilityPort for MockEngine {
             stderr: None,
             duration_ms,
         };
-        check_ok_response_fits(
+        check_result_budget_fits(
+            result_budget,
             |w| serde_json::to_writer(w, &result),
             "capability.invoke response exceeds MAX_FRAME_BYTES",
         )?;
         Ok(result)
+    }
+}
+
+impl CapabilityPort for MockEngine {
+    fn list(&self) -> Result<CapabilityListResponse, PortError> {
+        let state = self.lock_state()?;
+        Ok(CapabilityListResponse {
+            capabilities: state.capabilities.values().cloned().collect(),
+        })
+    }
+
+    fn invoke(
+        &self,
+        invocation: &CapabilityInvocation,
+    ) -> Result<CapabilityInvocationResult, PortError> {
+        self.invoke_with_budget(invocation, crate::rpc::default_ok_result_byte_budget())
     }
 }
 

@@ -1,7 +1,7 @@
 """Crate boundary verification: cargo metadata (--no-deps), Cargo.lock, patch/replace/source, and Rust source includes."""
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 import json
 import os
 from pathlib import Path
@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tomllib
+from typing import Any
 
 from .paths import (
     DEFAULT_SYMLINK_BUDGET,
@@ -37,7 +38,7 @@ ISOLATED_FORBIDDEN: dict[str, set[str]] = {
 CARGO_METADATA_TIMEOUT_SECONDS = 60
 
 _RUST_INCLUDE_MACRO_NAMES = frozenset({"include", "include_str", "include_bytes"})
-_RUST_CODE_INCLUDE_KINDS = frozenset({"#[path]", "#[cfg_attr(..., path)]", "include!"})
+_RUST_CODE_INCLUDE_KINDS = frozenset({"#[path]", "#[cfg_attr(..., path)]", "include!", "mod"})
 _RUST_PATTERN_WHITE_SPACE = frozenset(
     (" ", "\t", "\r", "\n", "\x0b", "\x0c", "\u0085", "\u200e", "\u200f", "\u2028", "\u2029")
 )
@@ -360,36 +361,51 @@ def _has_trailing_dot_or_space_segment(target_posix: str) -> bool:
     )
 
 
-def _check_noncanonical_in_crate_target(
+_MAX_NONCANONICAL_FRONTIER = 64
+
+
+def _extend_unique_errors(errors: list[str], err_mark: int, new_errors: list[str]) -> None:
+    """Append `new_errors` to `errors` while suppressing exact duplicates already emitted since `err_mark`."""
+    existing = set(errors[err_mark:])
+    for msg in new_errors:
+        if msg not in existing:
+            existing.add(msg)
+            errors.append(msg)
+
+
+def _find_case_colliding_ancestor_sibling(
     root_resolved: Path,
-    crate_resolved: Path,
-    base_resolved: Path,
-    target_posix: str,
-    raw_target: str,
-    errors: list[str],
-    *,
-    label: str,
-    context: str,
+    target_resolved: Path,
     dir_entries_cache: DirEntriesCache,
-    report_symlink: bool = True,
-) -> Path | None:
-    """Fail closed on in-crate NTFS ADS (`:stream`), Windows trailing `.`/` `, or APFS/NTFS case mismatch.
+) -> tuple[Path, str, str] | None:
+    """Return `(parent_dir, seg, other)` if any path component from `root_resolved` to
+    `target_resolved` has a case-colliding sibling entry (e.g. `fixtures/Sub` vs `fixtures/sub`)."""
+    try:
+        rel_parts = target_resolved.relative_to(root_resolved).parts
+    except ValueError:
+        return None
+    cur = root_resolved
+    for seg in rel_parts:
+        entries = _list_dir_entries_cached(cur, dir_entries_cache)
+        if entries is not None:
+            seg_cf = seg.casefold()
+            for other in sorted(entries):
+                if other != seg and other.casefold() == seg_cf:
+                    return (cur, seg, other)
+        cur = cur / seg
+    return None
 
-    Returns the canonical symlink-free in-crate regular file path when a case-mismatch hits a file on disk
-    so callers can still enqueue it for transitive include scanning (defense in depth).
-    """
-    if _has_ntfs_ads_segment(target_posix):
-        errors.append(
-            f"Boundary violation: {label} contains NTFS alternate data stream / ':' in {context}: '{raw_target}'"
-        )
-    if _has_trailing_dot_or_space_segment(target_posix):
-        errors.append(
-            f"Boundary violation: {label} contains Windows-ambiguous trailing dot/space in {context}: '{raw_target}'"
-        )
 
-    cur = base_resolved
-    case_mismatch = False
-    for seg in target_posix.split("/"):
+def _find_case_colliding_traversed_sibling(
+    root_resolved: Path,
+    start_dir: Path,
+    rel_posix: str,
+    dir_entries_cache: DirEntriesCache,
+) -> tuple[Path, str, str] | None:
+    """Walk `rel_posix` from `start_dir` (inside `root_resolved`) and return `(parent_dir, seg, other)`
+    if any traversed segment has a case-colliding sibling entry (including segments later collapsed by `..`)."""
+    cur = start_dir
+    for seg in rel_posix.split("/"):
         if not seg or seg == ".":
             continue
         if seg == "..":
@@ -405,48 +421,168 @@ def _check_noncanonical_in_crate_target(
         entries = _list_dir_entries_cached(cur, dir_entries_cache)
         if entries is None:
             return None
-        if seg in entries:
-            chosen = seg
+        seg_cf = seg.casefold()
+        for other in sorted(entries):
+            if other != seg and other.casefold() == seg_cf:
+                return (cur, seg, other)
+        if seg not in entries:
+            return None
+        cur = cur / seg
+    return None
+
+
+def _find_any_case_colliding_sibling(
+    root_resolved: Path,
+    start_dir: Path,
+    rel_posix: str,
+    target_resolved: Path,
+    dir_entries_cache: DirEntriesCache,
+) -> tuple[Path, str, str] | None:
+    """Check both traversed segments in `rel_posix` (before `..` collapse) and canonical
+    ancestors of `target_resolved` for any case-colliding sibling entry."""
+    return _find_case_colliding_traversed_sibling(
+        root_resolved, start_dir, rel_posix, dir_entries_cache
+    ) or _find_case_colliding_ancestor_sibling(
+        root_resolved, target_resolved, dir_entries_cache
+    )
+
+
+def _check_dir_case_collisions(
+    directory: Path,
+    root_resolved: Path,
+    root: Path,
+    errors: list[str],
+    dir_entries_cache: DirEntriesCache,
+    seen_collisions: set[tuple[Path, str, str]],
+) -> None:
+    """Report any case-colliding sibling entries (e.g. `Crates` vs `crates`) in `directory`."""
+    entries = _list_dir_entries_cached(directory, dir_entries_cache)
+    if entries is None:
+        return
+    seen_cf: dict[str, str] = {}
+    for entry_name in sorted(entries):
+        cf = entry_name.casefold()
+        prev = seen_cf.get(cf)
+        if prev is not None and prev != entry_name:
+            key = (directory, prev, entry_name)
+            if key not in seen_collisions:
+                seen_collisions.add(key)
+                rel_dir = _rel_posix(directory, root_resolved, root)
+                errors.append(
+                    f"Boundary violation: case-colliding sibling entries '{prev}' and '{entry_name}' in {rel_dir}/"
+                )
+        else:
+            seen_cf[cf] = entry_name
+
+
+def _check_noncanonical_in_crate_target(
+    root_resolved: Path,
+    crate_resolved: Path,
+    base_resolved: Path,
+    target_posix: str,
+    raw_target: str,
+    errors: list[str],
+    *,
+    label: str,
+    context: str,
+    dir_entries_cache: DirEntriesCache,
+    report_symlink: bool = True,
+    report_syntax_issues: bool = True,
+) -> list[Path]:
+    """Fail closed on in-crate NTFS ADS (`:stream`), Windows trailing `.`/` `, or APFS/NTFS case mismatch.
+
+    Explores ALL casefold-matching directory entries per segment (bounded by `_MAX_NONCANONICAL_FRONTIER`)
+    so case-colliding sibling directories on Linux ext4 (e.g. `Sub/` and `sub/`) cannot hide cross-crate
+    targets from case-insensitive macOS/Windows builds.
+
+    Returns all canonical symlink-free in-crate regular file paths reached via non-canonical casing so
+    callers can still enqueue them for transitive include scanning (defense in depth).
+    """
+    if report_syntax_issues:
+        if _has_ntfs_ads_segment(target_posix):
+            errors.append(
+                f"Boundary violation: {label} contains NTFS alternate data stream / ':' in {context}: '{raw_target}'"
+            )
+        if _has_trailing_dot_or_space_segment(target_posix):
+            errors.append(
+                f"Boundary violation: {label} contains Windows-ambiguous trailing dot/space in {context}: '{raw_target}'"
+            )
+
+    frontier: list[tuple[Path, bool]] = [(base_resolved, False)]
+    reported_sym_err = False
+    for seg in target_posix.split("/"):
+        if not seg or seg == ".":
+            continue
+        next_map: dict[Path, bool] = {}
+        if seg == "..":
+            for cur, had_mismatch in frontier:
+                if cur == root_resolved or not _safe_is_dir(cur):
+                    continue
+                parent = cur.parent
+                if not parent.is_relative_to(root_resolved):
+                    continue
+                next_map[parent] = next_map.get(parent, False) or had_mismatch
         else:
             seg_cf = seg.casefold()
-            matches = sorted(entry for entry in entries if entry.casefold() == seg_cf)
-            if not matches:
-                return None
-            chosen = matches[0]
-            case_mismatch = True
-        candidate = cur / chosen
-        is_sym = _safe_is_symlink(candidate)
-        if is_sym is None or is_sym:
-            if case_mismatch and report_symlink:
-                errors.append(
-                    f"Forbidden symlinked {label} via non-canonical path casing in {context}: '{raw_target}'"
-                )
-            return None
-        cur = candidate
+            for cur, had_mismatch in frontier:
+                if not _safe_is_dir(cur):
+                    continue
+                entries = _list_dir_entries_cached(cur, dir_entries_cache)
+                if entries is None:
+                    continue
+                for entry in sorted(entries):
+                    if entry.casefold() != seg_cf:
+                        continue
+                    next_mismatch = had_mismatch or (entry != seg)
+                    candidate = cur / entry
+                    is_sym = _safe_is_symlink(candidate)
+                    if is_sym is None or is_sym:
+                        if next_mismatch and report_symlink and not reported_sym_err:
+                            reported_sym_err = True
+                            errors.append(
+                                f"Forbidden symlinked {label} via non-canonical path casing in {context}: '{raw_target}'"
+                            )
+                        continue
+                    next_map[candidate] = next_map.get(candidate, False) or next_mismatch
+                    if len(next_map) > _MAX_NONCANONICAL_FRONTIER:
+                        errors.append(
+                            f"Boundary violation: {label} matches excessively many case-colliding paths in {context}: '{raw_target}'"
+                        )
+                        return []
+        if not next_map:
+            return []
+        frontier = sorted(next_map.items(), key=lambda item: str(item[0]))
 
-    if not case_mismatch:
-        return None
-    if not cur.is_relative_to(root_resolved):
-        return None
-    try:
-        cur_resolved = cur.resolve(strict=True)
-    except OSError:
-        return None
-    if not cur_resolved.is_relative_to(root_resolved):
-        return None
-
-    errors.append(
-        f"Boundary violation: {label} uses non-canonical path casing in {context}: '{raw_target}'"
-    )
     crates_resolved = root_resolved / "crates"
-    if (
-        not target_posix.endswith("/")
-        and cur_resolved.is_relative_to(crate_resolved)
-        and not (crate_resolved == root_resolved and cur_resolved.is_relative_to(crates_resolved))
-        and _safe_is_file(cur_resolved)
-    ):
-        return cur_resolved
-    return None
+    matched_files: list[Path] = []
+    seen_matched: set[Path] = set()
+    reported_case_err = False
+    for cur, had_mismatch in frontier:
+        if not had_mismatch:
+            continue
+        if not cur.is_relative_to(root_resolved):
+            continue
+        try:
+            cur_resolved = cur.resolve(strict=True)
+        except OSError:
+            continue
+        if not cur_resolved.is_relative_to(root_resolved):
+            continue
+        if not reported_case_err:
+            reported_case_err = True
+            errors.append(
+                f"Boundary violation: {label} uses non-canonical path casing in {context}: '{raw_target}'"
+            )
+        if (
+            not target_posix.endswith("/")
+            and cur_resolved.is_relative_to(crate_resolved)
+            and not (crate_resolved == root_resolved and cur_resolved.is_relative_to(crates_resolved))
+            and _safe_is_file(cur_resolved)
+            and cur_resolved not in seen_matched
+        ):
+            seen_matched.add(cur_resolved)
+            matched_files.append(cur_resolved)
+    return matched_files
 
 
 def _looks_like_rust_source_path(target_name: str, target_posix: str) -> bool:
@@ -542,6 +678,7 @@ def _validate_manifest_target_paths(
                     f"Forbidden symlinked {field_label} in {rel_manifest}: '{raw_val}'"
                 )
             if not escapes_crate:
+                err_mark = len(errors)
                 matched = _check_noncanonical_in_crate_target(
                     root_resolved,
                     crate_resolved,
@@ -554,8 +691,83 @@ def _validate_manifest_target_paths(
                     dir_entries_cache=dir_entries_cache,
                     report_symlink=not has_sym,
                 )
-                if matched is not None:
-                    referenced_targets.append(matched)
+                if matched:
+                    referenced_targets.extend(matched)
+                elif (
+                    not has_sym
+                    and lex_target is not None
+                    and ".." in target_posix.split("/")
+                ):
+                    lex_rel = lex_target.relative_to(crate_resolved).as_posix()
+                    if lex_rel and lex_rel != ".":
+                        lex_errs: list[str] = []
+                        lex_has_sym = _has_symlink_component(crate_resolved, lex_rel, root_resolved)
+                        if lex_has_sym:
+                            lex_errs.append(
+                                f"Forbidden symlinked {field_label} in {rel_manifest}: '{raw_val}'"
+                            )
+                        resolved_lex, lex_err_kind = _resolve_repo_path_strict(
+                            root_resolved,
+                            root,
+                            crate_resolved,
+                            lex_rel,
+                            require_dir=False,
+                            symlink_cache=symlink_cache,
+                            symlink_budget=symlink_budget,
+                            dir_entries_cache=dir_entries_cache,
+                        )
+                        if lex_err_kind == "symlink_budget":
+                            lex_errs.append(
+                                f"Symlink expansion budget exceeded while checking {field_label} in {rel_manifest}"
+                            )
+                            _extend_unique_errors(errors, err_mark, lex_errs)
+                            return referenced_targets
+                        if lex_err_kind == "escape":
+                            lex_errs.append(
+                                f"Boundary violation: {field_label} escapes repository root in {rel_manifest}: '{raw_val}'"
+                            )
+                        elif resolved_lex is not None:
+                            if crate_resolved == root_resolved and resolved_lex.is_relative_to(crates_resolved):
+                                lex_errs.append(
+                                    f"Boundary violation: {field_label} crosses into crates/ in {rel_manifest}: '{raw_val}'"
+                                )
+                            elif not resolved_lex.is_relative_to(crate_resolved):
+                                lex_errs.append(
+                                    f"Boundary violation: {field_label} escapes owning crate directory in {rel_manifest}: '{raw_val}'"
+                                )
+                            elif not lex_has_sym:
+                                collision = _find_any_case_colliding_sibling(
+                                    root_resolved,
+                                    crate_resolved,
+                                    target_posix,
+                                    resolved_lex,
+                                    dir_entries_cache,
+                                )
+                                if collision is not None:
+                                    col_dir, col_seg, col_other = collision
+                                    rel_col = _rel_posix(col_dir, root_resolved, root)
+                                    lex_errs.append(
+                                        f"Boundary violation: case-colliding sibling entries '{col_seg}' and '{col_other}' in {rel_col}/ while resolving {field_label} in {rel_manifest}: '{raw_val}'"
+                                    )
+                                if _safe_is_file(resolved_lex):
+                                    referenced_targets.append(resolved_lex)
+                        else:
+                            lex_matched = _check_noncanonical_in_crate_target(
+                                root_resolved,
+                                crate_resolved,
+                                crate_resolved,
+                                lex_rel,
+                                raw_val,
+                                lex_errs,
+                                label=field_label,
+                                context=rel_manifest,
+                                dir_entries_cache=dir_entries_cache,
+                                report_symlink=not lex_has_sym,
+                                report_syntax_issues=False,
+                            )
+                            if lex_matched:
+                                referenced_targets.extend(lex_matched)
+                        _extend_unique_errors(errors, err_mark, lex_errs)
             continue
         if _has_symlink_component(crate_resolved, target_posix, root_resolved):
             errors.append(
@@ -583,6 +795,19 @@ def _validate_manifest_target_paths(
             if _has_trailing_dot_or_space_segment(target_posix):
                 errors.append(
                     f"Boundary violation: {field_label} contains Windows-ambiguous trailing dot/space in {rel_manifest}: '{raw_val}'"
+                )
+            collision = _find_any_case_colliding_sibling(
+                root_resolved,
+                crate_resolved,
+                target_posix,
+                resolved_target,
+                dir_entries_cache,
+            )
+            if collision is not None:
+                col_dir, col_seg, col_other = collision
+                rel_col = _rel_posix(col_dir, root_resolved, root)
+                errors.append(
+                    f"Boundary violation: case-colliding sibling entries '{col_seg}' and '{col_other}' in {rel_col}/ while resolving {field_label} in {rel_manifest}: '{raw_val}'"
                 )
     return referenced_targets
 
@@ -1196,8 +1421,162 @@ def _skip_rust_ws_and_comments(src: str, idx: int, limit: int) -> int:
     return idx
 
 
+def _skip_rust_ws_and_nondoc_comments(src: str, idx: int, limit: int) -> int:
+    """Skip Rust whitespace and non-doc comments (`//`, `////...`, `/*...*/`, `/**/`, `/***/`,
+    `/*** */`) per `rustc_lexer::strip_shebang`, stopping before doc comments (`///`, `//!`,
+    `/** ... */`, `/*! ... */`)."""
+    while idx < limit:
+        ch = src[idx]
+        if ch in _RUST_PATTERN_WHITE_SPACE:
+            idx += 1
+        elif ch == "/" and idx + 1 < limit and src[idx + 1] == "/":
+            if idx + 2 < limit and src[idx + 2] == "!":
+                break
+            if idx + 2 < limit and src[idx + 2] == "/" and (idx + 3 >= limit or src[idx + 3] != "/"):
+                break
+            nl = src.find("\n", idx + 2, limit)
+            idx = limit if nl == -1 else nl + 1
+        elif ch == "/" and idx + 1 < limit and src[idx + 1] == "*":
+            if idx + 2 < limit and src[idx + 2] == "!":
+                break
+            if (
+                idx + 2 < limit
+                and src[idx + 2] == "*"
+                and (idx + 3 >= limit or src[idx + 3] not in ("*", "/"))
+            ):
+                break
+            depth = 1
+            idx += 2
+            while idx < limit and depth > 0:
+                if src[idx] == "/" and idx + 1 < limit and src[idx + 1] == "*":
+                    depth += 1
+                    idx += 2
+                elif src[idx] == "*" and idx + 1 < limit and src[idx + 1] == "/":
+                    depth -= 1
+                    idx += 2
+                else:
+                    idx += 1
+        else:
+            break
+    return idx
+
+
+def _skip_rust_char_literal(src: str, i: int, limit: int) -> int | None:
+    """If `src[i:]` starts with a valid Rust char literal (`'a'`, `'\\n'`, `'\\x41'`, `'\\u{0___0}'`),
+    return the index immediately past the closing `'`; otherwise return `None` (e.g. lifetime `'a`)."""
+    if i >= limit or src[i] != "'":
+        return None
+    if i + 1 < limit and src[i + 1] == "\\":
+        if i + 3 < limit and src[i + 2] == "u" and src[i + 3] == "{":
+            j = i + 4
+            has_hex = False
+            while j < limit and (src[j] in _HEX_DIGITS or src[j] == "_"):
+                if src[j] in _HEX_DIGITS:
+                    has_hex = True
+                j += 1
+            if has_hex and j + 1 < limit and src[j] == "}" and src[j + 1] == "'":
+                return j + 2
+            return None
+        if (
+            i + 5 < limit
+            and src[i + 2] == "x"
+            and src[i + 3] in _HEX_DIGITS
+            and src[i + 4] in _HEX_DIGITS
+            and src[i + 5] == "'"
+        ):
+            return i + 6
+        if i + 3 < limit and src[i + 2] in ("n", "r", "t", "\\", "0", "'", '"') and src[i + 3] == "'":
+            return i + 4
+        return None
+    if i + 2 < limit and src[i + 1] not in ("'", "\\", "\n", "\r") and src[i + 2] == "'":
+        return i + 3
+    return None
+
+
+def _scan_rust_normal_string_end(src: str, quote_pos: int, limit: int) -> tuple[int, bool]:
+    """Scan a Rust normal/byte/C string literal starting at `quote_pos` (`"`). Returns `(next_idx, closed)`."""
+    i = quote_pos + 1
+    while i < limit:
+        ch = src[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == '"':
+            return i + 1, True
+        i += 1
+    return limit, False
+
+
+def _scan_rust_raw_string_end(src: str, r_pos: int, limit: int) -> tuple[int, bool, bool]:
+    """Check if `src[r_pos:]` is a Rust raw string (`r"..."` / `r#"..."#`).
+    Returns `(next_idx, is_raw_string, closed)`."""
+    i = r_pos + 1
+    hashes = 0
+    while i < limit and src[i] == "#":
+        hashes += 1
+        i += 1
+    if i >= limit or src[i] != '"':
+        return r_pos + 1, False, False
+    closing = '"' + ("#" * hashes)
+    end_idx = src.find(closing, i + 1, limit)
+    if end_idx == -1:
+        return limit, True, False
+    return end_idx + len(closing), True, True
+
+
+def _consume_rust_ident(src: str, i: int, limit: int) -> int:
+    """If `src[i:]` starts with a Rust identifier start char, return the index past the full identifier."""
+    if i < limit and _is_rust_ident_start(src[i]):
+        i += 1
+        while i < limit and _is_rust_ident_continue(src[i]):
+            i += 1
+    return i
+
+
+def _consume_rust_number(src: str, i: int, limit: int) -> int:
+    """Consume a Rust numeric literal starting at an ASCII digit `src[i]` (base prefix, float
+    fraction/exponent, and trailing identifier suffix) following `rustc_lexer` rules."""
+    first = src[i]
+    i += 1
+    if first == "0" and i < limit and src[i] in ("b", "o", "x"):
+        base_ch = src[i]
+        i += 1
+        if base_ch == "x":
+            while i < limit and (src[i] in _HEX_DIGITS or src[i] == "_"):
+                i += 1
+        else:
+            while i < limit and (("0" <= src[i] <= "9") or src[i] == "_"):
+                i += 1
+        return _consume_rust_ident(src, i, limit)
+
+    while i < limit and (("0" <= src[i] <= "9") or src[i] == "_"):
+        i += 1
+    if (
+        i < limit
+        and src[i] == "."
+        and (i + 1 >= limit or (src[i + 1] != "." and not _is_rust_ident_start(src[i + 1])))
+    ):
+        i += 1
+        while i < limit and (("0" <= src[i] <= "9") or src[i] == "_"):
+            i += 1
+        if i < limit and src[i] in ("e", "E"):
+            i += 1
+            if i < limit and src[i] in ("+", "-"):
+                i += 1
+            while i < limit and (("0" <= src[i] <= "9") or src[i] == "_"):
+                i += 1
+    elif i < limit and src[i] in ("e", "E"):
+        i += 1
+        if i < limit and src[i] in ("+", "-"):
+            i += 1
+        while i < limit and (("0" <= src[i] <= "9") or src[i] == "_"):
+            i += 1
+    return _consume_rust_ident(src, i, limit)
+
+
 def _skip_rust_token_atom(src: str, i: int, limit: int) -> int:
-    """Advance past a single Rust comment, string, raw string, or char literal starting at `i`."""
+    """Advance past a single Rust lexical atom (comment, string/raw string/char literal with
+    optional suffix, lifetime/raw lifetime, numeric literal with suffix, raw ident, or ident)."""
     ch = src[i]
     if ch == "/" and i + 1 < limit and src[i + 1] == "/":
         nl = src.find("\n", i + 2, limit)
@@ -1216,24 +1595,38 @@ def _skip_rust_token_atom(src: str, i: int, limit: int) -> int:
                 i += 1
         return i
     if ch == '"':
-        _, nxt = _parse_rust_normal_string(src, i)
-        return min(nxt, limit)
+        nxt, closed = _scan_rust_normal_string_end(src, i, limit)
+        return _consume_rust_ident(src, nxt, limit) if closed else nxt
     if ch in ("b", "c") and i + 1 < limit and src[i + 1] == '"':
-        _, nxt = _parse_rust_normal_string(src, i + 1, is_byte=(ch == "b"))
-        return min(nxt, limit)
+        nxt, closed = _scan_rust_normal_string_end(src, i + 1, limit)
+        return _consume_rust_ident(src, nxt, limit) if closed else nxt
     if ch in ("b", "c") and i + 2 < limit and src[i + 1] == "r" and src[i + 2] in ('"', "#"):
-        _, nxt = _parse_rust_raw_string(src, i + 1)
-        return min(nxt, limit)
+        nxt, is_raw, closed = _scan_rust_raw_string_end(src, i + 1, limit)
+        if is_raw:
+            return _consume_rust_ident(src, nxt, limit) if closed else nxt
+    if ch == "r" and i + 2 < limit and src[i + 1] == "#" and _is_rust_ident_start(src[i + 2]):
+        return _consume_rust_ident(src, i + 2, limit)
     if ch == "r" and i + 1 < limit and src[i + 1] in ('"', "#"):
-        _, nxt = _parse_rust_raw_string(src, i)
-        return min(nxt, limit)
+        nxt, is_raw, closed = _scan_rust_raw_string_end(src, i, limit)
+        if is_raw:
+            return _consume_rust_ident(src, nxt, limit) if closed else nxt
+    if ch == "b" and i + 1 < limit and src[i + 1] == "'":
+        char_end = _skip_rust_char_literal(src, i + 1, limit)
+        if char_end is not None:
+            return _consume_rust_ident(src, char_end, limit)
     if ch == "'":
-        if i + 1 < limit and src[i + 1] == "\\":
-            end_q = src.find("'", i + 3, min(limit, i + 13))
-            if end_q != -1:
-                return end_q + 1
-        elif i + 2 < limit and src[i + 2] == "'":
-            return i + 3
+        char_end = _skip_rust_char_literal(src, i, limit)
+        if char_end is not None:
+            return _consume_rust_ident(src, char_end, limit)
+        if i + 3 < limit and src[i + 1] == "r" and src[i + 2] == "#" and _is_rust_ident_start(src[i + 3]):
+            return _consume_rust_ident(src, i + 3, limit)
+        if i + 1 < limit and _is_rust_ident_start(src[i + 1]):
+            return _consume_rust_ident(src, i + 1, limit)
+        return i + 1
+    if "0" <= ch <= "9":
+        return _consume_rust_number(src, i, limit)
+    if _is_rust_ident_start(ch):
+        return _consume_rust_ident(src, i, limit)
     return i + 1
 
 
@@ -1310,13 +1703,23 @@ def _read_rust_string_literal(src: str, idx: int, limit: int) -> tuple[str | Non
 
 
 def _is_rust_ident_start(ch: str) -> bool:
-    """Return True if `ch` is a valid Rust identifier start (`_` or Unicode `XID_Start`)."""
-    return ch == "_" or ch.isidentifier()
+    """Return True if `ch` can start a Rust identifier (Unicode-version-agnostic).
+
+    Outside strings/chars/comments, every Rust delimiter, operator, digit, quote, and keyword is
+    ASCII (< 0x80), and all Rust whitespace is in `_RUST_PATTERN_WHITE_SPACE`. Treating any
+    non-ASCII non-whitespace scalar (excluding UTF-8 BOM U+FEFF) as identifier-capable prevents
+    Python vs `rustc` Unicode version skew (e.g. Unicode 14.0/16.0 vs 17.0 `U+088F`)."""
+    return (
+        ch == "_"
+        or ("a" <= ch <= "z")
+        or ("A" <= ch <= "Z")
+        or (ord(ch) >= 0x80 and ch != "\ufeff" and ch not in _RUST_PATTERN_WHITE_SPACE)
+    )
 
 
 def _is_rust_ident_continue(ch: str) -> bool:
-    """Return True if `ch` is a valid Rust identifier continuation (`_` or Unicode `XID_Continue`)."""
-    return ch == "_" or ("a" + ch).isidentifier()
+    """Return True if `ch` can continue a Rust identifier (Unicode-version-agnostic)."""
+    return _is_rust_ident_start(ch) or ("0" <= ch <= "9")
 
 
 def _read_rust_attr_path(src: str, idx: int, limit: int) -> tuple[tuple[str, ...], int]:
@@ -1418,7 +1821,9 @@ def _scan_rust_use_tree(
     if depth > 64:
         return False, idx, True
     j = _skip_rust_ws_and_comments(src, idx, limit)
+    saw_leading_colon = False
     if allow_leading_colon and j + 1 < limit and src[j : j + 2] == "::":
+        saw_leading_colon = True
         j = _skip_rust_ws_and_comments(src, j + 2, limit)
     last_seg = parent_last_seg
     while j < limit:
@@ -1431,6 +1836,7 @@ def _scan_rust_use_tree(
             close_b = _find_matching_delim(src, j, "{", "}", limit=limit)
             if close_b is None:
                 return False, idx, False
+            child_allow_leading_colon = allow_leading_colon and not saw_leading_colon and last_seg is None
             for seg_s, seg_e in _split_top_level_commas(src, j + 1, close_b):
                 if _skip_rust_ws_and_comments(src, seg_s, seg_e) >= seg_e:
                     continue
@@ -1440,7 +1846,7 @@ def _scan_rust_use_tree(
                     seg_e,
                     imported_macros,
                     parent_last_seg=last_seg,
-                    allow_leading_colon=False,
+                    allow_leading_colon=child_allow_leading_colon,
                     depth=depth + 1,
                 )
                 if too_deep:
@@ -1469,20 +1875,170 @@ def _scan_rust_use_tree(
     return False, idx, False
 
 
-def _scan_rust_directives(src: str) -> tuple[list[tuple[str, str]], list[str]]:
+_MAX_MOD_PREFIX_BRANCHES = 32
+_NON_MOD_ITEM_KEYWORDS = frozenset(
+    {
+        "fn",
+        "struct",
+        "enum",
+        "union",
+        "trait",
+        "impl",
+        "type",
+        "const",
+        "static",
+        "extern",
+        "macro_rules",
+        "use",
+    }
+)
+
+
+def _join_mod_prefix(prefix: str, target: str) -> str:
+    """Combine a Rust inline-module relative directory prefix with a `#[path]` literal."""
+    if not prefix or _is_absolute_or_invalid_raw_path(target):
+        return target
+    clean_prefix = prefix.replace("\\", "/").rstrip("/")
+    if not clean_prefix:
+        return target
+    return f"{clean_prefix}/{target}"
+
+
+def _dedupe_prefixes(prefixes: list[str], directive_errors: list[str]) -> tuple[str, ...]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in prefixes:
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+            if len(out) > _MAX_MOD_PREFIX_BRANCHES:
+                directive_errors.append("excessively branched #[cfg_attr(..., path)] module nesting")
+                return tuple(out[:_MAX_MOD_PREFIX_BRANCHES])
+    return tuple(out)
+
+
+def _compute_inline_mod_prefixes(
+    parent_prefixes: tuple[str, ...],
+    mod_name: str,
+    *,
+    is_top_level: bool,
+    is_mod_root: bool,
+    file_stem: str,
+    outer_paths: list[tuple[bool, str]],
+    directive_errors: list[str],
+) -> tuple[tuple[str, ...], list[str], bool, tuple[str, ...]]:
+    """Resolve the search-directory prefixes for an inline `mod <mod_name> { ... }` per Rust Reference.
+
+    Returns `(default_prefixes, explicit_prefixes, has_unconditional_path, active_prefixes)`.
+    """
+    if is_top_level and not is_mod_root and file_stem:
+        default_list = [f"{file_stem}/{mod_name}"]
+    else:
+        default_list = [
+            mod_name if not p else _join_mod_prefix(p, mod_name) for p in parent_prefixes
+        ]
+    default_prefixes = _dedupe_prefixes(default_list, directive_errors)
+
+    explicit_prefixes: list[str] = []
+    has_unconditional = False
+    for is_cfg, raw in outer_paths:
+        if not is_cfg:
+            has_unconditional = True
+        if not _is_absolute_or_invalid_raw_path(raw):
+            explicit_prefixes.extend(_join_mod_prefix(p, raw) for p in parent_prefixes)
+
+    if explicit_prefixes:
+        explicit_prefixes = list(_dedupe_prefixes(explicit_prefixes, directive_errors))
+
+    if has_unconditional:
+        active_prefixes = _dedupe_prefixes(explicit_prefixes or list(default_prefixes), directive_errors)
+    elif explicit_prefixes:
+        active_prefixes = _dedupe_prefixes(list(default_prefixes) + explicit_prefixes, directive_errors)
+    else:
+        active_prefixes = default_prefixes
+
+    return default_prefixes, explicit_prefixes, has_unconditional, active_prefixes
+
+
+def _rust_mod_root_modes(
+    path: Path,
+    crate_resolved: Path,
+    manifest_target_set: set[Path],
+) -> tuple[bool, ...]:
+    """Return the `is_mod_root` scan mode(s) for `path`.
+
+    - Any crate root / manifest target (`src/lib.rs`, `src/main.rs`, `build.rs`, `src/bin/*.rs`,
+      `tests/*.rs`, `examples/*.rs`, `benches/*.rs`, custom `Cargo.toml` target paths), `mod.rs`
+      (which can also be loaded as a non-mod-rs submodule via `mod r#mod;`), or case-insensitive
+      match on APFS/NTFS (`Mod.rs`, `Src/Lib.rs`) -> `(True, False)` so neither crate-root nor
+      submodule loading can bypass boundary checks.
+    - Ordinary non-root `.rs` module file -> `(False,)` (and enqueued with `True` dynamically if
+      referenced by `#[path]` or `include!`).
+    """
+    manifest_lower_set = {str(p).lower() for p in manifest_target_set}
+    if (
+        path in manifest_target_set
+        or path.name.lower() == "mod.rs"
+        or str(path).lower() in manifest_lower_set
+    ):
+        return (True, False)
+    try:
+        rel_parts = path.relative_to(crate_resolved).parts
+    except ValueError:
+        return (True, False)
+    rel_lower = tuple(part.lower() for part in rel_parts)
+    if (
+        rel_lower in (("src", "lib.rs"), ("src", "main.rs"), ("build.rs",))
+        or (len(rel_lower) == 3 and rel_lower[0] == "src" and rel_lower[1] == "bin" and rel_lower[2].endswith(".rs"))
+        or (len(rel_lower) == 4 and rel_lower[0] == "src" and rel_lower[1] == "bin" and rel_lower[3] == "main.rs")
+        or (len(rel_lower) == 2 and rel_lower[0] in ("tests", "examples", "benches") and rel_lower[1].endswith(".rs"))
+        or (len(rel_lower) == 3 and rel_lower[0] in ("tests", "examples", "benches") and rel_lower[2] == "main.rs")
+    ):
+        return (True, False)
+    return (False,)
+
+
+def _scan_rust_directives(
+    src: str,
+    *,
+    is_mod_root: bool = True,
+    file_stem: str = "",
+) -> tuple[list[tuple[str, str]], list[str]]:
     """Lex Rust source skipping comments and string/char literals, extracting:
-    - `(kind, literal_path)` for `#[path = "..."]`, `#![path = "..."]`, `#[cfg_attr(..., path = "...")]`,
-      `include!("...")`, `include_str!("...")`, and `include_bytes!("...")`;
-    - fail-closed error messages for non-literal or malformed directives / escape sequences, and for
-      `use` imports/aliases of built-in `include*!` macros (e.g. `use core::include as inc;`).
+    - `(kind, effective_rel_path)` for `#[path = "..."]`, `#![path = "..."]`, `#[cfg_attr(..., path = "...")]`,
+      `include!("...")`, `include_str!("...")`, and `include_bytes!("...")`, resolving `#[path]`
+      relative to enclosing inline `mod` directories per the Rust Reference (including block expressions
+      nested inside `(...)` or `[...]`) while keeping `include*!` relative to the source file's own
+      parent directory;
+    - fail-closed error messages for non-literal/malformed/unterminated directives, unterminated string
+      literals or block comments, and `use` imports/aliases of built-in `include*!` macros.
 
     Note: general `macro_rules!` token-pasting indirection is an inherent limitation of static lexical
     scanning and is mitigated by `Cargo.toml` / `cargo metadata` crate boundaries."""
+    # Strip optional leading UTF-8 BOM and Rust shebang (`#!` not followed by `[`) per `rustc_lexer`.
+    if src.startswith("\ufeff"):
+        src = src[1:]
     n = len(src)
     i = 0
+    if src.startswith("#!"):
+        after_bang = _skip_rust_ws_and_nondoc_comments(src, 2, n)
+        if after_bang >= n or src[after_bang] != "[":
+            nl = src.find("\n", 2)
+            i = n if nl == -1 else nl + 1
     findings: list[tuple[str, str]] = []
     directive_errors: list[str] = []
     prev_sig_ch = ""
+    delim_stack: list[dict[str, Any]] = []
+    pending_outer_paths: list[tuple[bool, str]] = []
+
+    def _current_prefixes() -> tuple[str, ...]:
+        return delim_stack[-1]["active_prefixes"] if delim_stack else ("",)
+
+    def _in_item_scope() -> bool:
+        return not delim_stack or delim_stack[-1]["kind"] in ("block", "mod")
+
+    def _in_attr_scope() -> bool:
+        return any(frame["kind"] == "attr" for frame in delim_stack)
 
     while i < n:
         ch = src[i]
@@ -1494,54 +2050,274 @@ def _scan_rust_directives(src: str) -> tuple[list[tuple[str, str]], list[str]]:
             nl = src.find("\n", i + 2)
             i = n if nl == -1 else nl + 1
             continue
-        # Nested block comment.
+        # Nested block comment (fail closed if unterminated).
         if ch == "/" and i + 1 < n and src[i + 1] == "*":
-            i = _skip_rust_token_atom(src, i, n)
+            depth = 1
+            k = i + 2
+            while k < n and depth > 0:
+                if src[k] == "/" and k + 1 < n and src[k + 1] == "*":
+                    depth += 1
+                    k += 2
+                elif src[k] == "*" and k + 1 < n and src[k + 1] == "/":
+                    depth -= 1
+                    k += 2
+                else:
+                    k += 1
+            if depth > 0:
+                directive_errors.append("unterminated Rust block comment")
+                break
+            i = k
             continue
         # Attribute `#[...]` / `#![...]`.
         if ch == "#":
             j = _skip_rust_ws_and_comments(src, i + 1, n)
+            is_inner = False
             if j < n and src[j] == "!":
+                is_inner = True
                 j = _skip_rust_ws_and_comments(src, j + 1, n)
             if j < n and src[j] == "[":
                 close_b = _find_matching_delim(src, j, "[", "]")
                 if close_b is None:
                     directive_errors.append("unclosed attribute '#[...]'")
                     break
-                _inspect_rust_meta_item(src, j + 1, close_b, findings, directive_errors)
+                attr_findings: list[tuple[str, str]] = []
+                _inspect_rust_meta_item(src, j + 1, close_b, attr_findings, directive_errors)
+                if attr_findings:
+                    at_item_level = _in_item_scope()
+                    if is_inner and not delim_stack:
+                        # File-level inner `#![path = "..."]` / `#![cfg_attr(..., path = "...")]`
+                        # is forbidden: illegal on crate roots and shifts out-of-line module
+                        # search directories in `rustc`.
+                        for kind, _ in attr_findings:
+                            directive_errors.append(f"forbidden file-level inner {kind} directive")
+                    else:
+                        if is_inner and at_item_level and delim_stack and delim_stack[-1]["kind"] == "mod":
+                            emit_prefixes = delim_stack[-1]["parent_prefixes"]
+                        else:
+                            emit_prefixes = _current_prefixes()
+                        for kind, raw_lit in attr_findings:
+                            emitted_seen: set[str] = set()
+                            for pfx in emit_prefixes:
+                                eff = _join_mod_prefix(pfx, raw_lit)
+                                if eff not in emitted_seen:
+                                    emitted_seen.add(eff)
+                                    findings.append((kind, eff))
+                            if at_item_level:
+                                is_cfg = kind == "#[cfg_attr(..., path)]"
+                                if is_inner:
+                                    if (
+                                        delim_stack
+                                        and delim_stack[-1]["kind"] == "mod"
+                                        and not _is_absolute_or_invalid_raw_path(raw_lit)
+                                    ):
+                                        frame = delim_stack[-1]
+                                        joined = [
+                                            _join_mod_prefix(p, raw_lit) for p in frame["parent_prefixes"]
+                                        ]
+                                        frame["explicit_prefixes"] = list(
+                                            _dedupe_prefixes(
+                                                frame["explicit_prefixes"] + joined,
+                                                directive_errors,
+                                            )
+                                        )
+                                        if not is_cfg:
+                                            frame["has_unconditional_path"] = True
+                                        candidates = (
+                                            frame["explicit_prefixes"]
+                                            if frame["has_unconditional_path"]
+                                            else list(frame["default_prefixes"]) + frame["explicit_prefixes"]
+                                        )
+                                        frame["active_prefixes"] = _dedupe_prefixes(
+                                            candidates,
+                                            directive_errors,
+                                        )
+                                else:
+                                    pending_outer_paths.append((is_cfg, raw_lit))
                 # Advance only past `[` so nested `include_str!(...)` (e.g. `#[doc = include_str!(...)]`) is still scanned.
+                delim_stack.append({"kind": "attr", "active_prefixes": _current_prefixes()})
                 prev_sig_ch = "["
                 i = j + 1
                 continue
             prev_sig_ch = "#"
             i += 1
             continue
-        # String literals (normal, byte, C, raw).
-        if (
-            ch == '"'
-            or (ch in ("b", "c") and i + 1 < n and src[i + 1] == '"')
-            or (ch in ("b", "c") and i + 2 < n and src[i + 1] == "r" and src[i + 2] in ('"', "#"))
-            or (ch == "r" and i + 1 < n and src[i + 1] in ('"', "#"))
-        ):
-            nxt = _skip_rust_token_atom(src, i, n)
-            prev_sig_ch = src[nxt - 1] if nxt > i else ch
-            i = nxt
+        # Unified delimiter & scope tracking (`(...)`, `[...]`, `#[...]`, `{...}`, `mod name { ... }`).
+        if ch == "(":
+            delim_stack.append({"kind": "paren", "active_prefixes": _current_prefixes()})
+            prev_sig_ch = "("
+            i += 1
             continue
-        # Char literal vs lifetime.
+        if ch == ")":
+            if delim_stack and delim_stack[-1]["kind"] == "paren":
+                delim_stack.pop()
+            prev_sig_ch = ")"
+            i += 1
+            continue
+        if ch == "[":
+            delim_stack.append({"kind": "bracket", "active_prefixes": _current_prefixes()})
+            prev_sig_ch = "["
+            i += 1
+            continue
+        if ch == "]":
+            if delim_stack and delim_stack[-1]["kind"] in ("attr", "bracket"):
+                delim_stack.pop()
+            prev_sig_ch = "]"
+            i += 1
+            continue
+        if ch == "{":
+            if _in_attr_scope():
+                delim_stack.append({"kind": "attr_brace", "active_prefixes": _current_prefixes()})
+            else:
+                pending_outer_paths.clear()
+                delim_stack.append({"kind": "block", "active_prefixes": _current_prefixes()})
+            prev_sig_ch = "{"
+            i += 1
+            continue
+        if ch == "}":
+            if delim_stack and delim_stack[-1]["kind"] in ("mod", "block", "attr_brace"):
+                if delim_stack[-1]["kind"] != "attr_brace":
+                    pending_outer_paths.clear()
+                delim_stack.pop()
+            prev_sig_ch = "}"
+            i += 1
+            continue
+        if ch == ";":
+            if _in_item_scope():
+                pending_outer_paths.clear()
+            prev_sig_ch = ";"
+            i += 1
+            continue
+        # String literals (normal, byte, C, raw) — fail closed on unterminated strings and consume
+        # trailing literal suffixes atomically so `""r#""` cannot start a phantom raw string.
+        if ch == '"':
+            nxt, closed = _scan_rust_normal_string_end(src, i, n)
+            if not closed:
+                directive_errors.append("unterminated Rust string literal")
+                break
+            prev_sig_ch = '"'
+            i = _consume_rust_ident(src, nxt, n)
+            continue
+        if ch in ("b", "c") and i + 1 < n and src[i + 1] == '"':
+            nxt, closed = _scan_rust_normal_string_end(src, i + 1, n)
+            if not closed:
+                directive_errors.append("unterminated Rust string literal")
+                break
+            prev_sig_ch = '"'
+            i = _consume_rust_ident(src, nxt, n)
+            continue
+        if ch in ("b", "c") and i + 2 < n and src[i + 1] == "r" and src[i + 2] in ('"', "#"):
+            nxt, is_raw, closed = _scan_rust_raw_string_end(src, i + 1, n)
+            if is_raw:
+                if not closed:
+                    directive_errors.append("unterminated raw Rust string literal")
+                    break
+                prev_sig_ch = '"'
+                i = _consume_rust_ident(src, nxt, n)
+                continue
+        # Raw identifier `r#<ident>` must be checked BEFORE `r#"...` raw strings so sequences like
+        # `r#r#"\""` or `r#br#""` cannot open a phantom raw string.
+        is_raw_ident = ch == "r" and i + 2 < n and src[i + 1] == "#" and _is_rust_ident_start(src[i + 2])
+        if not is_raw_ident and ch == "r" and i + 1 < n and src[i + 1] in ('"', "#"):
+            nxt, is_raw, closed = _scan_rust_raw_string_end(src, i, n)
+            if is_raw:
+                if not closed:
+                    directive_errors.append("unterminated raw Rust string literal")
+                    break
+                prev_sig_ch = '"'
+                i = _consume_rust_ident(src, nxt, n)
+                continue
+        # Byte char literal `b'...'` (with optional literal suffix).
+        if ch == "b" and i + 1 < n and src[i + 1] == "'":
+            char_end = _skip_rust_char_literal(src, i + 1, n)
+            if char_end is not None:
+                prev_sig_ch = "'"
+                i = _consume_rust_ident(src, char_end, n)
+                continue
+        # Char literal (with optional suffix) vs raw lifetime `'r#<ident>` vs normal lifetime `'<ident>`.
         if ch == "'":
-            nxt = _skip_rust_token_atom(src, i, n)
-            prev_sig_ch = src[nxt - 1] if nxt > i else ch
-            i = nxt
+            char_end = _skip_rust_char_literal(src, i, n)
+            if char_end is not None:
+                prev_sig_ch = "'"
+                i = _consume_rust_ident(src, char_end, n)
+            elif i + 3 < n and src[i + 1] == "r" and src[i + 2] == "#" and _is_rust_ident_start(src[i + 3]):
+                prev_sig_ch = "'"
+                i = _consume_rust_ident(src, i + 3, n)
+            elif i + 1 < n and _is_rust_ident_start(src[i + 1]):
+                prev_sig_ch = "'"
+                i = _consume_rust_ident(src, i + 1, n)
+            else:
+                prev_sig_ch = "'"
+                i += 1
             continue
-        # Identifiers: check `use` imports/aliases and `include!` / `include_str!` / `include_bytes!`.
-        if _is_rust_ident_start(ch):
+        # Numeric literals (including suffixes like `0r`, `1br`, `1cr`) consumed atomically.
+        if "0" <= ch <= "9":
+            prev_sig_ch = "0"
+            i = _consume_rust_number(src, i, n)
+            continue
+        # Identifiers (ordinary or raw `r#<ident>`): check `mod`, `use` imports/aliases, and `include*!`.
+        if is_raw_ident or _is_rust_ident_start(ch):
+            is_raw_kw = is_raw_ident
+            if is_raw_ident:
+                i += 2
             start = i
             i += 1
             while i < n and _is_rust_ident_continue(src[i]):
                 i += 1
             ident = src[start:i]
-            is_raw_kw = start >= 2 and src[start - 2 : start] == "r#"
+            at_item_level = _in_item_scope()
+            if ident == "mod" and at_item_level and not is_raw_kw and prev_sig_ch not in (":", "."):
+                mod_name, mod_name_is_raw, after_name = _read_rust_use_ident(src, i, n)
+                if mod_name is not None:
+                    delim_pos = _skip_rust_ws_and_comments(src, after_name, n)
+                    if delim_pos < n and src[delim_pos] == "{":
+                        parent_pfxs = _current_prefixes()
+                        default_pfxs, explicit_pfxs, has_uncond, active_pfxs = _compute_inline_mod_prefixes(
+                            parent_pfxs,
+                            mod_name,
+                            is_top_level=(len(delim_stack) == 0),
+                            is_mod_root=is_mod_root,
+                            file_stem=file_stem,
+                            outer_paths=pending_outer_paths,
+                            directive_errors=directive_errors,
+                        )
+                        delim_stack.append(
+                            {
+                                "kind": "mod",
+                                "parent_prefixes": parent_pfxs,
+                                "default_prefixes": default_pfxs,
+                                "explicit_prefixes": explicit_pfxs,
+                                "has_unconditional_path": has_uncond,
+                                "active_prefixes": active_pfxs,
+                            }
+                        )
+                        pending_outer_paths.clear()
+                        prev_sig_ch = "{"
+                        i = delim_pos + 1
+                        continue
+                    if delim_pos < n and src[delim_pos] == ";":
+                        has_uncond_outer = any(not is_cfg for is_cfg, _ in pending_outer_paths)
+                        is_valid_mod_ident = mod_name != "_" and (
+                            mod_name_is_raw or mod_name not in ("self", "super", "crate", "Self")
+                        )
+                        if not has_uncond_outer and is_valid_mod_ident:
+                            if len(delim_stack) == 0 and not is_mod_root and file_stem:
+                                mod_pfxs: tuple[str, ...] = (file_stem,)
+                            else:
+                                mod_pfxs = _current_prefixes()
+                            emitted_mod: set[str] = set()
+                            for pfx in mod_pfxs:
+                                for suffix in (f"{mod_name}.rs", f"{mod_name}/mod.rs"):
+                                    eff = _join_mod_prefix(pfx, suffix)
+                                    if eff not in emitted_mod:
+                                        emitted_mod.add(eff)
+                                        findings.append(("mod", eff))
+                        pending_outer_paths.clear()
+                        prev_sig_ch = ";"
+                        i = delim_pos + 1
+                        continue
             if ident == "use" and not is_raw_kw and prev_sig_ch not in (":", "."):
+                if at_item_level:
+                    pending_outer_paths.clear()
                 imported_macros: list[str] = []
                 ok, end_pos, too_deep = _scan_rust_use_tree(src, i, n, imported_macros)
                 if too_deep:
@@ -1554,6 +2330,8 @@ def _scan_rust_directives(src: str) -> tuple[list[tuple[str, str]], list[str]]:
                     prev_sig_ch = ";"
                     i = end_pos + 1
                     continue
+            if at_item_level and not is_raw_kw and ident in _NON_MOD_ITEM_KEYWORDS:
+                pending_outer_paths.clear()
             if ident in _RUST_INCLUDE_MACRO_NAMES:
                 j = _skip_rust_ws_and_comments(src, i, n)
                 if j < n and src[j] == "!":
@@ -1600,6 +2378,28 @@ def _check_rust_source_includes(
     root_is_virtual: bool = True,
 ) -> None:
     crate_dirs_by_resolved: dict[Path, Path] = {}
+    seen_collisions: set[tuple[Path, str, str]] = set()
+    checked_collision_dirs: set[Path] = set()
+
+    def _check_dir_collisions_once(directory: Path) -> None:
+        try:
+            dir_resolved = directory.resolve(strict=True)
+        except OSError:
+            dir_resolved = directory
+        if dir_resolved not in checked_collision_dirs:
+            checked_collision_dirs.add(dir_resolved)
+            _check_dir_case_collisions(
+                dir_resolved,
+                root_resolved,
+                root,
+                errors,
+                dir_entries_cache,
+                seen_collisions,
+            )
+
+    # Always check repo root (even in virtual workspaces) so `Crates/` vs `crates/` or
+    # `Fixtures/` vs `fixtures/` cannot merge on APFS/NTFS checkouts.
+    _check_dir_collisions_once(root_resolved)
 
     crates_dir = _resolve_safe_repo_dir(
         root_resolved,
@@ -1615,6 +2415,7 @@ def _check_rust_source_includes(
         return
 
     if crates_dir is not None:
+        _check_dir_collisions_once(crates_dir)
         crate_entries = _safe_iterdir(crates_dir, errors, "crates/")
         if crate_entries is not None:
             for entry in crate_entries:
@@ -1657,11 +2458,48 @@ def _check_rust_source_includes(
         key=lambda p: _rel_posix(p, root_resolved, root),
     )
 
+    # Check every ancestor directory of every discovered crate (covers `extra_crate_dirs` like `vendor/sub/pkg`).
+    for crate_resolved in crate_dirs:
+        if crate_resolved != root_resolved and crate_resolved.is_relative_to(root_resolved):
+            anc = root_resolved
+            for seg in crate_resolved.relative_to(root_resolved).parts[:-1]:
+                _check_dir_collisions_once(anc)
+                anc = anc / seg
+            _check_dir_collisions_once(anc)
+
     for crate_resolved in crate_dirs:
         rel_crate = _rel_posix(crate_resolved, root_resolved, root)
         other_crates = crate_resolved_set - {crate_resolved}
         rs_files: list[Path] = []
         manifest_files: list[Path] = []
+
+        root_target_dirs: set[Path] = set()
+        if crate_resolved == root_resolved:
+            root_cargo_path = root_resolved / "Cargo.toml"
+            if _safe_is_file(root_cargo_path):
+                try:
+                    root_toml = tomllib.loads(root_cargo_path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+                    root_toml = {}
+                if isinstance(root_toml, dict):
+                    raw_paths: list[str] = []
+                    pkg_tbl = root_toml.get("package")
+                    if isinstance(pkg_tbl, dict) and isinstance(pkg_tbl.get("build"), str):
+                        raw_paths.append(pkg_tbl["build"])
+                    lib_tbl = root_toml.get("lib")
+                    if isinstance(lib_tbl, dict) and isinstance(lib_tbl.get("path"), str):
+                        raw_paths.append(lib_tbl["path"])
+                    for sec in ("bin", "example", "test", "bench"):
+                        sec_items = root_toml.get(sec)
+                        if isinstance(sec_items, list):
+                            for item in sec_items:
+                                if isinstance(item, dict) and isinstance(item.get("path"), str):
+                                    raw_paths.append(item["path"])
+                    for rp in raw_paths:
+                        if not _is_absolute_or_invalid_raw_path(rp):
+                            lt = _lexical_relative_target(root_resolved, rp.replace("\\", "/"))
+                            if lt is not None and lt.is_relative_to(root_resolved):
+                                root_target_dirs.add(lt.parent)
 
         def _on_crate_walk_error(exc: OSError, _rel: str = rel_crate) -> None:
             errors.append(f"Failed to scan crate directory {_rel}/: {exc}")
@@ -1676,6 +2514,24 @@ def _check_rust_source_includes(
             dirnames.sort()
             filenames.sort()
 
+            # Reject case-colliding sibling entries (e.g. `Sub/` and `sub/`, `Crates/` and `crates/`,
+            # `Target/` and `target/` on Linux ext4), which merge unpredictably on APFS/NTFS checkouts.
+            seen_cf: dict[str, str] = {}
+            for entry_name in sorted(dirnames + filenames):
+                cf = entry_name.casefold()
+                prev = seen_cf.get(cf)
+                if prev is not None and prev != entry_name:
+                    key = (cur_dir, prev, entry_name)
+                    if key not in seen_collisions:
+                        seen_collisions.add(key)
+                        rel_dir = _rel_posix(cur_dir, root_resolved, root)
+                        errors.append(
+                            f"Boundary violation: case-colliding sibling entries '{prev}' and '{entry_name}' in {rel_dir}/"
+                        )
+                else:
+                    seen_cf[cf] = entry_name
+            checked_collision_dirs.add(cur_dir)
+
             kept_dirs: list[str] = []
             for d in dirnames:
                 sub_path = cur_dir / d
@@ -1689,8 +2545,24 @@ def _check_rust_source_includes(
                     continue
                 if cur_dir == crate_resolved and d == "target":
                     continue
-                if crate_resolved == root_resolved and (d in _SKIP_WALK_DIRS or d == "crates"):
-                    continue
+                if crate_resolved == root_resolved:
+                    if cur_dir == root_resolved and d in (".git", "crates", "target"):
+                        continue
+                    if (
+                        d == "node_modules"
+                        and (
+                            cur_dir == root_resolved
+                            or cur_dir.is_relative_to(root_resolved / "apps")
+                            or cur_dir.is_relative_to(root_resolved / "packages")
+                        )
+                        and "package.json" in filenames
+                        and not any(f.lower().endswith(".rs") for f in filenames)
+                        and not any(
+                            td == cur_dir or td == sub_path or td.is_relative_to(sub_path)
+                            for td in root_target_dirs
+                        )
+                    ):
+                        continue
                 if sub_path in other_crates:
                     continue
                 kept_dirs.append(d)
@@ -1745,21 +2617,34 @@ def _check_rust_source_includes(
                 )
             )
 
-        pending_files: deque[Path] = deque()
-        visited_files: set[Path] = set()
+        manifest_target_set = set(manifest_target_files)
+        pending_files: deque[tuple[Path, bool]] = deque()
+        visited_files: set[tuple[Path, bool]] = set()
+        seen_derrs_by_file: dict[Path, Counter[str]] = {}
+        seen_findings_by_file: dict[Path, Counter[tuple[str, str]]] = {}
+        seen_read_errors: set[Path] = set()
 
-        def _enqueue_file(fpath: Path) -> None:
-            if fpath not in visited_files:
-                visited_files.add(fpath)
-                pending_files.append(fpath)
+        def _enqueue_file(fpath: Path, *, is_mod_root: bool) -> None:
+            key = (fpath, is_mod_root)
+            if key not in visited_files:
+                visited_files.add(key)
+                pending_files.append(key)
+
+        def _enqueue_code_target(fpath: Path, *, kind: str) -> None:
+            if kind == "mod":
+                for mode in _rust_mod_root_modes(fpath, crate_resolved, manifest_target_set):
+                    _enqueue_file(fpath, is_mod_root=mode)
+            else:
+                _enqueue_file(fpath, is_mod_root=True)
 
         for seed_path in sorted(rs_files):
-            _enqueue_file(seed_path)
+            for mode in _rust_mod_root_modes(seed_path, crate_resolved, manifest_target_set):
+                _enqueue_file(seed_path, is_mod_root=mode)
         for seed_path in sorted(manifest_target_files):
-            _enqueue_file(seed_path)
+            _enqueue_file(seed_path, is_mod_root=True)
 
         while pending_files:
-            rs_path = pending_files.popleft()
+            rs_path, is_mod_root = pending_files.popleft()
             rel_rs = _rel_posix(rs_path, root_resolved, root)
             resolved_rs = _validate_manifest_contained(
                 root_resolved,
@@ -1776,15 +2661,39 @@ def _check_rust_source_includes(
             try:
                 src = resolved_rs.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError) as exc:
-                errors.append(f"Failed to read Rust source file {rel_rs}: {exc}")
+                if resolved_rs not in seen_read_errors:
+                    seen_read_errors.add(resolved_rs)
+                    errors.append(f"Failed to read Rust source file {rel_rs}: {exc}")
                 continue
 
             parent_resolved = resolved_rs.parent
-            findings, directive_errors = _scan_rust_directives(src)
+            findings, directive_errors = _scan_rust_directives(
+                src,
+                is_mod_root=is_mod_root,
+                file_stem=resolved_rs.stem,
+            )
+            prev_derrs = seen_derrs_by_file.setdefault(resolved_rs, Counter())
+            pass_derrs: Counter[str] = Counter()
             for derr in directive_errors:
-                errors.append(f"Boundary violation: {derr} in {rel_rs}")
+                pass_derrs[derr] += 1
+                if pass_derrs[derr] > prev_derrs[derr]:
+                    errors.append(f"Boundary violation: {derr} in {rel_rs}")
+            for derr, cnt in pass_derrs.items():
+                if cnt > prev_derrs[derr]:
+                    prev_derrs[derr] = cnt
 
-            for kind, raw_target in findings:
+            prev_findings = seen_findings_by_file.setdefault(resolved_rs, Counter())
+            pass_findings: Counter[tuple[str, str]] = Counter()
+            new_findings: list[tuple[str, str]] = []
+            for item in findings:
+                pass_findings[item] += 1
+                if pass_findings[item] > prev_findings[item]:
+                    new_findings.append(item)
+            for item, cnt in pass_findings.items():
+                if cnt > prev_findings[item]:
+                    prev_findings[item] = cnt
+
+            for kind, raw_target in new_findings:
                 if _is_absolute_or_invalid_raw_path(raw_target):
                     errors.append(
                         f"Boundary violation: absolute or invalid path in {kind} in {rel_rs}: '{raw_target}'"
@@ -1812,6 +2721,110 @@ def _check_rust_source_includes(
                 crates_resolved = root_resolved / "crates"
                 fixtures_resolved = root_resolved / "fixtures"
                 is_data_include = kind in ("include_str!", "include_bytes!")
+                if resolved_target is None and kind == "mod":
+                    # Out-of-line `mod <name>;` emits both `<name>.rs` and `<name>/mod.rs` candidates.
+                    # Absent candidates are normal, so never error solely for missing files — DO fail
+                    # closed if a symlink, non-canonical case match, or Windows `..`-collapsed file exists.
+                    err_mark = len(errors)
+                    has_sym = _has_symlink_component(parent_resolved, target_posix, root_resolved)
+                    if has_sym:
+                        errors.append(
+                            f"Forbidden symlinked {kind} target in {rel_rs}: '{raw_target}'"
+                        )
+                    matched = _check_noncanonical_in_crate_target(
+                        root_resolved,
+                        crate_resolved,
+                        parent_resolved,
+                        target_posix,
+                        raw_target,
+                        errors,
+                        label=kind,
+                        context=rel_rs,
+                        dir_entries_cache=dir_entries_cache,
+                        report_symlink=not has_sym,
+                    )
+                    if matched:
+                        for matched_path in matched:
+                            _enqueue_code_target(matched_path, kind=kind)
+                    elif not has_sym and ".." in target_posix.split("/"):
+                        lex_target = _lexical_relative_target(parent_resolved, target_posix)
+                        if lex_target is not None and lex_target.is_relative_to(root_resolved):
+                            lex_root_rel = lex_target.relative_to(root_resolved).as_posix()
+                            if lex_root_rel and lex_root_rel != ".":
+                                lex_errs: list[str] = []
+                                lex_has_sym = _has_symlink_component(
+                                    root_resolved, lex_root_rel, root_resolved
+                                )
+                                if lex_has_sym:
+                                    lex_errs.append(
+                                        f"Forbidden symlinked {kind} target in {rel_rs}: '{raw_target}'"
+                                    )
+                                resolved_lex, lex_err_kind = _resolve_repo_path_strict(
+                                    root_resolved,
+                                    root,
+                                    root_resolved,
+                                    lex_root_rel,
+                                    require_dir=False,
+                                    symlink_cache=symlink_cache,
+                                    symlink_budget=symlink_budget,
+                                    dir_entries_cache=dir_entries_cache,
+                                )
+                                if lex_err_kind == "symlink_budget":
+                                    lex_errs.append(
+                                        f"Symlink expansion budget exceeded while checking {rel_rs}"
+                                    )
+                                    _extend_unique_errors(errors, err_mark, lex_errs)
+                                    return
+                                if lex_err_kind == "escape":
+                                    lex_errs.append(
+                                        f"Boundary violation: {kind} escapes repository root in {rel_rs}: '{raw_target}'"
+                                    )
+                                elif resolved_lex is not None:
+                                    if resolved_lex.is_relative_to(crates_resolved) and (
+                                        crate_resolved == root_resolved
+                                        or not resolved_lex.is_relative_to(crate_resolved)
+                                    ):
+                                        lex_errs.append(
+                                            f"Boundary violation: {kind} in {rel_rs} accesses another crate: '{raw_target}'"
+                                        )
+                                    elif not resolved_lex.is_relative_to(crate_resolved):
+                                        lex_errs.append(
+                                            f"Boundary violation: {kind} in {rel_rs} escapes owning crate directory: '{raw_target}'"
+                                        )
+                                    elif not lex_has_sym:
+                                        collision = _find_any_case_colliding_sibling(
+                                            root_resolved,
+                                            parent_resolved,
+                                            target_posix,
+                                            resolved_lex,
+                                            dir_entries_cache,
+                                        )
+                                        if collision is not None:
+                                            col_dir, col_seg, col_other = collision
+                                            rel_col = _rel_posix(col_dir, root_resolved, root)
+                                            lex_errs.append(
+                                                f"Boundary violation: case-colliding sibling entries '{col_seg}' and '{col_other}' in {rel_col}/ while resolving {kind} in {rel_rs}: '{raw_target}'"
+                                            )
+                                        if _safe_is_file(resolved_lex):
+                                            _enqueue_code_target(resolved_lex, kind=kind)
+                                else:
+                                    lex_matched = _check_noncanonical_in_crate_target(
+                                        root_resolved,
+                                        crate_resolved,
+                                        root_resolved,
+                                        lex_root_rel,
+                                        raw_target,
+                                        lex_errs,
+                                        label=kind,
+                                        context=rel_rs,
+                                        dir_entries_cache=dir_entries_cache,
+                                        report_symlink=not lex_has_sym,
+                                        report_syntax_issues=False,
+                                    )
+                                    for matched_path in lex_matched:
+                                        _enqueue_code_target(matched_path, kind=kind)
+                                _extend_unique_errors(errors, err_mark, lex_errs)
+                    continue
                 if resolved_target is None:
                     lex_target = _lexical_relative_target(parent_resolved, target_posix)
                     if lex_target is None or not lex_target.is_relative_to(root_resolved):
@@ -1842,6 +2855,7 @@ def _check_rust_source_includes(
                                 f"Boundary violation: {kind} contains NTFS alternate data stream / ':' in fixtures/ path in {rel_rs}: '{raw_target}'"
                             )
                         else:
+                            err_mark = len(errors)
                             has_trailing_dot_space = _has_trailing_dot_or_space_segment(target_posix)
                             if has_trailing_dot_space:
                                 errors.append(
@@ -1865,7 +2879,73 @@ def _check_rust_source_includes(
                                     dir_entries_cache=dir_entries_cache,
                                     report_symlink=not has_sym,
                                 )
+                            if not has_sym and ".." in target_posix.split("/"):
+                                lex_fix_rel = lex_target.relative_to(root_resolved).as_posix()
+                                if lex_fix_rel and lex_fix_rel != ".":
+                                    lex_fix_errs: list[str] = []
+                                    lex_fix_has_sym = _has_symlink_component(
+                                        root_resolved, lex_fix_rel, root_resolved
+                                    )
+                                    if lex_fix_has_sym:
+                                        lex_fix_errs.append(
+                                            f"Forbidden symlinked {kind} target in {rel_rs}: '{raw_target}'"
+                                        )
+                                    resolved_lex_fix, lex_fix_err = _resolve_repo_path_strict(
+                                        root_resolved,
+                                        root,
+                                        root_resolved,
+                                        lex_fix_rel,
+                                        require_dir=False,
+                                        symlink_cache=symlink_cache,
+                                        symlink_budget=symlink_budget,
+                                        dir_entries_cache=dir_entries_cache,
+                                    )
+                                    if lex_fix_err == "symlink_budget":
+                                        lex_fix_errs.append(
+                                            f"Symlink expansion budget exceeded while checking {rel_rs}"
+                                        )
+                                        _extend_unique_errors(errors, err_mark, lex_fix_errs)
+                                        return
+                                    if lex_fix_err == "escape":
+                                        lex_fix_errs.append(
+                                            f"Boundary violation: {kind} escapes repository root in {rel_rs}: '{raw_target}'"
+                                        )
+                                    elif resolved_lex_fix is not None:
+                                        if not resolved_lex_fix.is_relative_to(fixtures_resolved):
+                                            lex_fix_errs.append(
+                                                f"Boundary violation: {kind} in {rel_rs} accesses path outside owning crate and fixtures/: '{raw_target}'"
+                                            )
+                                        else:
+                                            collision = _find_any_case_colliding_sibling(
+                                                root_resolved,
+                                                parent_resolved,
+                                                target_posix,
+                                                resolved_lex_fix,
+                                                dir_entries_cache,
+                                            )
+                                            if collision is not None:
+                                                col_dir, col_seg, col_other = collision
+                                                rel_col = _rel_posix(col_dir, root_resolved, root)
+                                                lex_fix_errs.append(
+                                                    f"Boundary violation: case-colliding sibling entries '{col_seg}' and '{col_other}' in {rel_col}/ while resolving {kind} in {rel_rs}: '{raw_target}'"
+                                                )
+                                    elif not has_trailing_dot_space:
+                                        _check_noncanonical_in_crate_target(
+                                            root_resolved,
+                                            crate_resolved,
+                                            root_resolved,
+                                            lex_fix_rel,
+                                            raw_target,
+                                            lex_fix_errs,
+                                            label=kind,
+                                            context=rel_rs,
+                                            dir_entries_cache=dir_entries_cache,
+                                            report_symlink=not lex_fix_has_sym,
+                                            report_syntax_issues=False,
+                                        )
+                                    _extend_unique_errors(errors, err_mark, lex_fix_errs)
                     else:
+                        err_mark = len(errors)
                         has_sym = _has_symlink_component(parent_resolved, target_posix, root_resolved)
                         if has_sym:
                             errors.append(
@@ -1883,8 +2963,88 @@ def _check_rust_source_includes(
                             dir_entries_cache=dir_entries_cache,
                             report_symlink=not has_sym,
                         )
-                        if matched is not None and kind in _RUST_CODE_INCLUDE_KINDS:
-                            _enqueue_file(matched)
+                        if matched:
+                            if kind in _RUST_CODE_INCLUDE_KINDS:
+                                for matched_path in matched:
+                                    _enqueue_code_target(matched_path, kind=kind)
+                        elif not has_sym and ".." in target_posix.split("/"):
+                            # On Windows, `CreateFileW` lexically collapses `nonexistent_dir/../target`
+                            # without requiring `nonexistent_dir` to exist on disk. Resolve the lexically
+                            # collapsed in-crate target strictly for both code and data includes.
+                            lex_rel = lex_target.relative_to(crate_resolved).as_posix()
+                            if lex_rel and lex_rel != ".":
+                                lex_errs: list[str] = []
+                                lex_has_sym = _has_symlink_component(crate_resolved, lex_rel, root_resolved)
+                                if lex_has_sym:
+                                    lex_errs.append(
+                                        f"Forbidden symlinked {kind} target in {rel_rs}: '{raw_target}'"
+                                    )
+                                resolved_lex, lex_err_kind = _resolve_repo_path_strict(
+                                    root_resolved,
+                                    root,
+                                    crate_resolved,
+                                    lex_rel,
+                                    require_dir=False,
+                                    symlink_cache=symlink_cache,
+                                    symlink_budget=symlink_budget,
+                                    dir_entries_cache=dir_entries_cache,
+                                )
+                                if lex_err_kind == "symlink_budget":
+                                    lex_errs.append(
+                                        f"Symlink expansion budget exceeded while checking {rel_rs}"
+                                    )
+                                    _extend_unique_errors(errors, err_mark, lex_errs)
+                                    return
+                                if lex_err_kind == "escape":
+                                    lex_errs.append(
+                                        f"Boundary violation: {kind} escapes repository root in {rel_rs}: '{raw_target}'"
+                                    )
+                                elif resolved_lex is not None:
+                                    if resolved_lex.is_relative_to(crates_resolved) and (
+                                        crate_resolved == root_resolved
+                                        or not resolved_lex.is_relative_to(crate_resolved)
+                                    ):
+                                        lex_errs.append(
+                                            f"Boundary violation: {kind} in {rel_rs} accesses another crate: '{raw_target}'"
+                                        )
+                                    elif not resolved_lex.is_relative_to(crate_resolved):
+                                        lex_errs.append(
+                                            f"Boundary violation: {kind} in {rel_rs} escapes owning crate directory: '{raw_target}'"
+                                        )
+                                    elif not lex_has_sym:
+                                        collision = _find_any_case_colliding_sibling(
+                                            root_resolved,
+                                            parent_resolved,
+                                            target_posix,
+                                            resolved_lex,
+                                            dir_entries_cache,
+                                        )
+                                        if collision is not None:
+                                            col_dir, col_seg, col_other = collision
+                                            rel_col = _rel_posix(col_dir, root_resolved, root)
+                                            lex_errs.append(
+                                                f"Boundary violation: case-colliding sibling entries '{col_seg}' and '{col_other}' in {rel_col}/ while resolving {kind} in {rel_rs}: '{raw_target}'"
+                                            )
+                                        if kind in _RUST_CODE_INCLUDE_KINDS and _safe_is_file(resolved_lex):
+                                            _enqueue_code_target(resolved_lex, kind=kind)
+                                else:
+                                    lex_matched = _check_noncanonical_in_crate_target(
+                                        root_resolved,
+                                        crate_resolved,
+                                        crate_resolved,
+                                        lex_rel,
+                                        raw_target,
+                                        lex_errs,
+                                        label=kind,
+                                        context=rel_rs,
+                                        dir_entries_cache=dir_entries_cache,
+                                        report_symlink=not lex_has_sym,
+                                        report_syntax_issues=False,
+                                    )
+                                    if lex_matched and kind in _RUST_CODE_INCLUDE_KINDS:
+                                        for matched_path in lex_matched:
+                                            _enqueue_code_target(matched_path, kind=kind)
+                                _extend_unique_errors(errors, err_mark, lex_errs)
                     continue
 
                 has_sym = _has_symlink_component(parent_resolved, target_posix, root_resolved)
@@ -1919,6 +3079,20 @@ def _check_rust_source_includes(
                         errors.append(
                             f"Boundary violation: {kind} in {rel_rs} contains Windows-ambiguous trailing dot/space in fixtures/ path: '{raw_target}'"
                         )
+                    else:
+                        collision = _find_any_case_colliding_sibling(
+                            root_resolved,
+                            parent_resolved,
+                            target_posix,
+                            resolved_target,
+                            dir_entries_cache,
+                        )
+                        if collision is not None:
+                            col_dir, col_seg, col_other = collision
+                            rel_col = _rel_posix(col_dir, root_resolved, root)
+                            errors.append(
+                                f"Boundary violation: case-colliding sibling entries '{col_seg}' and '{col_other}' in {rel_col}/ while resolving {kind} in {rel_rs}: '{raw_target}'"
+                            )
                 else:
                     if _has_ntfs_ads_segment(target_posix):
                         errors.append(
@@ -1928,8 +3102,21 @@ def _check_rust_source_includes(
                         errors.append(
                             f"Boundary violation: {kind} contains Windows-ambiguous trailing dot/space in {rel_rs}: '{raw_target}'"
                         )
+                    collision = _find_any_case_colliding_sibling(
+                        root_resolved,
+                        parent_resolved,
+                        target_posix,
+                        resolved_target,
+                        dir_entries_cache,
+                    )
+                    if collision is not None:
+                        col_dir, col_seg, col_other = collision
+                        rel_col = _rel_posix(col_dir, root_resolved, root)
+                        errors.append(
+                            f"Boundary violation: case-colliding sibling entries '{col_seg}' and '{col_other}' in {rel_col}/ while resolving {kind} in {rel_rs}: '{raw_target}'"
+                        )
                     if not has_sym and kind in _RUST_CODE_INCLUDE_KINDS and _safe_is_file(resolved_target):
-                        _enqueue_file(resolved_target)
+                        _enqueue_code_target(resolved_target, kind=kind)
 
 
 def check_crate_boundaries(

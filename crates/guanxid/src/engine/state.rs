@@ -370,17 +370,15 @@ pub(crate) fn validate_identifier(
     Ok(())
 }
 
-pub(crate) fn check_ok_response_fits<F>(
+pub(crate) fn check_result_budget_fits<F>(
+    result_budget: Option<usize>,
     write_result: F,
     err_msg: &'static str,
 ) -> Result<(), PortError>
 where
     F: FnOnce(&mut crate::rpc::CountWriter) -> serde_json::Result<()>,
 {
-    if crate::rpc::fits_ok_response_with(
-        Some(&crate::rpc::MAX_NUMERIC_RPC_ID_FOR_SIZE_CHECK),
-        write_result,
-    ) {
+    if crate::rpc::fits_result_budget_with(result_budget, write_result) {
         Ok(())
     } else {
         Err(PortError::new(
@@ -388,6 +386,20 @@ where
             err_msg,
         ))
     }
+}
+
+pub(crate) fn check_ok_response_fits<F>(
+    write_result: F,
+    err_msg: &'static str,
+) -> Result<(), PortError>
+where
+    F: FnOnce(&mut crate::rpc::CountWriter) -> serde_json::Result<()>,
+{
+    check_result_budget_fits(
+        crate::rpc::default_ok_result_byte_budget(),
+        write_result,
+        err_msg,
+    )
 }
 
 pub(crate) fn governor_paused_error() -> PortError {
