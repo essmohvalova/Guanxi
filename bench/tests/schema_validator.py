@@ -146,32 +146,6 @@ def _uint_str_gt(left: str, right: str) -> bool:
     return (len(left_norm), left_norm) > (len(right_norm), right_norm)
 
 
-def _count_capturing_groups(pattern: str) -> int:
-    """Counts unescaped `(` outside `[...]` not followed by `?`."""
-    count = 0
-    in_char_class = False
-    i = 0
-    length = len(pattern)
-    while i < length:
-        ch = pattern[i]
-        if ch == "\\":
-            i += 2
-            continue
-        if in_char_class:
-            if ch == "]":
-                in_char_class = False
-            i += 1
-            continue
-        if ch == "[":
-            in_char_class = True
-            i += 1
-            continue
-        if ch == "(" and (i + 1 >= length or pattern[i + 1] != "?"):
-            count += 1
-        i += 1
-    return count
-
-
 def _parse_brace_quantifier(pattern: str, start: int, path: str) -> int:
     """Validates a `{m}`, `{m,}`, or `{m,n}` quantifier at `start` and returns the `}` index."""
     length = len(pattern)
@@ -218,11 +192,13 @@ def _rewrite_end_anchors(pattern: str, path: str = "$") -> str:
     and unescaped `.` outside `[...]` to `[^\\n\\r\\u2028\\u2029]` (ECMA-262 LineTerminators).
     Enforces a strict escape allowlist for the ECMA-262 `/u` ∩ Python `re` intersection:
     - outside `[...]`: SyntaxCharacters (`^$\\.*+?()[]{}|/`), `\\f \\n \\r \\t \\v`,
-      `\\0` (not followed by an ASCII digit), backreferences `\\1`..`\\<group_count>`,
-      `\\xHH`, and `\\uHHHH`;
+      `\\0` (not followed by an ASCII digit), `\\xHH`, and `\\uHHHH` (excluding UTF-16 surrogates
+      `\\uD800`..`\\uDFFF`);
     - inside `[...]`: SyntaxCharacters + `\\-`, `\\b \\f \\n \\r \\t \\v`,
       `\\0` (not followed by an ASCII digit), and `\\xHH`.
-    Also fails closed on Python inline regex flag groups (`(?[aiLmsux-]+...)`), Python-only
+    Also fails closed on backreferences (`\\1`..`\\N`, because ECMA-262 `/u` vs Python `re`
+    unmatched/loop capture semantics diverge), UTF-16 surrogate escapes (`\\uD800`..`\\uDFFF`),
+    Python inline regex flag groups (`(?[aiLmsux-]+...)`), Python-only
     extension groups (`(?#...)`, `(?P...)`, `(?(...)...)`, `(?>...)`), possessive quantifiers
     (`++`, `*+`, `?+`, `}+`), quantified assertions (`(?=...)`, `(?!...)`, `(?<=...)`,
     `(?<!...)`, `^`, `$`), unescaped literal `]`, `{`, `}` outside `[...]` (other than valid
@@ -230,8 +206,6 @@ def _rewrite_end_anchors(pattern: str, path: str = "$") -> str:
     `[^...]` character classes.
     """
     out: list[str] = []
-    total_groups = _count_capturing_groups(pattern)
-    total_groups_str = str(total_groups)
     in_char_class = False
     prev_was_quantifier = False
     prev_was_assertion = False
@@ -287,19 +261,6 @@ def _rewrite_end_anchors(pattern: str, path: str = "$") -> str:
                         )
                     out.append("\\0")
                     i += 2
-                elif "1" <= nxt <= "9":
-                    j = i + 1
-                    while j < length and "0" <= pattern[j] <= "9":
-                        j += 1
-                    digits = pattern[i + 1 : j]
-                    if total_groups == 0 or _uint_str_gt(digits, total_groups_str):
-                        raise SchemaError(
-                            f'{path}: invalid backreference or octal escape "\\{digits}" '
-                            f'in pattern "{pattern}"'
-                        )
-                    out.append("\\")
-                    out.append(digits)
-                    i = j
                 elif nxt == "x":
                     if (
                         i + 3 < length
@@ -316,6 +277,12 @@ def _rewrite_end_anchors(pattern: str, path: str = "$") -> str:
                     if i + 5 < length and all(
                         c in _ASCII_HEX_DIGITS for c in pattern[i + 2 : i + 6]
                     ):
+                        code_unit = int(pattern[i + 2 : i + 6], 16)
+                        if 0xD800 <= code_unit <= 0xDFFF:
+                            raise SchemaError(
+                                f"{path}: unsupported UTF-16 surrogate escape "
+                                f"'\\u{pattern[i + 2 : i + 6]}' in pattern {pattern!r}"
+                            )
                         out.append(pattern[i : i + 6])
                         i += 6
                     else:

@@ -405,6 +405,15 @@ class TestGoldenContractV09(unittest.TestCase):
             r"\u004",
             r"\u004G",
             r"[\u0041]",
+            # CR8-A-01: backreferences unsupported (ECMA-262 /u vs Python re divergence)
+            r"^(a)\1$",
+            r"^(a)?\1$",
+            r"^(?:(a)|b)+\1$",
+            # CR8-A-02: UTF-16 surrogate escapes unsupported
+            r"^\uD83D\uDE00$",
+            r"^\uD83D$",
+            r"^\uD800$",
+            r"^\uDFFF$",
             "\\",
         ):
             with self.assertRaises(SchemaError, msg=f"expected rejection for {unsupported_pat!r}") as ctx:
@@ -437,10 +446,10 @@ class TestGoldenContractV09(unittest.TestCase):
             (r"^(a)+$", "aaa", "b"),
             # CR7-A-05: allowed intersection escapes and `.` LineTerminator parity
             (r"^[\-]+$", "--", "a"),
-            (r"^(a)\1$", "aa", "ab"),
             (r"^a\/b$", "a/b", "axb"),
             (r"^\x41$", "A", "B"),
             (r"^\u0041$", "A", "B"),
+            (r"^\u00E9$", "\u00e9", "e"),
             (r"^a.b$", "axb", "a\rb"),
             (r"^a.b$", "a\u0085b", "a\u2028b"),
             (r"^a.b$", "axb", "a\u2029b"),

@@ -44,11 +44,22 @@ fn tokens_are_sensitive(tokens: &[String]) -> bool {
                 | "cardnumber"
                 | "cardnum"
                 | "cardno"
+                | "cardcvv"
+                | "cardcvc"
+                | "cardcsc"
+                | "cardpan"
                 | "ccnumber"
                 | "cccsc"
                 | "ccnum"
                 | "ccno"
                 | "ccexp"
+                | "cccvv"
+                | "cccvc"
+                | "ccpan"
+                | "cardcvv2"
+                | "cardcvc2"
+                | "cccvv2"
+                | "cccvc2"
                 | "securitycode"
         ) {
             return true;
@@ -1611,6 +1622,18 @@ mod tests {
             "my\u{200B}\u{0441}\u{200B}vv",
             "my\u{200B}\u{0441}\u{200B}sc",
             "card\u{200B}\u{0441}\u{200B}vv",
+            // CR8-A-03: concatenated compound card-field tokens
+            "cardcvv",
+            "cardcvc",
+            "cardcsc",
+            "cardpan",
+            "cccvv",
+            "cccvc",
+            "ccpan",
+            "cardcvv2",
+            "cardcvc2",
+            "cccvv2",
+            "cccvc2",
         ] {
             assert!(
                 is_sensitive_card_field(sensitive),
