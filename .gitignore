@@ -1,5 +1,5 @@
 # Rust
-/target/
+target/
 
 # Node / TypeScript
 node_modules/
@@ -11,6 +11,21 @@ __pycache__/
 *.py[cod]
 .venv/
 .pytest_cache/
+
+# Local databases & secrets
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Coverage & profiling artifacts
+coverage/
+*.profraw
+*.profdata
 
 # OS / Editor
 .DS_Store

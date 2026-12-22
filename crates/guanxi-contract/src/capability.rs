@@ -6,7 +6,48 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::policy::{EgressZone, TrustLevel};
-use crate::REDACTED_DEBUG;
+use crate::{is_clean_identifier, REDACTED_DEBUG};
+
+/// Maximum allowed byte length of a capability identifier.
+pub const MAX_CAPABILITY_ID_LEN: usize = 128;
+
+/// Returns `true` if `id` is a valid non-empty capability identifier (`<= 128` bytes,
+/// does not start with `'-'` to prevent CLI flag confusion, and contains only `[A-Za-z0-9._:/-]`).
+pub fn is_valid_capability_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_CAPABILITY_ID_LEN
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+}
+
+/// Validation error returned by `CapabilityManifest::validate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapabilityManifestError {
+    InvalidCapabilityId,
+    InvalidField(&'static str),
+    InvalidEgressAllowlistEntry,
+}
+
+impl fmt::Display for CapabilityManifestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidCapabilityId => f.write_str(
+                "invalid capability_id: must be 1..=128 chars in [A-Za-z0-9._:/-] and not start with '-'",
+            ),
+            Self::InvalidField(field) => write!(
+                f,
+                "invalid capability manifest field {field}: must be non-empty, trimmed, and free of control characters"
+            ),
+            Self::InvalidEgressAllowlistEntry => f.write_str(
+                "capability manifest egress_allowlist entries must be non-empty, trimmed, and free of control characters",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CapabilityManifestError {}
 
 /// Installation provenance separating user plugins from `L4` harness self-evolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -52,9 +93,30 @@ pub struct CapabilityManifest {
     pub entrypoint: String,
 }
 
+impl CapabilityManifest {
+    /// Validates `capability_id`, required metadata fields, and `egress_allowlist` entries.
+    pub fn validate(&self) -> Result<(), CapabilityManifestError> {
+        if !is_valid_capability_id(&self.capability_id) {
+            return Err(CapabilityManifestError::InvalidCapabilityId);
+        }
+        if !is_clean_identifier(&self.version, 64) {
+            return Err(CapabilityManifestError::InvalidField("version"));
+        }
+        if !is_clean_identifier(&self.entrypoint, 512) {
+            return Err(CapabilityManifestError::InvalidField("entrypoint"));
+        }
+        for entry in &self.egress_allowlist {
+            if !is_clean_identifier(entry, 256) {
+                return Err(CapabilityManifestError::InvalidEgressAllowlistEntry);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Invocation envelope supporting both CLI `guanxi cap run <id> --json` and typed RPC fallback.
 ///
-/// The custom [`fmt::Debug`] implementation redacts raw `args_json` and `payload` contents so
+/// The custom Debug implementation redacts raw `args_json` and `payload` contents so
 /// untrusted tool arguments (including potential PAN/CVV inputs) never leak into logs or panics.
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -88,7 +150,7 @@ impl fmt::Debug for CapabilityInvocation {
 
 /// Result returned by executing a capability through Tier-0.
 ///
-/// The custom [`fmt::Debug`] implementation redacts raw `output` and `stderr` payloads.
+/// The custom Debug implementation redacts raw `output` and `stderr` payloads.
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CapabilityInvocationResult {
     pub capability_id: String,
@@ -212,6 +274,34 @@ mod tests {
             serde_json::from_str::<CapabilityManifest>(&serde_json::to_string(&manifest).unwrap())
                 .unwrap(),
             manifest
+        );
+        assert!(manifest.validate().is_ok());
+        assert!(is_valid_capability_id("mock.browser/input:v1-ok_2"));
+        for bad_id in [
+            "",
+            "--exec",
+            "-h",
+            "bad id",
+            "a;rm -rf /",
+            "bad\nid",
+            &"a".repeat(129),
+        ] {
+            assert!(
+                !is_valid_capability_id(bad_id),
+                "expected invalid capability_id {bad_id:?}"
+            );
+            let mut m = manifest.clone();
+            m.capability_id = bad_id.into();
+            assert_eq!(
+                m.validate(),
+                Err(CapabilityManifestError::InvalidCapabilityId)
+            );
+        }
+        let mut bad_egress = manifest.clone();
+        bad_egress.egress_allowlist = vec!["  ".into()];
+        assert_eq!(
+            bad_egress.validate(),
+            Err(CapabilityManifestError::InvalidEgressAllowlistEntry)
         );
 
         let selector = CapabilitySelector {

@@ -8,7 +8,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::task_handoff::TaskId;
-use crate::SCHEMA_NAMESPACE;
+use crate::{
+    is_clean_identifier, is_js_safe_u64, is_lower_sha256_hex, MAX_SAFE_JS_INT, REDACTED_DEBUG,
+    SCHEMA_NAMESPACE,
+};
 
 /// Maximum active warm vector window for `Dendrem` (`Warm < 30 ms` target).
 pub const MAX_ACTIVE_VECTORS: usize = 50_000;
@@ -100,7 +103,10 @@ impl fmt::Display for MemoryEntryError {
 impl std::error::Error for MemoryEntryError {}
 
 /// Memory entry persisted in `guanxi-dendrem` (`A-MAC-Lite`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+///
+/// The custom Debug implementation redacts `content` (including quarantined `T2_PROPOSED` notes)
+/// while keeping JSON serialization lossless.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MemoryEntry {
     pub memory_id: String,
     pub tier: MemoryTier,
@@ -108,10 +114,26 @@ pub struct MemoryEntry {
     pub content: String,
     #[serde(default)]
     pub source_task_id: Option<TaskId>,
+    #[schemars(range(min = 0.0, max = 1.0))]
     pub confidence: f64,
     pub created_at_ms: u64,
     #[serde(default)]
     pub confirmed_by: Option<String>,
+}
+
+impl fmt::Debug for MemoryEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryEntry")
+            .field("memory_id", &self.memory_id)
+            .field("tier", &self.tier)
+            .field("decay_class", &self.decay_class)
+            .field("content", &REDACTED_DEBUG)
+            .field("source_task_id", &self.source_task_id)
+            .field("confidence", &self.confidence)
+            .field("created_at_ms", &self.created_at_ms)
+            .field("confirmed_by", &self.confirmed_by)
+            .finish()
+    }
 }
 
 impl MemoryEntry {
@@ -124,6 +146,37 @@ impl MemoryEntry {
     }
 }
 
+/// Validation error returned by `ColdArchiveIndexEntry::validate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColdArchiveIndexEntryError {
+    InvalidArchiveId,
+    InvalidSha256,
+    UnsafeJsInteger(&'static str),
+    InvalidTimestampRange,
+}
+
+impl fmt::Display for ColdArchiveIndexEntryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidArchiveId => f.write_str(
+                "cold archive index archive_id must be non-empty, trimmed, and free of control characters",
+            ),
+            Self::InvalidSha256 => {
+                f.write_str("cold archive index sha256 must be 64 lowercase ASCII hex characters")
+            }
+            Self::UnsafeJsInteger(field) => write!(
+                f,
+                "cold archive index field {field} exceeds MAX_SAFE_JS_INT ({MAX_SAFE_JS_INT})"
+            ),
+            Self::InvalidTimestampRange => {
+                f.write_str("cold archive index min_ts_ms must be <= max_ts_ms")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ColdArchiveIndexEntryError {}
+
 /// Compact cold-archive index entry (`< 50 KiB` total index budget) pointing beyond warm `<= 50K`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ColdArchiveIndexEntry {
@@ -135,28 +188,81 @@ pub struct ColdArchiveIndexEntry {
     pub sha256: String,
 }
 
-/// Validation error returned by [`OtelRecordV1::validate`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl ColdArchiveIndexEntry {
+    /// Validates `archive_id`, lowercase SHA-256 digest, JS-safe timestamps, and
+    /// `min_ts_ms <= max_ts_ms`.
+    pub fn validate(&self) -> Result<(), ColdArchiveIndexEntryError> {
+        if !is_clean_identifier(&self.archive_id, 256) {
+            return Err(ColdArchiveIndexEntryError::InvalidArchiveId);
+        }
+        if !is_lower_sha256_hex(&self.sha256) {
+            return Err(ColdArchiveIndexEntryError::InvalidSha256);
+        }
+        if !is_js_safe_u64(self.min_ts_ms) {
+            return Err(ColdArchiveIndexEntryError::UnsafeJsInteger("min_ts_ms"));
+        }
+        if !is_js_safe_u64(self.max_ts_ms) {
+            return Err(ColdArchiveIndexEntryError::UnsafeJsInteger("max_ts_ms"));
+        }
+        if self.min_ts_ms > self.max_ts_ms {
+            return Err(ColdArchiveIndexEntryError::InvalidTimestampRange);
+        }
+        Ok(())
+    }
+}
+
+/// Validation error returned by `OtelRecordV1::validate`.
+///
+/// The custom `Debug` implementation redacts untrusted string payloads while keeping fields
+/// lossless for programmatic checks.
+#[derive(Clone, PartialEq, Eq)]
 pub enum OtelRecordError {
-    InvalidSchemaNamespace { expected: &'static str, actual: String },
+    InvalidSchemaNamespace {
+        expected: &'static str,
+        actual: String,
+    },
     InvalidEventName(String),
     ForbiddenGenAiAttributeKey(String),
+    UnsafeJsInteger(&'static str),
+}
+
+impl fmt::Debug for OtelRecordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSchemaNamespace { expected, .. } => f
+                .debug_struct("InvalidSchemaNamespace")
+                .field("expected", expected)
+                .field("actual", &REDACTED_DEBUG)
+                .finish(),
+            Self::InvalidEventName(_) => f
+                .debug_tuple("InvalidEventName")
+                .field(&REDACTED_DEBUG)
+                .finish(),
+            Self::ForbiddenGenAiAttributeKey(_) => f
+                .debug_tuple("ForbiddenGenAiAttributeKey")
+                .field(&REDACTED_DEBUG)
+                .finish(),
+            Self::UnsafeJsInteger(field) => f.debug_tuple("UnsafeJsInteger").field(field).finish(),
+        }
+    }
 }
 
 impl fmt::Display for OtelRecordError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidSchemaNamespace { expected, actual } => write!(
-                f,
-                "invalid schema_namespace: expected {expected:?}, got {actual:?}"
-            ),
-            Self::InvalidEventName(name) => write!(
-                f,
-                "invalid event_name {name:?}: must start with \"guanxi.v1.\" with non-empty suffix and never use \"gen_ai.\""
-            ),
-            Self::ForbiddenGenAiAttributeKey(key) => {
-                write!(f, "forbidden telemetry attribute key {key:?}: \"gen_ai.\" prefix is disallowed")
+            Self::InvalidSchemaNamespace { expected, .. } => {
+                write!(f, "invalid schema_namespace: expected {expected:?}")
             }
+            Self::InvalidEventName(_) => f.write_str(
+                "invalid event_name: must start with \"guanxi.v1.\" with non-empty suffix and never use \"gen_ai.\"",
+            ),
+            Self::ForbiddenGenAiAttributeKey(_) => {
+                f.write_str("forbidden telemetry attribute key: \"gen_ai.\" prefix is disallowed")
+            }
+            Self::UnsafeJsInteger(field) => write!(
+                f,
+                "telemetry record field {field} exceeds MAX_SAFE_JS_INT ({MAX_SAFE_JS_INT})"
+            ),
         }
     }
 }
@@ -165,7 +271,7 @@ impl std::error::Error for OtelRecordError {}
 
 /// Stable telemetry record persisted to zstd-Parquet / DuckDB under the `guanxi.v1.*` namespace.
 ///
-/// Uses [`BTreeMap`] for deterministic serialization across macOS and Linux.
+/// Uses BTreeMap for deterministic serialization across macOS and Linux.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OtelRecordV1 {
     pub schema_namespace: String,
@@ -186,7 +292,11 @@ pub struct OtelRecordV1 {
 
 impl OtelRecordV1 {
     /// Validates `schema_namespace == "guanxi.v1"`, `event_name` prefix `"guanxi.v1.<suffix>"`,
-    /// and absence of unstable `"gen_ai."` prefixes in `event_name` and `attributes` keys.
+    /// JS-safe `timestamp_ms`, and absence of unstable `"gen_ai."` prefixes (case-insensitive,
+    /// trimmed) in `event_name` and `attributes` keys.
+    ///
+    /// Intentionally does not enforce `cached_tokens <= input_tokens` (e.g., Anthropic reports
+    /// uncached input tokens separately).
     pub fn validate(&self) -> Result<(), OtelRecordError> {
         if self.schema_namespace != SCHEMA_NAMESPACE {
             return Err(OtelRecordError::InvalidSchemaNamespace {
@@ -195,7 +305,11 @@ impl OtelRecordV1 {
             });
         }
         const PREFIX: &str = "guanxi.v1.";
-        if self.event_name.starts_with("gen_ai.")
+        if self
+            .event_name
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("gen_ai.")
             || !self.event_name.starts_with(PREFIX)
             || self.event_name.len() <= PREFIX.len()
             || self.event_name[PREFIX.len()..]
@@ -205,9 +319,12 @@ impl OtelRecordV1 {
             return Err(OtelRecordError::InvalidEventName(self.event_name.clone()));
         }
         for key in self.attributes.keys() {
-            if key.starts_with("gen_ai.") {
+            if key.trim().to_ascii_lowercase().starts_with("gen_ai.") {
                 return Err(OtelRecordError::ForbiddenGenAiAttributeKey(key.clone()));
             }
+        }
+        if !is_js_safe_u64(self.timestamp_ms) {
+            return Err(OtelRecordError::UnsafeJsInteger("timestamp_ms"));
         }
         Ok(())
     }
@@ -330,20 +447,29 @@ mod tests {
             );
         }
 
-        // Round-trip MemoryEntry, ColdArchiveIndexEntry, and OtelRecordV1
+        // Round-trip MemoryEntry (redacted Debug), ColdArchiveIndexEntry, and OtelRecordV1
         entry.confidence = 0.85;
+        entry.content = "MEMORY_CONTENT_CANARY_4111".into();
+        assert!(!format!("{entry:?}").contains("MEMORY_CONTENT_CANARY_4111"));
+        assert!(!format!("{entry:#?}").contains("MEMORY_CONTENT_CANARY_4111"));
+        assert!(format!("{entry:?}").contains("<redacted>"));
+        let entry_json = serde_json::to_string(&entry).unwrap();
+        assert!(entry_json.contains("MEMORY_CONTENT_CANARY_4111"));
         assert_eq!(
-            serde_json::from_str::<MemoryEntry>(&serde_json::to_string(&entry).unwrap()).unwrap(),
+            serde_json::from_str::<MemoryEntry>(&entry_json).unwrap(),
             entry
         );
+
+        let valid_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let archive = ColdArchiveIndexEntry {
             archive_id: "arch-2026-12".into(),
             summary: "December cold vectors".into(),
             entry_count: 12_000,
             min_ts_ms: 1_734_000_000_000,
             max_ts_ms: 1_734_437_202_000,
-            sha256: "deadbeef".into(),
+            sha256: valid_sha.into(),
         };
+        assert!(archive.validate().is_ok());
         assert_eq!(
             serde_json::from_str::<ColdArchiveIndexEntry>(
                 &serde_json::to_string(&archive).unwrap()
@@ -351,16 +477,57 @@ mod tests {
             .unwrap(),
             archive
         );
+        let mut bad_arch_ts = archive.clone();
+        bad_arch_ts.min_ts_ms = bad_arch_ts.max_ts_ms + 1;
+        assert_eq!(
+            bad_arch_ts.validate(),
+            Err(ColdArchiveIndexEntryError::InvalidTimestampRange)
+        );
+        let mut bad_arch_sha = archive;
+        bad_arch_sha.sha256 = "deadbeef".into();
+        assert_eq!(
+            bad_arch_sha.validate(),
+            Err(ColdArchiveIndexEntryError::InvalidSha256)
+        );
+
         assert_eq!(
             serde_json::from_str::<OtelRecordV1>(&serde_json::to_string(&otel).unwrap()).unwrap(),
             otel
         );
 
-        otel.attributes
-            .insert("gen_ai.request.model".into(), "gpt".into());
+        // cached_tokens > input_tokens MUST remain valid (Anthropic accounting)
+        let mut anthropic_otel = otel.clone();
+        anthropic_otel.input_tokens = 100;
+        anthropic_otel.cached_tokens = 900;
+        assert!(anthropic_otel.validate().is_ok());
+
+        let mut bad_ts_otel = otel.clone();
+        bad_ts_otel.timestamp_ms = MAX_SAFE_JS_INT + 1;
+        assert_eq!(
+            bad_ts_otel.validate(),
+            Err(OtelRecordError::UnsafeJsInteger("timestamp_ms"))
+        );
+
+        let key_canary = " GEN_AI.CANARY_SECRET_KEY";
+        otel.attributes.insert(key_canary.into(), "gpt".into());
+        let err = otel.validate().unwrap_err();
         assert!(matches!(
-            otel.validate(),
-            Err(OtelRecordError::ForbiddenGenAiAttributeKey(_))
+            err,
+            OtelRecordError::ForbiddenGenAiAttributeKey(_)
         ));
+        assert!(!err.to_string().contains("CANARY_SECRET_KEY"));
+        assert!(!format!("{err:?}").contains("CANARY_SECRET_KEY"));
+        assert!(!format!("{err:#?}").contains("CANARY_SECRET_KEY"));
+        assert!(format!("{err:?}").contains("<redacted>"));
+
+        let ns_err = OtelRecordError::InvalidSchemaNamespace {
+            expected: SCHEMA_NAMESPACE,
+            actual: "NS_CANARY_4111".into(),
+        };
+        assert!(!format!("{ns_err:?}").contains("NS_CANARY_4111"));
+        assert!(format!("{ns_err:?}").contains("<redacted>"));
+        let ev_err = OtelRecordError::InvalidEventName("EV_CANARY_4111".into());
+        assert!(!format!("{ev_err:?}").contains("EV_CANARY_4111"));
+        assert!(format!("{ev_err:?}").contains("<redacted>"));
     }
 }

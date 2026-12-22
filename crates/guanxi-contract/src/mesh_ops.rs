@@ -7,6 +7,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
 
 use crate::task_handoff::TaskId;
+use crate::{is_clean_identifier, is_js_safe_u64, MAX_SAFE_JS_INT};
 
 /// Maximum zstd-compressed payload delta eligible for `Migratable` sleep handoff (`5 MiB`).
 pub const SLEEP_HANDOFF_MAX_PAYLOAD_BYTES: u64 = 5 * 1024 * 1024;
@@ -69,8 +70,13 @@ impl JsonSchema for FencingEpoch {
         false
     }
 
-    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        u64::json_schema(generator)
+    fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
+        schemars::json_schema!({
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Monotonic fencing epoch protecting task leases against stale writers."
+        })
     }
 }
 
@@ -95,6 +101,7 @@ pub enum TaskLocality {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SleepHandoffBudget {
     pub max_payload_bytes: u64,
+    #[schemars(range(min = 0u32, max = u32::MAX))]
     pub wire_factor_bps: u32,
     pub platform_budget_ms: u64,
 }
@@ -135,7 +142,8 @@ impl SleepHandoffBudget {
     /// Returns `true` when `payload_bytes` fits within `max_payload_bytes` and wire sizing does not
     /// overflow or use an invalid factor.
     pub fn fits_budget(&self, payload_bytes: u64) -> bool {
-        payload_bytes <= self.max_payload_bytes && self.effective_wire_bytes(payload_bytes).is_some()
+        payload_bytes <= self.max_payload_bytes
+            && self.effective_wire_bytes(payload_bytes).is_some()
     }
 }
 
@@ -163,6 +171,31 @@ pub struct PeerQuotaLedgerEntry {
     pub updated_at_ms: u64,
 }
 
+/// Validation error returned by `PeerRevokeCommand::validate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerRevokeCommandError {
+    InvalidPeerEndpointId,
+    ZeroSlaMs,
+    UnsafeJsInteger(&'static str),
+}
+
+impl fmt::Display for PeerRevokeCommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPeerEndpointId => f.write_str(
+                "peer revoke command peer_endpoint_id must be non-empty, trimmed, and free of control characters",
+            ),
+            Self::ZeroSlaMs => f.write_str("peer revoke command sla_ms must be > 0"),
+            Self::UnsafeJsInteger(field) => write!(
+                f,
+                "peer revoke command field {field} exceeds MAX_SAFE_JS_INT ({MAX_SAFE_JS_INT})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PeerRevokeCommandError {}
+
 /// Command instructing Tier-0 to revoke a peer's access within the `< 500 ms` SLA.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PeerRevokeCommand {
@@ -171,6 +204,25 @@ pub struct PeerRevokeCommand {
     pub issued_at_ms: u64,
     #[serde(default = "default_revoke_sla_ms")]
     pub sla_ms: u64,
+}
+
+impl PeerRevokeCommand {
+    /// Validates `peer_endpoint_id`, `sla_ms > 0`, and JS-safe timestamps.
+    pub fn validate(&self) -> Result<(), PeerRevokeCommandError> {
+        if !is_clean_identifier(&self.peer_endpoint_id, 256) {
+            return Err(PeerRevokeCommandError::InvalidPeerEndpointId);
+        }
+        if self.sla_ms == 0 {
+            return Err(PeerRevokeCommandError::ZeroSlaMs);
+        }
+        if !is_js_safe_u64(self.issued_at_ms) {
+            return Err(PeerRevokeCommandError::UnsafeJsInteger("issued_at_ms"));
+        }
+        if !is_js_safe_u64(self.sla_ms) {
+            return Err(PeerRevokeCommandError::UnsafeJsInteger("sla_ms"));
+        }
+        Ok(())
+    }
 }
 
 /// Acknowledgement returned after revoking a peer via Cedar + connection close + worker kill.
@@ -254,6 +306,23 @@ mod tests {
         }"#;
         let cmd: PeerRevokeCommand = serde_json::from_str(raw).unwrap();
         assert_eq!(cmd.sla_ms, 500);
+        assert!(cmd.validate().is_ok());
+
+        let mut bad_sla = cmd.clone();
+        bad_sla.sla_ms = 0;
+        assert_eq!(bad_sla.validate(), Err(PeerRevokeCommandError::ZeroSlaMs));
+        let mut bad_peer = cmd.clone();
+        bad_peer.peer_endpoint_id = "peer-abc ".into();
+        assert_eq!(
+            bad_peer.validate(),
+            Err(PeerRevokeCommandError::InvalidPeerEndpointId)
+        );
+        let mut bad_ts = cmd;
+        bad_ts.issued_at_ms = MAX_SAFE_JS_INT + 1;
+        assert_eq!(
+            bad_ts.validate(),
+            Err(PeerRevokeCommandError::UnsafeJsInteger("issued_at_ms"))
+        );
     }
 
     #[test]

@@ -6,6 +6,23 @@ if ! command -v cargo >/dev/null 2>&1 && [[ -x "${HOME}/.cargo/bin/cargo" ]]; th
   export PATH="${HOME}/.cargo/bin:${PATH}"
 fi
 
+echo "=== 0. Toolchain version checks (Python >= 3.11, Node >= 22.18.0) ==="
+python3 -c '
+import sys
+if sys.version_info < (3, 11):
+    sys.exit(f"ERROR: Python >= 3.11 required, found {sys.version.split()[0]}")
+print(f"python3 {sys.version.split()[0]}")
+'
+node -e '
+const parts = process.versions.node.split(".").map(Number);
+const [maj, min] = parts;
+if (maj < 22 || (maj === 22 && min < 18)) {
+  console.error("ERROR: Node >= 22.18.0 required, found " + process.versions.node);
+  process.exit(1);
+}
+console.log("node v" + process.versions.node);
+'
+
 echo "=== 1. Architecture fitness checks ==="
 python3 scripts/arch_fitness.py
 

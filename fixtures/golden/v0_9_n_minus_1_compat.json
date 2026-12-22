@@ -28,6 +28,16 @@
       }
     },
     {
+      "name": "n_minus_1_policy_context_contradictory_taint_fields",
+      "def": "PolicyRequestContext",
+      "payload": {
+        "web_tainted": true,
+        "taint_level": "clean_user_intent",
+        "egress_zone": "zero_egress",
+        "future_v1_taint_source": "browser_tab"
+      }
+    },
+    {
       "name": "n_minus_1_vault_resolve_request_omitted_origin_and_class",
       "def": "VaultResolveRequest",
       "payload": {
@@ -75,6 +85,20 @@
           "ok": true
         },
         "future_v2_trace_id": "trace-compat-99"
+      }
+    },
+    {
+      "name": "n_minus_1_rpc_response_err_with_future_field",
+      "def": "RpcResponse",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 100,
+        "error": {
+          "code": -32001,
+          "message": "policy denied",
+          "future_v2_hint": "review grant scope"
+        },
+        "future_v2_retry_after_ms": 500
       }
     },
     {

@@ -16,3 +16,4 @@ python3 scripts/new_adr.py <slug> "<Название решения>" --author "
 | [ADR-0003](ADR-0003-guanxi-v3.1-frozen-contract-and-scope.md) | 2026-12-16 | Accepted | `area:contract` | Заморозка портов `guanxi-contract` v1, `1.0×` ДРИП скоуп и карантин `v1.1/v2+` |
 | [ADR-0004](ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md) | 2026-12-17 | Accepted | `area:contract` | Обобщённый Tier-0 DLP + Human TOFU, бюджет `StructuredPanel` (`depth<=32/nodes<=512`) и путь миграции на Zed GPUI |
 | [ADR-0005](ADR-0005-evals-budget-and-gate1-freeze.md) | 2026-12-17 | Proposed | `area:contract` | Выбор бюджета evals (`$155–$220` vs `$450–$650`) и закрытие Gate 1 (`Contract v0.9 + --mock`) |
+| [ADR-0006](ADR-0006-gate1-rpc-and-contract-hardening.md) | 2026-12-22 | Proposed | `area:contract` | Инварианты обработки RPC, недоверенных данных и границ после аудита Gate 1 |

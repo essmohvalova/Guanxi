@@ -92,7 +92,7 @@
       "type": "object"
     },
     "ActorRole": {
-      "description": "Role of the actor that emitted a [`TaskJournalEntry`].",
+      "description": "Role of the actor that emitted a TaskJournalEntry.",
       "enum": [
         "planner",
         "executor",
@@ -363,6 +363,7 @@
       "properties": {
         "max_steps": {
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
         },
@@ -424,7 +425,7 @@
       "type": "object"
     },
     "CapabilityInvocation": {
-      "description": "Invocation envelope supporting both CLI `guanxi cap run <id> --json` and typed RPC fallback.\n\nThe custom [`fmt::Debug`] implementation redacts raw `args_json` and `payload` contents so\nuntrusted tool arguments (including potential PAN/CVV inputs) never leak into logs or panics.",
+      "description": "Invocation envelope supporting both CLI `guanxi cap run <id> --json` and typed RPC fallback.\n\nThe custom Debug implementation redacts raw `args_json` and `payload` contents so\nuntrusted tool arguments (including potential PAN/CVV inputs) never leak into logs or panics.",
       "oneOf": [
         {
           "properties": {
@@ -467,7 +468,7 @@
       ]
     },
     "CapabilityInvocationResult": {
-      "description": "Result returned by executing a capability through Tier-0.\n\nThe custom [`fmt::Debug`] implementation redacts raw `output` and `stderr` payloads.",
+      "description": "Result returned by executing a capability through Tier-0.\n\nThe custom Debug implementation redacts raw `output` and `stderr` payloads.",
       "properties": {
         "capability_id": {
           "type": "string"
@@ -642,6 +643,7 @@
         },
         "preserved_requirements_count": {
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
         }
@@ -677,6 +679,7 @@
         },
         "daily_token_subquota": {
           "format": "uint64",
+          "maximum": 100000,
           "minimum": 0,
           "type": "integer"
         },
@@ -725,7 +728,7 @@
       "type": "object"
     },
     "DataSensitivityClass": {
-      "description": "Sensitivity class of protected secrets and personal data (`ADR-0004`).",
+      "description": "Sensitivity class of protected secrets and personal data (ADR-0004).",
       "enum": [
         "secret_credential",
         "bank_card",
@@ -739,7 +742,7 @@
       "type": "string"
     },
     "DlpAction": {
-      "description": "Deterministic action emitted by the Tier-0 DLP layer (`ADR-0004`).",
+      "description": "Deterministic action emitted by the Tier-0 DLP layer (ADR-0004).",
       "enum": [
         "allow",
         "allow_blind_inject",
@@ -750,7 +753,7 @@
       "type": "string"
     },
     "DlpVerdict": {
-      "description": "Auditable verdict produced by Tier-0 DLP inspection (**zero raw secret fields**).",
+      "description": "Auditable verdict produced by Tier-0 DLP inspection (zero raw secret fields).",
       "properties": {
         "action": {
           "$ref": "#/$defs/DlpAction"
@@ -784,7 +787,7 @@
       "type": "object"
     },
     "DomainTrustBinding": {
-      "description": "Human-approved TOFU destination binding stored in Tier-0 `DestinationTrustStore` (`ADR-0004`).",
+      "description": "Human-approved TOFU destination binding stored in Tier-0 DestinationTrustStore (ADR-0004).",
       "properties": {
         "allowed_classes": {
           "default": [],
@@ -877,6 +880,7 @@
       "type": "string"
     },
     "FencingEpoch": {
+      "description": "Monotonic fencing epoch protecting task leases against stale writers.",
       "format": "uint64",
       "minimum": 0,
       "type": "integer"
@@ -1013,6 +1017,7 @@
         },
         "from_cycle": {
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
         },
@@ -1028,6 +1033,7 @@
         },
         "to_cycle": {
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
         }
@@ -1096,6 +1102,7 @@
             },
             "pid": {
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             },
@@ -1105,6 +1112,7 @@
             },
             "uid": {
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             }
@@ -1122,11 +1130,13 @@
           "properties": {
             "gid": {
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             },
             "pid": {
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             },
@@ -1136,6 +1146,7 @@
             },
             "uid": {
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             }
@@ -1155,6 +1166,7 @@
             },
             "pid": {
               "format": "uint32",
+              "maximum": 4294967295,
               "minimum": 0,
               "type": "integer"
             },
@@ -1237,10 +1249,12 @@
       "type": "string"
     },
     "MemoryEntry": {
-      "description": "Memory entry persisted in `guanxi-dendrem` (`A-MAC-Lite`).",
+      "description": "Memory entry persisted in `guanxi-dendrem` (`A-MAC-Lite`).\n\nThe custom Debug implementation redacts `content` (including quarantined `T2_PROPOSED` notes)\nwhile keeping JSON serialization lossless.",
       "properties": {
         "confidence": {
           "format": "double",
+          "maximum": 1.0,
+          "minimum": 0.0,
           "type": "number"
         },
         "confirmed_by": {
@@ -1315,6 +1329,7 @@
         "limit": {
           "default": null,
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 0,
           "type": [
             "integer",
@@ -1372,7 +1387,7 @@
       "type": "object"
     },
     "OtelRecordV1": {
-      "description": "Stable telemetry record persisted to zstd-Parquet / DuckDB under the `guanxi.v1.*` namespace.\n\nUses [`BTreeMap`] for deterministic serialization across macOS and Linux.",
+      "description": "Stable telemetry record persisted to zstd-Parquet / DuckDB under the `guanxi.v1.*` namespace.\n\nUses BTreeMap for deterministic serialization across macOS and Linux.",
       "properties": {
         "attributes": {
           "additionalProperties": {
@@ -1469,7 +1484,7 @@
       "type": "object"
     },
     "PanelActionCallback": {
-      "description": "Callback submitted when the user clicks an `ActionButton` or submits a `Form`.\n\nThe custom [`fmt::Debug`] implementation redacts raw `form_values` so user-submitted form\ninputs never leak into diagnostic logs or panic output.",
+      "description": "Callback submitted when the user clicks an `ActionButton` or submits a `Form`.\n\nThe custom `Debug` implementation redacts raw `form_values` so user-submitted form\ninputs never leak into diagnostic logs or panic output.",
       "properties": {
         "action_id": {
           "type": "string"
@@ -1502,6 +1517,7 @@
       "properties": {
         "active_leases_parked": {
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
         },
@@ -1657,7 +1673,7 @@
       "type": "object"
     },
     "PeerTrustScope": {
-      "description": "Trust isolation scope for Human TOFU bindings (`Chaos C6`: guest peers never inherit host TOFU).",
+      "description": "Trust isolation scope for Human TOFU bindings (Chaos C6: guest peers never inherit host TOFU).",
       "enum": [
         "owner_local_only"
       ],
@@ -1700,7 +1716,7 @@
       "type": "string"
     },
     "PolicyRequestContext": {
-      "description": "Dynamic context passed to Tier-0 Cedar policy evaluation (`Request::context`).\n\nThe custom [`fmt::Debug`] implementation redacts `input_text_preview` so raw PAN/CVV\ncandidates never leak into logs or panic messages.",
+      "description": "Dynamic context passed to Tier-0 Cedar policy evaluation (Request::context).\n\nThe custom Debug implementation redacts `input_text_preview` so raw PAN/CVV\ncandidates never leak into logs or panic messages.",
       "properties": {
         "canonical_target_path": {
           "default": null,
@@ -1785,6 +1801,7 @@
         "limit": {
           "default": null,
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 0,
           "type": [
             "integer",
@@ -1876,6 +1893,7 @@
       "properties": {
         "active_workers": {
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
         },
@@ -1886,6 +1904,7 @@
         },
         "cpu_percent": {
           "format": "double",
+          "minimum": 0.0,
           "type": "number"
         },
         "governor_paused": {
@@ -1943,11 +1962,14 @@
       "type": "object"
     },
     "RpcErrorCode": {
+      "description": "JSON-RPC 2.0 standard or Guanxi domain error code (signed 32-bit integer).",
       "format": "int32",
+      "maximum": 2147483647,
+      "minimum": -2147483648,
       "type": "integer"
     },
     "RpcErrorObject": {
-      "description": "JSON-RPC 2.0 error payload object (§5.1).\n\nCallers must never place raw secrets or PAN/CVV inputs in `data`; only structured diagnostic\nmetadata (such as `{\"current_epoch\": 3}`) belongs there. Because wire `error.data` may come\nfrom untrusted peers, the custom [`fmt::Debug`] implementation redacts `data`.",
+      "description": "JSON-RPC 2.0 error payload object (§5.1).\n\nCallers must never place raw secrets or PAN/CVV inputs in `data`; only structured diagnostic\nmetadata (such as `{\"current_epoch\": 3}`) belongs there. Because wire `error.message` and\n`error.data` may come from untrusted peers, the custom `Debug` implementation redacts both.\n`Deserialize` strictly requires a JSON object without duplicate keys (rejecting arrays such as\n`[-32002, \"paused\", null]`).",
       "properties": {
         "code": {
           "$ref": "#/$defs/RpcErrorCode"
@@ -2002,10 +2024,10 @@
           "type": "string"
         }
       ],
-      "description": "JSON-RPC 2.0 request/response correlation identifier (integer or string, §4)."
+      "description": "JSON-RPC 2.0 request/response correlation identifier (unsigned integer or string, §4)."
     },
     "RpcMethod": {
-      "description": "Complete frozen set of 21 JSON-RPC 2.0 methods for `Contract v0.9.0`.",
+      "description": "Complete frozen set of 21 JSON-RPC 2.0 methods for Contract v0.9.0.",
       "enum": [
         "system.health",
         "system.version",
@@ -2032,7 +2054,7 @@
       "type": "string"
     },
     "RpcRequest": {
-      "description": "JSON-RPC 2.0 request envelope.\n\n- `jsonrpc` carries `\"const\": \"2.0\"` in the generated JSON Schema for valid wire requests,\n  while `Deserialize` intentionally accepts arbitrary strings so dispatchers can inspect `id`\n  and reject invalid versions via [`Self::validate`] with `-32600 INVALID_REQUEST`.\n- `method` is intentionally a `String` (not a closed enum) so unknown future methods preserve\n  `id` during parsing and can receive a standard `-32601 METHOD_NOT_FOUND` response.\n- `id` uses [`RpcRequestId`] so missing `\"id\"` (Notification, no response) and explicit\n  `\"id\": null` (Request requiring a response with `\"id\": null`) remain distinct across parse\n  and serialization.\n- The custom [`fmt::Debug`] implementation redacts `params` so raw untrusted arguments (such\n  as `policy.evaluate` `input_text_preview`, capability payloads, or form values) never leak\n  into diagnostic logs or panic output.",
+      "description": "JSON-RPC 2.0 request envelope.\n\n- `jsonrpc` carries `\"const\": \"2.0\"` in the generated JSON Schema for valid wire requests,\n  while `Deserialize` intentionally accepts arbitrary strings so dispatchers can inspect `id`\n  and reject invalid versions via `validate()` with `-32600 INVALID_REQUEST`.\n- `method` is intentionally a `String` (not a closed enum) so unknown future methods preserve\n  `id` during parsing and can receive a standard `-32601 METHOD_NOT_FOUND` response.\n- `id` uses `RpcRequestId` so missing `\"id\"` (Notification, no response) and explicit\n  `\"id\": null` (Request requiring a response with `\"id\": null`) remain distinct across parse\n  and serialization.\n- On the wire, `\"params\": null` deserializes to `None`, which remains an intentional v0.9\n  relaxation for the 6 no-param/defaultable methods (`system.health`, `system.version`,\n  `governor.resume`, `governor.snapshot`, `capability.list`, `agui.poll_events`, plus\n  `system.shutdown`). Explicit `Some(v)` in `validate()` must be a JSON object or array.\n- The custom `Debug` implementation redacts `params` so raw untrusted arguments never leak\n  into diagnostic logs or panic output.",
       "properties": {
         "id": {
           "anyOf": [
@@ -2060,6 +2082,7 @@
       "type": "object"
     },
     "RpcResponse": {
+      "description": "JSON-RPC 2.0 response envelope enforcing strict XOR between result and error.",
       "oneOf": [
         {
           "allOf": [
@@ -2090,7 +2113,7 @@
       ]
     },
     "RpcSuccessResponse": {
-      "description": "JSON-RPC 2.0 success response (`\"jsonrpc\": \"2.0\"`, `\"id\"` always present and required in JSON\nSchema, `\"result\"` required without default).\n\nThe custom [`fmt::Debug`] implementation redacts `result` so raw tool/memory outputs never\nleak into diagnostic logs.",
+      "description": "JSON-RPC 2.0 success response (`\"jsonrpc\": \"2.0\"`, `\"id\"` always present and required in JSON\nSchema, `\"result\"` required without default).\n\nThe custom `Debug` implementation redacts `result` so raw tool/memory outputs never\nleak into diagnostic logs.",
       "properties": {
         "id": {
           "anyOf": [
@@ -2116,7 +2139,7 @@
       "type": "object"
     },
     "SecUiApproval": {
-      "description": "Native `SecUI` biometric/PIN decision record bound to an `action_sha256`.",
+      "description": "Native SecUI biometric/PIN decision record bound to an action_sha256.",
       "properties": {
         "action_sha256": {
           "type": "string"
@@ -2238,6 +2261,7 @@
         },
         "wire_factor_bps": {
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
         }
@@ -2273,7 +2297,7 @@
       "type": "object"
     },
     "StructuredPanelNode": {
-      "description": "Six declarative `StructuredPanel` UI primitives (`0 JS/HTML`, subset of A2UI v1.0).\n\nUses a manual linear `O(N)` [`Deserialize`] implementation over a single-pass\n`serde_json::Value` and an explicit heap stack, eliminating the `O(D * N)` buffering\namplification of derived `#[serde(tag = \"node_type\")]` (`serde::__private::de::Content`)\nwhile preserving `N-1` forward compatibility (unknown fields are ignored).",
+      "description": "Six declarative `StructuredPanel` UI primitives (`0 JS/HTML`, subset of A2UI v1.0).\n\nUses a manual linear `O(N)` `Deserialize` implementation over a duplicate-key-rejecting\nJSON value and an explicit heap stack, eliminating the `O(D * N)` buffering amplification\nof derived tagged enums while preserving `N-1` forward compatibility (unknown fields are ignored).",
       "oneOf": [
         {
           "properties": {
@@ -2416,7 +2440,7 @@
       ]
     },
     "SubgrantRequest": {
-      "description": "Request to mint a monotonically narrower child grant from an existing [`GrantToken`].",
+      "description": "Request to mint a monotonically narrower child grant from an existing GrantToken.",
       "properties": {
         "allowed_paths": {
           "default": [],
@@ -2461,6 +2485,8 @@
       "type": "string"
     },
     "TaskId": {
+      "description": "Validated non-empty task identifier without leading/trailing whitespace or control characters.",
+      "minLength": 1,
       "type": "string"
     },
     "TaskIdParams": {
@@ -2704,7 +2730,7 @@
       ]
     },
     "TriggerSpec": {
-      "description": "Declarative specification of a proactive trigger bounded by a [`BudgetEnvelope`].",
+      "description": "Declarative specification of a proactive trigger bounded by a BudgetEnvelope.",
       "properties": {
         "enabled": {
           "type": "boolean"
@@ -2746,7 +2772,7 @@
       "type": "string"
     },
     "VaultMode": {
-      "description": "Vault secret injection mode (`Mode A`, `Mode B`, `Mode C`).",
+      "description": "Vault secret injection mode (Mode A, Mode B, Mode C).",
       "enum": [
         "reverse_proxy_oauth2",
         "protocol_sidecar",
@@ -2755,10 +2781,14 @@
       "type": "string"
     },
     "VaultRef": {
+      "description": "Opaque vault://<seg>(/<seg>)* URI reference safe for prompts, logs, and UI display.",
+      "maxLength": 256,
+      "minLength": 9,
+      "pattern": "^vault://(([A-Za-z0-9_-]|\\.[A-Za-z0-9_-]|\\.\\.[A-Za-z0-9._-])[A-Za-z0-9._-]*)(/(([A-Za-z0-9_-]|\\.[A-Za-z0-9_-]|\\.\\.[A-Za-z0-9._-])[A-Za-z0-9._-]*))*$",
       "type": "string"
     },
     "VaultResolveRequest": {
-      "description": "Request to resolve an opaque [`VaultRef`] into an egress-bound handle.",
+      "description": "Request to resolve an opaque VaultRef into an egress-bound handle.",
       "properties": {
         "requested_mode": {
           "$ref": "#/$defs/VaultMode"
@@ -2799,7 +2829,7 @@
       "type": "object"
     },
     "VaultResolveResult": {
-      "description": "Resolved opaque vault handle (**zero raw secret fields** in wire payloads and `Debug` output).",
+      "description": "Resolved opaque vault handle (zero raw secret fields in wire payloads and Debug output).",
       "properties": {
         "egress_allowlist": {
           "default": [],

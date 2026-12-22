@@ -1,23 +1,25 @@
 //! Monitoring UI events (`AgUiEvent`) and hardened declarative `StructuredPanel`
 //! (`0 JS/HTML`, structural DoS budget, linear `O(N)` deserialization — `ADR-0004`).
 
+mod panel_parser;
+mod sanitizer;
+
 use std::collections::BTreeMap;
 use std::fmt;
 
 use schemars::JsonSchema;
-use serde::de;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
-use crate::governor::ResourceSnapshot;
-use crate::memory_otel::MemoryEntry;
+use crate::governor::{ResourceSnapshot, ResourceSnapshotError};
+use crate::memory_otel::{MemoryEntry, MemoryEntryError};
 use crate::mesh_ops::{FencingEpoch, PeerQuotaLedgerEntry};
 use crate::policy::TrustLevel;
 use crate::task_handoff::{TaskId, TaskJournalEntry, TaskState, VerifierVerdict};
-use crate::REDACTED_DEBUG;
+use crate::{is_js_safe_u64, MAX_SAFE_JS_INT, REDACTED_DEBUG};
 
-/// Maximum 1-indexed nesting depth of [`StructuredPanelNode`] trees (`<= 32` valid, `33` rejected).
+/// Maximum 1-indexed nesting depth of `StructuredPanelNode` trees (`<= 32` valid, `33` rejected).
 pub const MAX_PANEL_DEPTH: usize = 32;
-/// Maximum total [`StructuredPanelNode`] count inside one [`StructuredPanel`].
+/// Maximum total `StructuredPanelNode` count inside one `StructuredPanel`.
 pub const MAX_PANEL_NODES: usize = 512;
 /// Maximum data rows allowed inside a single `Table` node.
 pub const MAX_TABLE_ROWS: usize = 200;
@@ -27,7 +29,7 @@ pub const MAX_TABLE_COLS: usize = 32;
 pub const MAX_TABLE_CELLS: usize = 2_000;
 /// Maximum fields allowed inside a single `Form` node.
 pub const MAX_FORM_FIELDS: usize = 64;
-/// Maximum select options allowed on a single [`FormField`].
+/// Maximum select options allowed on a single `FormField`.
 pub const MAX_FIELD_OPTIONS: usize = 128;
 /// Maximum items allowed inside a single `KeyValue` node.
 pub const MAX_KV_ITEMS: usize = 128;
@@ -35,9 +37,9 @@ pub const MAX_KV_ITEMS: usize = 128;
 pub const MAX_MARKDOWN_BYTES: usize = 65_536;
 /// Maximum line count inside a single `Markdown` node body.
 pub const MAX_MARKDOWN_LINES: usize = 1_024;
-/// Maximum cumulative UTF-8 text bytes across an entire [`StructuredPanel`] (`256 KiB`).
+/// Maximum cumulative UTF-8 text bytes across an entire `StructuredPanel` (`256 KiB`).
 pub const MAX_PANEL_TEXT_BYTES: usize = 262_144;
-/// Maximum cumulative DOM unit budget across an entire [`StructuredPanel`].
+/// Maximum cumulative DOM unit budget across an entire `StructuredPanel`.
 pub const MAX_DOM_UNITS: usize = 4_096;
 
 /// Single key-value entry rendered inside a `KeyValue` panel node.
@@ -85,10 +87,9 @@ pub enum ActionButtonStyle {
 
 /// Six declarative `StructuredPanel` UI primitives (`0 JS/HTML`, subset of A2UI v1.0).
 ///
-/// Uses a manual linear `O(N)` [`Deserialize`] implementation over a single-pass
-/// `serde_json::Value` and an explicit heap stack, eliminating the `O(D * N)` buffering
-/// amplification of derived `#[serde(tag = "node_type")]` (`serde::__private::de::Content`)
-/// while preserving `N-1` forward compatibility (unknown fields are ignored).
+/// Uses a manual linear `O(N)` `Deserialize` implementation over a duplicate-key-rejecting
+/// JSON value and an explicit heap stack, eliminating the `O(D * N)` buffering amplification
+/// of derived tagged enums while preserving `N-1` forward compatibility (unknown fields are ignored).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "node_type", rename_all = "snake_case")]
 pub enum StructuredPanelNode {
@@ -123,161 +124,7 @@ pub enum StructuredPanelNode {
     },
 }
 
-impl<'de> Deserialize<'de> for StructuredPanelNode {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let root = serde_json::Value::deserialize(deserializer)?;
-        parse_panel_node_iterative(root).map_err(de::Error::custom)
-    }
-}
-
-enum ParseNodeFrame {
-    Parse(serde_json::Value),
-    FinishCard {
-        title: String,
-        remaining_children: std::vec::IntoIter<serde_json::Value>,
-        built_children: Vec<StructuredPanelNode>,
-    },
-}
-
-fn parse_panel_node_iterative(root: serde_json::Value) -> Result<StructuredPanelNode, String> {
-    let mut stack = vec![ParseNodeFrame::Parse(root)];
-    let mut completed: Option<StructuredPanelNode> = None;
-
-    loop {
-        if let Some(node) = completed.take() {
-            match stack.last_mut() {
-                Some(ParseNodeFrame::FinishCard { built_children, .. }) => {
-                    built_children.push(node);
-                }
-                None => return Ok(node),
-                Some(ParseNodeFrame::Parse(_)) => {
-                    return Err("internal parser state error".into());
-                }
-            }
-        }
-
-        let Some(frame) = stack.pop() else {
-            return Err("unexpected empty parser stack".into());
-        };
-
-        match frame {
-            ParseNodeFrame::Parse(val) => {
-                let mut map = match val {
-                    serde_json::Value::Object(m) => m,
-                    _ => return Err("StructuredPanelNode must be a JSON object".into()),
-                };
-                let node_type = take_required_string(&mut map, "node_type")?;
-                match node_type.as_str() {
-                    "card" => {
-                        let title = take_required_string(&mut map, "title")?;
-                        let children = match map.remove("children") {
-                            None => Vec::new(),
-                            Some(serde_json::Value::Array(arr)) => arr,
-                            Some(_) => return Err("card.children must be an array".into()),
-                        };
-                        let capacity = children.len();
-                        stack.push(ParseNodeFrame::FinishCard {
-                            title,
-                            remaining_children: children.into_iter(),
-                            built_children: Vec::with_capacity(capacity),
-                        });
-                    }
-                    "markdown" => {
-                        let text = take_required_string(&mut map, "text")?;
-                        completed = Some(StructuredPanelNode::Markdown { text });
-                    }
-                    "table" => {
-                        let columns_val = map
-                            .remove("columns")
-                            .ok_or_else(|| "missing field `columns` in table node".to_string())?;
-                        let columns: Vec<String> = serde_json::from_value(columns_val)
-                            .map_err(|e| format!("invalid table.columns: {e}"))?;
-                        let rows: Vec<Vec<String>> = match map.remove("rows") {
-                            None => Vec::new(),
-                            Some(v) => serde_json::from_value(v)
-                                .map_err(|e| format!("invalid table.rows: {e}"))?,
-                        };
-                        completed = Some(StructuredPanelNode::Table { columns, rows });
-                    }
-                    "key_value" => {
-                        let items: Vec<KeyValueItem> = match map.remove("items") {
-                            None => Vec::new(),
-                            Some(v) => serde_json::from_value(v)
-                                .map_err(|e| format!("invalid key_value.items: {e}"))?,
-                        };
-                        completed = Some(StructuredPanelNode::KeyValue { items });
-                    }
-                    "form" => {
-                        let form_id = take_required_string(&mut map, "form_id")?;
-                        let submit_label = take_required_string(&mut map, "submit_label")?;
-                        let fields: Vec<FormField> = match map.remove("fields") {
-                            None => Vec::new(),
-                            Some(v) => serde_json::from_value(v)
-                                .map_err(|e| format!("invalid form.fields: {e}"))?,
-                        };
-                        completed = Some(StructuredPanelNode::Form {
-                            form_id,
-                            fields,
-                            submit_label,
-                        });
-                    }
-                    "action_button" => {
-                        let action_id = take_required_string(&mut map, "action_id")?;
-                        let label = take_required_string(&mut map, "label")?;
-                        let style: ActionButtonStyle = match map.remove("style") {
-                            None => ActionButtonStyle::default(),
-                            Some(v) => serde_json::from_value(v)
-                                .map_err(|e| format!("invalid action_button.style: {e}"))?,
-                        };
-                        completed = Some(StructuredPanelNode::ActionButton {
-                            action_id,
-                            label,
-                            style,
-                        });
-                    }
-                    other => {
-                        return Err(format!("unknown StructuredPanelNode node_type `{other}`"));
-                    }
-                }
-            }
-            ParseNodeFrame::FinishCard {
-                title,
-                mut remaining_children,
-                built_children,
-            } => {
-                if let Some(next_child) = remaining_children.next() {
-                    stack.push(ParseNodeFrame::FinishCard {
-                        title,
-                        remaining_children,
-                        built_children,
-                    });
-                    stack.push(ParseNodeFrame::Parse(next_child));
-                } else {
-                    completed = Some(StructuredPanelNode::Card {
-                        title,
-                        children: built_children,
-                    });
-                }
-            }
-        }
-    }
-}
-
-fn take_required_string(
-    map: &mut serde_json::Map<String, serde_json::Value>,
-    field: &str,
-) -> Result<String, String> {
-    match map.remove(field) {
-        Some(serde_json::Value::String(s)) => Ok(s),
-        Some(_) => Err(format!("field `{field}` must be a string")),
-        None => Err(format!("missing field `{field}`")),
-    }
-}
-
-/// Validation error returned by [`StructuredPanel::validate`].
+/// Validation error returned by `StructuredPanel::validate`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PanelValidationError {
     DepthExceeded { depth: usize, max: usize },
@@ -292,6 +139,7 @@ pub enum PanelValidationError {
     MarkdownLinesExceeded { lines: usize, max: usize },
     TextBytesExceeded { bytes: usize, max: usize },
     DomUnitsExceeded { units: usize, max: usize },
+    EmptyIdentifier(&'static str),
     UnsafeTextContent(&'static str),
 }
 
@@ -302,19 +150,31 @@ impl fmt::Display for PanelValidationError {
                 write!(f, "panel depth {depth} exceeds MAX_PANEL_DEPTH ({max})")
             }
             Self::NodesExceeded { nodes, max } => {
-                write!(f, "panel node count {nodes} exceeds MAX_PANEL_NODES ({max})")
+                write!(
+                    f,
+                    "panel node count {nodes} exceeds MAX_PANEL_NODES ({max})"
+                )
             }
             Self::TableRowsExceeded { rows, max } => {
                 write!(f, "table row count {rows} exceeds MAX_TABLE_ROWS ({max})")
             }
             Self::TableColsExceeded { cols, max } => {
-                write!(f, "table column count {cols} exceeds MAX_TABLE_COLS ({max})")
+                write!(
+                    f,
+                    "table column count {cols} exceeds MAX_TABLE_COLS ({max})"
+                )
             }
             Self::TableCellsExceeded { cells, max } => {
-                write!(f, "table cell count {cells} exceeds MAX_TABLE_CELLS ({max})")
+                write!(
+                    f,
+                    "table cell count {cells} exceeds MAX_TABLE_CELLS ({max})"
+                )
             }
             Self::FormFieldsExceeded { fields, max } => {
-                write!(f, "form field count {fields} exceeds MAX_FORM_FIELDS ({max})")
+                write!(
+                    f,
+                    "form field count {fields} exceeds MAX_FORM_FIELDS ({max})"
+                )
             }
             Self::FieldOptionsExceeded { options, max } => {
                 write!(
@@ -323,7 +183,10 @@ impl fmt::Display for PanelValidationError {
                 )
             }
             Self::KvItemsExceeded { items, max } => {
-                write!(f, "key_value item count {items} exceeds MAX_KV_ITEMS ({max})")
+                write!(
+                    f,
+                    "key_value item count {items} exceeds MAX_KV_ITEMS ({max})"
+                )
             }
             Self::MarkdownBytesExceeded { bytes, max } => {
                 write!(
@@ -346,8 +209,17 @@ impl fmt::Display for PanelValidationError {
             Self::DomUnitsExceeded { units, max } => {
                 write!(f, "panel DOM units {units} exceed MAX_DOM_UNITS ({max})")
             }
+            Self::EmptyIdentifier(field) => {
+                write!(
+                    f,
+                    "panel identifier {field} must be non-empty, trimmed, and free of control characters"
+                )
+            }
             Self::UnsafeTextContent(reason) => {
-                write!(f, "panel contains forbidden active HTML/JS or control text: {reason}")
+                write!(
+                    f,
+                    "panel contains forbidden active HTML/JS or control text: {reason}"
+                )
             }
         }
     }
@@ -365,13 +237,14 @@ pub struct StructuredPanel {
 }
 
 impl StructuredPanel {
-    /// Iteratively (`O(1)` call-stack) validates all structural DoS limits and `0 JS/HTML`
-    /// text safety invariants (`ADR-0004`).
+    /// Iteratively (`O(1)` call-stack) validates all structural DoS limits, required non-empty
+    /// identifiers, and `0 JS/HTML` text safety invariants (`ADR-0004`).
     pub fn validate(&self) -> Result<(), PanelValidationError> {
         let mut total_nodes: usize = 0;
         let mut total_text_bytes: usize = 0;
         let mut total_dom_units: usize = 0;
 
+        check_panel_identifier(&self.panel_id, "panel_id")?;
         check_text_field(&self.panel_id, &mut total_text_bytes)?;
         check_text_field(&self.title, &mut total_text_bytes)?;
 
@@ -424,7 +297,7 @@ impl StructuredPanel {
                             max: MAX_MARKDOWN_BYTES,
                         });
                     }
-                    let lines = count_markdown_lines(text);
+                    let lines = sanitizer::count_markdown_lines(text);
                     if lines > MAX_MARKDOWN_LINES {
                         return Err(PanelValidationError::MarkdownLinesExceeded {
                             lines,
@@ -469,15 +342,7 @@ impl StructuredPanel {
                             check_text_field(cell, &mut total_text_bytes)?;
                         }
                     }
-                    if cells > MAX_TABLE_CELLS {
-                        return Err(PanelValidationError::TableCellsExceeded {
-                            cells,
-                            max: MAX_TABLE_CELLS,
-                        });
-                    }
-                    1usize
-                        .saturating_add(cells)
-                        .saturating_add(rows.len())
+                    1usize.saturating_add(cells).saturating_add(rows.len())
                 }
                 StructuredPanelNode::KeyValue { items } => {
                     if items.len() > MAX_KV_ITEMS {
@@ -503,6 +368,7 @@ impl StructuredPanel {
                             max: MAX_FORM_FIELDS,
                         });
                     }
+                    check_panel_identifier(form_id, "form_id")?;
                     check_text_field(form_id, &mut total_text_bytes)?;
                     check_text_field(submit_label, &mut total_text_bytes)?;
                     let mut option_units = 0usize;
@@ -513,6 +379,7 @@ impl StructuredPanel {
                                 max: MAX_FIELD_OPTIONS,
                             });
                         }
+                        check_panel_identifier(&field.name, "field.name")?;
                         check_text_field(&field.name, &mut total_text_bytes)?;
                         check_text_field(&field.label, &mut total_text_bytes)?;
                         if let Some(ref ph) = field.placeholder {
@@ -533,6 +400,7 @@ impl StructuredPanel {
                 StructuredPanelNode::ActionButton {
                     action_id, label, ..
                 } => {
+                    check_panel_identifier(action_id, "action_id")?;
                     check_text_field(action_id, &mut total_text_bytes)?;
                     check_text_field(label, &mut total_text_bytes)?;
                     1
@@ -552,41 +420,11 @@ impl StructuredPanel {
     }
 }
 
-/// Counts lines using CommonMark §2.2 line endings (`\r\n`, `\n`, and standalone `\r`).
-fn count_markdown_lines(text: &str) -> usize {
-    if text.is_empty() {
-        return 0;
+fn check_panel_identifier(value: &str, field: &'static str) -> Result<(), PanelValidationError> {
+    if value.is_empty() || value.trim() != value || value.chars().any(char::is_control) {
+        return Err(PanelValidationError::EmptyIdentifier(field));
     }
-    let bytes = text.as_bytes();
-    let mut lines = 0usize;
-    let mut i = 0usize;
-    let mut line_has_content = false;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\r' => {
-                lines = lines.saturating_add(1);
-                line_has_content = false;
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            b'\n' => {
-                lines = lines.saturating_add(1);
-                line_has_content = false;
-                i += 1;
-            }
-            _ => {
-                line_has_content = true;
-                i += 1;
-            }
-        }
-    }
-    if line_has_content {
-        lines = lines.saturating_add(1);
-    }
-    lines
+    Ok(())
 }
 
 fn check_text_field(text: &str, total_text_bytes: &mut usize) -> Result<(), PanelValidationError> {
@@ -597,364 +435,12 @@ fn check_text_field(text: &str, total_text_bytes: &mut usize) -> Result<(), Pane
             max: MAX_PANEL_TEXT_BYTES,
         });
     }
-    validate_safe_panel_text(text)
-}
-
-fn validate_safe_panel_text(text: &str) -> Result<(), PanelValidationError> {
-    // 1. Reject NUL and Unicode BiDi override/isolate characters.
-    for ch in text.chars() {
-        if ch == '\0' {
-            return Err(PanelValidationError::UnsafeTextContent("NUL byte"));
-        }
-        if matches!(
-            ch,
-            '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{200E}'
-                | '\u{200F}'
-                | '\u{061C}'
-        ) {
-            return Err(PanelValidationError::UnsafeTextContent(
-                "Unicode BiDi override/isolate control character",
-            ));
-        }
-    }
-
-    // 2. Strip ASCII control chars (e.g. tabs/newlines smuggled inside URL schemes) and lowercase
-    //    for scheme & forbidden HTML tag checks.
-    let mut compact = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch.is_ascii_control() {
-            continue;
-        }
-        compact.push(ch.to_ascii_lowercase());
-    }
-
-    if contains_scheme_token(&compact, "javascript:")
-        || contains_scheme_token(&compact, "vbscript:")
-        || contains_data_html_scheme(&compact)
-    {
-        return Err(PanelValidationError::UnsafeTextContent(
-            "dangerous URL scheme (javascript:/vbscript:/data:text/html)",
-        ));
-    }
-
-    if contains_forbidden_html_tag(&compact) {
-        return Err(PanelValidationError::UnsafeTextContent(
-            "forbidden HTML tag (<script/<iframe>/<object>/<embed>)",
-        ));
-    }
-
-    // 3. Check inline DOM event handlers strictly inside HTML tags `<tagname ...>` or by explicit
-    //    known DOM handler names at word boundaries (avoiding false positives on `version=0.9.0`,
-    //    `option=1`, `online=true`, `config=prod`, `Vec<String>`, `a < b`).
-    let lower_preserved = text.to_ascii_lowercase();
-    if contains_html_tag_event_handler(&lower_preserved)
-        || contains_known_dom_event_handler(&lower_preserved)
-    {
-        return Err(PanelValidationError::UnsafeTextContent(
-            "inline DOM event handler (on*=)",
-        ));
-    }
-
-    Ok(())
-}
-
-fn contains_scheme_token(compact_lower: &str, scheme: &str) -> bool {
-    let bytes = compact_lower.as_bytes();
-    let mut from = 0;
-    while let Some(rel) = compact_lower[from..].find(scheme) {
-        let start = from + rel;
-        let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
-        if left_ok {
-            return true;
-        }
-        from = start + 1;
-    }
-    false
-}
-
-fn contains_data_html_scheme(compact_lower: &str) -> bool {
-    let bytes = compact_lower.as_bytes();
-    let mut from = 0;
-    while let Some(rel) = compact_lower[from..].find("data:") {
-        let start = from + rel;
-        let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
-        if left_ok {
-            let rest = compact_lower[start + "data:".len()..].trim_start();
-            if rest.starts_with("text/html") {
-                return true;
-            }
-        }
-        from = start + 1;
-    }
-    false
-}
-
-fn contains_forbidden_html_tag(compact_lower: &str) -> bool {
-    const TAGS: [&str; 4] = ["script", "iframe", "object", "embed"];
-    let bytes = compact_lower.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b != b'<' {
-            continue;
-        }
-        let mut cursor = idx + 1;
-        if cursor < bytes.len() && bytes[cursor] == b'/' {
-            cursor += 1;
-            while cursor < bytes.len() && bytes[cursor] == b' ' {
-                cursor += 1;
-            }
-        }
-        let tail = &compact_lower[cursor..];
-        for tag in TAGS {
-            if let Some(after) = tail.strip_prefix(tag) {
-                let boundary = after
-                    .as_bytes()
-                    .first()
-                    .is_none_or(|&next| !next.is_ascii_alphanumeric() && next != b'-' && next != b'_');
-                if boundary {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Scans HTML5 start tags `<tagname ...>` using WHATWG HTML5 §13.2.5.32..38 attribute parsing:
-/// quotes only open a quoted attribute value immediately after `=` (+ optional whitespace), so
-/// unquoted quotes (`values=a'`) or non-tag `<` (`src=x<1`) never hide subsequent `on*=` handlers.
-fn contains_html_tag_event_handler(lower: &str) -> bool {
-    const NON_EVENT_ON_WORDS: [&str; 6] = ["online", "only", "once", "onto", "onward", "onboard"];
-
-    let bytes = lower.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'<' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic() {
-            let mut pos = i + 2;
-            while pos < bytes.len()
-                && (bytes[pos].is_ascii_alphanumeric()
-                    || bytes[pos] == b'-'
-                    || bytes[pos] == b':')
-            {
-                pos += 1;
-            }
-            // Tag name must be followed by ASCII whitespace or '/' to carry attributes.
-            if pos >= bytes.len() || (!bytes[pos].is_ascii_whitespace() && bytes[pos] != b'/') {
-                i += 1;
-                continue;
-            }
-
-            // Parse attributes sequentially per HTML5 §13.2.5.32..38 until '>' or a new tag start.
-            let mut cursor = pos;
-            while cursor < bytes.len() {
-                while cursor < bytes.len()
-                    && (bytes[cursor].is_ascii_whitespace() || bytes[cursor] == b'/')
-                {
-                    cursor += 1;
-                }
-                if cursor >= bytes.len() || bytes[cursor] == b'>' {
-                    break;
-                }
-                // Stop if a new HTML tag begins (outer loop will inspect it).
-                if bytes[cursor] == b'<'
-                    && cursor + 1 < bytes.len()
-                    && (bytes[cursor + 1].is_ascii_alphabetic() || bytes[cursor + 1] == b'/')
-                {
-                    break;
-                }
-
-                // Read attribute name until whitespace, '/', '=', or '>'.
-                let name_start = cursor;
-                while cursor < bytes.len()
-                    && !bytes[cursor].is_ascii_whitespace()
-                    && !matches!(bytes[cursor], b'/' | b'=' | b'>')
-                {
-                    cursor += 1;
-                }
-                let attr_name = &lower[name_start..cursor];
-
-                // Skip optional whitespace before '='.
-                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                    cursor += 1;
-                }
-                if cursor < bytes.len() && bytes[cursor] == b'=' {
-                    if attr_name.len() > 2
-                        && attr_name.starts_with("on")
-                        && attr_name.bytes().all(|b| b.is_ascii_alphabetic())
-                        && !NON_EVENT_ON_WORDS.contains(&attr_name)
-                    {
-                        return true;
-                    }
-                    cursor += 1; // consume '='
-                    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                        cursor += 1;
-                    }
-                    if cursor < bytes.len() && matches!(bytes[cursor], b'"' | b'\'') {
-                        // Quoted attribute value (HTML5 §13.2.5.36/37): consume until matching quote.
-                        let quote = bytes[cursor];
-                        cursor += 1;
-                        while cursor < bytes.len() && bytes[cursor] != quote {
-                            cursor += 1;
-                        }
-                        if cursor < bytes.len() {
-                            cursor += 1; // consume closing quote
-                        }
-                    } else {
-                        // Unquoted attribute value (HTML5 §13.2.5.38): ends at whitespace or '>'.
-                        while cursor < bytes.len()
-                            && !bytes[cursor].is_ascii_whitespace()
-                            && bytes[cursor] != b'>'
-                        {
-                            cursor += 1;
-                        }
-                    }
-                }
-            }
-
-            i = if cursor < bytes.len() && bytes[cursor] == b'>' {
-                cursor + 1
-            } else {
-                pos
-            };
-            continue;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn contains_known_dom_event_handler(lower: &str) -> bool {
-    const KNOWN_HANDLERS: [&str; 98] = [
-        "onabort",
-        "onanimationcancel",
-        "onanimationend",
-        "onanimationiteration",
-        "onanimationstart",
-        "onauxclick",
-        "onbeforeinput",
-        "onbeforetoggle",
-        "onbeforeunload",
-        "onbegin",
-        "onblur",
-        "oncanplay",
-        "oncanplaythrough",
-        "onchange",
-        "onclick",
-        "onclose",
-        "oncompositionend",
-        "oncompositionstart",
-        "oncompositionupdate",
-        "oncontextmenu",
-        "oncopy",
-        "oncuechange",
-        "oncut",
-        "ondblclick",
-        "ondrag",
-        "ondrop",
-        "ondurationchange",
-        "onemptied",
-        "onend",
-        "onended",
-        "onerror",
-        "onfocus",
-        "onformdata",
-        "onfullscreenchange",
-        "onfullscreenerror",
-        "ongotpointercapture",
-        "onhashchange",
-        "oninput",
-        "oninvalid",
-        "onkeydown",
-        "onkeypress",
-        "onkeyup",
-        "onload",
-        "onloadeddata",
-        "onloadedmetadata",
-        "onlostpointercapture",
-        "onmessage",
-        "onmousedown",
-        "onmouseenter",
-        "onmouseleave",
-        "onmousemove",
-        "onmouseout",
-        "onmouseover",
-        "onmouseup",
-        "onoffline",
-        "ononline",
-        "onopen",
-        "onpagehide",
-        "onpageshow",
-        "onpaste",
-        "onpause",
-        "onplay",
-        "onpointercancel",
-        "onpointerdown",
-        "onpointerenter",
-        "onpointerleave",
-        "onpointermove",
-        "onpointerout",
-        "onpointerover",
-        "onpointerup",
-        "onpopstate",
-        "onprogress",
-        "onratechange",
-        "onrepeat",
-        "onreset",
-        "onresize",
-        "onscroll",
-        "onsearch",
-        "onsecuritypolicyviolation",
-        "onseeked",
-        "onseeking",
-        "onselect",
-        "onselectionchange",
-        "onselectstart",
-        "onsubmit",
-        "ontoggle",
-        "ontouchcancel",
-        "ontouchend",
-        "ontouchmove",
-        "ontouchstart",
-        "ontransitioncancel",
-        "ontransitionend",
-        "ontransitionrun",
-        "ontransitionstart",
-        "onunload",
-        "onvolumechange",
-        "onwaiting",
-        "onwheel",
-    ];
-
-    let bytes = lower.as_bytes();
-    for handler in KNOWN_HANDLERS {
-        let mut from = 0;
-        while let Some(rel) = lower[from..].find(handler) {
-            let start = from + rel;
-            let end = start + handler.len();
-            let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
-            if left_ok {
-                let mut cursor = end;
-                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                    cursor += 1;
-                }
-                if cursor < bytes.len() && bytes[cursor] == b'=' {
-                    return true;
-                }
-            }
-            from = start + 1;
-        }
-    }
-    false
-}
-
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+    sanitizer::validate_safe_panel_text(text)
 }
 
 /// Callback submitted when the user clicks an `ActionButton` or submits a `Form`.
 ///
-/// The custom [`fmt::Debug`] implementation redacts raw `form_values` so user-submitted form
+/// The custom `Debug` implementation redacts raw `form_values` so user-submitted form
 /// inputs never leak into diagnostic logs or panic output.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PanelActionCallback {
@@ -983,6 +469,31 @@ pub struct PanelActionAck {
     #[serde(default)]
     pub message: Option<String>,
 }
+
+/// Validation error returned by `AgUiEvent::validate` and `AgUiEnvelope::validate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgUiValidationError {
+    InvalidPanel(PanelValidationError),
+    InvalidResourceSnapshot(ResourceSnapshotError),
+    InvalidMemoryEntry(MemoryEntryError),
+    UnsafeJsInteger(&'static str),
+}
+
+impl fmt::Display for AgUiValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPanel(err) => write!(f, "invalid structured panel: {err}"),
+            Self::InvalidResourceSnapshot(err) => write!(f, "invalid resource snapshot: {err}"),
+            Self::InvalidMemoryEntry(err) => write!(f, "invalid memory entry: {err}"),
+            Self::UnsafeJsInteger(field) => write!(
+                f,
+                "AG-UI envelope field {field} exceeds MAX_SAFE_JS_INT ({MAX_SAFE_JS_INT})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AgUiValidationError {}
 
 /// Typed AG-UI monitoring and interactive panel event stream (`8` tagged struct variants).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1022,6 +533,28 @@ pub enum AgUiEvent {
     },
 }
 
+impl AgUiEvent {
+    /// Validates nested domain invariants for events carrying panels, snapshots, or memory entries.
+    pub fn validate(&self) -> Result<(), AgUiValidationError> {
+        match self {
+            Self::StructuredPanelRendered { panel } => {
+                panel.validate().map_err(AgUiValidationError::InvalidPanel)
+            }
+            Self::ResourceSnapshotUpdated { snapshot } => snapshot
+                .validate()
+                .map_err(AgUiValidationError::InvalidResourceSnapshot),
+            Self::T2ProposalQueued { entry } => entry
+                .validate()
+                .map_err(AgUiValidationError::InvalidMemoryEntry),
+            Self::TaskStatusUpdated { .. }
+            | Self::AgentActionLogged { .. }
+            | Self::VerifierVerdictEmitted { .. }
+            | Self::ApprovalRequested { .. }
+            | Self::PeerQuotaUpdated { .. } => Ok(()),
+        }
+    }
+}
+
 /// Sequenced envelope delivered by `agui.poll_events`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AgUiEnvelope {
@@ -1030,9 +563,23 @@ pub struct AgUiEnvelope {
     pub event: AgUiEvent,
 }
 
+impl AgUiEnvelope {
+    /// Validates JS-safe envelope counters (`seq`, `timestamp_ms`) and the inner `AgUiEvent`.
+    pub fn validate(&self) -> Result<(), AgUiValidationError> {
+        if !is_js_safe_u64(self.seq) {
+            return Err(AgUiValidationError::UnsafeJsInteger("seq"));
+        }
+        if !is_js_safe_u64(self.timestamp_ms) {
+            return Err(AgUiValidationError::UnsafeJsInteger("timestamp_ms"));
+        }
+        self.event.validate()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory_otel::{MemoryDecayClass, MemoryTier};
 
     fn build_nested_card_panel(depth: usize) -> StructuredPanel {
         assert!(depth >= 1);
@@ -1055,23 +602,18 @@ mod tests {
 
     #[test]
     fn structured_panel_depth_limits_and_linear_debug_60_parse() {
-        // depth = 32 -> OK (round-trip + validate)
         let p32 = build_nested_card_panel(MAX_PANEL_DEPTH);
         let json32 = serde_json::to_string(&p32).unwrap();
         let parsed32: StructuredPanel = serde_json::from_str(&json32).unwrap();
         assert_eq!(parsed32, p32);
         assert!(parsed32.validate().is_ok());
 
-        // depth = 33 -> Err(DepthExceeded)
         let p33 = build_nested_card_panel(MAX_PANEL_DEPTH + 1);
         let json33 = serde_json::to_string(&p33).unwrap();
         let parsed33: StructuredPanel = serde_json::from_str(&json33).unwrap();
         assert_eq!(
             parsed33.validate(),
-            Err(PanelValidationError::DepthExceeded {
-                depth: 33,
-                max: 32
-            })
+            Err(PanelValidationError::DepthExceeded { depth: 33, max: 32 })
         );
 
         // depth = 60 in debug build: linear O(N) deserialization succeeds without stack overflow or OOM,
@@ -1082,16 +624,12 @@ mod tests {
         assert_eq!(parsed60, p60);
         assert_eq!(
             parsed60.validate(),
-            Err(PanelValidationError::DepthExceeded {
-                depth: 33,
-                max: 32
-            })
+            Err(PanelValidationError::DepthExceeded { depth: 33, max: 32 })
         );
     }
 
     #[test]
     fn structured_panel_enforces_nodes_table_cells_markdown_lines_and_dom_units() {
-        // nodes = 512 OK, 513 Err
         let make_buttons = |n: usize| StructuredPanel {
             panel_id: "panel-nodes".into(),
             title: "Nodes".into(),
@@ -1106,6 +644,17 @@ mod tests {
         assert!(make_buttons(MAX_PANEL_NODES).validate().is_ok());
         assert_eq!(
             make_buttons(MAX_PANEL_NODES + 1).validate(),
+            Err(PanelValidationError::NodesExceeded {
+                nodes: 513,
+                max: 512
+            })
+        );
+
+        // Also ensure JSON round-trip of 513 buttons deserializes and is rejected by validate()
+        let json_513 = serde_json::to_string(&make_buttons(MAX_PANEL_NODES + 1)).unwrap();
+        let parsed_513: StructuredPanel = serde_json::from_str(&json_513).unwrap();
+        assert_eq!(
+            parsed_513.validate(),
             Err(PanelValidationError::NodesExceeded {
                 nodes: 513,
                 max: 512
@@ -1128,8 +677,8 @@ mod tests {
             panel_id: "t-err".into(),
             title: "T".into(),
             nodes: vec![StructuredPanelNode::Table {
-                columns: cols.clone(),
-                rows: vec![row.clone(); 100], // 20 + 2000 = 2020 cells
+                columns: cols,
+                rows: vec![row; 100],
             }],
         };
         assert!(matches!(
@@ -1137,7 +686,6 @@ mod tests {
             Err(PanelValidationError::TableCellsExceeded { .. })
         ));
 
-        // MAX_MARKDOWN_LINES = 1_024 OK, 1_025 Err
         let md_ok = StructuredPanel {
             panel_id: "md-ok".into(),
             title: "MD".into(),
@@ -1161,7 +709,6 @@ mod tests {
             })
         );
 
-        // CommonMark §2.2 standalone '\r' line endings must not bypass MAX_MARKDOWN_LINES / DOM budget
         let md_cr_err = StructuredPanel {
             panel_id: "md-cr-err".into(),
             title: "MD CR".into(),
@@ -1177,7 +724,6 @@ mod tests {
             })
         );
 
-        // MAX_DOM_UNITS = 4_096: 3 valid tables of 1_500 cells each exceed 4_096 DOM units
         let small_row: Vec<String> = (0..15).map(|_| "x".into()).collect();
         let small_cols: Vec<String> = (0..15).map(|i| format!("h{i}")).collect();
         let dom_boom = StructuredPanel {
@@ -1186,7 +732,7 @@ mod tests {
             nodes: (0..3)
                 .map(|_| StructuredPanelNode::Table {
                     columns: small_cols.clone(),
-                    rows: vec![small_row.clone(); 99], // 15 + 1485 = 1500 cells + 99 + 1 = 1600 units * 3 = 4800 > 4096
+                    rows: vec![small_row.clone(); 99],
                 })
                 .collect(),
         };
@@ -1197,14 +743,76 @@ mod tests {
     }
 
     #[test]
+    fn structured_panel_rejects_empty_or_whitespace_identifiers() {
+        let bad_panel = StructuredPanel {
+            panel_id: "  ".into(),
+            title: "Title".into(),
+            nodes: vec![],
+        };
+        assert_eq!(
+            bad_panel.validate(),
+            Err(PanelValidationError::EmptyIdentifier("panel_id"))
+        );
+
+        let bad_action = StructuredPanel {
+            panel_id: "p1".into(),
+            title: "Title".into(),
+            nodes: vec![StructuredPanelNode::ActionButton {
+                action_id: "".into(),
+                label: "Go".into(),
+                style: ActionButtonStyle::Primary,
+            }],
+        };
+        assert_eq!(
+            bad_action.validate(),
+            Err(PanelValidationError::EmptyIdentifier("action_id"))
+        );
+
+        let bad_form = StructuredPanel {
+            panel_id: "p1".into(),
+            title: "Title".into(),
+            nodes: vec![StructuredPanelNode::Form {
+                form_id: " form".into(),
+                fields: vec![],
+                submit_label: "OK".into(),
+            }],
+        };
+        assert_eq!(
+            bad_form.validate(),
+            Err(PanelValidationError::EmptyIdentifier("form_id"))
+        );
+
+        let bad_field = StructuredPanel {
+            panel_id: "p1".into(),
+            title: "Title".into(),
+            nodes: vec![StructuredPanelNode::Form {
+                form_id: "f1".into(),
+                fields: vec![FormField {
+                    name: "field\n1".into(),
+                    label: "Label".into(),
+                    field_type: FormFieldType::Text,
+                    required: false,
+                    placeholder: None,
+                    default_value: None,
+                    options: vec![],
+                }],
+                submit_label: "OK".into(),
+            }],
+        };
+        assert_eq!(
+            bad_field.validate(),
+            Err(PanelValidationError::EmptyIdentifier("field.name"))
+        );
+    }
+
+    #[test]
     fn structured_panel_zero_js_html_without_false_positives() {
-        // Benign technical prose MUST pass
         let benign = StructuredPanel {
             panel_id: "panel-safe".into(),
             title: "Status version=0.9.0".into(),
             nodes: vec![
                 StructuredPanelNode::Markdown {
-                    text: "Check version=0.9.0, option=1, online=true, config=prod, Vec<String>, a < b && c > d, and Compare x<y && online=true && z>0.".into(),
+                    text: "Check version=0.9.0, option=1, online=true, config=prod, Vec<String>, Option<Meta>, Box<Base>, Arc<Style>, Result<Form, E>, a < b && c > d, data: foo, blob: bar, and &lt;script&gt; doc prose.".into(),
                 },
                 StructuredPanelNode::KeyValue {
                     items: vec![
@@ -1222,22 +830,58 @@ mod tests {
         };
         assert!(benign.validate().is_ok());
 
-        // Malicious active HTML/JS (including HTML5 unquoted quote/'<' attribute tricks) and BiDi/NUL MUST fail
         for payload in [
             "<script>alert(1)</script>",
             "</script>",
             "<iframe src='https://evil.example'></iframe>",
             "<object data='x'></object>",
             "<embed src='x'>",
+            "<meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\">",
+            "<style>body{display:none}</style>",
+            "<base href=\"https://evil.example/\">",
+            "<form action=\"https://evil.example\">",
+            "<svg onload=alert(1)>",
+            "<math>",
             "javascript:alert(1)",
             "java\tscript:alert(1)",
             "vbscript:msgbox(1)",
             "data:text/html,<p>hi</p>",
+            "data:image/svg+xml;base64,PHN2Zz4=",
+            "data:application/xhtml+xml;base64,abc",
+            "data:text/javascript,alert(1)",
+            "data:application/javascript,alert(1)",
+            "data:application/ecmascript,alert(1)",
+            "data:text/ecmascript,alert(1)",
+            "data:text/xml,<x/>",
+            "data:application/xml,<x/>",
+            "data:text/xsl,<x/>",
+            "blob:https://evil.example/id",
+            "blob:http://evil.example/id",
+            "[x](javascript&#58;alert(1))",
+            "[x](java&#x73;cript:alert(1))",
+            "[x](javascript&colon;alert(1))",
+            "[x](&#106;avascript:alert(1))",
+            "[x](vbscript&#58;msgbox(1))",
+            "[x](data&#58;text/html,<p>hi</p>)",
+            "<a href=\"javascript&#0000058alert(1)\">x</a>",
+            "[x](java&Tab;script:alert(1))",
+            "[x](javascript&NewLine;:alert(1))",
+            "[x][1]\n\n[1]: javascript&#58;alert(1)",
+            "[x](javascript\\:alert(1))",
+            "[x](data\\:image/svg+xml;base64,abc)",
             "onclick=alert(1)",
             "onerror = alert(1)",
             "onload=foo()",
             "onmouseover=bar()",
             "onfocus=baz()",
+            "ondragstart=foo()",
+            "ondragend=foo()",
+            "ondragenter=foo()",
+            "ondragleave=foo()",
+            "ondragover=foo()",
+            "onfocusin=foo()",
+            "onfocusout=foo()",
+            "onscrollend=foo()",
             "<img src=x oncustom=alert(1)>",
             "<img alt=\">\" oncustom=alert(1)>",
             "<img src=\"x\"oncustom=alert(1)>",
@@ -1246,6 +890,8 @@ mod tests {
             "<details open alt=a'b onbeforetoggle=alert(1)>",
             "<img src=\"x\" alt=a'b onloadeddata=alert(1)>",
             "<img src=x<1 onbegin=alert(1)>",
+            "<a x=\"<img oncustom=1>",
+            "<a b<img oncustom=1>",
             "hidden\0nul",
             "bidi \u{202E} override",
         ] {
@@ -1337,8 +983,7 @@ mod tests {
         let decoded: StructuredPanel = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, panel);
 
-        // Round-trip inside AgUiEvent::StructuredPanelRendered + PanelActionCallback/Ack
-        let rendered = AgUiEvent::StructuredPanelRendered { panel: panel.clone() };
+        let rendered = AgUiEvent::StructuredPanelRendered { panel };
         let rendered_json = serde_json::to_string(&rendered).unwrap();
         assert_eq!(
             serde_json::from_str::<AgUiEvent>(&rendered_json).unwrap(),
@@ -1355,7 +1000,10 @@ mod tests {
         assert!(format!("{cb:?}").contains("<redacted>"));
         let cb_json = serde_json::to_string(&cb).unwrap();
         assert!(cb_json.contains("FORM_SECRET_DO_NOT_LOG"));
-        assert_eq!(serde_json::from_str::<PanelActionCallback>(&cb_json).unwrap(), cb);
+        assert_eq!(
+            serde_json::from_str::<PanelActionCallback>(&cb_json).unwrap(),
+            cb
+        );
         let ack = PanelActionAck {
             accepted: true,
             message: Some("queued".into()),
@@ -1365,7 +1013,7 @@ mod tests {
             ack
         );
 
-        // Malformed StructuredPanelNode inputs MUST fail cleanly
+        // Malformed and duplicate-key StructuredPanelNode inputs MUST fail cleanly
         for bad in [
             r#"123"#,
             r#"{}"#,
@@ -1376,16 +1024,26 @@ mod tests {
             r#"{"node_type":"table"}"#,
             r#"{"node_type":"form","form_id":"f"}"#,
             r#"{"node_type":"action_button","action_id":"a"}"#,
+            r#"{"node_type":"markdown","text":"<script>alert(1)</script>","text":"safe"}"#,
+            r#"{"node_type":"card","node_type":"markdown","text":"ok"}"#,
         ] {
             assert!(
                 serde_json::from_str::<StructuredPanelNode>(bad).is_err(),
                 "expected deserialization error for malformed node {bad}"
             );
         }
+
+        // Unknown node_type error must not echo raw untrusted payload
+        let canary = "NODE_TYPE_CANARY_4111";
+        let err =
+            serde_json::from_str::<StructuredPanelNode>(&format!(r#"{{"node_type":"{canary}"}}"#))
+                .unwrap_err()
+                .to_string();
+        assert!(!err.contains(canary), "error echoed node_type: {err}");
     }
 
     #[test]
-    fn agui_event_round_trip_and_tag() {
+    fn agui_event_and_envelope_validate_nested_payloads_and_js_safe_ints() {
         let env = AgUiEnvelope {
             seq: 1,
             timestamp_ms: 1_734_437_202_000,
@@ -1395,9 +1053,58 @@ mod tests {
                 fencing_epoch: FencingEpoch::new(2),
             },
         };
+        assert!(env.validate().is_ok());
         let val = serde_json::to_value(&env).unwrap();
         assert_eq!(val["event"]["event_type"], "task_status_updated");
         let decoded: AgUiEnvelope = serde_json::from_value(val).unwrap();
         assert_eq!(decoded, env);
+
+        let mut bad_seq = env.clone();
+        bad_seq.seq = MAX_SAFE_JS_INT + 1;
+        assert_eq!(
+            bad_seq.validate(),
+            Err(AgUiValidationError::UnsafeJsInteger("seq"))
+        );
+
+        let mut bad_ts = env;
+        bad_ts.timestamp_ms = MAX_SAFE_JS_INT + 1;
+        assert_eq!(
+            bad_ts.validate(),
+            Err(AgUiValidationError::UnsafeJsInteger("timestamp_ms"))
+        );
+
+        let bad_mem_ev = AgUiEvent::T2ProposalQueued {
+            entry: MemoryEntry {
+                memory_id: "m1".into(),
+                tier: MemoryTier::T2Proposed,
+                decay_class: MemoryDecayClass::Episodic,
+                content: "note".into(),
+                source_task_id: None,
+                confidence: 2.0,
+                created_at_ms: 100,
+                confirmed_by: None,
+            },
+        };
+        assert!(matches!(
+            bad_mem_ev.validate(),
+            Err(AgUiValidationError::InvalidMemoryEntry(_))
+        ));
+
+        let bad_snap_ev = AgUiEvent::ResourceSnapshotUpdated {
+            snapshot: ResourceSnapshot {
+                cpu_percent: f64::NAN,
+                ram_used_mb: 1,
+                ram_total_mb: 2,
+                vram_used_mb: 0,
+                vram_limit_mb: 1,
+                active_workers: 0,
+                governor_paused: false,
+                captured_at_ms: 100,
+            },
+        };
+        assert!(matches!(
+            bad_snap_ev.validate(),
+            Err(AgUiValidationError::InvalidResourceSnapshot(_))
+        ));
     }
 }

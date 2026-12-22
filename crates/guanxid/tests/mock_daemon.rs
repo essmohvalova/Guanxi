@@ -25,7 +25,7 @@ use guanxi_contract::{BANK_CARD_DENY, CONTRACT_VERSION};
 use guanxi_contract::{CONTRACT_PORTS, SCHEMA_NAMESPACE};
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 #[cfg(unix)]
@@ -47,17 +47,41 @@ struct ShortTempDir {
 
 impl ShortTempDir {
     fn new(tag: &str) -> Self {
-        let seq = TMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        use std::time::{SystemTime, UNIX_EPOCH};
         let pid = std::process::id();
         #[cfg(unix)]
         let base = PathBuf::from("/tmp");
         #[cfg(not(unix))]
         let base = std::env::temp_dir();
 
-        let dir = base.join(format!("gx-{pid}-{seq}-{tag}"));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create short temp dir");
-        Self { path: dir }
+        for _ in 0..64 {
+            let seq = TMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos());
+            let dir = base.join(format!("gx-{pid}-{seq}-{nanos:x}-{tag}"));
+            #[cfg_attr(not(unix), allow(unused_mut))]
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            builder.mode(0o700);
+            match builder.create(&dir) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        let mode = fs::symlink_metadata(&dir)
+                            .expect("stat short temp dir")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp dir must be mode 0700, got {mode:o}");
+                    }
+                    return Self { path: dir };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create short temp dir {}: {e}", dir.display()),
+            }
+        }
+        panic!("exhausted unique short temp dir attempts for {tag}");
     }
 
     fn join(&self, name: &str) -> PathBuf {
@@ -167,26 +191,41 @@ impl RunningDaemon {
         assert_eq!(rc, 0, "libc::kill({pid}, {sig}) failed");
     }
 
-    fn wait_exit(mut self, timeout: Duration) -> (ExitStatus, u128) {
-        let start = Instant::now();
-        let mut child = self.child.take().expect("child already waited");
-        let pid = child.id();
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let status = child.wait();
-            let _ = tx.send(status);
-        });
-        match rx.recv_timeout(timeout) {
-            Ok(Ok(status)) => (status, start.elapsed().as_millis()),
-            Ok(Err(e)) => panic!("error waiting on guanxid pid {pid}: {e}"),
-            Err(_) => {
-                #[cfg(unix)]
-                unsafe {
-                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
-                }
-                panic!("guanxid pid {pid} did not exit within {timeout:?}");
+    fn wait_exit(self, timeout: Duration) -> (ExitStatus, u128) {
+        self.wait_exit_inner(timeout)
+    }
+}
+
+fn wait_child_with_timeout(mut child: Child, timeout: Duration) -> (ExitStatus, u128) {
+    let start = Instant::now();
+    let pid = child.id();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let status = child.wait();
+        let _ = tx.send(status);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(status)) => (status, start.elapsed().as_millis()),
+        Ok(Err(e)) => panic!("error waiting on guanxid pid {pid}: {e}"),
+        Err(_) => {
+            #[cfg(unix)]
+            // SAFETY: Valid child PID owned by this test until wait timeout expired.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
             }
+            #[cfg(windows)]
+            let _ = Command::new("taskkill")
+                .args(["/F", "/PID", &pid.to_string()])
+                .status();
+            panic!("guanxid pid {pid} did not exit within {timeout:?}");
         }
+    }
+}
+
+impl RunningDaemon {
+    fn wait_exit_inner(mut self, timeout: Duration) -> (ExitStatus, u128) {
+        let child = self.child.take().expect("child already waited");
+        wait_child_with_timeout(child, timeout)
     }
 }
 
@@ -201,14 +240,32 @@ impl Drop for RunningDaemon {
     }
 }
 
-/// Sends one raw JSON line over any Read+Write stream and parses the single NDJSON response line.
+/// Sends one raw JSON line over any Read+Write stream and reads the single NDJSON response line
+/// byte-by-byte so pipelined bytes following `\n` are never swallowed by a transient `BufReader`.
 fn send_raw_line<S: Read + Write>(stream: &mut S, raw: &[u8]) -> serde_json::Value {
     stream.write_all(raw).expect("write request line");
     stream.flush().expect("flush request");
-    let mut reader = BufReader::new(stream);
-    let mut resp_line = String::new();
-    let n = reader.read_line(&mut resp_line).expect("read response line");
-    assert!(n > 0, "unexpected EOF while awaiting JSON-RPC response");
+    let mut resp_bytes = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(1) => {
+                resp_bytes.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            Ok(_) => unreachable!("1-byte buffer"),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => panic!("read response line: {e}"),
+        }
+    }
+    assert!(
+        !resp_bytes.is_empty(),
+        "unexpected EOF while awaiting JSON-RPC response"
+    );
+    let resp_line = String::from_utf8(resp_bytes).expect("response line must be valid UTF-8");
     serde_json::from_str(resp_line.trim())
         .unwrap_or_else(|e| panic!("invalid JSON-RPC response {resp_line:?}: {e}"))
 }
@@ -275,7 +332,10 @@ fn uds_full_21_methods_permissions_stale_live_symlink_and_shutdown() {
         .args(["--mock", "--socket", reg_path.to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(!out_reg.status.success(), "must refuse regular file at socket path");
+    assert!(
+        !out_reg.status.success(),
+        "must refuse regular file at socket path"
+    );
     assert_eq!(fs::read(&reg_path).unwrap(), b"do-not-delete");
 
     // 2. Refuse symlink at socket path (fail-closed, symlink & target preserved).
@@ -287,7 +347,10 @@ fn uds_full_21_methods_permissions_stale_live_symlink_and_shutdown() {
         .args(["--mock", "--socket", sym_path.to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(!out_sym.status.success(), "must refuse symlink at socket path");
+    assert!(
+        !out_sym.status.success(),
+        "must refuse symlink at socket path"
+    );
     assert_eq!(fs::read(&sym_target).unwrap(), b"safe");
 
     // 3. Create stale socket on disk -> guanxid MUST detect ConnectionRefused, clean it, and bind.
@@ -311,7 +374,7 @@ fn uds_full_21_methods_permissions_stale_live_symlink_and_shutdown() {
     assert_eq!(daemon.ready["endpoint"], sock_str);
     verify_ready_file_matches(&ready_path, &daemon.ready);
 
-    // Verify 0600 permissions on created UDS.
+    // Verify 0600 permissions on created UDS and its sibling flock lock file (F-61).
     let sock_mode = fs::symlink_metadata(&sock_path)
         .unwrap()
         .permissions()
@@ -321,13 +384,25 @@ fn uds_full_21_methods_permissions_stale_live_symlink_and_shutdown() {
         sock_mode, 0o600,
         "UDS socket must be created atomically with mode 0600, got {sock_mode:o}"
     );
+    let lock_mode = fs::symlink_metadata(tmp.join(".s.sock.lock"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        lock_mode, 0o600,
+        "UDS lock file must have mode 0600, got {lock_mode:o}"
+    );
 
     // 4. Second daemon on same live socket MUST fail closed without disturbing the first.
     let out_live = Command::new(guanxid_bin())
         .args(["--mock", "--socket", sock_str])
         .output()
         .unwrap();
-    assert!(!out_live.status.success(), "must fail closed on live UDS socket");
+    assert!(
+        !out_live.status.success(),
+        "must fail closed on live UDS socket"
+    );
 
     // 5. Exercise ALL 21 RpcMethod variants over the live UDS.
     let mut stream = UnixStream::connect(&sock_path).expect("connect to UDS");
@@ -359,9 +434,16 @@ fn uds_full_21_methods_permissions_stale_live_symlink_and_shutdown() {
     assert_eq!(r["result"]["governor_paused"], false);
 
     // 2) system.version
-    let r = call(&mut stream, RpcMethod::SystemVersion, Some(serde_json::json!({})));
+    let r = call(
+        &mut stream,
+        RpcMethod::SystemVersion,
+        Some(serde_json::json!({})),
+    );
     assert_eq!(r["result"]["contract_version"], CONTRACT_VERSION);
-    assert_eq!(r["result"]["ports"].as_array().unwrap().len(), CONTRACT_PORTS.len());
+    assert_eq!(
+        r["result"]["ports"].as_array().unwrap().len(),
+        CONTRACT_PORTS.len()
+    );
 
     // 3) policy.mint_subgrant
     let r = call(
@@ -606,7 +688,10 @@ fn uds_full_21_methods_permissions_stale_live_symlink_and_shutdown() {
     let events = r["result"]["events"].as_array().unwrap();
     assert!(events.len() >= 5);
     assert_eq!(events[0]["seq"], 1);
-    assert_eq!(events[0]["event"]["event_type"], "structured_panel_rendered");
+    assert_eq!(
+        events[0]["event"]["event_type"],
+        "structured_panel_rendered"
+    );
 
     // 20) agui.submit_panel_action
     let r = call(
@@ -638,7 +723,11 @@ fn uds_full_21_methods_permissions_stale_live_symlink_and_shutdown() {
 
     let startup_ms = daemon.startup_ms;
     let (status, shutdown_ms) = daemon.wait_exit(CI_TIMEOUT);
-    assert_eq!(status.code(), Some(0), "daemon must exit 0 on system.shutdown");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "daemon must exit 0 on system.shutdown"
+    );
     assert!(
         fs::symlink_metadata(&sock_path).is_err(),
         "UDS file must be deleted by RAII Drop upon clean shutdown"
@@ -674,7 +763,11 @@ fn tcp_loopback_ephemeral_port_5_concurrent_clients_and_graceful_shutdown() {
         .expect("tcp endpoint string");
     let addr: SocketAddr = endpoint.parse().expect("valid SocketAddr in ready-JSON");
     assert!(addr.ip().is_loopback());
-    assert_ne!(addr.port(), 0, "ephemeral :0 must resolve to a real non-zero port");
+    assert_ne!(
+        addr.port(),
+        0,
+        "ephemeral :0 must resolve to a real non-zero port"
+    );
 
     // 5 concurrent clients executing independent requests simultaneously.
     let mut handles = Vec::new();
@@ -1037,7 +1130,8 @@ fn uds_ready_file_rejects_same_path_aliases_and_existing_socket() {
     );
 
     // Verify existing live socket is still healthy and shuts down cleanly.
-    let mut stream = UnixStream::connect(&live_sock).expect("existing live socket must stay reachable");
+    let mut stream =
+        UnixStream::connect(&live_sock).expect("existing live socket must stay reachable");
     stream.set_read_timeout(Some(CI_TIMEOUT)).unwrap();
     stream.set_write_timeout(Some(CI_TIMEOUT)).unwrap();
     let health = rpc_call(&mut stream, 1, "system.health", None);
@@ -1057,7 +1151,8 @@ fn uds_concurrent_stale_socket_startup_serializes_cleanly() {
     struct ChildGuard(Option<Child>);
     impl ChildGuard {
         fn wait_exit(mut self) -> ExitStatus {
-            self.0.take().expect("child present").wait().expect("wait child")
+            let child = self.0.take().expect("child present");
+            wait_child_with_timeout(child, CI_TIMEOUT).0
         }
     }
     impl Drop for ChildGuard {
@@ -1160,8 +1255,9 @@ fn uds_concurrent_stale_socket_startup_serializes_cleanly() {
 
         // After loser has completely exited, verify the winning daemon's socket is alive & healthy!
         let winner = winners.pop().unwrap();
-        let mut stream = UnixStream::connect(&sock_path)
-            .unwrap_or_else(|e| panic!("round {round}: winning socket unreachable after loser exit: {e}"));
+        let mut stream = UnixStream::connect(&sock_path).unwrap_or_else(|e| {
+            panic!("round {round}: winning socket unreachable after loser exit: {e}")
+        });
         stream.set_read_timeout(Some(CI_TIMEOUT)).unwrap();
         stream.set_write_timeout(Some(CI_TIMEOUT)).unwrap();
         let health = rpc_call(&mut stream, 1, "system.health", None);
@@ -1184,7 +1280,10 @@ fn negative_cli_protocol_oversized_frame_and_domain_error_codes() {
     // 1. CLI negative & metadata cases.
     let help = Command::new(guanxid_bin()).arg("--help").output().unwrap();
     assert_eq!(help.status.code(), Some(0));
-    let ver = Command::new(guanxid_bin()).arg("--version").output().unwrap();
+    let ver = Command::new(guanxid_bin())
+        .arg("--version")
+        .output()
+        .unwrap();
     assert_eq!(ver.status.code(), Some(0));
 
     for bad_args in [
@@ -1196,7 +1295,10 @@ fn negative_cli_protocol_oversized_frame_and_domain_error_codes() {
         vec!["--mock", "--ready-file", ""],
         vec!["--mock", "--no-such-flag"],
     ] {
-        let out = Command::new(guanxid_bin()).args(&bad_args).output().unwrap();
+        let out = Command::new(guanxid_bin())
+            .args(&bad_args)
+            .output()
+            .unwrap();
         assert_eq!(
             out.status.code(),
             Some(2),
@@ -1214,7 +1316,11 @@ fn negative_cli_protocol_oversized_frame_and_domain_error_codes() {
     stream.set_write_timeout(Some(CI_TIMEOUT)).unwrap();
 
     // Parse errors (-32700, id: null): empty line, broken JSON, invalid UTF-8.
-    for raw in [b"\n".as_slice(), b"{bad json\n".as_slice(), &[0xff, 0xfe, b'\n']] {
+    for raw in [
+        b"\n".as_slice(),
+        b"{bad json\n".as_slice(),
+        &[0xff, 0xfe, b'\n'],
+    ] {
         let resp = send_raw_line(&mut stream, raw);
         assert_eq!(resp.get("id"), Some(&serde_json::Value::Null));
         assert_eq!(resp["error"]["code"], RpcErrorCode::PARSE_ERROR.code());
@@ -1294,7 +1400,10 @@ fn negative_cli_protocol_oversized_frame_and_domain_error_codes() {
             }
         })),
     );
-    assert_eq!(escalate["error"]["code"], RpcErrorCode::POLICY_DENIED.code());
+    assert_eq!(
+        escalate["error"]["code"],
+        RpcErrorCode::POLICY_DENIED.code()
+    );
 
     // Direct T2_CONFIRMED insert -> -32001 POLICY_DENIED.
     let direct_t2 = rpc_call(
@@ -1310,7 +1419,10 @@ fn negative_cli_protocol_oversized_frame_and_domain_error_codes() {
             "created_at_ms": 1734437200000u64
         })),
     );
-    assert_eq!(direct_t2["error"]["code"], RpcErrorCode::POLICY_DENIED.code());
+    assert_eq!(
+        direct_t2["error"]["code"],
+        RpcErrorCode::POLICY_DENIED.code()
+    );
 
     // T2_PROPOSED quarantine -> invisible in query_prompt.
     let put_t2 = rpc_call(
@@ -1360,7 +1472,10 @@ fn negative_cli_protocol_oversized_frame_and_domain_error_codes() {
             "requested_mode": "reverse_proxy_oauth2"
         })),
     );
-    assert_eq!(card_vault["error"]["code"], RpcErrorCode::BANK_CARD_DENY.code());
+    assert_eq!(
+        card_vault["error"]["code"],
+        RpcErrorCode::BANK_CARD_DENY.code()
+    );
 
     let card_cap = rpc_call(
         &mut stream,
@@ -1372,7 +1487,10 @@ fn negative_cli_protocol_oversized_frame_and_domain_error_codes() {
             "payload": { "text": "4111 1111 1111 1111" }
         })),
     );
-    assert_eq!(card_cap["error"]["code"], RpcErrorCode::BANK_CARD_DENY.code());
+    assert_eq!(
+        card_cap["error"]["code"],
+        RpcErrorCode::BANK_CARD_DENY.code()
+    );
 
     let card_pol = rpc_call(
         &mut stream,
@@ -1431,7 +1549,10 @@ fn negative_cli_protocol_oversized_frame_and_domain_error_codes() {
             "expected_epoch": 77
         })),
     );
-    assert_eq!(fence["error"]["code"], RpcErrorCode::FENCING_CONFLICT.code());
+    assert_eq!(
+        fence["error"]["code"],
+        RpcErrorCode::FENCING_CONFLICT.code()
+    );
     assert_eq!(fence["error"]["data"]["current_epoch"], 1);
 
     // mesh.revoke_peer + verify PEER_REVOKED deny.
@@ -1505,4 +1626,173 @@ fn negative_cli_protocol_oversized_frame_and_domain_error_codes() {
 
     let (status, _) = daemon.wait_exit(CI_TIMEOUT);
     assert_eq!(status.code(), Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn uds_lock_rejects_fifo_and_hardlink_and_sigterm_cleans_socket() {
+    let tmp = ShortTempDir::new("lock");
+
+    // 1. Reject FIFO at sibling lock path.
+    let fifo_sock = tmp.join("fifo.sock");
+    let fifo_lock = tmp.join(".fifo.sock.lock");
+    let c_fifo = std::ffi::CString::new(fifo_lock.to_str().unwrap()).unwrap();
+    // SAFETY: Valid NUL-terminated path pointing into owned temp directory.
+    let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed");
+    let out_fifo = Command::new(guanxid_bin())
+        .args(["--mock", "--socket", fifo_sock.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out_fifo.status.success(), "must refuse FIFO lock file");
+
+    // 2. Reject hardlinked sibling lock file.
+    let hl_sock = tmp.join("hl.sock");
+    let hl_lock = tmp.join(".hl.sock.lock");
+    let hl_other = tmp.join("hl.other");
+    fs::write(&hl_lock, b"").unwrap();
+    fs::set_permissions(&hl_lock, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::hard_link(&hl_lock, &hl_other).unwrap();
+    let out_hl = Command::new(guanxid_bin())
+        .args(["--mock", "--socket", hl_sock.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out_hl.status.success(), "must refuse hardlinked lock file");
+
+    // 3. SIGTERM on live UDS daemon exits 0 and removes the socket file.
+    let term_sock = tmp.join("term.sock");
+    let daemon = RunningDaemon::spawn(&["--mock", "--socket", term_sock.to_str().unwrap()], false);
+    assert!(fs::symlink_metadata(&term_sock).is_ok());
+    daemon.send_signal(libc::SIGTERM);
+    let (status, _) = daemon.wait_exit(CI_TIMEOUT);
+    assert_eq!(status.code(), Some(0));
+    assert!(fs::symlink_metadata(&term_sock).is_err());
+}
+
+#[test]
+fn tcp_ipv6_loopback_and_64_idle_connections_do_not_starve_health() {
+    // 1. Optional IPv6 loopback check (skips gracefully if host lacks ::1).
+    if std::net::TcpListener::bind("[::1]:0").is_ok() {
+        let daemon_v6 = RunningDaemon::spawn(&["--mock", "--tcp", "[::1]:0"], false);
+        let addr_v6: SocketAddr = daemon_v6.ready["endpoint"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(addr_v6.is_ipv6() && addr_v6.ip().is_loopback());
+        let mut s = TcpStream::connect_timeout(&addr_v6, CI_TIMEOUT).unwrap();
+        s.set_read_timeout(Some(CI_TIMEOUT)).unwrap();
+        assert_eq!(
+            rpc_call(&mut s, 1, "system.health", None)["result"]["ok"],
+            true
+        );
+        assert_eq!(
+            rpc_call(&mut s, 2, "system.shutdown", None)["result"]["shutting_down"],
+            true
+        );
+        drop(s);
+        assert_eq!(daemon_v6.wait_exit(CI_TIMEOUT).0.code(), Some(0));
+    }
+
+    // 2. F-07: Saturating max_connections (64) with 0-byte idle TCP sockets MUST NOT lock out
+    //    `system.health` or `system.shutdown`.
+    let daemon = RunningDaemon::spawn(&["--mock", "--tcp", "127.0.0.1:0"], false);
+    let addr: SocketAddr = daemon.ready["endpoint"].as_str().unwrap().parse().unwrap();
+
+    let mut idle_sockets = Vec::with_capacity(64);
+    for _ in 0..64 {
+        let s = TcpStream::connect_timeout(&addr, CI_TIMEOUT).expect("open idle socket");
+        idle_sockets.push(s);
+    }
+
+    let mut health_stream = TcpStream::connect_timeout(&addr, CI_TIMEOUT).expect("65th connect");
+    health_stream.set_read_timeout(Some(CI_TIMEOUT)).unwrap();
+    health_stream.set_write_timeout(Some(CI_TIMEOUT)).unwrap();
+    let health = rpc_call(&mut health_stream, 1, "system.health", None);
+    assert_eq!(health["result"]["ok"], true);
+
+    // 3. Stalled unread response + SIGTERM still exits 0 promptly (F-59).
+    #[cfg(unix)]
+    {
+        let mut stall = TcpStream::connect_timeout(&addr, CI_TIMEOUT).unwrap();
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "capability.invoke",
+            "params": {
+                "kind": "typed_invoke",
+                "capability_id": "mock.echo",
+                "payload": { "blob": "Q".repeat(256 * 1024) }
+            }
+        });
+        let mut wire = serde_json::to_vec(&req).unwrap();
+        wire.push(b'\n');
+        let _ = stall.write_all(&wire);
+        let _ = stall.flush();
+        daemon.send_signal(libc::SIGTERM);
+        let (status, _) = daemon.wait_exit(CI_TIMEOUT);
+        drop(stall);
+        drop(health_stream);
+        drop(idle_sockets);
+        assert_eq!(status.code(), Some(0));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = rpc_call(&mut health_stream, 2, "system.shutdown", None);
+        drop(health_stream);
+        drop(idle_sockets);
+        assert_eq!(daemon.wait_exit(CI_TIMEOUT).0.code(), Some(0));
+    }
+}
+
+#[test]
+fn stdio_exact_max_frame_trailing_frame_and_shutdown() {
+    let mut daemon = RunningDaemon::spawn(&["--mock", "--stdio"], true);
+    let mut stdin = daemon.take_stdin();
+    let stdout = daemon.take_stdout();
+    let mut out_reader = BufReader::new(stdout);
+
+    let prefix = r#"{"jsonrpc":"2.0","id":1,"method":"system.health"}"#;
+    let mut exact = Vec::with_capacity(MAX_FRAME_BYTES);
+    exact.extend_from_slice(prefix.as_bytes());
+    exact.resize(MAX_FRAME_BYTES - 1, b' ');
+    exact.push(b'\n');
+    assert_eq!(exact.len(), MAX_FRAME_BYTES);
+
+    stdin.write_all(&exact).unwrap();
+    stdin.flush().unwrap();
+    let mut line1 = String::new();
+    out_reader.read_line(&mut line1).unwrap();
+    let r1: serde_json::Value = serde_json::from_str(line1.trim()).unwrap();
+    assert_eq!(r1["id"], 1);
+    assert_eq!(r1["result"]["ok"], true);
+
+    // Trailing frame without newline followed by EOF.
+    stdin
+        .write_all(br#"{"jsonrpc":"2.0","id":2,"method":"system.shutdown"}"#)
+        .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+
+    let mut line2 = String::new();
+    out_reader.read_line(&mut line2).unwrap();
+    let r2: serde_json::Value = serde_json::from_str(line2.trim()).unwrap();
+    assert_eq!(r2["id"], 2);
+    assert_eq!(r2["result"]["shutting_down"], true);
+    assert_eq!(daemon.wait_exit(CI_TIMEOUT).0.code(), Some(0));
+}
+
+#[test]
+fn short_temp_dir_parallel_creation_is_unique() {
+    let handles: Vec<_> = (0..8)
+        .map(|i| {
+            thread::spawn(move || {
+                let d = ShortTempDir::new(&format!("p{i}"));
+                d.path.clone()
+            })
+        })
+        .collect();
+    let paths: std::collections::BTreeSet<PathBuf> =
+        handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(paths.len(), 8);
 }

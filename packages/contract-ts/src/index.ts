@@ -17,16 +17,20 @@ export const BANK_CARD_DENY = "BANK_CARD_DENY" as const;
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 
+/** Params DTO for `task.acquire_lease`. */
 export type AcquireLeaseRequest = {
   expected_epoch?: FencingEpoch | null;
   scope: LeaseScope;
   task_id: TaskId;
 };
 
+/** Visual emphasis for a declarative `ActionButton`. */
 export type ActionButtonStyle = "primary" | "secondary" | "danger";
 
+/** High-level action category evaluated by Tier-0 policy. */
 export type ActionClass = "read_only" | "draft_local" | "reversible_worktree" | "external_write" | "critical_biometric" | "browser_input";
 
+/** Action evaluation envelope submitted to Tier-0 `policy.evaluate`. */
 export type ActionEnvelope = {
   action_class: ActionClass;
   action_id: string;
@@ -38,20 +42,24 @@ export type ActionEnvelope = {
   vault_refs?: Array<VaultRef>;
 };
 
+/** Role of the actor that emitted a TaskJournalEntry. */
 export type ActorRole = "planner" | "executor" | "verifier" | "system" | "human";
 
+/** Frozen sigmoid ACT-R decay parameters (`d`, `mu`, `s`). */
 export type ActrDecayParams = {
   d: number;
   mu: number;
   s: number;
 };
 
+/** Sequenced envelope delivered by `agui.poll_events`. */
 export type AgUiEnvelope = {
   event: AgUiEvent;
   seq: number;
   timestamp_ms: number;
 };
 
+/** Typed AG-UI monitoring and interactive panel event stream (`8` tagged struct variants). */
 export type AgUiEvent = {
   event_type: "task_status_updated";
   fencing_epoch: FencingEpoch;
@@ -86,18 +94,21 @@ export type AgUiEvent = {
   event_type: "peer_quota_updated";
 };
 
+/** Result DTO for `task.append_journal`. */
 export type AppendJournalAck = {
   fencing_epoch: FencingEpoch;
   step_index: number;
   task_id: TaskId;
 };
 
+/** Declarative hook executed prior to potentially breaking staged upgrades. */
 export type BackupPreHook = {
   hook_id: string;
   target_store: string;
   timeout_ms: number;
 };
 
+/** Integer-exact execution budget envelope (no `f64` drift). */
 export type BudgetEnvelope = {
   max_steps: number;
   max_tokens: number;
@@ -105,6 +116,7 @@ export type BudgetEnvelope = {
   max_wall_time_ms: number;
 };
 
+/** Security permission delta computed by `guanxi plugin check` prior to human approval. */
 export type CapabilityDiff = {
   added_permissions?: Array<string>;
   changed_egress?: Array<string>;
@@ -112,6 +124,12 @@ export type CapabilityDiff = {
   requires_l4: boolean;
 };
 
+/**
+ * Invocation envelope supporting both CLI `guanxi cap run <id> --json` and typed RPC fallback.
+ *
+ * The custom Debug implementation redacts raw `args_json` and `payload` contents so
+ * untrusted tool arguments (including potential PAN/CVV inputs) never leak into logs or panics.
+ */
 export type CapabilityInvocation = {
   args_json: string;
   capability_id: string;
@@ -122,6 +140,11 @@ export type CapabilityInvocation = {
   payload: JsonValue;
 };
 
+/**
+ * Result returned by executing a capability through Tier-0.
+ *
+ * The custom Debug implementation redacts raw `output` and `stderr` payloads.
+ */
 export type CapabilityInvocationResult = {
   capability_id: string;
   duration_ms: number;
@@ -130,10 +153,12 @@ export type CapabilityInvocationResult = {
   stderr?: string | null;
 };
 
+/** Result DTO for `capability.list`. */
 export type CapabilityListResponse = {
   capabilities: Array<CapabilityManifest>;
 };
 
+/** Static manifest describing an installed capability callable via `guanxi cap run`. */
 export type CapabilityManifest = {
   capability_id: string;
   description: string;
@@ -144,6 +169,7 @@ export type CapabilityManifest = {
   version: string;
 };
 
+/** Abstract placement selector matching capabilities to eligible execution nodes. */
 export type CapabilitySelector = {
   egress_zone: EgressZone;
   labels?: Array<string>;
@@ -151,6 +177,7 @@ export type CapabilitySelector = {
   resources?: ResourceRequirements;
 };
 
+/** Compact cold-archive index entry (`< 50 KiB` total index budget) pointing beyond warm `<= 50K`. */
 export type ColdArchiveIndexEntry = {
   archive_id: string;
   entry_count: number;
@@ -160,6 +187,7 @@ export type ColdArchiveIndexEntry = {
   summary: string;
 };
 
+/** Accounting summary produced when compacting conversation context between cycles. */
 export type CompactionSummary = {
   compacted_tokens: number;
   dropped_noise_notes?: Array<string>;
@@ -167,11 +195,13 @@ export type CompactionSummary = {
   preserved_requirements_count: number;
 };
 
+/** Params DTO for `memory.confirm_t2`. */
 export type ConfirmT2Request = {
   confirmed_by: string;
   memory_id: string;
 };
 
+/** Declarative manifest of an external/local intake connector with a capped daily token budget. */
 export type ConnectorManifest = {
   connector_id: string;
   daily_token_subquota: number;
@@ -179,6 +209,7 @@ export type ConnectorManifest = {
   egress_allowlist?: Array<string>;
 };
 
+/** Health probe run after a staged upgrade swap before marking a build `BLESSED`. */
 export type CustomProbe = {
   critical: boolean;
   name: string;
@@ -186,10 +217,13 @@ export type CustomProbe = {
   timeout_ms: number;
 };
 
+/** Sensitivity class of protected secrets and personal data (ADR-0004). */
 export type DataSensitivityClass = "secret_credential" | "bank_card" | "gov_id_document" | "tax_id" | "social_insurance_id" | "financial_account" | "personal_pii" | "auth_otp_2fa";
 
+/** Deterministic action emitted by the Tier-0 DLP layer (ADR-0004). */
 export type DlpAction = "allow" | "allow_blind_inject" | "redact" | "require_approval" | "deny";
 
+/** Auditable verdict produced by Tier-0 DLP inspection (zero raw secret fields). */
 export type DlpVerdict = {
   action: DlpAction;
   matched_classes?: Array<DataSensitivityClass>;
@@ -198,6 +232,7 @@ export type DlpVerdict = {
   rule_id: string;
 };
 
+/** Human-approved TOFU destination binding stored in Tier-0 DestinationTrustStore (ADR-0004). */
 export type DomainTrustBinding = {
   allowed_classes?: Array<DataSensitivityClass>;
   allowed_methods?: Array<string>;
@@ -213,10 +248,13 @@ export type DomainTrustBinding = {
   verified_at_ms: number;
 };
 
+/** Network egress zone shared across `policy` and `capability` selectors. */
 export type EgressZone = "zero_egress" | "local_only" | "secret_vault" | "allowlisted_external" | "public_web";
 
+/** Monotonic fencing epoch protecting task leases against stale writers. */
 export type FencingEpoch = number;
 
+/** Declarative form field specification inside a `Form` panel node. */
 export type FormField = {
   default_value?: string | null;
   field_type: FormFieldType;
@@ -227,10 +265,17 @@ export type FormField = {
   required?: boolean;
 };
 
+/** Supported declarative input field types for `Form` panel nodes. */
 export type FormFieldType = "text" | "number" | "checkbox" | "select";
 
+/** Progression phase of the 3-layer Resource Governor. */
 export type GovernorPhase = "gate" | "os_throttle" | "drain_and_unload";
 
+/**
+ * Scoped delegation token issued for a task or subagent.
+ *
+ * `expires_at_ms == None` represents no hard TTL (no `u64::MAX` sentinel).
+ */
 export type GrantToken = {
   allowed_paths?: Array<string>;
   budget: BudgetEnvelope;
@@ -240,6 +285,7 @@ export type GrantToken = {
   parent_grant_id?: string | null;
 };
 
+/** Verifiable handoff payload transferring confirmed progress across cycles or nodes. */
 export type HandoffEnvelope = {
   artifact_refs?: Array<string>;
   compaction: CompactionSummary;
@@ -251,6 +297,7 @@ export type HandoffEnvelope = {
   to_cycle: number;
 };
 
+/** Result DTO for `system.health`. */
 export type HealthResponse = {
   contract_version: string;
   governor_paused: boolean;
@@ -260,8 +307,10 @@ export type HealthResponse = {
   uptime_ms: number;
 };
 
+/** Installation provenance separating user plugins from `L4` harness self-evolution. */
 export type InstallScope = "user_plugin" | "harness_self_evolution";
 
+/** Cross-OS authenticated IPC caller identity verified by `guanxid`. */
 export type IpcPeerIdentity = {
   audit_token_sha256: string;
   code_signing_id: string;
@@ -280,11 +329,13 @@ export type IpcPeerIdentity = {
   sid: string;
 };
 
+/** Single key-value entry rendered inside a `KeyValue` panel node. */
 export type KeyValueItem = {
   key: string;
   value: string;
 };
 
+/** Result DTO for `task.acquire_lease`. */
 export type LeaseGrant = {
   fencing_epoch: FencingEpoch;
   granted_at_ms: number;
@@ -292,10 +343,22 @@ export type LeaseGrant = {
   task_id: TaskId;
 };
 
+/**
+ * Lease scope separating offline single-node execution from fleet-wide linearizable CAS.
+ *
+ * Preserves frozen S0 PascalCase wire names (`"LocalSingleNode" | "FleetLinearizable"`).
+ */
 export type LeaseScope = "LocalSingleNode" | "FleetLinearizable";
 
+/** Decay class controlling memory retention curve in `Dendrem` (`harness-memory-and-ui.md`). */
 export type MemoryDecayClass = "episodic" | "semantic" | "procedural" | "pinned_hard";
 
+/**
+ * Memory entry persisted in `guanxi-dendrem` (`A-MAC-Lite`).
+ *
+ * The custom Debug implementation redacts `content` (including quarantined `T2_PROPOSED` notes)
+ * while keeping JSON serialization lossless.
+ */
 export type MemoryEntry = {
   confidence: number;
   confirmed_by?: string | null;
@@ -307,28 +370,43 @@ export type MemoryEntry = {
   tier: MemoryTier;
 };
 
+/** Result DTO for `memory.put`. */
 export type MemoryPutAck = {
   memory_id: string;
   quarantined: boolean;
   tier: MemoryTier;
 };
 
+/** Params DTO for `memory.query_prompt`. */
 export type MemoryQueryRequest = {
   limit?: number | null;
   query: string;
 };
 
+/** Result DTO for `memory.query_prompt`. */
 export type MemoryQueryResponse = {
   entries: Array<MemoryEntry>;
 };
 
+/**
+ * Memory admission tiers (`T2Proposed` is quarantined and invisible to LLM prompts).
+ *
+ * Preserves frozen S0 `SCREAMING_SNAKE_CASE` wire names
+ * (`"T0" | "T1" | "T2_PROPOSED" | "T2_CONFIRMED"`).
+ */
 export type MemoryTier = "T0" | "T1" | "T2_PROPOSED" | "T2_CONFIRMED";
 
+/** Params DTO for `policy.mint_subgrant`. */
 export type MintSubgrantParams = {
   parent_grant_id: string;
   request: SubgrantRequest;
 };
 
+/**
+ * Stable telemetry record persisted to zstd-Parquet / DuckDB under the `guanxi.v1.*` namespace.
+ *
+ * Uses BTreeMap for deterministic serialization across macOS and Linux.
+ */
 export type OtelRecordV1 = {
   attributes?: Record<string, string>;
   cached_tokens: number;
@@ -344,11 +422,18 @@ export type OtelRecordV1 = {
   trace_id: string;
 };
 
+/** Acknowledgement returned by `agui.submit_panel_action`. */
 export type PanelActionAck = {
   accepted: boolean;
   message?: string | null;
 };
 
+/**
+ * Callback submitted when the user clicks an `ActionButton` or submits a `Form`.
+ *
+ * The custom `Debug` implementation redacts raw `form_values` so user-submitted form
+ * inputs never leak into diagnostic logs or panic output.
+ */
 export type PanelActionCallback = {
   action_id: string;
   form_values?: Record<string, string>;
@@ -356,6 +441,7 @@ export type PanelActionCallback = {
   submitted_at_ms: number;
 };
 
+/** Acknowledgement returned after executing `governor.pause_all`. */
 export type PauseAck = {
   active_leases_parked: number;
   gate_latency_ms: number;
@@ -363,6 +449,7 @@ export type PauseAck = {
   phase_reached: GovernorPhase;
 };
 
+/** Command requesting an immediate `PAUSE ALL` transition. */
 export type PauseCommand = {
   issued_at_ms: number;
   reason: string;
@@ -370,6 +457,7 @@ export type PauseCommand = {
   unload_vram?: boolean;
 };
 
+/** Accounting entry for experimental trusted-group resource sharing. */
 export type PeerQuotaLedgerEntry = {
   entry_id: string;
   peer_endpoint_id: string;
@@ -381,12 +469,14 @@ export type PeerQuotaLedgerEntry = {
   usd_micros: number;
 };
 
+/** Acknowledgement returned after revoking a peer via Cedar + connection close + worker kill. */
 export type PeerRevokeAck = {
   elapsed_ms: number;
   peer_endpoint_id: string;
   revoked: boolean;
 };
 
+/** Command instructing Tier-0 to revoke a peer's access within the `< 500 ms` SLA. */
 export type PeerRevokeCommand = {
   issued_at_ms: number;
   peer_endpoint_id: string;
@@ -394,8 +484,10 @@ export type PeerRevokeCommand = {
   sla_ms?: number;
 };
 
+/** Trust isolation scope for Human TOFU bindings (Chaos C6: guest peers never inherit host TOFU). */
 export type PeerTrustScope = "owner_local_only";
 
+/** Structured policy evaluation decision returned by `policy.evaluate`. */
 export type PolicyDecision = {
   effect: PolicyEffect;
   explanation: string;
@@ -403,8 +495,15 @@ export type PolicyDecision = {
   reason_code: string;
 };
 
+/** Decision effect returned by Tier-0 policy evaluation. */
 export type PolicyEffect = "allow" | "deny" | "require_sec_ui_approval";
 
+/**
+ * Dynamic context passed to Tier-0 Cedar policy evaluation (Request::context).
+ *
+ * The custom Debug implementation redacts `input_text_preview` so raw PAN/CVV
+ * candidates never leak into logs or panic messages.
+ */
 export type PolicyRequestContext = {
   canonical_target_path?: string | null;
   egress_zone: EgressZone;
@@ -419,26 +518,36 @@ export type PolicyRequestContext = {
   worktree_path?: string | null;
 };
 
+/** Params DTO for `agui.poll_events`. */
 export type PollEventsRequest = {
   limit?: number | null;
   since_seq?: number;
 };
 
+/** Result DTO for `agui.poll_events`. */
 export type PollEventsResponse = {
   events: Array<AgUiEnvelope>;
   next_seq: number;
 };
 
+/**
+ * POSIX process signal used to manage local LLM sidecar processes (`mlx_lm.server`, `llama-server`).
+ *
+ * Uses `UPPERCASE` wire serialization (`"SIGTERM" | "SIGKILL" | "SIGINT"`), never `"SIG_TERM"`.
+ */
 export type ProcessSignal = "SIGTERM" | "SIGKILL" | "SIGINT";
 
+/** Lifecycle state of an entry in the group peer Quota Ledger (`Reserve -> Execute -> Settle`). */
 export type QuotaEntryState = "reserved" | "settled" | "released" | "revoked";
 
+/** Hardware and model requirements evaluated by the Placement Scheduler. */
 export type ResourceRequirements = {
   min_ram_mb?: number | null;
   min_vram_mb?: number | null;
   required_models?: Array<string>;
 };
 
+/** Point-in-time host resource utilization snapshot reported to Placement and Monitoring UI. */
 export type ResourceSnapshot = {
   active_workers: number;
   captured_at_ms: number;
@@ -450,29 +559,64 @@ export type ResourceSnapshot = {
   vram_used_mb: number;
 };
 
+/** Acknowledgement returned after executing `governor.resume`. */
 export type ResumeAck = {
   paused: boolean;
   resumed_at_ms: number;
 };
 
+/** JSON-RPC 2.0 standard or Guanxi domain error code (signed 32-bit integer). */
 export type RpcErrorCode = number;
 
+/**
+ * JSON-RPC 2.0 error payload object (§5.1).
+ *
+ * Callers must never place raw secrets or PAN/CVV inputs in `data`; only structured diagnostic
+ * metadata (such as `{"current_epoch": 3}`) belongs there. Because wire `error.message` and
+ * `error.data` may come from untrusted peers, the custom `Debug` implementation redacts both.
+ * `Deserialize` strictly requires a JSON object without duplicate keys (rejecting arrays such as
+ * `[-32002, "paused", null]`).
+ */
 export type RpcErrorObject = {
   code: RpcErrorCode;
   data?: JsonValue;
   message: string;
 };
 
+/**
+ * JSON-RPC 2.0 error response (`"jsonrpc": "2.0"`, `"id"` always present and required in JSON
+ * Schema, including `"id": null` on parse errors).
+ */
 export type RpcErrorResponse = {
   error: RpcErrorObject;
   id: RpcId | null;
   jsonrpc: "2.0";
 };
 
+/** JSON-RPC 2.0 request/response correlation identifier (unsigned integer or string, §4). */
 export type RpcId = number | string;
 
+/** Complete frozen set of 21 JSON-RPC 2.0 methods for Contract v0.9.0. */
 export type RpcMethod = "system.health" | "system.version" | "system.shutdown" | "policy.evaluate" | "policy.mint_subgrant" | "vault.resolve_ref" | "task.create" | "task.append_journal" | "task.get_handoff" | "task.acquire_lease" | "memory.put" | "memory.query_prompt" | "memory.confirm_t2" | "governor.pause_all" | "governor.resume" | "governor.snapshot" | "capability.list" | "capability.invoke" | "mesh.revoke_peer" | "agui.poll_events" | "agui.submit_panel_action";
 
+/**
+ * JSON-RPC 2.0 request envelope.
+ *
+ * - `jsonrpc` carries `"const": "2.0"` in the generated JSON Schema for valid wire requests,
+ *   while `Deserialize` intentionally accepts arbitrary strings so dispatchers can inspect `id`
+ *   and reject invalid versions via `validate()` with `-32600 INVALID_REQUEST`.
+ * - `method` is intentionally a `String` (not a closed enum) so unknown future methods preserve
+ *   `id` during parsing and can receive a standard `-32601 METHOD_NOT_FOUND` response.
+ * - `id` uses `RpcRequestId` so missing `"id"` (Notification, no response) and explicit
+ *   `"id": null` (Request requiring a response with `"id": null`) remain distinct across parse
+ *   and serialization.
+ * - On the wire, `"params": null` deserializes to `None`, which remains an intentional v0.9
+ *   relaxation for the 6 no-param/defaultable methods (`system.health`, `system.version`,
+ *   `governor.resume`, `governor.snapshot`, `capability.list`, `agui.poll_events`, plus
+ *   `system.shutdown`). Explicit `Some(v)` in `validate()` must be a JSON object or array.
+ * - The custom `Debug` implementation redacts `params` so raw untrusted arguments never leak
+ *   into diagnostic logs or panic output.
+ */
 export type RpcRequest = {
   id?: RpcId | null;
   jsonrpc: "2.0";
@@ -480,18 +624,27 @@ export type RpcRequest = {
   params?: JsonValue;
 };
 
+/** JSON-RPC 2.0 response envelope enforcing strict XOR between result and error. */
 export type RpcResponse = (RpcSuccessResponse & {
   error?: never;
 }) | (RpcErrorResponse & {
   result?: never;
 });
 
+/**
+ * JSON-RPC 2.0 success response (`"jsonrpc": "2.0"`, `"id"` always present and required in JSON
+ * Schema, `"result"` required without default).
+ *
+ * The custom `Debug` implementation redacts `result` so raw tool/memory outputs never
+ * leak into diagnostic logs.
+ */
 export type RpcSuccessResponse = {
   id: RpcId | null;
   jsonrpc: "2.0";
   result: JsonValue;
 };
 
+/** Native SecUI biometric/PIN decision record bound to an action_sha256. */
 export type SecUiApproval = {
   action_sha256: string;
   approval_id: string;
@@ -501,20 +654,24 @@ export type SecUiApproval = {
   trust_level: TrustLevel;
 };
 
+/** Result DTO for `system.shutdown`. */
 export type ShutdownAck = {
   shutting_down: boolean;
 };
 
+/** Params DTO for `system.shutdown`. */
 export type ShutdownRequest = {
   reason?: string | null;
 };
 
+/** Policy controlling how local model sidecars are stopped during VRAM unload. */
 export type SidecarStopPolicy = {
   force_signal: ProcessSignal;
   grace_timeout_ms: number;
   graceful_signal: ProcessSignal;
 };
 
+/** Deterministic verification report emitted by `guanxi plugin check`. */
 export type SkillCheckReport = {
   capability_id: string;
   diff: CapabilityDiff;
@@ -522,18 +679,27 @@ export type SkillCheckReport = {
   passed: boolean;
 };
 
+/** Integer-exact budget governing `SleepHandoff` payload size and wire overhead (`1.15x`). */
 export type SleepHandoffBudget = {
   max_payload_bytes: number;
   platform_budget_ms: number;
   wire_factor_bps: number;
 };
 
+/** Declarative, UI-agnostic `StructuredPanel` rendered by compliant Control UI clients. */
 export type StructuredPanel = {
   nodes?: Array<StructuredPanelNode>;
   panel_id: string;
   title: string;
 };
 
+/**
+ * Six declarative `StructuredPanel` UI primitives (`0 JS/HTML`, subset of A2UI v1.0).
+ *
+ * Uses a manual linear `O(N)` `Deserialize` implementation over a duplicate-key-rejecting
+ * JSON value and an explicit heap stack, eliminating the `O(D * N)` buffering amplification
+ * of derived tagged enums while preserving `N-1` forward compatibility (unknown fields are ignored).
+ */
 export type StructuredPanelNode = {
   children?: Array<StructuredPanelNode>;
   node_type: "card";
@@ -560,6 +726,7 @@ export type StructuredPanelNode = {
   style?: ActionButtonStyle;
 };
 
+/** Request to mint a monotonically narrower child grant from an existing GrantToken. */
 export type SubgrantRequest = {
   allowed_paths?: Array<string>;
   budget: BudgetEnvelope;
@@ -568,14 +735,18 @@ export type SubgrantRequest = {
   requested_grant_id: string;
 };
 
+/** Control/data-plane taint classification (`ADR-0002`, `ADR-0004`). */
 export type TaintLevel = "clean_user_intent" | "untrusted_web" | "untrusted_external";
 
+/** Validated non-empty task identifier without leading/trailing whitespace or control characters. */
 export type TaskId = string;
 
+/** Params DTO for `task.get_handoff`. */
 export type TaskIdParams = {
   task_id: TaskId;
 };
 
+/** Immutable append-only journal entry recording verified progress for a task step. */
 export type TaskJournalEntry = {
   actor_role: ActorRole;
   artifacts?: Array<string>;
@@ -588,8 +759,10 @@ export type TaskJournalEntry = {
   verdict?: VerifierVerdict | null;
 };
 
+/** Locality gate classification determining whether a task can migrate during sleep. */
 export type TaskLocality = "migratable" | "local_bound";
 
+/** Result DTO for `task.create`. */
 export type TaskRecord = {
   created_at_ms: number;
   fencing_epoch: FencingEpoch;
@@ -597,6 +770,7 @@ export type TaskRecord = {
   state: TaskState;
 };
 
+/** Specification of a task submitted to the execution harness. */
 export type TaskSpec = {
   acceptance_criteria?: Array<string>;
   budget: BudgetEnvelope;
@@ -608,8 +782,10 @@ export type TaskSpec = {
   task_id: TaskId;
 };
 
+/** Execution lifecycle state of a task tracked by `guanxid`. */
 export type TaskState = "pending" | "running" | "paused_on_sleep" | "paused_by_governor" | "verifying" | "completed" | "failed" | "cancelled";
 
+/** Event source triggering a proactive workflow without hardcoding third-party services. */
 export type TriggerKind = {
   expression: string;
   kind: "cron";
@@ -624,6 +800,7 @@ export type TriggerKind = {
   topic: string;
 };
 
+/** Declarative specification of a proactive trigger bounded by a BudgetEnvelope. */
 export type TriggerSpec = {
   enabled: boolean;
   kind: TriggerKind;
@@ -632,12 +809,20 @@ export type TriggerSpec = {
   zero_token_filter?: string | null;
 };
 
+/**
+ * Monotonic action trust levels (`L0` read-only .. `L4` biometric approval).
+ *
+ * Wire strings are frozen as `"L0" | "L1" | "L2" | "L3" | "L4"`.
+ */
 export type TrustLevel = "L0" | "L1" | "L2" | "L3" | "L4";
 
+/** Vault secret injection mode (Mode A, Mode B, Mode C). */
 export type VaultMode = "reverse_proxy_oauth2" | "protocol_sidecar" | "sandbox_mcp_env";
 
+/** Opaque vault://<seg>(/<seg>)* URI reference safe for prompts, logs, and UI display. */
 export type VaultRef = string;
 
+/** Request to resolve an opaque VaultRef into an egress-bound handle. */
 export type VaultResolveRequest = {
   requested_mode: VaultMode;
   sensitivity_class?: DataSensitivityClass | null;
@@ -646,6 +831,7 @@ export type VaultResolveRequest = {
   vault_ref: VaultRef;
 };
 
+/** Resolved opaque vault handle (zero raw secret fields in wire payloads and Debug output). */
 export type VaultResolveResult = {
   egress_allowlist?: Array<string>;
   handle_id: string;
@@ -654,8 +840,10 @@ export type VaultResolveResult = {
   vault_ref: VaultRef;
 };
 
+/** Decision emitted by the verifier stage of the Gen-1 loop. */
 export type VerifierOutcome = "pass" | "retry" | "escalate";
 
+/** Structured verdict explaining whether an execution step met acceptance criteria. */
 export type VerifierVerdict = {
   checks_failed?: Array<string>;
   checks_passed?: Array<string>;
@@ -664,6 +852,7 @@ export type VerifierVerdict = {
   reason: string;
 };
 
+/** Result DTO for `system.version`. */
 export type VersionResponse = {
   contract_version: string;
   crate_version: string;

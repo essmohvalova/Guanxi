@@ -1,5 +1,6 @@
 //! Tier-0 policy types (`L0..L4`), monotonic `mint_subgrant`, web taint, and POSIX path helpers.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use schemars::JsonSchema;
@@ -7,7 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::task_handoff::TaskId;
 use crate::vault_ipc::{DataSensitivityClass, VaultRef};
-use crate::{MAX_SAFE_JS_INT, REDACTED_DEBUG};
+use crate::{is_clean_identifier, is_js_safe_u64, MAX_SAFE_JS_INT, REDACTED_DEBUG};
+
+/// Maximum UTF-8 byte length for `grant_id` / `requested_grant_id` in [`mint_subgrant`].
+const MAX_GRANT_ID_LEN: usize = 256;
 
 /// Monotonic action trust levels (`L0` read-only .. `L4` biometric approval).
 ///
@@ -59,6 +63,7 @@ pub struct BudgetEnvelope {
     pub max_usd_micros: u64,
     pub max_tokens: u64,
     pub max_wall_time_ms: u64,
+    #[schemars(range(min = 0u32, max = u32::MAX))]
     pub max_steps: u32,
 }
 
@@ -89,9 +94,9 @@ pub enum TaintLevel {
     UntrustedExternal,
 }
 
-/// Dynamic context passed to Tier-0 Cedar policy evaluation (`Request::context`).
+/// Dynamic context passed to Tier-0 Cedar policy evaluation (Request::context).
 ///
-/// The custom [`fmt::Debug`] implementation redacts `input_text_preview` so raw PAN/CVV
+/// The custom Debug implementation redacts `input_text_preview` so raw PAN/CVV
 /// candidates never leak into logs or panic messages.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PolicyRequestContext {
@@ -163,12 +168,13 @@ impl fmt::Debug for PolicyRequestContext {
     }
 }
 
-/// Returns `true` if `path` is a non-empty absolute POSIX path without NUL bytes, backslashes,
-/// or `.` / `..` segments.
+/// Returns `true` if `path` is a non-empty absolute POSIX path without ASCII control characters
+/// (`0x00..=0x1F`, `0x7F` — stricter than raw POSIX to prevent log/shell/header injection),
+/// backslashes, or `.` / `..` segments.
 pub fn is_safe_posix_path(path: &str) -> bool {
     !path.is_empty()
         && path.starts_with('/')
-        && !path.contains('\0')
+        && !path.bytes().any(|b| b.is_ascii_control())
         && !path.contains('\\')
         && path.split('/').all(|seg| seg != "." && seg != "..")
 }
@@ -203,6 +209,97 @@ pub fn is_path_within_allowed(target: &str, base: &str) -> bool {
     true
 }
 
+#[derive(Default)]
+struct TrieNode<'a> {
+    children: HashMap<&'a str, usize>,
+    terminal: bool,
+}
+
+/// Iterative arena-backed POSIX segment trie for `O(total_bytes)` path containment checks
+/// with `O(1)` stack usage on insert, lookup, and drop.
+struct AllowedPathTrie<'a> {
+    nodes: Vec<TrieNode<'a>>,
+}
+
+impl<'a> AllowedPathTrie<'a> {
+    fn from_allowed_paths(paths: &'a [String]) -> Self {
+        let mut trie = Self {
+            nodes: vec![TrieNode::default()],
+        };
+        for path in paths {
+            trie.insert(path.as_str());
+        }
+        trie
+    }
+
+    fn insert(&mut self, path: &'a str) {
+        if !is_non_root_posix_path(path) {
+            return;
+        }
+        let mut node_idx = 0usize;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let Some(node) = self.nodes.get(node_idx) else {
+                return;
+            };
+            if node.terminal {
+                return;
+            }
+            let next_idx = match node.children.get(seg) {
+                Some(&existing) => existing,
+                None => {
+                    let idx = self.nodes.len();
+                    self.nodes.push(TrieNode::default());
+                    if let Some(parent) = self.nodes.get_mut(node_idx) {
+                        parent.children.insert(seg, idx);
+                    }
+                    idx
+                }
+            };
+            node_idx = next_idx;
+        }
+        if let Some(node) = self.nodes.get_mut(node_idx) {
+            node.terminal = true;
+        }
+    }
+
+    fn allows(&self, path: &str) -> bool {
+        if !is_non_root_posix_path(path) {
+            return false;
+        }
+        let mut node_idx = 0usize;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let Some(node) = self.nodes.get(node_idx) else {
+                return false;
+            };
+            let Some(&next_idx) = node.children.get(seg) else {
+                return false;
+            };
+            let Some(next) = self.nodes.get(next_idx) else {
+                return false;
+            };
+            if next.terminal {
+                return true;
+            }
+            node_idx = next_idx;
+        }
+        false
+    }
+}
+
+/// Returns `true` iff every path in `child_paths` satisfies [`is_non_root_posix_path`] and lies
+/// within some non-root POSIX path in `parent_paths`, matching pairwise [`is_path_within_allowed`]
+/// in linear `O(total_bytes)` time with `O(1)` stack usage.
+///
+/// Empty `child_paths` always returns `true` (strictest attenuation); empty `parent_paths` allows
+/// only empty `child_paths` (never wildcard).
+pub fn allowed_paths_are_attenuated(child_paths: &[String], parent_paths: &[String]) -> bool {
+    if child_paths.is_empty() {
+        return true;
+    }
+    let trie = AllowedPathTrie::from_allowed_paths(parent_paths);
+    child_paths.iter().all(|p| trie.allows(p.as_str()))
+}
+
 /// Action evaluation envelope submitted to Tier-0 `policy.evaluate`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ActionEnvelope {
@@ -233,7 +330,7 @@ pub struct GrantToken {
     pub expires_at_ms: Option<u64>,
 }
 
-/// Request to mint a monotonically narrower child grant from an existing [`GrantToken`].
+/// Request to mint a monotonically narrower child grant from an existing GrantToken.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SubgrantRequest {
     pub requested_grant_id: String,
@@ -246,7 +343,10 @@ pub struct SubgrantRequest {
 }
 
 /// Deterministic error returned when [`mint_subgrant`] rejects a delegation request.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The custom `Debug` implementation redacts raw path payloads (`InvalidPath.path` and
+/// `PathOutsideParentScope.requested_path`) while keeping fields lossless for programmatic checks.
+#[derive(Clone, PartialEq, Eq)]
 pub enum PolicyError {
     InvalidGrantId(String),
     TrustEscalation {
@@ -254,6 +354,7 @@ pub enum PolicyError {
         requested: TrustLevel,
     },
     BudgetExceeded,
+    UnsafeJsInteger(&'static str),
     TtlExceeded {
         parent_expires_at_ms: u64,
         requested_expires_at_ms: Option<u64>,
@@ -267,6 +368,38 @@ pub enum PolicyError {
     },
 }
 
+impl fmt::Debug for PolicyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidGrantId(reason) => f.debug_tuple("InvalidGrantId").field(reason).finish(),
+            Self::TrustEscalation { parent, requested } => f
+                .debug_struct("TrustEscalation")
+                .field("parent", parent)
+                .field("requested", requested)
+                .finish(),
+            Self::BudgetExceeded => f.write_str("BudgetExceeded"),
+            Self::UnsafeJsInteger(field) => f.debug_tuple("UnsafeJsInteger").field(field).finish(),
+            Self::TtlExceeded {
+                parent_expires_at_ms,
+                requested_expires_at_ms,
+            } => f
+                .debug_struct("TtlExceeded")
+                .field("parent_expires_at_ms", parent_expires_at_ms)
+                .field("requested_expires_at_ms", requested_expires_at_ms)
+                .finish(),
+            Self::InvalidPath { side, .. } => f
+                .debug_struct("InvalidPath")
+                .field("side", side)
+                .field("path", &REDACTED_DEBUG)
+                .finish(),
+            Self::PathOutsideParentScope { .. } => f
+                .debug_struct("PathOutsideParentScope")
+                .field("requested_path", &REDACTED_DEBUG)
+                .finish(),
+        }
+    }
+}
+
 impl fmt::Display for PolicyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -278,6 +411,10 @@ impl fmt::Display for PolicyError {
             Self::BudgetExceeded => {
                 f.write_str("budget escalation denied: requested budget exceeds parent envelope")
             }
+            Self::UnsafeJsInteger(field) => write!(
+                f,
+                "grant field {field} exceeds MAX_SAFE_JS_INT ({MAX_SAFE_JS_INT})"
+            ),
             Self::TtlExceeded {
                 parent_expires_at_ms,
                 requested_expires_at_ms,
@@ -285,13 +422,12 @@ impl fmt::Display for PolicyError {
                 f,
                 "ttl escalation denied: parent expires at {parent_expires_at_ms}, requested {requested_expires_at_ms:?}"
             ),
-            Self::InvalidPath { side, path } => {
-                write!(f, "invalid non-root POSIX path in {side}: {path:?}")
+            Self::InvalidPath { side, .. } => {
+                write!(f, "invalid non-root POSIX path in {side}")
             }
-            Self::PathOutsideParentScope { requested_path } => write!(
-                f,
-                "requested path {requested_path:?} is outside parent allowed_paths"
-            ),
+            Self::PathOutsideParentScope { .. } => {
+                f.write_str("requested path is outside parent allowed_paths")
+            }
         }
     }
 }
@@ -301,17 +437,25 @@ impl std::error::Error for PolicyError {}
 /// Monotonically attenuates `parent` into a child [`GrantToken`] according to `req`.
 ///
 /// Enforces:
-/// - non-empty trimmed `requested_grant_id` distinct from `parent.grant_id`;
-/// - `req.max_trust <= parent.max_trust` and `req.budget <= parent.budget`;
+/// - non-empty trimmed, control-free `requested_grant_id` and `parent.grant_id` distinct from
+///   each other;
+/// - `req.max_trust <= parent.max_trust`, JS-safe `req.budget <= parent.budget`, and JS-safe
+///   `req.expires_at_ms`;
 /// - TTL narrowing when `parent.expires_at_ms` is `Some(_)`;
 /// - symmetric POSIX non-root path validation on both `parent.allowed_paths` and
 ///   `req.allowed_paths`, plus fail-closed component containment (`is_path_within_allowed`).
-pub fn mint_subgrant(parent: &GrantToken, req: &SubgrantRequest) -> Result<GrantToken, PolicyError> {
-    if req.requested_grant_id.trim().is_empty()
-        || req.requested_grant_id.trim() != req.requested_grant_id
-    {
+pub fn mint_subgrant(
+    parent: &GrantToken,
+    req: &SubgrantRequest,
+) -> Result<GrantToken, PolicyError> {
+    if !is_clean_identifier(&parent.grant_id, MAX_GRANT_ID_LEN) {
         return Err(PolicyError::InvalidGrantId(
-            "requested_grant_id must be non-empty without leading or trailing whitespace".into(),
+            "parent.grant_id must be non-empty, <= 256 bytes, trimmed, and free of control characters".into(),
+        ));
+    }
+    if !is_clean_identifier(&req.requested_grant_id, MAX_GRANT_ID_LEN) {
+        return Err(PolicyError::InvalidGrantId(
+            "requested_grant_id must be non-empty, <= 256 bytes, trimmed, and free of control characters".into(),
         ));
     }
     if req.requested_grant_id == parent.grant_id {
@@ -324,6 +468,14 @@ pub fn mint_subgrant(parent: &GrantToken, req: &SubgrantRequest) -> Result<Grant
             parent: parent.max_trust,
             requested: req.max_trust,
         });
+    }
+    if !req.budget.is_js_safe() {
+        return Err(PolicyError::UnsafeJsInteger("budget"));
+    }
+    if let Some(child_exp) = req.expires_at_ms {
+        if !is_js_safe_u64(child_exp) {
+            return Err(PolicyError::UnsafeJsInteger("expires_at_ms"));
+        }
     }
     if !req.budget.is_narrower_or_equal(&parent.budget) {
         return Err(PolicyError::BudgetExceeded);
@@ -358,15 +510,16 @@ pub fn mint_subgrant(parent: &GrantToken, req: &SubgrantRequest) -> Result<Grant
         }
     }
     // Fail-closed: empty parent.allowed_paths allows only empty req.allowed_paths (never wildcard).
-    for c in &req.allowed_paths {
-        if !parent
-            .allowed_paths
-            .iter()
-            .any(|p| is_path_within_allowed(c, p))
-        {
-            return Err(PolicyError::PathOutsideParentScope {
-                requested_path: c.clone(),
-            });
+    // Uses the shared iterative POSIX segment trie so server-side checks run in O(total_bytes)
+    // time rather than O(P * C) under the guanxid state lock.
+    if !req.allowed_paths.is_empty() {
+        let allowed_trie = AllowedPathTrie::from_allowed_paths(&parent.allowed_paths);
+        for c in &req.allowed_paths {
+            if !allowed_trie.allows(c) {
+                return Err(PolicyError::PathOutsideParentScope {
+                    requested_path: c.clone(),
+                });
+            }
         }
     }
 
@@ -434,6 +587,8 @@ mod tests {
         assert!(!is_safe_posix_path("/repo/./src"));
         assert!(!is_safe_posix_path("/repo\\evil"));
         assert!(!is_safe_posix_path("/repo/\0evil"));
+        assert!(!is_safe_posix_path("/repo/\nevil"));
+        assert!(!is_safe_posix_path("/repo/\x7fevil"));
 
         assert!(!is_non_root_posix_path("/"));
         assert!(!is_non_root_posix_path("///"));
@@ -534,8 +689,15 @@ mod tests {
         assert_eq!(child.parent_grant_id.as_deref(), Some("grant-parent"));
         assert_eq!(child.max_trust, TrustLevel::L2);
 
-        // Empty / padded / duplicate grant id
-        for bad_id in ["", "   ", " grant-child", "grant-parent"] {
+        // Empty / padded / control / duplicate grant id
+        for bad_id in [
+            "",
+            "   ",
+            " grant-child",
+            "grant\nchild",
+            "grant\0id",
+            "grant-parent",
+        ] {
             let mut req = ok_req.clone();
             req.requested_grant_id = bad_id.into();
             assert!(matches!(
@@ -543,6 +705,64 @@ mod tests {
                 Err(PolicyError::InvalidGrantId(_))
             ));
         }
+        let mut ctrl_parent = parent.clone();
+        ctrl_parent.grant_id = "grant\nparent".into();
+        assert!(matches!(
+            mint_subgrant(&ctrl_parent, &ok_req),
+            Err(PolicyError::InvalidGrantId(_))
+        ));
+        let mut oversized_parent = parent.clone();
+        oversized_parent.grant_id = "g".repeat(MAX_GRANT_ID_LEN + 1);
+        assert!(matches!(
+            mint_subgrant(&oversized_parent, &ok_req),
+            Err(PolicyError::InvalidGrantId(_))
+        ));
+        let mut oversized_req = ok_req.clone();
+        oversized_req.requested_grant_id = "c".repeat(MAX_GRANT_ID_LEN + 1);
+        assert!(matches!(
+            mint_subgrant(&parent, &oversized_req),
+            Err(PolicyError::InvalidGrantId(_))
+        ));
+
+        // JS-safe integer enforcement on req.budget and req.expires_at_ms
+        let mut unsafe_budget_parent = parent.clone();
+        unsafe_budget_parent.budget.max_tokens = u64::MAX;
+        let mut unsafe_budget_req = ok_req.clone();
+        unsafe_budget_req.budget.max_tokens = MAX_SAFE_JS_INT + 1;
+        assert_eq!(
+            mint_subgrant(&unsafe_budget_parent, &unsafe_budget_req),
+            Err(PolicyError::UnsafeJsInteger("budget"))
+        );
+        let mut no_ttl_parent = parent.clone();
+        no_ttl_parent.expires_at_ms = None;
+        let mut unsafe_ttl_req = ok_req.clone();
+        unsafe_ttl_req.expires_at_ms = Some(MAX_SAFE_JS_INT + 1);
+        assert_eq!(
+            mint_subgrant(&no_ttl_parent, &unsafe_ttl_req),
+            Err(PolicyError::UnsafeJsInteger("expires_at_ms"))
+        );
+        // Expired child grant with parent.expires_at_ms: None remains allowed for GRANT_EXPIRED tests
+        let mut expired_child_req = ok_req.clone();
+        expired_child_req.expires_at_ms = Some(1);
+        assert!(mint_subgrant(&no_ttl_parent, &expired_child_req).is_ok());
+
+        // PolicyError::Display and Debug must not echo raw untrusted paths
+        let path_canary = "/secret/CANARY_4111_PATH";
+        let inv_err = PolicyError::InvalidPath {
+            side: "request.allowed_paths",
+            path: path_canary.into(),
+        };
+        assert!(!inv_err.to_string().contains(path_canary));
+        assert!(!format!("{inv_err:?}").contains(path_canary));
+        assert!(!format!("{inv_err:#?}").contains(path_canary));
+        assert!(format!("{inv_err:?}").contains("<redacted>"));
+        let out_err = PolicyError::PathOutsideParentScope {
+            requested_path: path_canary.into(),
+        };
+        assert!(!out_err.to_string().contains(path_canary));
+        assert!(!format!("{out_err:?}").contains(path_canary));
+        assert!(!format!("{out_err:#?}").contains(path_canary));
+        assert!(format!("{out_err:?}").contains("<redacted>"));
 
         // Trust escalation
         let mut req = ok_req.clone();
@@ -612,6 +832,131 @@ mod tests {
             mint_subgrant(&no_path_parent, &ok_req),
             Err(PolicyError::PathOutsideParentScope { .. })
         ));
+    }
+
+    #[test]
+    fn allowed_paths_trie_matches_pairwise_reference_and_scales_linearly_in_mint_subgrant() {
+        use std::time::{Duration, Instant};
+
+        fn reference_attenuated(child: &[String], parent: &[String]) -> bool {
+            child
+                .iter()
+                .all(|c| parent.iter().any(|p| is_path_within_allowed(c, p)))
+        }
+
+        let parent_sets: Vec<Vec<String>> = vec![
+            vec![],
+            vec!["/".into()],
+            vec!["/repo".into()],
+            vec!["/repo/".into(), "/repo//sub".into()],
+            vec!["/repo/sub".into(), "/repo".into()],
+            vec!["/a/b".into(), "/a/b/c".into(), "/x/y/".into()],
+            vec!["/repo".into(), "/invalid/../path".into()],
+        ];
+        let child_sets: Vec<Vec<String>> = vec![
+            vec![],
+            vec!["/".into()],
+            vec!["/repo".into()],
+            vec!["/repo/".into(), "/repo//sub/file.rs".into()],
+            vec!["/repo-evil".into()],
+            vec!["/repo/sub".into(), "/repo-evil/sub".into()],
+            vec!["/a/b/c/d".into(), "/x/y/z".into()],
+            vec!["/a".into()],
+            vec!["/repo/../etc".into()],
+        ];
+
+        for p_set in &parent_sets {
+            let p_all_valid = p_set.iter().all(|p| is_non_root_posix_path(p));
+            for c_set in &child_sets {
+                let c_all_valid = c_set.iter().all(|c| is_non_root_posix_path(c));
+                let expected = reference_attenuated(c_set, p_set);
+                assert_eq!(
+                    allowed_paths_are_attenuated(c_set, p_set),
+                    expected,
+                    "trie vs pairwise mismatch for child={c_set:?} parent={p_set:?}"
+                );
+
+                // Verify mint_subgrant matches pairwise reference whenever all paths are valid
+                // and rejects symmetrically with InvalidPath when either side has an invalid path.
+                let mut parent_grant = sample_parent_grant();
+                parent_grant.allowed_paths = p_set.clone();
+                let req = SubgrantRequest {
+                    requested_grant_id: "grant-equiv".into(),
+                    max_trust: TrustLevel::L2,
+                    allowed_paths: c_set.clone(),
+                    budget: sample_budget(),
+                    expires_at_ms: parent_grant.expires_at_ms,
+                };
+                match mint_subgrant(&parent_grant, &req) {
+                    Ok(_) => assert!(
+                        p_all_valid && c_all_valid && expected,
+                        "mint_subgrant unexpectedly accepted child={c_set:?} parent={p_set:?}"
+                    ),
+                    Err(PolicyError::InvalidPath { side, .. }) => {
+                        if !p_all_valid {
+                            assert_eq!(side, "parent.allowed_paths");
+                        } else {
+                            assert!(!c_all_valid);
+                            assert_eq!(side, "request.allowed_paths");
+                        }
+                    }
+                    Err(PolicyError::PathOutsideParentScope { requested_path }) => {
+                        assert!(p_all_valid && c_all_valid && !expected);
+                        assert!(
+                            !p_set
+                                .iter()
+                                .any(|p| is_path_within_allowed(&requested_path, p)),
+                            "reported path must actually be outside parent scope"
+                        );
+                    }
+                    Err(other) => panic!("unexpected PolicyError: {other:?}"),
+                }
+            }
+        }
+
+        // Large directory stress test directly through mint_subgrant: 2,000 parent dirs x 50,000
+        // child dirs hitting the last parent entry (worst case for O(P * C) pairwise loops).
+        let parent_2k: Vec<String> = (0..2_000)
+            .map(|i| format!("/workspace/svc-{i:04}"))
+            .collect();
+        let mut child_50k: Vec<String> = vec!["/workspace/svc-1999/sub/file".to_owned(); 50_000];
+        let mut big_parent = sample_parent_grant();
+        big_parent.allowed_paths = parent_2k;
+        let big_req = SubgrantRequest {
+            requested_grant_id: "grant-big-ok".into(),
+            max_trust: TrustLevel::L2,
+            allowed_paths: child_50k.clone(),
+            budget: sample_budget(),
+            expires_at_ms: big_parent.expires_at_ms,
+        };
+        let t0 = Instant::now();
+        assert!(mint_subgrant(&big_parent, &big_req).is_ok());
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "2k x 50k mint_subgrant took too long: {:?}",
+            t0.elapsed()
+        );
+
+        if let Some(last) = child_50k.last_mut() {
+            *last = "/workspace/svc-2000/sub/file".to_owned();
+        }
+        let big_req_err = SubgrantRequest {
+            requested_grant_id: "grant-big-err".into(),
+            max_trust: TrustLevel::L2,
+            allowed_paths: child_50k,
+            budget: sample_budget(),
+            expires_at_ms: big_parent.expires_at_ms,
+        };
+        let t1 = Instant::now();
+        assert!(matches!(
+            mint_subgrant(&big_parent, &big_req_err),
+            Err(PolicyError::PathOutsideParentScope { .. })
+        ));
+        assert!(
+            t1.elapsed() < Duration::from_secs(2),
+            "2k x 50k negative mint_subgrant took too long: {:?}",
+            t1.elapsed()
+        );
     }
 
     #[test]

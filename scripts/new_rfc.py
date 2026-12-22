@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import re
 from pathlib import Path
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 RFC_DIR = ROOT / "docs" / "rfcs"
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from scaffold_common import (  # noqa: E402
+    next_number as _next_number,
+    normalize_slug,
+    write_exclusive,
+)
 
 
 def next_number() -> int:
-    nums = []
-    for p in RFC_DIR.glob("RFC-*.md"):
-        m = re.match(r"^RFC-(\d{4})-", p.name)
-        if m:
-            nums.append(int(m.group(1)))
-    return max(nums, default=0) + 1
+    return _next_number(RFC_DIR, "RFC")
 
 
 def main() -> int:
@@ -28,7 +32,12 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="Print target path without writing")
     args = ap.parse_args()
 
-    slug = re.sub(r"[^a-z0-9.-]+", "-", args.slug.lower()).strip("-")
+    try:
+        slug = normalize_slug(args.slug)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
     num = next_number()
     rfc_id = f"RFC-{num:04d}"
     today = dt.date.today().isoformat()
@@ -69,7 +78,11 @@ def main() -> int:
     if args.dry_run:
         print(f"DRY-RUN: would create {out_path.relative_to(ROOT)}")
         return 0
-    out_path.write_text(content, encoding="utf-8")
+    try:
+        write_exclusive(out_path, content)
+    except FileExistsError:
+        print(f"ERROR: target file already exists: {out_path.relative_to(ROOT)}", file=sys.stderr)
+        return 1
     print(f"Created {out_path.relative_to(ROOT)} (remember to add it to docs/rfcs/README.md)")
     return 0
 

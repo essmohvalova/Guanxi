@@ -1,9 +1,9 @@
-//! Guanxi local memory store (`guanxi-dendrem`) — S0 workspace foundation.
+//! Guanxi local memory store (`guanxi-dendrem`) — Gate 1 `v0.9.0` stub (`S1 #33` planned).
 
 use guanxi_contract::MemoryTier;
 
 /// Maximum active warm vector window for `Dendrem` (`Warm < 30 ms` target).
-pub const MAX_ACTIVE_VECTORS: usize = 50_000;
+pub use guanxi_contract::memory_otel::MAX_ACTIVE_VECTORS;
 
 /// Filters whether a stored memory entry can be injected into an LLM prompt.
 pub fn is_prompt_eligible(tier: MemoryTier) -> bool {
