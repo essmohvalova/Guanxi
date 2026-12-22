@@ -15,15 +15,15 @@ Docker CLI с Compose и доступный сервер. Выполняйте �
 При ошибке остановитесь. Временный каталог находится вне репозитория.
 
 ```bash
-cd bench
-python3 -V
-python3 -m pip --version
-venv=$(mktemp -d)
-python3 -m venv --without-pip "$venv"
-python3 -m pip --python "$venv" install --only-binary=:all: --require-hashes -r requirements.lock
-python3 -m pip --python "$venv" check
-source "$venv/bin/activate"
-python3 -c "import inspect_ai, inspect_harbor"
+cd bench &&
+python3 -V &&
+python3 -m pip --version &&
+venv=$(mktemp -d) &&
+python3 -m venv --without-pip "$venv" &&
+python3 -m pip --python "$venv" install --only-binary=:all: --require-hashes -r requirements.lock &&
+python3 -m pip --python "$venv" check &&
+source "$venv/bin/activate" &&
+python3 -c "import inspect_ai, inspect_harbor" &&
 python3 -c "from importlib.metadata import version; print(version('inspect-ai'), version('inspect-harbor'))"
 ```
 
