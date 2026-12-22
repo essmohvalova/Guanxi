@@ -958,6 +958,188 @@ class TestPrPolicyHardening(unittest.TestCase):
         self.assertIn(r"`@bot\|evil`", assignee_lines[0])
         self.assertNotIn(r"\\|", summary)
 
+    def test_dedupe_latest_check_runs_handles_cancelled_self_and_reruns_fail_closed(self) -> None:
+        sha = "23c8472cc1033e12379afc7e85bea054c6235292"
+
+        def _eval(check_runs: list[dict]) -> pr_policy.PolicyResult:
+            api = MockGhApi(
+                pr_responses=[make_pr(head_sha=sha, changed_files=1)],
+                files_response=CommandResult(0, json.dumps([{"filename": "README.md", "additions": 1, "deletions": 0}])),
+                check_runs_response=CommandResult(
+                    0,
+                    json.dumps({"total_count": len(check_runs), "check_runs": check_runs}),
+                ),
+            )
+            return pr_policy.evaluate_pr("o/r", "88", "ready_for_review", False, gh_api=api)
+
+        # 1. Superseded cancelled/failed 'PR policy' runs from edited/labeled events are cleared by active self run.
+        res_self = _eval([
+            {"id": 100, "name": "PR policy", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+            {"id": 101, "name": "PR policy", "status": "completed", "conclusion": "cancelled", "app": {"slug": "github-actions"}},
+            {"id": 102, "name": "PR policy", "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}},
+            {"id": 103, "name": "Unit tests", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+        ])
+        self.assertEqual(res_self.exit_code, 0, f"Active self run should supersede cancelled self run: {res_self.errors}")
+
+        # 2. A completed passing re-run supersedes an earlier failed run of the same (app.slug, name).
+        res_rerun_ok = _eval([
+            {"id": 200, "name": "Unit tests", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},
+            {"id": 201, "name": "Unit tests", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+        ])
+        self.assertEqual(res_rerun_ok.exit_code, 0, f"Newer completed success should supersede older failure: {res_rerun_ok.errors}")
+
+        # 3. An in_progress re-run MUST NOT clear an older completed failure.
+        res_rerun_wip = _eval([
+            {"id": 200, "name": "Unit tests", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},
+            {"id": 201, "name": "Unit tests", "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}},
+        ])
+        self.assertEqual(res_rerun_wip.exit_code, 1)
+        self.assertTrue(any("Unit tests (failure)" in e for e in res_rerun_wip.errors))
+
+        # 4. A newer completed failure overrides an older success.
+        res_regress = _eval([
+            {"id": 200, "name": "Unit tests", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+            {"id": 201, "name": "Unit tests", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},
+        ])
+        self.assertEqual(res_regress.exit_code, 1)
+        self.assertTrue(any("Unit tests (failure)" in e for e in res_regress.errors))
+
+        # 5. Third-party app named 'PR policy' is NEVER collapsed with github-actions and MUST still block.
+        res_spoof_app = _eval([
+            {"id": 300, "name": "PR policy", "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}},
+            {"id": 301, "name": "PR policy", "status": "completed", "conclusion": "failure", "app": {"slug": "evil-app"}},
+        ])
+        self.assertEqual(res_spoof_app.exit_code, 1)
+        self.assertTrue(any("PR policy (failure)" in e for e in res_spoof_app.errors))
+
+        # 6. Malformed/non-active 'PR policy' status cannot mask an older completed failure.
+        res_waiting = _eval([
+            {"id": 400, "name": "PR policy", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},
+            {"id": 401, "name": "PR policy", "status": "waiting", "conclusion": None, "app": {"slug": "github-actions"}},
+        ])
+        self.assertEqual(res_waiting.exit_code, 1)
+        self.assertTrue(any("PR policy (failure)" in e for e in res_waiting.errors))
+
+        # 7. Equal-ID duplicate entries fail closed (prefer blocking conclusion) regardless of order.
+        for ordered in (
+            [
+                {"id": 500, "name": "Unit tests", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},
+                {"id": 500, "name": "Unit tests", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+            ],
+            [
+                {"id": 500, "name": "Unit tests", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+                {"id": 500, "name": "Unit tests", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},
+            ],
+        ):
+            res_dup = _eval(ordered)
+            self.assertEqual(res_dup.exit_code, 1)
+            self.assertTrue(any("Unit tests (failure)" in e for e in res_dup.errors))
+
+        # 8. Non-completed run with non-blocking conclusion cannot hide an older completed failure.
+        res_fake_wip_ok = _eval([
+            {"id": 600, "name": "Unit tests", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},
+            {"id": 601, "name": "Unit tests", "status": "in_progress", "conclusion": "success", "app": {"slug": "github-actions"}},
+        ])
+        self.assertEqual(res_fake_wip_ok.exit_code, 1)
+        self.assertTrue(any("Unit tests (failure)" in e for e in res_fake_wip_ok.errors))
+
+        # 9. Non-passing / malformed completed conclusions MUST NOT clear a prior blocking failure,
+        # while a standalone optional skipped check (e.g. E2E tests) remains non-blocking.
+        res_skipped_only = _eval([
+            {"id": 650, "name": "E2E tests", "status": "completed", "conclusion": "skipped", "app": {"slug": "github-actions"}},
+        ])
+        self.assertEqual(res_skipped_only.exit_code, 0)
+
+        for non_passing in ("stale", "skipped", "neutral", "", "bogus", False, 0, [], {}):
+            for check_name in ("Unit tests", "PR policy"):
+                res_np = _eval([
+                    {"id": 700, "name": check_name, "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},
+                    {"id": 701, "name": check_name, "status": "completed", "conclusion": non_passing, "app": {"slug": "github-actions"}},
+                ])
+                self.assertEqual(res_np.exit_code, 1, f"{check_name} conclusion={non_passing!r} must not clear failure")
+                self.assertTrue(any(f"{check_name} (failure)" in e for e in res_np.errors))
+
+        # 10. Unhashable status / conclusion MUST fail closed cleanly without raising TypeError.
+        res_unhashable_status = _eval([
+            {"id": 750, "name": "PR policy", "status": {}, "conclusion": None, "app": {"slug": "github-actions"}},
+            {"id": 751, "name": "Unit tests", "status": "completed", "conclusion": [], "app": {"slug": "github-actions"}},
+        ])
+        self.assertEqual(res_unhashable_status.exit_code, 1)
+        self.assertTrue(any("Unit tests (invalid:list)" in e for e in res_unhashable_status.errors))
+
+        # 11. Equal-ID PR policy (in_progress vs failure) and blocking-vs-blocking determinism.
+        for ordered_self in (
+            [
+                {"id": 800, "name": "PR policy", "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}},
+                {"id": 800, "name": "PR policy", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},
+            ],
+            [
+                {"id": 800, "name": "PR policy", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},
+                {"id": 800, "name": "PR policy", "status": "in_progress", "conclusion": None, "app": {"slug": "github-actions"}},
+            ],
+        ):
+            res_eq_self = _eval(ordered_self)
+            self.assertEqual(res_eq_self.exit_code, 1)
+            self.assertTrue(any("PR policy (failure)" in e for e in res_eq_self.errors))
+
+        for ordered_blk in (
+            [
+                {"id": 810, "name": "PR policy", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},
+                {"id": 810, "name": "PR policy", "status": "completed", "conclusion": "cancelled", "app": {"slug": "github-actions"}},
+            ],
+            [
+                {"id": 810, "name": "PR policy", "status": "completed", "conclusion": "cancelled", "app": {"slug": "github-actions"}},
+                {"id": 810, "name": "PR policy", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},
+            ],
+        ):
+            res_blk = _eval(ordered_blk)
+            self.assertEqual(res_blk.exit_code, 1)
+            self.assertTrue(any("PR policy (failure)" in e for e in res_blk.errors), f"Expected deterministic failure, got: {res_blk.errors}")
+
+        # 12. Reversed ID order, queued self run superseding cancelled, and lone cancelled PR policy.
+        res_rev_queued = _eval([
+            {"id": 902, "name": "PR policy", "status": "queued", "conclusion": None, "app": {"slug": "github-actions"}},
+            {"id": 901, "name": "PR policy", "status": "completed", "conclusion": "cancelled", "app": {"slug": "github-actions"}},
+            {"id": 904, "name": "Unit tests", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+            {"id": 903, "name": "Unit tests", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},
+        ])
+        self.assertEqual(res_rev_queued.exit_code, 0, f"Reversed IDs + queued self should pass: {res_rev_queued.errors}")
+
+        res_lone_cancelled = _eval([
+            {"id": 905, "name": "PR policy", "status": "completed", "conclusion": "cancelled", "app": {"slug": "github-actions"}},
+        ])
+        self.assertEqual(res_lone_cancelled.exit_code, 1)
+        self.assertTrue(any("PR policy (cancelled)" in e for e in res_lone_cancelled.errors))
+
+        # 13. Unkeyed check-runs neither mask keyed failures nor get masked by keyed successes.
+        unkeyed_templates = (
+            {"id": 0, "name": "Unit tests", "app": {"slug": "github-actions"}},
+            {"id": -1, "name": "Unit tests", "app": {"slug": "github-actions"}},
+            {"id": True, "name": "Unit tests", "app": {"slug": "github-actions"}},
+            {"id": None, "name": "Unit tests", "app": {"slug": "github-actions"}},
+            {"id": "123", "name": "Unit tests", "app": {"slug": "github-actions"}},
+            {"id": 950, "name": "Unit tests"},
+            {"id": 951, "name": "Unit tests", "app": "bad"},
+            {"id": 952, "name": "", "app": {"slug": "github-actions"}},
+            {"id": 953, "name": "Unit tests", "app": {"slug": []}},
+            {"id": 954, "name": "Unit tests", "app": {"slug": ""}},
+        )
+        for tpl in unkeyed_templates:
+            bad_fail = {**tpl, "status": "completed", "conclusion": "failure"}
+            res_unkeyed_fail = _eval([
+                bad_fail,
+                {"id": 999, "name": "Unit tests", "status": "completed", "conclusion": "success", "app": {"slug": "github-actions"}},
+            ])
+            self.assertEqual(res_unkeyed_fail.exit_code, 1, f"Unkeyed failure must not be masked: {bad_fail}")
+
+            bad_ok = {**tpl, "status": "completed", "conclusion": "success"}
+            res_unkeyed_ok = _eval([
+                {"id": 100, "name": "Unit tests", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}},
+                bad_ok,
+            ])
+            self.assertEqual(res_unkeyed_ok.exit_code, 1, f"Unkeyed success must not mask keyed failure: {bad_ok}")
+            self.assertTrue(any("Unit tests (failure)" in e for e in res_unkeyed_ok.errors))
+
 
 if __name__ == "__main__":
     unittest.main()

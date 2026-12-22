@@ -59,12 +59,22 @@ CRITICAL_PATH_FILES = frozenset(
 _CRITICAL_PATH_PREFIXES_LOWER = tuple(p.lower() for p in CRITICAL_PATH_PREFIXES)
 _CRITICAL_PATH_FILES_LOWER = frozenset(p.lower() for p in CRITICAL_PATH_FILES)
 DECISIVE_REVIEW_STATES = {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
-BLOCKING_CHECK_CONCLUSIONS = {
-    "failure",
-    "timed_out",
-    "cancelled",
-    "action_required",
-    "startup_failure",
+BLOCKING_CHECK_CONCLUSIONS = frozenset(
+    {
+        "failure",
+        "timed_out",
+        "cancelled",
+        "action_required",
+        "startup_failure",
+    }
+)
+SUPERSESSION_CONCLUSIONS = BLOCKING_CHECK_CONCLUSIONS | frozenset({"success"})
+_BLOCKING_CONCLUSION_PRIORITY = {
+    "failure": 0,
+    "startup_failure": 1,
+    "timed_out": 2,
+    "action_required": 3,
+    "cancelled": 4,
 }
 GH_API_TIMEOUT_SECONDS = 30
 MAX_CHECK_RUN_PAGES = 50
@@ -146,11 +156,30 @@ def _require_non_empty_str(value: object, field_label: str) -> tuple[str | None,
     return value, None
 
 
+def _is_blocking_conclusion(value: object) -> bool:
+    return isinstance(value, str) and value in BLOCKING_CHECK_CONCLUSIONS
+
+
+def _should_replace_same_id(prev_run: dict, new_run: dict) -> bool:
+    """Deterministic fail-closed tie-breaker for equal check-run IDs."""
+    prev_c = prev_run.get("conclusion")
+    new_c = new_run.get("conclusion")
+    prev_block = _is_blocking_conclusion(prev_c)
+    new_block = _is_blocking_conclusion(new_c)
+    if new_block and not prev_block:
+        return True
+    if new_block and prev_block:
+        assert isinstance(new_c, str) and isinstance(prev_c, str)
+        return _BLOCKING_CONCLUSION_PRIORITY[new_c] < _BLOCKING_CONCLUSION_PRIORITY[prev_c]
+    return False
+
+
 def _is_self_pr_policy_check(run: dict) -> bool:
     """Skip only an active GitHub Actions self check-run named 'PR policy'."""
     if run.get("name") != "PR policy":
         return False
-    if run.get("status") not in {"queued", "in_progress"}:
+    status = run.get("status")
+    if not isinstance(status, str) or status not in {"queued", "in_progress"}:
         return False
     if run.get("conclusion") is not None:
         return False
@@ -158,6 +187,90 @@ def _is_self_pr_policy_check(run: dict) -> bool:
     if app is None:
         return True
     return isinstance(app, dict) and app.get("slug") == "github-actions"
+
+
+def _dedupe_latest_check_runs(runs: list[dict]) -> list[dict]:
+    """Keep only the latest authoritative check-run per `(app.slug, name)` by numeric `id`.
+
+    GitHub's `/commits/{sha}/check-runs` returns one entry per `(check_suite_id, name)`, so
+    concurrent `PR policy` triggers (`edited` -> `ready_for_review` with `cancel-in-progress`)
+    or re-running a failed CI workflow leave superseded `cancelled`/`failure` runs alongside the
+    newer `success` or active self check-run.
+
+    Fail-closed guarantees:
+    - Entries without a positive integer `id`, non-empty `name`, or dict `app.slug` are never
+      deduplicated (`unkeyed`).
+    - Only `status == "completed"` runs whose `conclusion` is a string in
+      `SUPERSESSION_CONCLUSIONS` (`"success"` or a blocking conclusion) can supersede an earlier
+      run; `"stale"`, `"skipped"`, `"neutral"`, empty/unknown, or non-string conclusions go to
+      `unkeyed` so they can never erase a prior blocking failure.
+    - For GitHub Actions `PR policy` itself, only an active self run (`_is_self_pr_policy_check`)
+      or a completed run with `conclusion in SUPERSESSION_CONCLUSIONS` participates in
+      `latest_self`.
+    - Equal-ID duplicates deterministically prefer blocking conclusions via
+      `_BLOCKING_CONCLUSION_PRIORITY`.
+    """
+    latest_self: tuple[int, dict] | None = None
+    latest_completed: dict[tuple[str, str], tuple[int, dict]] = {}
+    unkeyed: list[dict] = []
+
+    for run in runs:
+        run_id = run.get("id")
+        run_name = run.get("name")
+        app = run.get("app")
+        app_slug = app.get("slug") if isinstance(app, dict) else None
+        status = run.get("status")
+        conclusion = run.get("conclusion")
+        keyable = (
+            _is_non_bool_int(run_id)
+            and run_id > 0
+            and isinstance(run_name, str)
+            and bool(run_name)
+            and isinstance(app_slug, str)
+            and bool(app_slug)
+        )
+        if not keyable:
+            unkeyed.append(run)
+            continue
+
+        assert isinstance(run_id, int)
+        assert isinstance(run_name, str)
+        assert isinstance(app_slug, str)
+        is_authoritative_completed = (
+            status == "completed"
+            and isinstance(conclusion, str)
+            and conclusion in SUPERSESSION_CONCLUSIONS
+        )
+        if app_slug == "github-actions" and run_name == "PR policy":
+            if _is_self_pr_policy_check(run) or is_authoritative_completed:
+                if (
+                    latest_self is None
+                    or run_id > latest_self[0]
+                    or (run_id == latest_self[0] and _should_replace_same_id(latest_self[1], run))
+                ):
+                    latest_self = (run_id, run)
+            else:
+                unkeyed.append(run)
+            continue
+
+        if is_authoritative_completed:
+            key = (app_slug, run_name)
+            prev = latest_completed.get(key)
+            if (
+                prev is None
+                or run_id > prev[0]
+                or (run_id == prev[0] and _should_replace_same_id(prev[1], run))
+            ):
+                latest_completed[key] = (run_id, run)
+        elif conclusion is not None:
+            unkeyed.append(run)
+
+    deduped: list[dict] = []
+    if latest_self is not None:
+        deduped.append(latest_self[1])
+    deduped.extend(entry[1] for entry in latest_completed.values())
+    deduped.extend(unkeyed)
+    return deduped
 
 
 def _safe_login_list(raw_items: object) -> list[str]:
@@ -710,14 +823,17 @@ def evaluate_pr(
                 f"Не удалось достоверно проверить статусы check-runs для `{_sanitize_untrusted_md(head_sha[:7])}`: {_sanitize_untrusted_md(checks_err)}."
             )
         else:
-            for run in runs:
+            for run in _dedupe_latest_check_runs(runs):
                 if _is_self_pr_policy_check(run):
                     continue
                 run_name = run.get("name")
                 conclusion = run.get("conclusion")
-                if conclusion in BLOCKING_CHECK_CONCLUSIONS:
+                if _is_blocking_conclusion(conclusion):
                     safe_run = _sanitize_untrusted_md(run_name) if isinstance(run_name, str) and run_name else "(unnamed)"
                     failed_checks.append(f"{safe_run} ({_sanitize_untrusted_md(conclusion)})")
+                elif conclusion is not None and not isinstance(conclusion, str):
+                    safe_run = _sanitize_untrusted_md(run_name) if isinstance(run_name, str) and run_name else "(unnamed)"
+                    failed_checks.append(f"{safe_run} (invalid:{_sanitize_untrusted_md(type(conclusion).__name__)})")
     if failed_checks:
         errors.append(
             "PR переведён в Ready for review при проваленных проверках CI: "
