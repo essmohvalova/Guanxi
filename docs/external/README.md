@@ -13,7 +13,7 @@
 | SQLCipher + `sqlite-vec` | MVP (`P0`) | `sqlite-vec v0.1.9` | [sqlcipher-sqlite-vec.md](sqlcipher-sqlite-vec.md) | https://github.com/asg017/sqlite-vec |
 | DuckDB + Parquet | MVP (`P0`) | `DuckDB 2.0 LTS` | [duckdb-parquet.md](duckdb-parquet.md) | https://duckdb.org |
 | Tauri 2 + AG-UI (+ GPUI `v2+`) | MVP (`P0/P1`) | `Tauri v2` + React 19 (`gpui v0.3` `v2+`) | [tauri-ag-ui.md](tauri-ag-ui.md) | https://v2.tauri.app · https://docs.ag-ui.com · https://gpui.rs |
-| Inspect AI + Terminal-Bench | MVP (`P0`) | `TB 4.1` + `SWE-bench Live` | [inspect-ai-terminal-bench.md](inspect-ai-terminal-bench.md) | https://inspect.aisi.org.uk · https://www.tbench.ai |
+| Inspect AI + inspect-harbor | MVP (`P0`) | `inspect-ai 0.3.298`, `inspect-harbor 1.0.1`, Python 3.12 · план — Terminal-Bench 4.1 и SWE-bench Live | [inspect-ai-terminal-bench.md](inspect-ai-terminal-bench.md) | https://inspect.aisi.org.uk · https://www.tbench.ai |
 | DeepSeek + Anthropic Caching | MVP (`P0`) | `/anthropic/messages` | [deepseek-anthropic-caching.md](deepseek-anthropic-caching.md) | https://api-docs.deepseek.com |
 | Apple LocalAuthentication | MVP (`P1`) | macOS `LAContext` + `NSPanel` | [apple-local-authentication.md](apple-local-authentication.md) | https://developer.apple.com/documentation/localauthentication |
 | Wasmtime / Loro / Kopia | Отложено (`v1.1/v2+`) | `Loro 1.21` / `Kopia` / `WIT` | [wasmtime-loro-kopia-deferred.md](wasmtime-loro-kopia-deferred.md) | https://loro.dev · https://kopia.io · https://wasmtime.dev |

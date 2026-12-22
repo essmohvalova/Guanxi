@@ -1,10 +1,27 @@
-# Inspect AI (`inspect_harbor`), Terminal-Bench 4.1 и SWE-bench Live
+# Inspect AI, inspect-harbor и корпус M0
 
-- **Статус в Guanxi:** `MVP (P0)` · **Лицензия:** MIT
-- **Официальная документация:** https://inspect.aisi.org.uk · https://www.tbench.ai
-- **Где используется:** `bench/` (адаптер `M0..M5`, корпус `N=80`, трек `T3-TTC`).
+**MVP (P0) · #66.** В [инструкции стенда](../../bench/README.md) приведены команды установки, проверки импортов и диагностики Docker.
+[pyproject.toml](../../bench/pyproject.toml) задаёт версии библиотек и ограничивает Python веткой 3.12.
+[requirements.lock](../../bench/requirements.lock) фиксирует SHA-256 пакетов для Ubuntu 24.04 x86_64.
 
-## Ключевые факты и грабли
+| Релиз и метаданные PyPI | Лицензия пакета | Требования релиза |
+| --- | --- | --- |
+| [inspect-ai 0.3.298](https://pypi.org/project/inspect-ai/0.3.298/) | MIT | Python ≥3.11 |
+| [inspect-harbor 1.0.1](https://pypi.org/project/inspect-harbor/1.0.1/) | MIT | Python ≥3.12 и inspect-ai ≥0.3.264 |
+
+## Проверка окружения
+
+Python 3.12 — минимальная общая версия. Установка и импорт обеих библиотек прошли 22.12.2026 на CPython 3.12.3 в Ubuntu 24.04.3 под WSL 2.
+
+- В этой Ubuntu отсутствовал ensurepip. Создали venv с `--without-pip` и установили зависимости через [pip --python](https://pip.pypa.io/en/stable/topics/python-option/) до активации окружения.
+- Windows использовала Docker Desktop (`desktop-linux`), а WSL — сервер Ubuntu (`default`). Перед запуском сравните `docker version` и `docker info` в обеих оболочках. Для разовой проверки используйте [docker --context](https://docs.docker.com/engine/manage-resources/contexts/) без смены глобального контекста.
+- Контейнеры, модели и датасеты не запускали. Достаточность RAM для пилота и переносимость lock-файла на другие платформы не проверены.
+
+## План экспериментов
+
+[Методика Guanxi](../experiments/evals-methodology-and-budget.md) определяет требования к будущим прогонам M0–M5.
+Документация инструментов — [Inspect AI](https://inspect.aisi.org.uk) и [Terminal-Bench](https://www.tbench.ai).
+
 1. **Состав корпуса `N=80, K=3`:** `66` задач `Terminal-Bench 4.1` + `14` свежих стратифицированных задач `SWE-bench Live` (всегда репортить сводно и раздельно по сьютам).
 2. **Бюджетный ограничитель:** все прогоны обязаны передавать `--max-budget-usd` и писать `run_manifest.json` (`git_sha`, модель, сид `20261215`, железо, стоимость).
 3. **Отделение от PR CI:** тяжёлые LLM-evals запускаются только вручную или по расписанию (`.github/workflows/evals.yml`), никогда на PR (`unit.sh` и `e2e.sh` = `$0` LLM).
