@@ -269,3 +269,49 @@ cargo test -p guanxid --locked --test restore measure_queued_rollback_normal_and
 0 отказов по очереди.
 Это короткое локальное испытание. В него не входят время запуска интерфейса,
 доставка внешнему получателю и подтверждение остановки на других узлах.
+
+## Стык `#108 ↔ #106` и `#108 ↔ #107` (`storage::restore::epoch_link`)
+
+Внутренний `pub(crate)` модуль `crates/guanxid/src/storage/restore/epoch_link.rs` связывает
+монотонную эпоху `#108` с финальным допуском `#106` и доставкой `#107` на одном `ProfileWriter`
+и одной транзакции SQLCipher, без расширения публичного API `guanxid`, без правок
+`guanxi-contract` и схемы RPC, без второго writer, без второго механизма отката и без кеширования
+эпохи в памяти:
+
+- `verify_admission_epoch_tx` — единое транзакционное чтение актуальной эпохи `#108` через
+  `schema::load_state` и `check_epoch_tx`, подключённое одним вызовом в `finalgate::admit_in_tx`
+  сразу после `verify_command_access`. Незапущенный профиль без таблиц `restore_*`, без ожидаемой
+  эпохи и без следов истории (`_guanxi_dispatch_meta`/`dispatch_events` с `generation > 1`,
+  `profile.restore.switch` в `atomic_authority`/`atomic_receipts`, `profile.generation.switched`
+  в `atomic_outbox`) получает `Ok(None)`. Отсутствующая миграция при переданной ожидаемой эпохе,
+  частичная схема, расхождение с `_guanxi_dispatch_meta.generation`, закрытый допуск и режим
+  `Protected` отклоняются.
+- `admit_with_epoch_in_tx` — `pub(crate)`-обёртка над `finalgate::admit_in_tx`, привязывающая
+  финальный допуск `#106` к `ExpectedGeneration { generation_id, generation_epoch }`.
+- `sync_dispatch_generation_if_present_tx` — синхронизирует `_guanxi_dispatch_meta.generation`
+  через `dispatch::advance_generation_tx` в той же транзакции при `Rollback` и `BootBegin` в
+  `RestoreHandler` (если таблицы `dispatch` созданы) и отклоняет частичную схему или ситуацию,
+  когда поколение `dispatch` опережает эпоху `restore`.
+- `EpochCheckedDispatchGuard` — адаптер `DispatchGuard`, переиспользующий то же чтение эпохи и
+  проверяющий `dispatch_events.generation == active_epoch` в `verify_attempt`,
+  `mark_possible_send` и `check_coverage`; `confirm_usage` и `cancel_reservation` остаются
+  делегированными, чтобы уже начатые доставки можно было рассчитать или сверить после отката и
+  закрытого допуска.
+
+В `crates/guanxid/src/storage/restore/epoch_link_tests.rs` собраны сквозные тесты на реальных
+`storage::atomic`, `budgets`, `trust`, `grants`, `finalgate`, `dispatch`, `restore` и
+`PolicyStore`/Cedar поверх одного SQLCipher `ProfileWriter`:
+`abba_rejects_old_epoch_consent_preserves_revocation_block_and_cedar_across_reopen`
+(включая выдачу действующего гранта до отзыва, отзыв на `PolicyStore` и в SQLCipher и раздельные
+проверки обоих после переоткрытия),
+`dispatch_blocks_old_epoch_preserves_unknown_reconcile_and_accounting_across_reopen`
+(включая неначатое и неопределённое события, повторный `ACK`, сверку, учёт и раздельные проверки
+отзыва на `PolicyStore` и в SQLCipher после переоткрытия),
+`missing_or_partial_restore_migration_cannot_bypass_epoch_gate` и
+`queued_rollback_lt_1s_halts_old_epoch_finalgate_and_dispatch`.
+
+Граница текущей копии: транспорт `#109`, новый `DispatchGuard` из `#107`, внешний
+`emergency_block` и канал `Stop`, интерфейс Tauri/плагины, подписанный аварийный экран и
+подписанный слой TUF/Keychain находятся вне этих изменений. Приведённые выше замеры относятся к
+ранее опубликованному прогону на ревизии `3761f19b540b1e05630afb1af2411f8f42f19366` и не
+пересчитывались; отдельные замеры для `epoch_link` в документе не приводятся.
