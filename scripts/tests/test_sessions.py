@@ -174,6 +174,41 @@ def _parse_int_product(expr: str) -> int:
     return total
 
 
+_BASELINE_V0_9_ERROR_CODES: dict[str, int] = {
+    "PARSE_ERROR": -32700, "INVALID_REQUEST": -32600, "METHOD_NOT_FOUND": -32601, "INVALID_PARAMS": -32602,
+    "INTERNAL_ERROR": -32603, "POLICY_DENIED": -32001, "GOVERNOR_PAUSED": -32002, "FENCING_CONFLICT": -32003,
+    "INVALID_VAULT_REF": -32004, "BANK_CARD_DENY": -32005, "NOT_FOUND": -32006, "CAPACITY_LIMIT_EXCEEDED": -32007,
+}
+_OPT_IN_REPLAY_ERROR = ("IDEMPOTENCY_CONFLICT", -32008, "rpc_replay_v1")
+_CAP = "RPC_REPLAY_V1_CAPABILITY"
+_DECL_RE = re.compile(r"^[ \t]*pub\s+const\s+(\w+)\s*:\s*(?:Self|RpcErrorCode)\s*=", re.M)
+_PAIR_RE = re.compile(r"^[ \t]*pub\s+const\s+(\w+)\s*:\s*(?:Self|RpcErrorCode)\s*=\s*"
+                      r"(?:Self|RpcErrorCode)\s*\(\s*(-?\d+)\s*\)\s*;", re.M)
+_USE_RE = re.compile(r"^[ \t]*pub\s+use\s+replay\s*::\s*(?:\{([^}]*)\}|([A-Za-z_]\w*))\s*;", re.M)
+_CAP_RE = re.compile(r'^[ \t]*pub\s+const\s+RPC_REPLAY_V1_CAPABILITY\s*:\s*&str\s*=\s*"([^"]*)"\s*;', re.M)
+
+
+def _validate_v0_9_error_constant_sources(rpc_mod: str, replay_rs: str | None) -> tuple[dict[str, int], bool]:
+    names = _DECL_RE.findall(rpc_mod)
+    pairs = [(name, int(code)) for name, code in _PAIR_RE.findall(rpc_mod)]
+    if len(names) != len(pairs):
+        raise AssertionError(f"unrecognized RpcErrorCode declaration(s): {names}")
+    opt_in_name, opt_in_code, capability = _OPT_IN_REPLAY_ERROR
+    has_opt_in = opt_in_name in dict(pairs)
+    expected = {**_BASELINE_V0_9_ERROR_CODES, **({opt_in_name: opt_in_code} if has_opt_in else {})}
+    if sorted(pairs) != sorted(expected.items()):
+        raise AssertionError(f"unexpected RpcErrorCode constants: {sorted(pairs)}")
+    exports = [e.strip() for b, d in _USE_RE.findall(rpc_mod) for e in (b or d).split(",")]
+    mods = re.findall(r"^[ \t]*mod\s+replay\s*;", rpc_mod, re.M)
+    caps = _CAP_RE.findall(replay_rs or "")
+    mentions = [e for e in exports if _CAP in e]
+    flags = (has_opt_in, len(mods) == 1, mentions == [_CAP], caps == [capability])
+    present = (has_opt_in, mods, exports, re.findall(r"^[ \t]*(?:pub\s+)?(?:const|static)\s+RPC_REPLAY_V1_CAPABILITY\b", replay_rs or "", re.M))
+    if any(present) and not all(flags):
+        raise AssertionError(f"incomplete rpc_replay_v1 opt-in declaration: {flags}")
+    return dict(pairs), has_opt_in
+
+
 def _session_sort_key(session: dict[str, Any]) -> tuple[int, int, int, int, str]:
     eff_ts = (
         session["display_date_ms"]
@@ -2448,10 +2483,15 @@ class TestSessionsRepoAlignmentAndHygiene(unittest.TestCase):
         )
         self.assertTrue(proposed.isdisjoint(set(ro_actual) | set(mut_actual)))
 
-        err_codes = {int(c) for _, c in re.findall(r"pub const (\w+): Self = Self\((-?\d+)\);", rpc_mod_rs)}
-        self.assertNotIn(-32008, err_codes)
-        for code in (-32001, -32002, -32003, -32006, -32007):
-            self.assertIn(code, err_codes)
+        replay_path = ROOT / "crates" / "guanxi-contract" / "src" / "rpc" / "replay.rs"
+        replay_rs = replay_path.read_text(encoding="utf-8") if replay_path.is_file() else None
+        real_errors, has_replay_v1 = _validate_v0_9_error_constant_sources(rpc_mod_rs, replay_rs)
+        opt_in_name, opt_in_code, _opt_in_gate = _OPT_IN_REPLAY_ERROR
+        self.assertEqual(has_replay_v1, opt_in_name in real_errors)
+        expected_errors = {**_BASELINE_V0_9_ERROR_CODES, **({opt_in_name: opt_in_code} if has_replay_v1 else {})}
+        self.assertEqual(real_errors, expected_errors)
+        self.assertEqual(real_errors["POLICY_DENIED"], -32001)
+        self.assertEqual(real_errors["NOT_FOUND"], -32006)
 
         version_block = _extract_braced_block(dtos_rs, "pub struct VersionResponse")
         self.assertNotIn("capabilities", version_block)
@@ -2517,6 +2557,43 @@ class TestSessionsRepoAlignmentAndHygiene(unittest.TestCase):
         lifecycle_doc = DOCS[0].read_text(encoding="utf-8")
         for field_name in handoff_fields:
             self.assertIn(field_name, lifecycle_doc)
+
+    def test_v0_9_error_constant_opt_in_rule_examples(self) -> None:
+        base = "\n".join(f"    pub const {n}: Self = Self({c});" for n, c in _BASELINE_V0_9_ERROR_CODES.items())
+        name, code, capability = _OPT_IN_REPLAY_ERROR
+        decl = f"    pub const {name}: Self = Self({code});"
+        mod_line, use_line = "    mod replay;\n", f"    pub use replay::{{ReplayReceipt, {_CAP}, ReplayOutcome}};\n"
+        cap_rs = f'pub const {_CAP}: &str = "{capability}";\n'
+        full = base + "\n" + decl + "\n" + mod_line + use_line
+        exp = {**_BASELINE_V0_9_ERROR_CODES, name: code}
+        for label, mod_src, replay_src, expected, opt_in in (
+            ("v0_9", base, None, _BASELINE_V0_9_ERROR_CODES, False),
+            ("v0_9_rpc_alias", base.replace(": Self = Self(", ": RpcErrorCode = RpcErrorCode("), None, _BASELINE_V0_9_ERROR_CODES, False),
+            ("full_97", full, cap_rs, exp, True),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(_validate_v0_9_error_constant_sources(mod_src, replay_src), (expected, opt_in))
+        bad = (
+            ("no_97_policy_denied", base + f"\n    pub const {name}: Self = Self::POLICY_DENIED;", None),
+            ("no_97_underscore", base + f"\n    pub const {name}: Self = Self(-32_008);", None),
+            ("conflict_only", base + "\n" + decl, None),
+            ("capability_only", base + "\n" + mod_line + use_line, cap_rs),
+            ("no_export", base + "\n" + decl + "\n" + mod_line, cap_rs),
+            ("wrong_conflict", full.replace(f"Self({code})", "Self(-32009)"), cap_rs),
+            ("extra_code", base + "\n    pub const EXTRA: Self = Self(-32009);", None),
+            ("extra_alias", base + f"\n    pub const ALT: RpcErrorCode = RpcErrorCode({code});\n" + decl + "\n" + mod_line + use_line, cap_rs),
+            ("duplicate", base + "\n" + decl + "\n" + decl + "\n" + mod_line + use_line, cap_rs),
+            ("corrupt_base", base.replace("Self(-32006)", "Self(-32009)"), None),
+            ("wrong_cap_value", full, cap_rs.replace(capability, "rpc_replay_v2")),
+            ("missing_cap_const", full, None),
+            ("aliased_export", base + "\n" + decl + "\n" + mod_line + f"    pub use replay::{{{_CAP} as CAP}};\n", cap_rs),
+            ("duplicate_export", base + "\n" + decl + "\n" + mod_line + f"    pub use replay::{{{_CAP}, {_CAP}}};\n", cap_rs),
+            ("duplicate_capability", full, cap_rs + cap_rs),
+        )
+        for label, mod_src, replay_src in bad:
+            with self.subTest(label=label):
+                with self.assertRaises(AssertionError):
+                    _validate_v0_9_error_constant_sources(mod_src, replay_src)
 
     def test_fixtures_hygiene_and_p0_p1_separation(self) -> None:
         self.assertEqual(self.lifecycle["_meta"]["priority"], "P0")
