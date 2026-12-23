@@ -89,6 +89,19 @@
 - **`#84` (п. 3.5 [аудита Gate 1](gate1-deep-audit-review-log.md)):** **`Proposed`** ([rpc-replay.md](../architecture/rpc-replay.md)) до `#35`; в `#137` `system.version` (`VersionCapabilitiesResponse` + `rpc_replay_v1`) включён только на активном opt-in `bootstrap v2` (`FLAG_ATOMIC_ENABLE`), `expected_task_version` остаётся внутренним предусловием `#102`.
 - **Наблюдения по нестабильности (б, причина не установлена):** на первом `unit.sh` ревизии `1d832cc` (`#138`) три теста `storage::atomic::tests::` получили `WrongKeyOrNotEncrypted` на разных временных профилях (два следующих `unit.sh` прошли; на том бинарнике `40/40` на `16` потоках, `6/6` на `1`, `12/12` `storage::` на `16`). После правки разрыва канала в `56d9812469d9686e98483f7ed08a8b59a5f7e058` прошли `160/160` на `16` потоках и `80/80` на `32` (`storage::atomic::tests::`); симуляция обрыва после `COMMIT` не заменяет процессные тесты `v2`/`v3`. Разовый сбой `uds_concurrent_stale_socket_startup_serializes_cleanly` при подготовке `#135` отмечен в описании PR.
 
+### Повторная проверка времени жизни тестового профиля
+
+После измерений на дереве `7af17019` в [Linux CI](https://github.com/essmohvalova/Guanxi/actions/runs/51463163900/job/159033477244)
+на `ff6e46b` один из 203 тестов библиотеки вернул `AlreadyOwned` при создании временного профиля.
+В `TestEnv` каталог удалялся до закрытия сервиса. Связь между порядком очистки и конкретным отказом в CI пока не доказана.
+
+В `f15ac1b5b651d997fc631faafc1512429d69dbc1` сервис и потоки теста завершаются до удаления каталога.
+Относительно измеренного кода изменился только `crates/guanxid/src/storage/finalgate/tests.rs`.
+На том же Mac с этой правкой прошли 40 из 40 повторов `storage::finalgate::tests` на 16 потоках
+и ещё 40 из 40 на 32 потоках. Для повтора взять исполняемый файл из вывода
+`cargo test --locked --no-run --message-format json -p guanxid --lib`, передать ему фильтр
+`storage::finalgate::tests` и `--test-threads=16` либо `--test-threads=32`.
+
 ## 5. Внешние границы вне `#32` и владельцы передачи из `#110`
 
 | Этап / задача | Граница (не входит в закрытие `#32`) | Владелец |
