@@ -24,7 +24,7 @@ use crate::storage::budgets::{
 };
 use crate::storage::grants::{AdmittedGrant, PolicyBinding, TrustedActorBinding};
 use crate::storage::trust::TRUST_METHOD_USE;
-use crate::storage::{OperationKey, ProfileId};
+use crate::storage::{OperationKey, ProfileId, StorageError};
 
 const REDACTED: &str = "[REDACTED]";
 const ACTION_DIGEST_DOMAIN: &[u8] = b"guanxi.finalgate.action.v1\0";
@@ -697,37 +697,32 @@ pub(crate) fn usage_to_envelope(usage: BudgetUsage) -> Result<BudgetEnvelope, Fi
     Ok(env)
 }
 
-/// Builds a `TrustedBudgetContext` directly from the verified action, binding, and
-/// `admitted.chain_limits()` / `admitted.chain_sha256()`.
+/// Builds a `TrustedBudgetContext` and binds it to the freshly admitted `#104` grant chain
+/// through [`budgets::bind_admitted_grant`] (`#105`).
 ///
-/// Next pass (`#105` integration): replace final reconciliation with
-/// `budgets::bind_admitted_grant(context, &admitted)`.
+/// Passes an empty `grants` list so `#105` populates and validates the full ancestor chain from
+/// `admitted.chain_limits()`, uses canonical `"{generation}:{bundle_sha256}"` policy labeling,
+/// feeds request-side identity/actor/policy/tariff/source facts for real parity verification, and
+/// enforces `#106`-owned `binding_id` and `binding_version` checks.
 pub(crate) fn build_trusted_budget_context(
     req: &FinalAdmissionRequest,
     binding: &DomainTrustBinding,
     admitted: &AdmittedGrant,
 ) -> Result<TrustedBudgetContext, FinalDenyCode> {
+    if binding.binding_id != req.binding_id
+        || req.expected_binding_version == 0
+        || !is_js_safe_u64(req.expected_binding_version)
+    {
+        return Err(FinalDenyCode::HmacOrBindingInvalid);
+    }
     let Some(binding_limit) = binding.max_budget else {
         return Err(FinalDenyCode::BudgetExceeded);
     };
-    let grants = admitted
-        .chain_limits()
-        .iter()
-        .map(|limit| budgets::TrustedGrant {
-            grant_id: limit.grant_id.clone(),
-            grant_version: limit.grant_version,
-            limit: limit.limit,
-            started_at_ms: limit.started_at_ms,
-            expires_at_ms: limit.expires_at_ms,
-        })
-        .collect();
-    let actor = admitted.binding();
     let policy_label = format!(
-        "gen:{}:{}",
-        admitted.policy().generation,
-        admitted.policy().bundle_sha256
+        "{}:{}",
+        req.expected_policy.generation, req.expected_policy.bundle_sha256
     );
-    Ok(TrustedBudgetContext {
+    let context = TrustedBudgetContext {
         owner_id: req.channel.owner.user_id.clone(),
         profile_id: req.channel.profile_id.as_str().to_owned(),
         authority_revision: req.authority_revision,
@@ -736,25 +731,25 @@ pub(crate) fn build_trusted_budget_context(
         params_schema_version: 1,
         canonical_payload_sha256: admitted.action_sha256().to_owned(),
         action: TrustedAdmittedAction {
-            grant_id: admitted.grant_id().to_owned(),
-            grant_version: admitted.grant_version(),
-            action_id: admitted.action_id().to_owned(),
+            grant_id: req.grant_id.clone(),
+            grant_version: req.expected_grant_version,
+            action_id: req.action_id.clone(),
             action_sha256: admitted.action_sha256().to_owned(),
             target_digest: admitted.target_digest().to_owned(),
             policy: policy_label,
             chain_sha256: admitted.chain_sha256(),
             actor: BudgetActorBinding {
-                owner_user_id: actor.owner_user_id.clone(),
-                profile_id: actor.profile_id.clone(),
-                task_id: actor.task_id.clone(),
-                session_id: actor.session_id.clone(),
-                executor_id: actor.executor_id.clone(),
-                executor_version: actor.executor_version.clone(),
-                artifact_sha256: actor.artifact_sha256.clone(),
+                owner_user_id: req.channel.actor.owner_user_id.clone(),
+                profile_id: req.channel.actor.profile_id.clone(),
+                task_id: req.channel.actor.task_id.clone(),
+                session_id: req.channel.actor.session_id.clone(),
+                executor_id: req.channel.actor.executor_id.clone(),
+                executor_version: req.channel.actor.executor_version.clone(),
+                artifact_sha256: req.channel.actor.artifact_sha256.clone(),
             },
         },
         source: req.source.clone(),
-        grants,
+        grants: Vec::new(),
         binding: Some(TrustedBinding {
             binding_id: binding.binding_id.clone(),
             binding_version: req.expected_binding_version,
@@ -765,7 +760,60 @@ pub(crate) fn build_trusted_budget_context(
         }),
         tariff: req.tariff.clone(),
         revoked: binding.revoked,
-    })
+    };
+    budgets::bind_admitted_grant(context, admitted).map_err(map_bind_error)
+}
+
+fn map_bind_error(err: StorageError) -> FinalDenyCode {
+    match err {
+        StorageError::TransactionFailed(msg) => match msg.as_str() {
+            "budget invariant: context binding is revoked" => FinalDenyCode::Revoked,
+            "budget invariant: context scope does not match admitted actor"
+            | "budget invariant: context actor does not match admitted actor"
+            | "budget invariant: trusted actor binding does not match scope owner/profile" => {
+                FinalDenyCode::OwnerOrChannelMismatch
+            }
+            "budget invariant: admitted policy binding is invalid" => {
+                FinalDenyCode::PolicyMismatchOrFault
+            }
+            "budget invariant: context tariff max_price does not match admitted requested_budget"
+            | "budget invariant: context tariff max_price does not match admitted domain budget" => {
+                FinalDenyCode::BudgetMismatch
+            }
+            "budget invariant: context binding does not match admitted domain binding"
+            | "budget invariant: context binding is required for admitted domain action"
+            | "budget invariant: context binding is not allowed for non-domain admission" => {
+                FinalDenyCode::HmacOrBindingInvalid
+            }
+            "budget invariant: budget dimension exceeds MAX_SAFE_JS_INT"
+            | "budget invariant: grant widens its ancestor budget"
+            | "budget invariant: too many budget accounts in request" => {
+                FinalDenyCode::BudgetExceeded
+            }
+            "budget invariant: grant extends its ancestor expiry"
+            | "budget invariant: grant starts before its ancestor"
+            | "budget invariant: grant starts at or after its ancestor deadline"
+            | "budget invariant: started_at_ms exceeds MAX_SAFE_JS_INT"
+            | "budget invariant: expires_at_ms exceeds MAX_SAFE_JS_INT"
+            | "budget invariant: expires_at_ms must be greater than started_at_ms"
+            | "budget invariant: wall-time deadline overflow"
+            | "budget invariant: wall-time deadline exceeds MAX_SAFE_JS_INT" => {
+                FinalDenyCode::DeadlineExpired
+            }
+            "budget invariant: context action does not match admitted grant"
+            | "budget invariant: context grants do not match admitted grant chain"
+            | "budget invariant: admitted grant chain length is outside the allowed bound"
+            | "budget invariant: grant chain length is outside the allowed bound"
+            | "budget invariant: admitted grant version must be >= 1"
+            | "budget invariant: admitted chain_sha256 must be non-zero"
+            | "budget invariant: admitted chain grant version must be >= 1"
+            | "budget invariant: admitted grant chain tail mismatch" => {
+                FinalDenyCode::GrantDenied
+            }
+            _ => FinalDenyCode::BudgetMismatch,
+        },
+        _ => FinalDenyCode::BudgetMismatch,
+    }
 }
 
 fn write_opt_str(w: &mut CanonicalWriter, value: Option<&str>) {

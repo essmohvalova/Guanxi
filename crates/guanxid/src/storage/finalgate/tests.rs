@@ -2480,3 +2480,255 @@ fn test_env_assigns_unique_profile_ids_while_storage_enforces_already_owned() {
     ));
     assert_eq!(exec.count(), 2);
 }
+
+#[test]
+fn h3_bind_admitted_grant_integration_and_substitutions() {
+    let mut env = TestEnv::new(
+        "h3-bind-105",
+        EnvOpts {
+            seed_children: vec![("grant-child-a", "exec-child-a")],
+            ..EnvOpts::default()
+        },
+    );
+    let exec = RecordingExecutor::new();
+    let mut dispatch_req = env.base_request("op-bind-dispatch", "GET", "/reports", 3);
+    dispatch_req.grant_id = "grant-child-a".to_owned();
+    dispatch_req.channel.actor = actor_binding(env.profile_id.as_str(), "exec-child-a");
+    assert!(matches!(
+        env.service()
+            .admit_and_dispatch(dispatch_req, env.freshness(), &exec),
+        FinalAdmissionOutcome::Delivered { .. }
+    ));
+    assert_eq!(exec.count(), 1);
+
+    let hmac_key = DestinationTrustHmacKey::from_raw_bytes([HMAC_KEY_BYTE; 32]).unwrap();
+    let mut storage = env.shutdown_and_reopen();
+    let expected_policy = format!("{}:{}", env.policy.generation, env.policy.bundle_sha256);
+    let persisted_policy = storage
+        .with_transaction(|tx| {
+            let row = tx.query_row(
+                "SELECT policy FROM _guanxi_budget_reservations WHERE profile_id = ?1 AND owner_id = ?2 AND method = ?3 AND operation_key = ?4;",
+                &[
+                    SqlValue::Text(env.profile_id.as_str().to_owned()),
+                    SqlValue::Text(OWNER_USER.to_owned()),
+                    SqlValue::Text(TRUST_METHOD_USE.to_owned()),
+                    SqlValue::Text("op-bind-dispatch".to_owned()),
+                ],
+            )?;
+            Ok(row.get_text(0)?.to_owned())
+        })
+        .expect("read persisted policy");
+    assert_eq!(persisted_policy, expected_policy);
+
+    let mut direct_req = env.base_request("op-bind-direct", "GET", "/reports", 2);
+    direct_req.grant_id = "grant-child-a".to_owned();
+    direct_req.channel.actor = actor_binding(env.profile_id.as_str(), "exec-child-a");
+    storage
+        .with_transaction(|tx| {
+            let validated = super::validate_request_facts(&direct_req, T0).unwrap();
+            let trust_ctx = crate::storage::atomic::TrustedContext::new(
+                direct_req.channel.owner.user_id.clone(),
+                direct_req.channel.profile_id.clone(),
+                direct_req.authority_revision,
+            )
+            .unwrap();
+            let lookup = OperationLookup {
+                owner_id: direct_req.channel.owner.user_id.clone(),
+                profile_id: direct_req.channel.profile_id.as_str().to_owned(),
+                method: TRUST_METHOD_USE.to_owned(),
+                operation_key: direct_req.operation_key.as_str().to_owned(),
+            };
+            let used = budgets::binding_usage_excluding_self(tx, &lookup, &direct_req.binding_id)?;
+            let cumulative_spent = super::usage_to_envelope(used).unwrap();
+            let trust_access = trust::TrustAccessContext {
+                ctx: &trust_ctx,
+                owner: &direct_req.channel.owner,
+                profile_id: &direct_req.channel.profile_id,
+            };
+            let binding_rec = trust::verify_domain_binding_record(
+                tx,
+                &trust_access,
+                &hmac_key,
+                &trust::DestinationTrustAccessRequest {
+                    binding_id: direct_req.binding_id.clone(),
+                    expected_version: direct_req.expected_binding_version,
+                    dispatch: validated.dispatch.clone(),
+                    effective_taint: validated.effective_taint,
+                    cumulative_spent,
+                    active_policy_sha256: direct_req.expected_policy.bundle_sha256.clone(),
+                    now_ms: T0,
+                },
+                env.freshness(),
+            )?;
+            let authorizer = Arc::new(crate::authorization::CedarAuthorizer::new(
+                Arc::clone(&env.policy_store),
+                Arc::new(InMemoryAuditSink::new(16)),
+            ));
+            let admitted = grants::admit_grant_action_with_domain(
+                tx,
+                &authorizer,
+                &grants::TrustedActionRequest {
+                    binding: direct_req.channel.actor.clone(),
+                    membership_revision: direct_req.channel.owner.membership_revision,
+                    grant_id: direct_req.grant_id.clone(),
+                    grant_version: direct_req.expected_grant_version,
+                    action_id: direct_req.action_id.clone(),
+                    action_class: ActionClass::ExternalWrite,
+                    required_trust: direct_req.expected.required_trust,
+                    target_resource: validated.target_resource.clone(),
+                    trusted_target_path: None,
+                    trusted_worktree_root: None,
+                    file_intent: None,
+                    egress_zone: EgressZone::AllowlistedExternal,
+                    taint_level: validated.effective_taint,
+                    web_tainted: direct_req.expected.web_tainted
+                        || validated.effective_taint != TaintLevel::CleanUserIntent,
+                    sensitivity_class: Some(validated.sensitivity_class),
+                    target_origin: Some(validated.dispatch.target_origin.clone()),
+                    vault_refs: direct_req.prepared.vault_refs.clone(),
+                    is_owner_local: direct_req.channel.owner.is_owner_local,
+                    peer_id: direct_req.channel.owner.peer_id.clone(),
+                    requested_budget: Some(direct_req.request_budget),
+                    action_sha256: validated.action_sha256.clone(),
+                },
+                &direct_req.expected_policy,
+                T0,
+                Some((&binding_rec, &validated.dispatch)),
+            )?;
+
+            let bound =
+                super::build_trusted_budget_context(&direct_req, &binding_rec.binding, &admitted)
+                    .expect("bind_admitted_grant succeeds for exact facts");
+            assert_eq!(bound.action.policy, expected_policy);
+            assert_eq!(bound.grants.len(), 2);
+            assert_eq!(bound.grants[0].grant_id, ROOT_GRANT_ID);
+            assert_eq!(bound.grants[1].grant_id, "grant-child-a");
+            assert_eq!(bound.tariff.max_price, direct_req.request_budget);
+            assert_eq!(
+                bound.binding.as_ref().unwrap().binding_version,
+                direct_req.expected_binding_version
+            );
+
+            let mut wrong_req_binding = direct_req.clone();
+            wrong_req_binding.binding_id = "other-binding".to_owned();
+            assert_eq!(
+                super::build_trusted_budget_context(
+                    &wrong_req_binding,
+                    &binding_rec.binding,
+                    &admitted,
+                ),
+                Err(FinalDenyCode::HmacOrBindingInvalid)
+            );
+
+            let mut zero_binding_ver = direct_req.clone();
+            zero_binding_ver.expected_binding_version = 0;
+            assert_eq!(
+                super::build_trusted_budget_context(
+                    &zero_binding_ver,
+                    &binding_rec.binding,
+                    &admitted,
+                ),
+                Err(FinalDenyCode::HmacOrBindingInvalid)
+            );
+
+            let mut revoked_binding = binding_rec.binding.clone();
+            revoked_binding.revoked = true;
+            assert_eq!(
+                super::build_trusted_budget_context(&direct_req, &revoked_binding, &admitted),
+                Err(FinalDenyCode::Revoked)
+            );
+
+            let mut no_binding_budget = binding_rec.binding.clone();
+            no_binding_budget.max_budget = None;
+            assert_eq!(
+                super::build_trusted_budget_context(&direct_req, &no_binding_budget, &admitted),
+                Err(FinalDenyCode::BudgetExceeded)
+            );
+
+            let mut widened_binding = binding_rec.binding.clone();
+            widened_binding.max_budget = Some(budget(11, 100, 60_000, 10));
+            assert_eq!(
+                super::build_trusted_budget_context(&direct_req, &widened_binding, &admitted),
+                Err(FinalDenyCode::HmacOrBindingInvalid)
+            );
+
+            let mut shifted_expiry = binding_rec.binding.clone();
+            shifted_expiry.expires_at_ms = Some(T0 + HOUR_MS + 1);
+            assert_eq!(
+                super::build_trusted_budget_context(&direct_req, &shifted_expiry, &admitted),
+                Err(FinalDenyCode::HmacOrBindingInvalid)
+            );
+
+            let mut shifted_verified = binding_rec.binding.clone();
+            shifted_verified.verified_at_ms = T0 + 1;
+            assert_eq!(
+                super::build_trusted_budget_context(&direct_req, &shifted_verified, &admitted),
+                Err(FinalDenyCode::HmacOrBindingInvalid)
+            );
+
+            let mut wrong_price = direct_req.clone();
+            wrong_price.tariff.max_price = budget(4, 10, 1_000, 1);
+            assert_eq!(
+                super::build_trusted_budget_context(&wrong_price, &binding_rec.binding, &admitted),
+                Err(FinalDenyCode::BudgetMismatch)
+            );
+
+            let mut wrong_policy = direct_req.clone();
+            wrong_policy.expected_policy.generation += 1;
+            assert_eq!(
+                super::build_trusted_budget_context(&wrong_policy, &binding_rec.binding, &admitted),
+                Err(FinalDenyCode::GrantDenied)
+            );
+
+            let mut wrong_actor = direct_req.clone();
+            wrong_actor.channel.actor.executor_version = "9.9.9".to_owned();
+            assert_eq!(
+                super::build_trusted_budget_context(&wrong_actor, &binding_rec.binding, &admitted),
+                Err(FinalDenyCode::OwnerOrChannelMismatch)
+            );
+
+            let mut wrong_grant = direct_req.clone();
+            wrong_grant.grant_id = "grant-other".to_owned();
+            assert_eq!(
+                super::build_trusted_budget_context(&wrong_grant, &binding_rec.binding, &admitted),
+                Err(FinalDenyCode::GrantDenied)
+            );
+
+            let mut narrow_source = direct_req.clone();
+            narrow_source.source.limit = budget(50, 1_000, 120_000, 100);
+            assert_eq!(
+                super::build_trusted_budget_context(
+                    &narrow_source,
+                    &binding_rec.binding,
+                    &admitted,
+                ),
+                Err(FinalDenyCode::BudgetExceeded)
+            );
+
+            let mut late_source = direct_req.clone();
+            late_source.source.started_at_ms = T0 + 1;
+            assert_eq!(
+                super::build_trusted_budget_context(&late_source, &binding_rec.binding, &admitted),
+                Err(FinalDenyCode::DeadlineExpired)
+            );
+
+            Ok(())
+        })
+        .expect("bind_admitted_grant integration checks");
+
+    let no_reserve = storage
+        .with_transaction(|tx| {
+            budgets::reservation_status(
+                tx,
+                &OperationLookup {
+                    owner_id: OWNER_USER.to_owned(),
+                    profile_id: env.profile_id.as_str().to_owned(),
+                    method: TRUST_METHOD_USE.to_owned(),
+                    operation_key: "op-bind-direct".to_owned(),
+                },
+            )
+        })
+        .expect("lookup direct key");
+    assert!(no_reserve.is_none());
+    assert_eq!(exec.count(), 1);
+}
