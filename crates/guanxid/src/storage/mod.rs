@@ -27,6 +27,7 @@
 mod allocator;
 mod guard;
 mod key;
+mod writer;
 
 use std::ffi::{c_char, c_int, CStr};
 use std::fs::{self, File, OpenOptions};
@@ -47,6 +48,23 @@ pub use self::key::{
     OpenMode, ProfileId, ProfileResolver, ResolvedProfile, StorageBuildInfo, StorageConfig,
     StorageError, StorageKey, SynchronousMode, DEFAULT_CACHE_SIZE_KIB, DEFAULT_SCHEMA_VERSION,
     DEFAULT_WAL_AUTOCHECKPOINT_PAGES, MAX_PROFILE_ID_LEN, MIN_CACHE_SIZE_KIB,
+};
+pub use self::writer::{
+    AdmissionGate, AdmissionGateSnapshot, AdmissionPermit, CancelReason, CancelResult,
+    ClassMetricsSnapshot, CoalesceKey, CoalescePolicy, GatePhase, OperationKey, OrderingKey,
+    PreAdmissionMetrics, ProfileTxHandler, ProfileWriter, QueueError, QueueMetricsSnapshot,
+    SourceId, SubmitHandle, SubmitOutcome, UncertaintyReason, WorkClass, WorkSpec, WriterCommand,
+    WriterConfig, WriterHandle, DEFAULT_BACKGROUND_MAX_BYTES, DEFAULT_BACKGROUND_MAX_COMMANDS,
+    DEFAULT_CONTROL_RESERVE_BYTES, DEFAULT_CONTROL_RESERVE_COMMANDS,
+    DEFAULT_DELIVERY_ASSIGN_MAX_BYTES, DEFAULT_DELIVERY_ASSIGN_MAX_COMMANDS,
+    DEFAULT_MAX_PENDING_WAITERS, DEFAULT_MAX_SOURCES, DEFAULT_METRICS_WINDOW_SAMPLES,
+    DEFAULT_NEW_COMMAND_MAX_BYTES, DEFAULT_NEW_COMMAND_MAX_COMMANDS, DEFAULT_NORMAL_MAX_BYTES,
+    DEFAULT_NORMAL_MAX_COMMANDS, DEFAULT_PER_SOURCE_CONTROL_MAX_BYTES,
+    DEFAULT_PER_SOURCE_CONTROL_MAX_COMMANDS, DEFAULT_PER_SOURCE_NORMAL_MAX_BYTES,
+    DEFAULT_PER_SOURCE_NORMAL_MAX_COMMANDS, DEFAULT_PER_SOURCE_SETTLEMENT_MAX_BYTES,
+    DEFAULT_PER_SOURCE_SETTLEMENT_MAX_COMMANDS, DEFAULT_SETTLEMENT_RESERVE_BYTES,
+    DEFAULT_SETTLEMENT_RESERVE_COMMANDS, ENTRY_OVERHEAD_BYTES, MAX_WRITER_ID_LEN,
+    WAITER_SLOT_BYTES, WORK_CLASS_COUNT,
 };
 
 use self::guard::{ensure_private_parent_dir, sidecar_path, OwnerGuard};
