@@ -46,8 +46,8 @@
         "storage_isolation": "separate_sqlcipher_file",
         "default_session_visibility": "personal",
         "default_project_id": null,
-        "active_build_id": "build-A",
-        "build_epoch": 1
+        "active_generation_id": "build-A",
+        "generation_epoch": 1
       },
       {
         "profile_id": "prof-alice-work",
@@ -56,8 +56,8 @@
         "storage_isolation": "separate_sqlcipher_file",
         "default_session_visibility": "personal",
         "default_project_id": null,
-        "active_build_id": "build-A",
-        "build_epoch": 1
+        "active_generation_id": "build-A",
+        "generation_epoch": 1
       }
     ],
     "devices": [

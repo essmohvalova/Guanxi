@@ -621,40 +621,46 @@
       "kind": "proposed_envelope_example",
       "build_history": [
         {
-          "build_id": "build-A",
-          "build_epoch": 1,
-          "permission_revision": 2
+          "generation_id": "build-A",
+          "generation_epoch": 1,
+          "permission_revision": 2,
+          "revocation_epoch": 1
         },
         {
-          "build_id": "build-B",
-          "build_epoch": 2,
+          "generation_id": "build-B",
+          "generation_epoch": 2,
           "permission_revision": 3,
+          "revocation_epoch": 2,
           "event": "source_acl_and_share_revoked_on_build_b"
         },
         {
-          "build_id": "build-A",
-          "build_epoch": 3,
-          "permission_revision": 3
+          "generation_id": "build-A",
+          "generation_epoch": 3,
+          "permission_revision": 3,
+          "revocation_epoch": 2
         }
       ],
       "request": {
         "jsonrpc": "2.0",
         "id": "scn-12",
-        "method": "profile.rollback_build",
+        "method": "profile.switch_build",
         "params": {
           "profile_id": "prof-alice-work",
-          "target_build_id": "build-A",
-          "expected_build_epoch": 2,
-          "operation_key": "op-rollback-work-01"
+          "expected_generation_id": "build-B",
+          "expected_epoch": 2,
+          "target_generation_id": "build-A",
+          "operation_key": "op-rollback-work-01",
+          "params_schema_version": "v1"
         }
       },
       "response": {
         "jsonrpc": "2.0",
         "id": "scn-12",
         "result": {
-          "active_build_id": "build-A",
-          "build_epoch": 3,
+          "active_generation_id": "build-A",
+          "generation_epoch": 3,
           "permission_revision": 3,
+          "revocation_epoch": 2,
           "revoked_grant_restored": false,
           "old_subscription_restored": false,
           "applied_decisions_replayed": false,
@@ -663,8 +669,10 @@
         }
       },
       "assertions": {
-        "build_epoch_monotonic": true,
+        "generation_epoch_monotonic": true,
         "permission_revision_monotonic": true,
+        "revocation_epoch_monotonic": true,
+        "revocation_epoch_checked_on_replay": true,
         "revoked_access_restored": false
       }
     },
@@ -750,9 +758,9 @@
       "must_never_resurrect": ["stale_in_flight_response_in_new_profile", "cross_profile_data_merge"]
     },
     "build_rollback_a_b_a": {
-      "preserved": ["journal_audit", "billing_ledger", "current_policy", "revocations", "budgets", "applied_decisions", "permission_revision"],
+      "preserved": ["journal_audit", "billing_ledger", "current_policy", "revocations", "budgets", "applied_decisions", "permission_revision", "revocation_epoch"],
       "invalidated_or_cleared": ["stale_ui_subscriptions", "old_build_admits"],
-      "monotonic_counters": ["build_epoch", "permission_revision"],
+      "monotonic_counters": ["generation_epoch", "permission_revision", "revocation_epoch"],
       "must_never_resurrect": ["revoked_grants", "old_subscriptions", "replayed_decisions", "paid_effects"]
     }
   },
@@ -776,18 +784,18 @@
       },
       {
         "module": "vault_ipc",
-        "proposed_fields": ["subject_binding", "allowed_profile_ids", "active_profile_id", "storage_isolation", "default_session_visibility", "default_project_id", "approver_subject_id", "permission_revision", "active_build_id", "build_epoch"],
+        "proposed_fields": ["subject_binding", "subject_id", "allowed_profile_ids", "active_profile_id", "storage_isolation", "default_session_visibility", "default_project_id", "approver_subject_id", "permission_revision"],
         "change_kind": "additive_server_side_binding_plus_optional_fields",
         "n_minus_1_old_client": "trusted IpcPeerIdentity allows single unambiguous local profile only; ambiguous => POLICY_DENIED",
         "n_minus_1_old_server": "v0.9.0 ignores unknown fields (no deny_unknown_fields); sender/version-gate blocks multi-profile delegation to an old node; TOFU stays OwnerLocalOnly",
-        "missing_field_default": "OwnerLocalOnly; reject ambiguous profile; monotonic build_epoch"
+        "missing_field_default": "OwnerLocalOnly; reject ambiguous profile"
       },
       {
         "module": "governor",
-        "proposed_fields": ["requested_by_subject_id", "profile_id", "scope"],
+        "proposed_fields": ["requested_by_subject_id", "profile_id", "stop_scope"],
         "change_kind": "additive_optional_serde_default",
         "n_minus_1_old_client": "PAUSE ALL stays owner-local over trusted IPC",
-        "n_minus_1_old_server": "v0.9.0 ignores unknown fields (no deny_unknown_fields); sender/version-gate must not assume scoped pause filtering on an old node; gate SLA <50ms preserved",
+        "n_minus_1_old_server": "v0.9.0 ignores unknown fields (no deny_unknown_fields); sender/version-gate must not assume stop_scope filtering on an old node; gate SLA <50ms preserved",
         "missing_field_default": "owner_local_only"
       },
       {
@@ -808,11 +816,11 @@
       },
       {
         "module": "mesh_ops",
-        "proposed_fields": ["owner_user_id", "profile_id", "project_id", "run_id", "device_id", "verification_state", "device_bindings", "cross_node_key", "permission_revision", "revoked_grant_ids"],
+        "proposed_fields": ["owner_user_id", "profile_id", "project_id", "run_id", "device_id", "verification_state", "device_bindings", "cross_node_key", "permission_revision", "revoked_grant_ids", "active_generation_id", "generation_id", "generation_epoch", "expected_generation_id", "expected_epoch", "target_generation_id", "build_digest_sha256", "revoked_build_digests", "global_revoked_build_digests"],
         "change_kind": "additive_optional_serde_default",
         "n_minus_1_old_client": "ignores new scope fields; old cursor rejected on stale revision",
-        "n_minus_1_old_server": "v0.9.0 ignores unknown fields (no deny_unknown_fields); sender/version-gate blocks cross-node dangerous effects or owner-scoped quotas on an old node lacking support",
-        "missing_field_default": "LocalSingleNode; no guest access"
+        "n_minus_1_old_server": "v0.9.0 ignores unknown fields (no deny_unknown_fields); sender/version-gate blocks cross-node dangerous effects, owner-scoped quotas, or profile.switch_build CAS on an old node lacking support",
+        "missing_field_default": "LocalSingleNode; no guest access; monotonic generation_epoch"
       },
       {
         "module": "memory_otel",
@@ -834,9 +842,10 @@
     "transport_helpers": [
       {
         "module": "rpc",
-        "proposed_fields": ["operation_key", "cursor", "share_id", "effective_context", "target_build_id", "expected_build_epoch"],
+        "proposed_fields": ["operation_key", "params_schema_version", "cursor", "share_id", "effective_context", "expected_generation_id", "expected_epoch", "target_generation_id"],
+        "change_kind": "additive_optional_serde_default",
         "n_minus_1_old_client": "ignores extra fields; mutating retries without operation_key are not auto-replayed",
-        "n_minus_1_old_server": "v0.9.0 ignores unknown fields (no deny_unknown_fields); sender/version-gate blocks relying on operation_key, cursor, share_id, or build rollback CAS on an old node",
+        "n_minus_1_old_server": "v0.9.0 ignores unknown fields (no deny_unknown_fields) and lacks -32008 IDEMPOTENCY_CONFLICT; sender/version-gate blocks relying on operation_key, params_schema_version, cursor, share_id, or profile.switch_build CAS on an old node",
         "missing_field_default": "fail_closed_no_auto_retry_or_missing_scope",
         "note": "Wire envelopes and DTOs; idempotency rules coordinated with #84 and #97."
       },

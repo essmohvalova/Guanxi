@@ -238,8 +238,20 @@
       "reconcile_first": false
     },
     {
+      "id": "rec-emergency-block-blocks-resume-even-valid-pause-epoch",
+      "trigger": "governor_resume_with_valid_pause_epoch_under_emergency_block",
+      "emergency_block": true,
+      "pause_epoch_current": true,
+      "expected_sends": 0,
+      "expected_reason": "emergency_block_active",
+      "clears_emergency_block": false,
+      "auto_resume_tasks": false,
+      "reconcile_first": false
+    },
+    {
       "id": "rec-unchanged-valid-action-reverify",
       "trigger": "valid_decision_unchanged_action",
+      "emergency_block": false,
       "card_action_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
       "current_action_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
       "now_ms": 1798027200000,
@@ -375,7 +387,7 @@
     {
       "screen_id": "pause_done",
       "title": "Пауза выполнена",
-      "state": "governor_paused_phase_leases_parked_remote_status",
+      "state": "governor_paused_emergency_block_phase_leases_parked_remote_status",
       "existing_v0_9_rpcs": [
         "governor.pause_all",
         "governor.snapshot",
@@ -385,14 +397,17 @@
         "system.shutdown"
       ],
       "proposed_v1_additions": [
+        "governor.emergency_stop",
+        "governor.clear_emergency_block",
         "governor.pause_all.pause_epoch",
+        "governor.snapshot.emergency_block",
         "governor.snapshot.phase_reached",
-        "governor.resume.expected_pause_epoch (N-1 object validator replacing validate_no_params_shape)",
+        "governor.resume.expected_pause_epoch (N-1 object validator replacing validate_no_params_shape; never clears emergency_block)",
         "system.health.boot_id",
         "system.shutdown.boot_id"
       ],
       "authoritative_source": "guanxid Resource Governor via independent trusted channel (ADR-0009)",
-      "after_disconnect": "Show unconfirmed state until governor.snapshot and system.health confirm governor_paused (phase_reached is only in PauseAck in v0.9.0; governor.snapshot.phase_reached is proposed); reject resume with stale expected_pause_epoch",
+      "after_disconnect": "Show unconfirmed state until governor.snapshot and system.health confirm governor_paused and emergency_block (phase_reached is only in PauseAck in v0.9.0; governor.snapshot.phase_reached is proposed); governor.resume never clears emergency_block even with a valid expected_pause_epoch (only separate L4 governor.clear_emergency_block clears it, with auto_resume_tasks=false); reject resume with stale expected_pause_epoch",
       "secui_required": false,
       "panel_replaces_secui": false
     }
@@ -427,19 +442,41 @@
       { "wire": "inbox.get", "read_only": true, "proposal": "#91/#35", "in_v0_9": false },
       { "wire": "vault.list_domain_bindings", "read_only": true, "proposal": "#35", "in_v0_9": false },
       { "wire": "vault.grant_domain_binding", "read_only": false, "proposal": "#35", "in_v0_9": false },
-      { "wire": "vault.revoke_domain_binding", "read_only": false, "proposal": "#35", "in_v0_9": false }
+      { "wire": "vault.revoke_domain_binding", "read_only": false, "proposal": "#35", "in_v0_9": false },
+      { "wire": "governor.emergency_stop", "read_only": false, "proposal": "#87/#35", "in_v0_9": false },
+      { "wire": "governor.clear_emergency_block", "read_only": false, "proposal": "#87/#35", "in_v0_9": false }
     ],
     "proposed_error_codes": [
-      { "code": -32008, "name": "IDEMPOTENCY_CONFLICT", "proposal": "#97/#35", "in_v0_9": false }
+      {
+        "code": -32008,
+        "name": "IDEMPOTENCY_CONFLICT",
+        "proposal": "#97/#84/#35",
+        "params_version_field": "params_schema_version",
+        "applies_only_when": "authorized_caller_with_visibility_and_different_payload_or_params_schema_version",
+        "client_version_gate": "rpc_replay_v1",
+        "v0_9_retroactive_change": false,
+        "in_v0_9": false
+      }
     ],
     "receipt_check_examples": {
       "foreign_profile": {
         "error_code": -32006,
         "receipt_state": "absent"
       },
+      "mutating_foreign_profile_switch_build": {
+        "error_code": -32001,
+        "include_receipt_state": false,
+        "checked_before_key_lookup": true
+      },
       "revoked_rights_own_profile": {
         "error_code": -32001,
         "include_receipt_state": false
+      },
+      "authorized_payload_or_schema_conflict": {
+        "error_code": -32008,
+        "params_version_field": "params_schema_version",
+        "requires_capability": "rpc_replay_v1",
+        "in_v0_9": false
       },
       "v0_9_server_missing_method": {
         "error_code": -32601,
@@ -461,10 +498,10 @@
       "health_response_has_phase_reached": false
     },
     "open_decisions_for_issue_35": [
-      "D-A1: operation.get_receipt TTL and receipt_state set across all 14 mutating methods",
+      "D-A1: operation.get_receipt TTL and receipt_state set across all 14 mutating methods; params_schema_version (plural) and proposed -32008 IDEMPOTENCY_CONFLICT (authorized caller only, rpc_replay_v1, v0.9.0 unchanged)",
       "D-A2: inbox.list/inbox.get item schema and removal of raw MemoryEntry.content from T2ProposalQueued",
       "D-A3: concrete L3 vs L4 SecUI flow on Linux/Windows without Swift helper",
-      "D-A4: governor.resume expected_pause_epoch and system.health/shutdown boot_id N-1 compatibility",
+      "D-A4: emergency_block, governor.emergency_stop, governor.clear_emergency_block (L4, auto_resume_tasks=false), governor.resume expected_pause_epoch (never clears emergency_block), and boot_id vs off-volume boot_nonce/db_commit_epoch N-1 compatibility",
       "D-A5: preflight dry-run RPC vs policy.evaluate flag with 0 side effects",
       "D-A6: clock_skew_margin and monotonic wake anchor format",
       "D-A7: budget reservation policy while waiting pre-maybe_sent"
@@ -546,10 +583,27 @@
         "end": "phase_reached committed",
         "denominator": "all pause commands",
         "percentiles_method": "nearest_rank_ceil",
+        "statistic": "max",
         "gate_limit_ms": 50,
+        "gate_strict_lt": true,
         "os_throttle_limit_ms": 200,
+        "os_throttle_strict_lt": true,
+        "drain_limit_ms": 1000,
+        "sidecar_grace_ms": 1500,
         "total_drain_vram_limit_ms": 2000,
+        "total_drain_vram_strict_lt": false,
         "status": "accepted_adr_0009"
+      },
+      {
+        "id": "peer_revoke_c6",
+        "start": "mesh.revoke_peer invoked",
+        "end": "cedar_deny_connection_close_worker_sigkill",
+        "denominator": "all submitted revocations",
+        "percentiles_method": "nearest_rank_ceil",
+        "statistic": "p95",
+        "p95_limit_ms": 500,
+        "strict_lt": true,
+        "status": "accepted_adr_0009_mesh_ops"
       },
       {
         "id": "inbox_card_notification",

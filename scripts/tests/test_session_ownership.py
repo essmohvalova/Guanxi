@@ -1280,24 +1280,34 @@ class TestSessionOwnershipSpec(unittest.TestCase):
         self.assertFalse(dl["assertions"]["artifact_provenance_erased"])
         self.assertFalse(dl["assertions"]["duplicate_decision_applied"])
 
-        # Build rollback A -> B -> A increments build_epoch and preserves revocations/journal/billing.
+        # Build rollback A -> B -> A uses profile.switch_build full CAS, increments generation_epoch,
+        # preserves revocation_epoch/permission_revision, and never restores access.
         rb = scenarios["build_rollback_a_to_b_to_a_does_not_resurrect_access"]
-        epochs = [step["build_epoch"] for step in rb["build_history"]]
+        epochs = [step["generation_epoch"] for step in rb["build_history"]]
         rb_revs = [step["permission_revision"] for step in rb["build_history"]]
+        rb_rev_epochs = [step["revocation_epoch"] for step in rb["build_history"]]
         self.assertEqual(epochs, sorted(epochs))
         self.assertEqual(len(epochs), len(set(epochs)))
         self.assertEqual(rb_revs, [2, 3, 3])
-        self.assertEqual(rb["build_history"][0]["build_id"], rb["build_history"][-1]["build_id"])
+        self.assertEqual(rb_rev_epochs, [1, 2, 2])
+        self.assertEqual(rb["build_history"][0]["generation_id"], rb["build_history"][-1]["generation_id"])
         self.assertEqual(
             rb["build_history"][1]["event"], "source_acl_and_share_revoked_on_build_b"
         )
+        self.assertEqual(rb["request"]["method"], "profile.switch_build")
         rb_params = rb["request"]["params"]
         rb_res = rb["response"]["result"]
-        self.assertEqual(rb_res["active_build_id"], rb_params["target_build_id"])
-        self.assertEqual(rb_res["active_build_id"], rb["build_history"][-1]["build_id"])
-        self.assertGreater(rb_res["build_epoch"], rb_params["expected_build_epoch"])
-        self.assertEqual(rb_res["build_epoch"], epochs[-1])
+        self.assertEqual(rb_params["expected_generation_id"], rb["build_history"][1]["generation_id"])
+        self.assertEqual(rb_params["params_schema_version"], "v1")
+        self.assertEqual(rb_res["active_generation_id"], rb_params["target_generation_id"])
+        self.assertEqual(rb_res["active_generation_id"], rb["build_history"][-1]["generation_id"])
+        self.assertGreater(rb_res["generation_epoch"], rb_params["expected_epoch"])
+        self.assertEqual(rb_res["generation_epoch"], epochs[-1])
         self.assertEqual(rb_res["permission_revision"], 3)
+        self.assertEqual(rb_res["revocation_epoch"], rb_rev_epochs[-1])
+        self.assertTrue(rb["assertions"]["generation_epoch_monotonic"])
+        self.assertTrue(rb["assertions"]["revocation_epoch_monotonic"])
+        self.assertTrue(rb["assertions"]["revocation_epoch_checked_on_replay"])
         self.assertFalse(rb_res["revoked_grant_restored"])
         self.assertFalse(rb_res["old_subscription_restored"])
         self.assertFalse(rb_res["applied_decisions_replayed"])
@@ -1423,7 +1433,7 @@ class TestSessionOwnershipSpec(unittest.TestCase):
         scn12_fields = set(scn12["request"]["params"].keys()) | {
             k
             for k in scn12["response"]["result"].keys()
-            if k in {"active_build_id", "build_epoch", "permission_revision"}
+            if k in {"active_generation_id", "generation_epoch", "permission_revision", "revocation_epoch"}
         }
         msg_author_fields = {"author_subject_id", "author_agent_id"}
         self.assertTrue(msg_author_fields <= {k for m in ent["messages"] for k in m.keys()})
@@ -1463,18 +1473,35 @@ class TestSessionOwnershipSpec(unittest.TestCase):
         self.assertTrue(
             {
                 "subject_binding",
+                "subject_id",
                 "storage_isolation",
                 "default_session_visibility",
                 "default_project_id",
-                "active_build_id",
-                "build_epoch",
             }
             <= modules_by_name["vault_ipc"]
+        )
+        self.assertNotIn("active_build_id", modules_by_name["vault_ipc"])
+        self.assertNotIn("build_epoch", modules_by_name["vault_ipc"])
+        self.assertIn("stop_scope", modules_by_name["governor"])
+        self.assertNotIn("scope", modules_by_name["governor"])
+        self.assertTrue(
+            {
+                "active_generation_id",
+                "generation_id",
+                "generation_epoch",
+                "expected_generation_id",
+                "expected_epoch",
+                "target_generation_id",
+            }
+            <= modules_by_name["mesh_ops"]
         )
         self.assertTrue(
             {"llm_inject_policy", "stderr_visibility"} <= modules_by_name["capability"]
         )
-        self.assertTrue({"target_build_id", "expected_build_epoch"} <= transport_fields)
+        self.assertTrue(
+            {"params_schema_version", "expected_generation_id", "expected_epoch", "target_generation_id"}
+            <= transport_fields
+        )
 
         for required_field in (
             fixture_profile_fields

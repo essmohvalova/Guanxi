@@ -50,11 +50,21 @@ def canonical_build_envelope_sha256(build: dict) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def nearest_rank_percentile(samples: list[float], p: float) -> float:
+def nearest_rank_percentile(samples: list[float], p_num: int, p_den: int = 100) -> float:
     if not samples:
         raise ValueError("percentile requires at least one observation")
+    if (
+        not is_strict_int(p_num)
+        or not is_strict_int(p_den)
+        or p_num <= 0
+        or p_den <= 0
+        or p_num > p_den
+    ):
+        raise ValueError("percentile ratio must satisfy 0 < p_num <= p_den")
     ordered = sorted(samples)
-    rank = max(1, math.ceil(p * len(ordered)))
+    # Exact integer ceiling for ceil(p * N) with 1-based indexing (no binary float drift).
+    rank = (p_num * len(ordered) + p_den - 1) // p_den
+    rank = max(1, min(len(ordered), rank))
     return ordered[rank - 1]
 
 
@@ -70,9 +80,9 @@ def check_latency_threshold(
     if statistic == "max":
         value = max(samples)
     elif statistic == "p95":
-        value = nearest_rank_percentile(samples, 0.95)
+        value = nearest_rank_percentile(samples, 95, 100)
     elif statistic == "p99":
-        value = nearest_rank_percentile(samples, 0.99)
+        value = nearest_rank_percentile(samples, 99, 100)
     else:
         raise ValueError(f"unsupported latency statistic: {statistic}")
     return value < limit_ms if strict_lt else value <= limit_ms
@@ -462,10 +472,18 @@ class RecoveryModel:
             "next_boot_nonce": next_boot_nonce,
         }
 
-    def governor_resume(self, profile_id: str) -> tuple[bool, str]:
+    def governor_resume(
+        self, profile_id: str, *, expected_pause_epoch: int | None = None
+    ) -> tuple[bool, str]:
         profile = self.profiles[profile_id]
         if profile["emergency_block"]:
             return False, "emergency_block_active"
+        if (
+            expected_pause_epoch is not None
+            and profile.get("pause_epoch") is not None
+            and expected_pause_epoch != profile["pause_epoch"]
+        ):
+            return False, "stale_pause_epoch"
         for agent in self.agents:
             if agent["profile_id"] == profile_id and agent["state"] == "paused_by_governor":
                 agent["state"] = "running"
@@ -481,7 +499,7 @@ class RecoveryModel:
         *,
         owner_user_id: str | None = None,
         method: str = "profile.switch_build",
-        param_schema_version: str = "v1",
+        params_schema_version: str = "v1",
         candidate_index_version: int | None = None,
         l4_approved: bool = False,
         caller_revoked: bool = False,
@@ -507,7 +525,7 @@ class RecoveryModel:
         scoped_key = (actor, profile_id, method, operation_key)
         params_sig = json.dumps(
             {
-                "param_schema_version": param_schema_version,
+                "params_schema_version": params_schema_version,
                 "expected_generation_id": expected_generation_id,
                 "expected_epoch": expected_epoch,
                 "target_generation_id": target_generation_id,
@@ -523,7 +541,7 @@ class RecoveryModel:
             ):
                 return False, -32001, "replay_access_revoked"
             if receipt["params_sig"] != params_sig:
-                return False, -32602, "operation_key_param_conflict"
+                return False, -32008, "operation_key_param_conflict"
             return receipt["result"]
         if (
             profile["active_generation_id"] != expected_generation_id
@@ -876,6 +894,34 @@ class TestRecoverySourceAlignment(unittest.TestCase):
         )
         for proposed in proposals["proposed_methods"]:
             self.assertNotIn(proposed, methods, f"Proposed method {proposed} collided with v0.9 API")
+        self.assertEqual(proposals["proposed_error_codes"][0]["code"], -32008)
+        self.assertEqual(proposals["proposed_error_codes"][0]["params_version_field"], "params_schema_version")
+        self.assertFalse(proposals["proposed_error_codes"][0]["in_v0_9"])
+        reboot_fields = proposals["reboot_and_transport_fields"]
+        self.assertIn("params_schema_version", reboot_fields["rpc"])
+        self.assertIn("boot_id", reboot_fields["system_health_and_shutdown"])
+        self.assertEqual(
+            reboot_fields["off_volume_clean_shutdown_marker"],
+            ["boot_nonce", "db_commit_epoch"],
+        )
+        # Cross-spec check with #78 (ownership_rpc_and_lifecycle.json).
+        own_rpc = json.loads(
+            (ROOT / "fixtures" / "epic32" / "ownership_rpc_and_lifecycle.json").read_text(encoding="utf-8")
+        )
+        scn12 = next(
+            s for s in own_rpc["rpc_scenarios"] if s["scenario_id"] == "build_rollback_a_to_b_to_a_does_not_resurrect_access"
+        )
+        self.assertEqual(scn12["request"]["method"], "profile.switch_build")
+        self.assertIn("profile.switch_build", proposals["proposed_methods"])
+        self.assertTrue(
+            {"profile_id", "expected_generation_id", "expected_epoch", "target_generation_id", "params_schema_version"}
+            <= set(scn12["request"]["params"].keys())
+        )
+        self.assertIn("revocation_epoch", scn12["response"]["result"])
+        own_mods = {e["module"]: set(e["proposed_fields"]) for e in own_rpc["n_minus_1_placement_table"]["domain_modules"]}
+        self.assertIn("stop_scope", own_mods["governor"])
+        self.assertIn("generation_epoch", own_mods["mesh_ops"])
+        self.assertTrue({"subject_binding", "subject_id"} <= own_mods["vault_ipc"])
 
     def test_mock_resume_caveat_matches_source_and_docs_links_pass(self) -> None:
         mock_gov = (ROOT / "crates" / "guanxid" / "src" / "engine" / "governor.rs").read_text(encoding="utf-8")
@@ -1086,8 +1132,9 @@ class TestRecoveryStateMachineInvariants(unittest.TestCase):
             "unconfirmed_stop",
         )
 
-        # governor.resume must fail closed while emergency_block is set.
-        ok, reason = model.governor_resume("prof-alpha")
+        # governor.resume must fail closed while emergency_block is set, even with a matching pause epoch.
+        model.profiles["prof-alpha"]["pause_epoch"] = 1
+        ok, reason = model.governor_resume("prof-alpha", expected_pause_epoch=1)
         self.assertFalse(ok)
         self.assertEqual(reason, "emergency_block_active")
         self.assertTrue(model.profiles["prof-alpha"]["emergency_block"])
@@ -1183,17 +1230,16 @@ class TestRecoveryStateMachineInvariants(unittest.TestCase):
                 winner["expected_epoch"],
                 "gen-alpha-b",
             )
-            self.assertFalse(tampered[0])
-            self.assertEqual(tampered[2], "operation_key_param_conflict")
+            self.assertEqual(tampered, (False, -32008, "operation_key_param_conflict"))
             schema_conflict = model.switch_build(
                 "prof-alpha",
                 winner["operation_key"],
                 winner["expected_generation_id"],
                 winner["expected_epoch"],
                 winner["target_generation_id"],
-                param_schema_version="v2",
+                params_schema_version="v2",
             )
-            self.assertEqual(schema_conflict, (False, -32602, "operation_key_param_conflict"))
+            self.assertEqual(schema_conflict, (False, -32008, "operation_key_param_conflict"))
 
             # Revoked or stale caller authority fails closed before param-conflict or replay disclosure.
             self.assertEqual(
@@ -2199,7 +2245,9 @@ class TestRecoveryMeasurementBoundaries(unittest.TestCase):
 
         # p99 hides a 5s outlier at N=101; max (ADR-0010 for profile rollback) rejects it.
         tail_samples = [100.0] * 100 + [5000.0]
-        self.assertEqual(nearest_rank_percentile(tail_samples, 0.99), 100.0)
+        self.assertEqual(nearest_rank_percentile(tail_samples, 99, 100), 100.0)
+        self.assertEqual(nearest_rank_percentile([float(x) for x in range(1, 101)], 14, 100), 14.0)
+        self.assertEqual(nearest_rank_percentile([float(x) for x in range(1, 101)], 29, 100), 29.0)
         self.assertFalse(check_latency_threshold(tail_samples, 1000.0, strict_lt=True))
         self.assertFalse(check_latency_threshold(tail_samples, 1000.0, strict_lt=True, statistic="max"))
 

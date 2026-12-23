@@ -1002,11 +1002,26 @@
       "profile.switch_build",
       "profile.enter_safe_mode"
     ],
+    "proposed_error_codes": [
+      {
+        "code": -32008,
+        "name": "IDEMPOTENCY_CONFLICT",
+        "proposal": "#84/#97/#35",
+        "params_version_field": "params_schema_version",
+        "client_version_gate": "rpc_replay_v1",
+        "in_v0_9": false
+      }
+    ],
     "new_fields_by_module": {
       "governor": ["emergency_block", "stop_scope", "profile_id", "requested_by_subject_id"],
-      "mesh_ops": ["generation_id", "generation_epoch", "build_digest_sha256", "expected_generation_id", "expected_epoch", "revoked_build_digests", "global_revoked_build_digests"],
-      "vault_ipc": ["subject_id", "allowed_profile_ids", "active_profile_id"],
+      "mesh_ops": ["generation_id", "active_generation_id", "generation_epoch", "build_digest_sha256", "expected_generation_id", "expected_epoch", "target_generation_id", "revoked_build_digests", "global_revoked_build_digests"],
+      "vault_ipc": ["subject_binding", "subject_id", "allowed_profile_ids", "active_profile_id"],
       "agui": ["profile_id", "view_epoch", "scoped_cursor"]
+    },
+    "reboot_and_transport_fields": {
+      "rpc": ["operation_key", "params_schema_version"],
+      "system_health_and_shutdown": ["boot_id"],
+      "off_volume_clean_shutdown_marker": ["boot_nonce", "db_commit_epoch"]
     },
     "server_derived_fields": {
       "governor.requested_by_subject_id": "derived_from_ipc_peer_identity_not_client_dto"

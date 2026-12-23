@@ -387,6 +387,27 @@ def _evaluate_recovery_case(case: dict) -> dict:
             "new_card_required": True,
             "reconcile_first": False,
         }
+    if case.get("delivery_state") == "maybe_sent":
+        out = {
+            "sends": 0,
+            "reason": "maybe_sent_reconcile_first",
+            "safe_to_retry_after_recheck": False,
+            "reconcile_first": True,
+            "reserve_action": "hold_until_reconciled",
+        }
+        if case.get("revoked") or (
+            "now_ms" in case and "expires_at_ms" in case and case["now_ms"] >= case["expires_at_ms"]
+        ):
+            out["new_card_required"] = True
+        return out
+    if case.get("emergency_block", False):
+        return {
+            "sends": 0,
+            "reason": "emergency_block_active",
+            "clears_emergency_block": False,
+            "auto_resume_tasks": False,
+            "reconcile_first": False,
+        }
     if case.get("revoked"):
         return {
             "sends": 0,
@@ -411,14 +432,6 @@ def _evaluate_recovery_case(case: dict) -> dict:
             "new_card_required": False,
             "reserve_action": "hold_until_clock_verified",
             "reconcile_first": False,
-        }
-    if case.get("delivery_state") == "maybe_sent":
-        return {
-            "sends": 0,
-            "reason": "maybe_sent_reconcile_first",
-            "safe_to_retry_after_recheck": False,
-            "reconcile_first": True,
-            "reserve_action": "hold_until_reconciled",
         }
     if case.get("delivery_state") == "not_sent":
         return {
@@ -787,6 +800,8 @@ class TestAutonomySpecAndFixtures(unittest.TestCase):
             "new_card_required",
             "paused_privileged_work",
             "clears_view_and_subscriptions",
+            "clears_emergency_block",
+            "auto_resume_tasks",
             "reconcile_first",
             "safe_to_retry_after_recheck",
             "blocked_as_bypass",
@@ -799,6 +814,21 @@ class TestAutonomySpecAndFixtures(unittest.TestCase):
             for field in checked_fields:
                 if field in case:
                     self.assertEqual(out.get(field), case[field], f"{case['id']}.{field}")
+
+        # maybe_sent must take precedence over expiry/revocation so reserve is held for reconciliation.
+        expired_maybe = _evaluate_recovery_case(
+            {"now_ms": 1798070400001, "expires_at_ms": 1798070400000, "delivery_state": "maybe_sent"}
+        )
+        self.assertTrue(expired_maybe["reconcile_first"])
+        self.assertEqual(expired_maybe["reserve_action"], "hold_until_reconciled")
+        self.assertEqual(expired_maybe["sends"], 0)
+        self.assertFalse(expired_maybe["safe_to_retry_after_recheck"])
+        self.assertTrue(expired_maybe["new_card_required"])
+        revoked_maybe = _evaluate_recovery_case({"revoked": True, "delivery_state": "maybe_sent"})
+        self.assertTrue(revoked_maybe["reconcile_first"])
+        self.assertEqual(revoked_maybe["reserve_action"], "hold_until_reconciled")
+        self.assertEqual(revoked_maybe["sends"], 0)
+        self.assertTrue(revoked_maybe["new_card_required"])
 
     def test_six_screens_and_secui_boundary(self) -> None:
         screens = self.exec_fx["screens_matrix"]
@@ -822,6 +852,35 @@ class TestAutonomySpecAndFixtures(unittest.TestCase):
 
         confirm_screen = next(s for s in screens if s["screen_id"] == "confirm_rule")
         self.assertTrue(confirm_screen["secui_required"])
+        pause_screen = next(s for s in screens if s["screen_id"] == "pause_done")
+        self.assertIn("governor.emergency_stop", pause_screen["proposed_v1_additions"])
+        self.assertIn("governor.clear_emergency_block", pause_screen["proposed_v1_additions"])
+
+        # Cross-spec alignment with #87 (recovery_scenarios.json).
+        rec_fx = _load_json(ROOT / "fixtures" / "epic32" / "recovery_scenarios.json")
+        proposed_wires = {m["wire"] for m in self.exec_fx["rpc_reconciliation"]["proposed_methods"]}
+        self.assertTrue(
+            {"governor.emergency_stop", "governor.clear_emergency_block"} <= proposed_wires
+        )
+        self.assertFalse(rec_fx["stop_semantics"]["governor_resume_clears_emergency_block"])
+        self.assertEqual(
+            self.exec_fx["rpc_reconciliation"]["proposed_error_codes"][0]["code"],
+            rec_fx["additive_v1_proposals"]["proposed_error_codes"][0]["code"],
+        )
+        self.assertEqual(
+            self.exec_fx["rpc_reconciliation"]["proposed_error_codes"][0]["params_version_field"],
+            rec_fx["additive_v1_proposals"]["proposed_error_codes"][0]["params_version_field"],
+        )
+        rec_metrics = {m["metric"]: m for m in rec_fx["measurements"]}
+        obs_metrics = {m["id"]: m for m in self.exec_fx["observation_24h"]["latency_metrics"]}
+        self.assertEqual(obs_metrics["governor_pause_all"]["statistic"], "max")
+        self.assertTrue(obs_metrics["governor_pause_all"]["gate_strict_lt"])
+        self.assertTrue(obs_metrics["governor_pause_all"]["os_throttle_strict_lt"])
+        self.assertFalse(obs_metrics["governor_pause_all"]["total_drain_vram_strict_lt"])
+        self.assertEqual(obs_metrics["peer_revoke_c6"]["statistic"], rec_metrics["peer_revoke_c6"]["statistic"])
+        self.assertEqual(obs_metrics["peer_revoke_c6"]["p95_limit_ms"], rec_metrics["peer_revoke_c6"]["target_ms"])
+        self.assertEqual(obs_metrics["peer_revoke_c6"]["strict_lt"], rec_metrics["peer_revoke_c6"]["strict_lt"])
+        self.assertEqual(obs_metrics["peer_revoke_c6"]["end"], rec_metrics["peer_revoke_c6"]["end_moment"])
 
     def test_observation_24h_math_and_hypotheses(self) -> None:
         obs = self.exec_fx["observation_24h"]
