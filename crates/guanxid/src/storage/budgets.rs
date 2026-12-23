@@ -62,10 +62,15 @@ enum CoverageRejection {
 /// Binds a trusted budget context to a freshly admitted `#104` grant chain.
 ///
 /// Every identifier and digest already carried by `context` must match `admitted`, including
-/// `action.policy` in canonical `"{generation}:{bundle_sha256}"` form. An empty `context.grants`
-/// list is allowed before binding and is populated strictly from `admitted.chain_limits()`; a
-/// non-empty list must match it exactly so authority limits can never be substituted. No callbacks
-/// into `#106` are performed here.
+/// `action.policy` in canonical `"{generation}:{bundle_sha256}"` form. When `admitted` carries a
+/// `requested_budget`, `context.tariff.max_price` must match it exactly. When `admitted` carries
+/// a verified `DomainTrustBinding` snapshot (`ExternalWrite`), `context.binding` must be present,
+/// unrevoked, and match `binding_id`, `max_budget`, `verified_at_ms`, `expires_at_ms`, and
+/// `request_budget`; non-domain admissions reject `context.binding = Some(_)`. An empty
+/// `context.grants` list is allowed before binding and is populated strictly from
+/// `admitted.chain_limits()`; a non-empty list must match it exactly so authority limits can
+/// never be substituted. `DestinationTrustStore` and `binding_version` remain owned by `#106`,
+/// and no callbacks into `#106` are performed here.
 pub fn bind_admitted_grant(
     mut context: TrustedBudgetContext,
     admitted: &crate::storage::grants::AdmittedGrant,
@@ -138,6 +143,47 @@ pub fn bind_admitted_grant(
         .collect();
     if !context.grants.is_empty() && context.grants != admitted_grants {
         return Err(invalid("context grants do not match admitted grant chain"));
+    }
+    if let Some(admitted_budget) = admitted.requested_budget() {
+        if context.tariff.max_price != admitted_budget {
+            return Err(invalid(
+                "context tariff max_price does not match admitted requested_budget",
+            ));
+        }
+    }
+    match (admitted.domain_binding(), context.binding.as_ref()) {
+        (Some(domain), Some(binding)) => {
+            if binding.revoked {
+                return Err(invalid("context binding is revoked"));
+            }
+            if binding.binding_id != domain.binding_id
+                || binding.limit != domain.max_budget
+                || binding.verified_at_ms != domain.verified_at_ms
+                || binding.expires_at_ms != Some(domain.expires_at_ms)
+            {
+                return Err(invalid(
+                    "context binding does not match admitted domain binding",
+                ));
+            }
+            if admitted.requested_budget() != Some(domain.request_budget)
+                || context.tariff.max_price != domain.request_budget
+            {
+                return Err(invalid(
+                    "context tariff max_price does not match admitted domain budget",
+                ));
+            }
+        }
+        (Some(_), None) => {
+            return Err(invalid(
+                "context binding is required for admitted domain action",
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(invalid(
+                "context binding is not allowed for non-domain admission",
+            ));
+        }
+        (None, None) => {}
     }
     context.grants = admitted_grants;
     let _normalized = model::normalize_context(&context)?;
