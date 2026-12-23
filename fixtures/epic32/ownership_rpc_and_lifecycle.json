@@ -1,0 +1,934 @@
+{
+  "fixture_version": "epic32-ownership-rpc-lifecycle-draft-1",
+  "issue": 78,
+  "status": "proposal_pending_joint_review_issue_35",
+  "notice": "Proposed RPC methods/fields are illustrative drafts pending joint review in #35; v0.9.0 examples are explicitly tagged. Scenarios scn-08, scn-10, scn-10b, scn-11, scn-12, scn-13, and scn-14 are independent lifecycle branches starting from base ownership_model.json (sess-shared-alpha.permission_revision=2).",
+  "rpc_scenarios": [
+    {
+      "scenario_id": "spoofed_profile_id_rejected",
+      "kind": "proposed_envelope_example",
+      "trusted_ipc_identity": {
+        "platform": "macos_audit_token",
+        "pid": 4201,
+        "uid": 501,
+        "audit_token_sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        "code_signing_id": "dev.guanxi.app"
+      },
+      "bound_subject_id": "usr-alice-001",
+      "bound_profile_id": "prof-alice-personal",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "scn-01",
+        "method": "task.create",
+        "params": {
+          "task_id": "task-spoof-prof",
+          "goal": "Synthetic spoof profile attempt",
+          "profile_id": "prof-alice-work",
+          "budget": {
+            "max_usd_micros": 10000,
+            "max_tokens": 2000,
+            "max_wall_time_ms": 10000,
+            "max_steps": 2
+          },
+          "locality": "local_bound",
+          "lease_scope": "LocalSingleNode"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": "scn-01",
+        "error": {
+          "code": -32001,
+          "message": "policy denied: untrusted profile_id mismatch",
+          "data": {
+            "reason": "SUBJECT_PROFILE_MISMATCH"
+          }
+        }
+      },
+      "assertions": {
+        "access_expanded": false,
+        "state_mutated": false,
+        "exposes_existence": false
+      }
+    },
+    {
+      "scenario_id": "spoofed_project_id_rejected",
+      "kind": "proposed_envelope_example",
+      "bound_subject_id": "usr-bob-002",
+      "bound_profile_id": "prof-bob-mesh",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "scn-02",
+        "method": "share.read_result",
+        "params": {
+          "project_id": "proj-beta-client",
+          "result_ref": "result://usr-alice-001/prof-alice-work/task-beta-9/run-9/call-9/res-9"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": "scn-02",
+        "error": {
+          "code": -32006,
+          "message": "not found",
+          "data": {
+            "reason": "HIDDEN_OR_NOT_FOUND",
+            "decision_ref": "D-05"
+          }
+        }
+      },
+      "assertions": {
+        "access_expanded": false,
+        "state_mutated": false,
+        "exposes_existence": false
+      }
+    },
+    {
+      "scenario_id": "spoofed_actor_role_and_author_rejected",
+      "kind": "proposed_envelope_example",
+      "bound_subject_id": "agent-exec-01",
+      "bound_profile_id": "prof-alice-personal",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "scn-03",
+        "method": "memory.confirm_t2",
+        "params": {
+          "memory_id": "mem-alpha-proposed-02",
+          "confirmed_by": "usr-alice-001",
+          "actor_role": "human",
+          "author_subject_id": "usr-alice-001"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": "scn-03",
+        "error": {
+          "code": -32001,
+          "message": "policy denied: caller identity cannot claim human role or owner subject",
+          "data": {
+            "reason": "CALLER_IMPERSONATION_DENIED"
+          }
+        }
+      },
+      "assertions": {
+        "access_expanded": false,
+        "state_mutated": false,
+        "exposes_existence": false,
+        "checked_before_resource_lookup": true
+      }
+    },
+    {
+      "scenario_id": "n_minus_1_client_single_local_profile",
+      "kind": "v0_9_0_compat_example",
+      "trusted_ipc_identity": {
+        "platform": "linux_ucred",
+        "pid": 1902,
+        "uid": 1000,
+        "gid": 1000
+      },
+      "active_local_profiles": ["prof-alice-personal"],
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "scn-04",
+        "method": "task.create",
+        "params": {
+          "task_id": "task-nminus1-01",
+          "goal": "Legacy v0.9 client task without profile_id or project_id",
+          "budget": {
+            "max_usd_micros": 50000,
+            "max_tokens": 10000,
+            "max_wall_time_ms": 20000,
+            "max_steps": 4
+          },
+          "locality": "local_bound",
+          "lease_scope": "LocalSingleNode"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": "scn-04",
+        "result": {
+          "spec": {
+            "task_id": "task-nminus1-01",
+            "goal": "Legacy v0.9 client task without profile_id or project_id",
+            "budget": {
+              "max_usd_micros": 50000,
+              "max_tokens": 10000,
+              "max_wall_time_ms": 20000,
+              "max_steps": 4
+            },
+            "locality": "local_bound",
+            "lease_scope": "LocalSingleNode"
+          },
+          "state": "pending",
+          "fencing_epoch": 1,
+          "created_at_ms": 1797992000000,
+          "effective_context": {
+            "profile_id": "prof-alice-personal",
+            "project_id": null,
+            "visibility": "personal",
+            "visible_to_members": false,
+            "auto_export": false
+          }
+        }
+      },
+      "assertions": {
+        "safe_local_fallback": true,
+        "visible_to_members": false,
+        "project_id_guessed": false
+      }
+    },
+    {
+      "scenario_id": "n_minus_1_client_ambiguous_multi_profile_rejected",
+      "kind": "v0_9_0_compat_example",
+      "active_local_profiles": ["prof-alice-personal", "prof-alice-work"],
+      "socket_bound_profile_id": null,
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "scn-05",
+        "method": "task.create",
+        "params": {
+          "task_id": "task-nminus1-ambig",
+          "goal": "Legacy v0.9 request with ambiguous multi-profile host",
+          "budget": {
+            "max_usd_micros": 50000,
+            "max_tokens": 10000,
+            "max_wall_time_ms": 20000,
+            "max_steps": 4
+          },
+          "locality": "local_bound",
+          "lease_scope": "LocalSingleNode"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": "scn-05",
+        "error": {
+          "code": -32001,
+          "message": "policy denied: ambiguous profile context for legacy client",
+          "data": {
+            "reason": "AMBIGUOUS_PROFILE_CONTEXT",
+            "decision_ref": "D-06"
+          }
+        }
+      },
+      "assertions": {
+        "access_expanded": false,
+        "state_mutated": false,
+        "profile_guessed": false
+      }
+    },
+    {
+      "scenario_id": "legacy_task_without_project_id_hidden_from_members",
+      "kind": "proposed_envelope_example",
+      "bound_subject_id": "usr-bob-002",
+      "target_task_id": "task-legacy-unscoped",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "scn-06",
+        "method": "task.get_handoff",
+        "params": {
+          "task_id": "task-legacy-unscoped"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": "scn-06",
+        "error": {
+          "code": -32006,
+          "message": "not found",
+          "data": {
+            "reason": "HIDDEN_OR_NOT_FOUND"
+          }
+        }
+      },
+      "owner_quarantine_view": {
+        "subject_id": "usr-alice-001",
+        "task_id": "task-legacy-unscoped",
+        "project_id": null,
+        "project_attribution_status": "unknown_legacy",
+        "visible_to_members": false,
+        "decision_ref": "D-01"
+      },
+      "assertions": {
+        "visible_to_members": false,
+        "exposes_existence": false
+      }
+    },
+    {
+      "scenario_id": "result_only_member_before_revoke",
+      "kind": "proposed_envelope_example",
+      "link_origin": "previously_obtained_direct_link",
+      "bound_subject_id": "usr-bob-002",
+      "source_session_permission_revision": 2,
+      "permission_revision": 1,
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "scn-07",
+        "method": "share.read_result",
+        "params": {
+          "share_id": "share-bob-result-01",
+          "result_ref": "result://usr-alice-001/prof-alice-work/task-alpha-check/run-03/call-03/res-03"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": "scn-07",
+        "result": {
+          "share_id": "share-bob-result-01",
+          "data_version": 1,
+          "payload": {
+            "result_id": "res-03",
+            "outcome": "pass",
+            "summary": "All 12 synthetic checks passed",
+            "checks_passed": ["schema_ok", "lint_ok", "policy_ok"],
+            "checks_failed": [],
+            "data_version": 1
+          },
+          "llm_inject_allowed": false
+        }
+      },
+      "assertions": {
+        "allowed_fields_only": true,
+        "result_ref_in_share_card": false,
+        "hidden_ids_absent_from_response": true,
+        "withheld_categories": [
+          "tool_args",
+          "other_messages",
+          "personal_files",
+          "hidden_counts",
+          "stderr_raw",
+          "result_ref",
+          "source_session_permission_revision",
+          "permission_revision",
+          "owner_user_id",
+          "owner_profile_id",
+          "source_visibility",
+          "source_ref"
+        ],
+        "llm_inject_allowed": false
+      }
+    },
+    {
+      "scenario_id": "result_only_member_after_revoke",
+      "kind": "proposed_envelope_example",
+      "link_origin": "previously_obtained_direct_link",
+      "bound_subject_id": "usr-bob-002",
+      "source_session_permission_revision": 2,
+      "permission_revision": 2,
+      "revision_history": [
+        {
+          "step": 1,
+          "event": "share_issued",
+          "source_session_permission_revision": 2,
+          "permission_revision": 1
+        },
+        {
+          "step": 2,
+          "event": "share_revoked",
+          "source_session_permission_revision": 2,
+          "permission_revision": 2
+        }
+      ],
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "scn-08",
+        "method": "share.read_result",
+        "params": {
+          "share_id": "share-bob-result-01",
+          "result_ref": "result://usr-alice-001/prof-alice-work/task-alpha-check/run-03/call-03/res-03"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": "scn-08",
+        "error": {
+          "code": -32006,
+          "message": "not found",
+          "data": {
+            "reason": "HIDDEN_OR_NOT_FOUND"
+          }
+        }
+      },
+      "assertions": {
+        "exposes_existence": false,
+        "result_ref_blocked": true,
+        "previous_share_links_blocked": true,
+        "session_permission_revision_unchanged": true,
+        "unaffected_active_share_ids": [
+          "share-dave-snapshot-02"
+        ],
+        "other_recipient_rights_unchanged": true,
+        "already_exported_copy_notice": true
+      }
+    },
+    {
+      "scenario_id": "profile_switch_drops_late_response",
+      "kind": "proposed_envelope_example",
+      "request_profile_id": "prof-alice-personal",
+      "request_view_epoch": 10,
+      "active_profile_at_response": "prof-alice-work",
+      "active_view_epoch_at_response": 11,
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "scn-09",
+        "method": "agui.poll_events",
+        "params": {
+          "cursor": {
+            "profile_id": "prof-alice-personal",
+            "subject_id": "usr-alice-001",
+            "scope_id": "sess-personal-S",
+            "permission_revision": 1,
+            "seq": 40
+          },
+          "view_epoch": 10
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": "scn-09",
+        "result": {
+          "events": [
+            {
+              "seq": 41,
+              "timestamp_ms": 1797992100000,
+              "profile_id": "prof-alice-personal",
+              "session_id": "sess-personal-S",
+              "view_epoch": 10,
+              "event": {
+                "event_type": "task_status_updated",
+                "task_id": "task-A",
+                "state": "completed",
+                "fencing_epoch": 2
+              }
+            }
+          ],
+          "next_seq": 41,
+          "profile_id": "prof-alice-personal",
+          "view_epoch": 10
+        }
+      },
+      "client_handling": {
+        "client_action": "drop_stale_profile_response",
+        "dropped_events_count": 1,
+        "rendered_in_active_profile": false,
+        "merged_into_work_profile": false,
+        "old_subscriptions_cleared": true
+      }
+    },
+    {
+      "scenario_id": "session_transfer_a_to_b_to_a_cursor_invalidated",
+      "kind": "proposed_envelope_example",
+      "transfer_history": [
+        {
+          "step": 1,
+          "project_id": "proj-alpha-team",
+          "permission_revision": 2
+        },
+        {
+          "step": 2,
+          "project_id": "proj-beta-client",
+          "permission_revision": 3
+        },
+        {
+          "step": 3,
+          "project_id": "proj-alpha-team",
+          "permission_revision": 4
+        }
+      ],
+      "bound_subject_id": "usr-bob-002",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "scn-10",
+        "method": "agui.poll_events",
+        "params": {
+          "cursor": {
+            "profile_id": "prof-alice-work",
+            "subject_id": "usr-bob-002",
+            "scope_id": "sess-shared-alpha",
+            "permission_revision": 2,
+            "seq": 12
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": "scn-10",
+        "error": {
+          "code": -32006,
+          "message": "not found",
+          "data": {
+            "reason": "HIDDEN_OR_NOT_FOUND",
+            "decision_ref": "D-05"
+          }
+        }
+      },
+      "assertions": {
+        "missed_events_returned": 0,
+        "missed_count_exposed": false,
+        "exposes_existence": false,
+        "exposes_revision_change": false,
+        "server_cursor_action": "invalidate_require_fresh_authorized_snapshot",
+        "invalidated_share_ids": [
+          "share-bob-result-01",
+          "share-dave-snapshot-02"
+        ],
+        "share_statuses_after_transfer": {
+          "share-bob-result-01": "invalidated_requires_reauth",
+          "share-dave-snapshot-02": "invalidated_requires_reauth"
+        },
+        "share_bob_result_01_invalidated": true,
+        "share_bob_result_01_status_after_transfer": "invalidated_requires_reauth",
+        "share_dave_snapshot_02_invalidated": true,
+        "share_dave_snapshot_02_status_after_transfer": "invalidated_requires_reauth",
+        "invalidation_reason": "source_session_permission_revision_mismatch_2_vs_4",
+        "already_exported_copy_notice": true,
+        "prior_rights_restored": false,
+        "revision_monotonic": true
+      }
+    },
+    {
+      "scenario_id": "session_transfer_a_to_b_to_a_authorized_cursor_reset",
+      "kind": "proposed_envelope_example",
+      "transfer_history": [
+        {
+          "step": 1,
+          "project_id": "proj-alpha-team",
+          "permission_revision": 2
+        },
+        {
+          "step": 2,
+          "project_id": "proj-beta-client",
+          "permission_revision": 3
+        },
+        {
+          "step": 3,
+          "project_id": "proj-alpha-team",
+          "permission_revision": 4
+        }
+      ],
+      "bound_subject_id": "usr-alice-001",
+      "baseline_check_before_transfer": {
+        "permission_revision": 2,
+        "decision": "allow",
+        "subject_authorized": true
+      },
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "scn-10b",
+        "method": "agui.poll_events",
+        "params": {
+          "cursor": {
+            "profile_id": "prof-alice-work",
+            "subject_id": "usr-alice-001",
+            "scope_id": "sess-shared-alpha",
+            "permission_revision": 2,
+            "seq": 12
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": "scn-10b",
+        "error": {
+          "code": -32001,
+          "message": "policy denied: stale cursor requires fresh authorized snapshot",
+          "data": {
+            "reason": "CURSOR_PERMISSION_REVISION_STALE",
+            "action": "require_fresh_authorized_snapshot",
+            "decision_ref": "D-05"
+          }
+        }
+      },
+      "assertions": {
+        "missed_events_returned": 0,
+        "missed_count_exposed": false,
+        "fencing_conflict_code_overloaded": false,
+        "server_cursor_action": "invalidate_require_fresh_authorized_snapshot",
+        "invalidated_share_ids": [
+          "share-bob-result-01",
+          "share-dave-snapshot-02"
+        ],
+        "share_statuses_after_transfer": {
+          "share-bob-result-01": "invalidated_requires_reauth",
+          "share-dave-snapshot-02": "invalidated_requires_reauth"
+        },
+        "invalidation_reason": "source_session_permission_revision_mismatch_2_vs_4",
+        "already_exported_copy_notice": true,
+        "prior_rights_restored": false,
+        "revision_monotonic": true
+      }
+    },
+    {
+      "scenario_id": "session_delete_preserves_audit_and_revocations",
+      "kind": "proposed_envelope_example",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "scn-11",
+        "method": "session.delete",
+        "params": {
+          "session_id": "sess-shared-alpha",
+          "operation_key": "op-del-alpha-01"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": "scn-11",
+        "result": {
+          "deleted_from_active_views": true,
+          "permission_revision_before": 2,
+          "permission_revision_after": 3,
+          "revoked_share_ids": [
+            "share-bob-result-01",
+            "share-dave-snapshot-02"
+          ],
+          "share_statuses": {
+            "share-bob-result-01": "revoked",
+            "share-dave-snapshot-02": "revoked"
+          },
+          "share_permission_revisions_after": {
+            "share-bob-result-01": 2,
+            "share-dave-snapshot-02": 2
+          },
+          "live_subscriptions_cancelled": true,
+          "already_exported_copy_notice": true,
+          "preserved": [
+            "artifact_provenance",
+            "journal_audit",
+            "revocations",
+            "billing_ledger",
+            "applied_decisions"
+          ],
+          "decision_replay_blocked": true
+        }
+      },
+      "assertions": {
+        "dialogue_visible_in_active_list": false,
+        "permission_revision_monotonic": true,
+        "share_permission_revisions_monotonic": true,
+        "bob_share_revoked": true,
+        "dave_snapshot_revoked": true,
+        "live_subscriptions_cancelled": true,
+        "already_exported_copy_notice": true,
+        "revocations_erased": false,
+        "billing_erased": false,
+        "artifact_provenance_erased": false,
+        "duplicate_decision_applied": false
+      }
+    },
+    {
+      "scenario_id": "build_rollback_a_to_b_to_a_does_not_resurrect_access",
+      "kind": "proposed_envelope_example",
+      "build_history": [
+        {
+          "generation_id": "build-A",
+          "generation_epoch": 1,
+          "permission_revision": 2,
+          "revocation_epoch": 1
+        },
+        {
+          "generation_id": "build-B",
+          "generation_epoch": 2,
+          "permission_revision": 3,
+          "revocation_epoch": 2,
+          "event": "source_acl_and_share_revoked_on_build_b"
+        },
+        {
+          "generation_id": "build-A",
+          "generation_epoch": 3,
+          "permission_revision": 3,
+          "revocation_epoch": 2
+        }
+      ],
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "scn-12",
+        "method": "profile.switch_build",
+        "params": {
+          "profile_id": "prof-alice-work",
+          "expected_generation_id": "build-B",
+          "expected_epoch": 2,
+          "target_generation_id": "build-A",
+          "operation_key": "op-rollback-work-01",
+          "params_schema_version": "v1"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": "scn-12",
+        "result": {
+          "active_generation_id": "build-A",
+          "generation_epoch": 3,
+          "permission_revision": 3,
+          "revocation_epoch": 2,
+          "revoked_grant_restored": false,
+          "old_subscription_restored": false,
+          "applied_decisions_replayed": false,
+          "journal_rolled_back": false,
+          "billing_rolled_back": false
+        }
+      },
+      "assertions": {
+        "generation_epoch_monotonic": true,
+        "permission_revision_monotonic": true,
+        "revocation_epoch_monotonic": true,
+        "revocation_epoch_checked_on_replay": true,
+        "revoked_access_restored": false
+      }
+    },
+    {
+      "scenario_id": "expired_share_rejected",
+      "kind": "proposed_envelope_example",
+      "bound_subject_id": "usr-bob-002",
+      "reference_now_ms": 1797992500000,
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "scn-13",
+        "method": "share.read_result",
+        "params": {
+          "share_id": "share-bob-expired-03"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": "scn-13",
+        "error": {
+          "code": -32006,
+          "message": "not found",
+          "data": {
+            "reason": "HIDDEN_OR_NOT_FOUND",
+            "decision_ref": "D-05"
+          }
+        }
+      },
+      "assertions": {
+        "exposes_existence": false,
+        "expired_rejected": true
+      }
+    },
+    {
+      "scenario_id": "old_revoked_share_rejected",
+      "kind": "proposed_envelope_example",
+      "bound_subject_id": "usr-bob-002",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": "scn-14",
+        "method": "share.read_artifact",
+        "params": {
+          "share_id": "share-bob-old-revoked-04"
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": "scn-14",
+        "error": {
+          "code": -32006,
+          "message": "not found",
+          "data": {
+            "reason": "HIDDEN_OR_NOT_FOUND",
+            "decision_ref": "D-05"
+          }
+        }
+      },
+      "assertions": {
+        "exposes_existence": false,
+        "revoked_rejected": true,
+        "already_exported_copy_notice": true
+      }
+    }
+  ],
+  "lifecycle_preservation_rules": {
+    "transfer_a_b_a": {
+      "preserved": ["session_id", "message_id", "task_id", "artifact_provenance", "journal_audit", "revocations", "billing_ledger", "applied_decisions"],
+      "invalidated_or_cleared": ["old_cursor", "prior_project_subscriptions", "implicit_project_audience_grants"],
+      "monotonic_counters": ["permission_revision"],
+      "must_never_resurrect": ["old_cursor", "previous_project_access", "revoked_shares"]
+    },
+    "delete_session": {
+      "preserved": ["artifact_provenance", "journal_audit", "revocations", "billing_ledger", "applied_decisions"],
+      "invalidated_or_cleared": ["active_list_entry", "live_subscriptions", "active_share_grants", "unconsumed_share_links"],
+      "default_active_snapshot_policy": "revoke_share_and_subscription_cannot_revoke_exported_copies",
+      "monotonic_counters": ["permission_revision"],
+      "must_never_resurrect": ["deleted_dialogue_for_recipients", "revoked_shares", "replayed_decisions"]
+    },
+    "profile_switch": {
+      "preserved": ["source_profile_storage", "revocations", "journal_audit", "billing_ledger"],
+      "invalidated_or_cleared": ["ui_working_view", "active_subscriptions", "in_flight_stale_responses"],
+      "monotonic_counters": ["view_epoch"],
+      "must_never_resurrect": ["stale_in_flight_response_in_new_profile", "cross_profile_data_merge"]
+    },
+    "build_rollback_a_b_a": {
+      "preserved": ["journal_audit", "billing_ledger", "current_policy", "revocations", "budgets", "applied_decisions", "permission_revision", "revocation_epoch"],
+      "invalidated_or_cleared": ["stale_ui_subscriptions", "old_build_admits"],
+      "monotonic_counters": ["generation_epoch", "permission_revision", "revocation_epoch"],
+      "must_never_resurrect": ["revoked_grants", "old_subscriptions", "replayed_decisions", "paid_effects"]
+    }
+  },
+  "n_minus_1_placement_table": {
+    "domain_modules": [
+      {
+        "module": "task_handoff",
+        "proposed_fields": ["owner_user_id", "profile_id", "project_id", "session_id", "message_id", "agent_id", "parent_agent_id", "run_id", "previous_run_id", "attempt", "device_id", "status", "started_at_ms", "ended_at_ms", "call_id", "result_id", "result_ref", "result_ref_scope", "actor_subject_id", "author_subject_id", "author_agent_id", "visibility", "initial_visibility", "current_visibility", "source_visibility", "project_attribution_status", "delegated_from_run_id", "assigned_agent_id", "artifact_scope_id", "permission_revision", "data_version", "artifact_provenance", "source_session_id", "source_task_id", "source_run_id", "source_call_id", "source_result_id"],
+        "change_kind": "additive_optional_serde_default",
+        "n_minus_1_old_client": "ignores extra fields; legacy tasks without project_id stay owner-quarantined",
+        "n_minus_1_old_server": "v0.9.0 ignores unknown fields (no deny_unknown_fields); sender/version-gate blocks routing scoped/shared tasks or mandatory constraints to an unverified old node",
+        "missing_field_default": "project_id=null, visibility=owner_quarantine, visible_to_members=false"
+      },
+      {
+        "module": "policy",
+        "proposed_fields": ["owner_user_id", "owner_profile_id", "profile_id", "project_id", "session_id", "subject_id", "agent_id", "run_id", "allowed_roots", "rules_version", "rules_sha256", "membership_revision", "project_role", "device_confirmed", "vault_scope", "share_id", "source_visibility", "source_ref", "recipient_subject_id", "mode", "allowed_actions", "allowed_fields", "denied_fields", "allow_llm_inject", "allow_forward", "allow_export", "data_version", "source_session_permission_revision", "permission_revision", "expires_at_ms", "revoked_at_ms", "revocation_reason", "share_purpose", "revocation_epoch"],
+        "change_kind": "additive_optional_serde_default_and_new_enums",
+        "n_minus_1_old_client": "cannot craft cross-project or field-scoped grants; safe deny on unknown action",
+        "n_minus_1_old_server": "v0.9.0 ignores unknown fields (no deny_unknown_fields); sender/version-gate MUST block sending mandatory restricting fields or field-scoped shares to an old node lacking support (ADR-0009)",
+        "missing_field_default": "deny_by_default; ShareObject defaults static_sanitized_snapshot with allow_*=false"
+      },
+      {
+        "module": "vault_ipc",
+        "proposed_fields": ["subject_binding", "subject_id", "allowed_profile_ids", "active_profile_id", "storage_isolation", "default_session_visibility", "default_project_id", "approver_subject_id", "permission_revision"],
+        "change_kind": "additive_server_side_binding_plus_optional_fields",
+        "n_minus_1_old_client": "trusted IpcPeerIdentity allows single unambiguous local profile only; ambiguous => POLICY_DENIED",
+        "n_minus_1_old_server": "v0.9.0 ignores unknown fields (no deny_unknown_fields); sender/version-gate blocks multi-profile delegation to an old node; TOFU stays OwnerLocalOnly",
+        "missing_field_default": "OwnerLocalOnly; reject ambiguous profile"
+      },
+      {
+        "module": "governor",
+        "proposed_fields": ["requested_by_subject_id", "profile_id", "stop_scope"],
+        "change_kind": "additive_optional_serde_default",
+        "n_minus_1_old_client": "PAUSE ALL stays owner-local over trusted IPC",
+        "n_minus_1_old_server": "v0.9.0 ignores unknown fields (no deny_unknown_fields); sender/version-gate must not assume stop_scope filtering on an old node; gate SLA <50ms preserved",
+        "missing_field_default": "owner_local_only"
+      },
+      {
+        "module": "capability",
+        "proposed_fields": ["call_id", "result_id", "run_id", "task_id", "profile_id", "project_id", "args_visibility", "result_visibility", "stderr_visibility", "llm_inject_policy", "data_version"],
+        "change_kind": "additive_optional_serde_default",
+        "n_minus_1_old_client": "ignores new provenance IDs; raw args never exposed to members",
+        "n_minus_1_old_server": "v0.9.0 ignores unknown fields (no deny_unknown_fields); sender/version-gate blocks sharing calls/results or relying on visibility enforcement on an old node",
+        "missing_field_default": "args_visibility=owner_only, result_visibility=personal, stderr_visibility=owner_only, llm_inject_policy=separate_grant_required"
+      },
+      {
+        "module": "intake",
+        "proposed_fields": ["profile_id", "project_id", "session_id", "wakeup_cursor_scope", "target_audience"],
+        "change_kind": "additive_optional_serde_default_deferred_details_98",
+        "n_minus_1_old_client": "ignores wakeup metadata",
+        "n_minus_1_old_server": "v0.9.0 ignores unknown fields (no deny_unknown_fields); sender/version-gate blocks cross-project or audience-scoped trigger routing to an old node",
+        "missing_field_default": "personal_owner_only, disabled_for_shared_audience"
+      },
+      {
+        "module": "mesh_ops",
+        "proposed_fields": ["owner_user_id", "profile_id", "project_id", "run_id", "device_id", "verification_state", "device_bindings", "cross_node_key", "permission_revision", "revoked_grant_ids", "active_generation_id", "generation_id", "generation_epoch", "expected_generation_id", "expected_epoch", "target_generation_id", "build_digest_sha256", "revoked_build_digests", "global_revoked_build_digests"],
+        "change_kind": "additive_optional_serde_default",
+        "n_minus_1_old_client": "ignores new scope fields; old cursor rejected on stale revision",
+        "n_minus_1_old_server": "v0.9.0 ignores unknown fields (no deny_unknown_fields); sender/version-gate blocks cross-node dangerous effects, owner-scoped quotas, or profile.switch_build CAS on an old node lacking support",
+        "missing_field_default": "LocalSingleNode; no guest access; monotonic generation_epoch"
+      },
+      {
+        "module": "memory_otel",
+        "proposed_fields": ["owner_user_id", "profile_id", "project_id", "session_id", "memory_scope_id", "source_run_id", "source_agent_id", "source_call_id", "source_result_id", "visibility", "auto_shared_with_projects", "permission_revision", "data_version", "confirmed_by_subject_id"],
+        "change_kind": "additive_optional_serde_default",
+        "n_minus_1_old_client": "ignores new fields; T2_PROPOSED remains hidden in prompts",
+        "n_minus_1_old_server": "v0.9.0 ignores unknown fields (no deny_unknown_fields); sender/version-gate blocks cross-project memory/archive sync or auto_shared_with_projects assumptions on an old node",
+        "missing_field_default": "project_id=null, visibility=personal, auto_shared_with_projects=false"
+      },
+      {
+        "module": "agui",
+        "proposed_fields": ["profile_id", "subject_id", "project_id", "session_id", "scope_id", "message_id", "run_id", "agent_id", "permission_revision", "data_version", "scoped_cursor", "view_epoch"],
+        "change_kind": "additive_optional_serde_default",
+        "n_minus_1_old_client": "ignores extra fields; bare since_seq (v0.9.0 PollEventsRequest) rejected for shared/multi-profile streams",
+        "n_minus_1_old_server": "v0.9.0 ignores unknown fields (no deny_unknown_fields); sender/version-gate blocks multi-profile/shared streams without scoped cursor; client drops mismatched profile_id/view_epoch",
+        "missing_field_default": "require_fresh_snapshot_if_scope_or_revision_missing"
+      }
+    ],
+    "transport_helpers": [
+      {
+        "module": "rpc",
+        "proposed_fields": ["operation_key", "params_schema_version", "cursor", "share_id", "effective_context", "expected_generation_id", "expected_epoch", "target_generation_id"],
+        "change_kind": "additive_optional_serde_default",
+        "n_minus_1_old_client": "ignores extra fields; mutating retries without operation_key are not auto-replayed",
+        "n_minus_1_old_server": "v0.9.0 ignores unknown fields (no deny_unknown_fields) and lacks -32008 IDEMPOTENCY_CONFLICT; sender/version-gate blocks relying on operation_key, params_schema_version, cursor, share_id, or profile.switch_build CAS on an old node",
+        "missing_field_default": "fail_closed_no_auto_retry_or_missing_scope",
+        "note": "Wire envelopes and DTOs; idempotency rules coordinated with #84 and #97."
+      },
+      {
+        "module": "ports",
+        "proposed_fields": ["trusted_caller_context_param_or_engine_binding"],
+        "n_minus_1_old_client": "calls existing &self port methods without trusted context; host enforces single-profile fallback or denies ambiguous calls",
+        "n_minus_1_old_server": "v0.9.0 ports lack trusted_caller_context (no deny_unknown_fields on DTOs); sender/version-gate blocks delegated multi-profile calls to unverified old nodes",
+        "missing_field_default": "fail_closed_without_trusted_context",
+        "note": "Keep &self synchronous traits; coordinate with #83 and #109."
+      }
+    ]
+  },
+  "open_decisions_for_issue_35": [
+    {
+      "decision_id": "D-01",
+      "topic": "Recovery of legacy tasks without reliable project_id",
+      "status": "pending_joint_review",
+      "options": ["owner_quarantine_until_explicit_assignment", "mandatory_prompt_on_first_open", "one_time_migration_wizard"],
+      "non_negotiable_invariant": "Never auto-expose unscoped legacy tasks to project members."
+    },
+    {
+      "decision_id": "D-02",
+      "topic": "Wire names, scalar formats, and delimiter-safe canonical keys (forbid : / % . .. or RFC 3986 percent-encoding; immutable keys omit project_id)",
+      "status": "pending_joint_review",
+      "options": ["typed_newtypes_with_max_len_and_safe_charset", "canonical_percent_encoded_segments_for_legacy_v0_9", "uuidv7_strings"],
+      "non_negotiable_invariant": "Cross-node keys and result_ref omit mutable project_id, include owner scope and full uniqueness chain (task/run/call/result), and prevent delimiter injection; parent_task_id != session_id; ActorRole != agent_id."
+    },
+    {
+      "decision_id": "D-03",
+      "topic": "Wire shape for ADR-0008 first-launch default and same-profile vs cross-profile transfer",
+      "status": "pending_joint_review",
+      "options": ["personal_session_without_project_per_adr_0008", "optional_explicit_personal_project_template"],
+      "non_negotiable_invariant": "Per ADR-0008 no hidden implicit project; in-place move requires matching profile_id; cross-profile transfer requires copy to new session_id; prior personal history is never exposed."
+    },
+    {
+      "decision_id": "D-04",
+      "topic": "Wire encoding of fine-grained access actions (enum set vs bitset vs extended ActionClass)",
+      "status": "pending_joint_review",
+      "options": ["explicit_action_enum_set", "capability_allowlist_struct", "extended_action_class"],
+      "non_negotiable_invariant": "read_tool_result and inject_result_to_llm remain strictly distinct."
+    },
+    {
+      "decision_id": "D-05",
+      "topic": "Uniform error codes for hidden objects, explicit spoofing, and authorized stale cursors (do not overload -32003 FENCING_CONFLICT)",
+      "status": "pending_joint_review",
+      "options": ["not_found_32006_for_all_hidden_and_policy_32001_for_visible_or_spoof", "dedicated_cursor_stale_code_for_authorized_visible_streams_only", "single_opaque_access_denied_or_not_found"],
+      "non_negotiable_invariant": "Hidden resources and unauthorized stale cursors return -32006 without revealing existence, title, preview, count, or revision; -32003 FENCING_CONFLICT stays reserved for fencing_epoch CAS."
+    },
+    {
+      "decision_id": "D-06",
+      "topic": "Legacy N-1 local client profile binding",
+      "status": "pending_joint_review",
+      "options": ["single_unambiguous_local_profile_fallback", "per_profile_ipc_socket_strict"],
+      "non_negotiable_invariant": "Ambiguous multi-profile or shared-project calls fail closed."
+    },
+    {
+      "decision_id": "D-07",
+      "topic": "Separate monotonic Session.permission_revision (per_session), ShareObject.permission_revision (per_share_object), checked ShareObject.source_session_permission_revision, and data_version",
+      "status": "pending_joint_review",
+      "options": ["js_safe_u64_separate_session_and_share_counters_with_exact_source_check", "version_vector_deferred_to_v1_1"],
+      "non_negotiable_invariant": "Never compare independent counters with <=; every request checks both current revisions in their own spaces (source_session_permission_revision == current Session.permission_revision AND current ShareObject.permission_revision / revocation status); individual share revoke increments only ShareObject.permission_revision and blocks its prior links without changing Session.permission_revision, other shares, or other recipients; session transfer (incl. A->B->A), source permission change, and session deletion increment Session.permission_revision and invalidate old links; already-exported bytes cannot be revoked; both counters stay strictly monotonic across transfer, deletion, and build rollback."
+    },
+    {
+      "decision_id": "D-08",
+      "topic": "Retention and deletion policy for receipts, deleted sessions, and provenance hashes",
+      "status": "pending_joint_review",
+      "options": ["tombstone_without_body", "crypto_erase_body_keep_hashes_and_audit"],
+      "non_negotiable_invariant": "Deleting a session never erases revocations, billing, audit, or artifact provenance."
+    },
+    {
+      "decision_id": "D-09",
+      "topic": "Transition of confirmed_by and approved_by from freeform String to typed subject_id",
+      "status": "pending_joint_review",
+      "options": ["additive_subject_id_keeping_legacy_string", "replace_in_v2"],
+      "non_negotiable_invariant": "Untrusted author strings never confer authority."
+    },
+    {
+      "decision_id": "D-10",
+      "topic": "Boundary of Contract v1.0 (#35) vs deferred extensions (#95, #96, #98, #99)",
+      "status": "pending_joint_review",
+      "options": ["minimal_s1_ownership_and_share_types_only", "bundle_batch_and_group_types_later"],
+      "non_negotiable_invariant": "Keep ADR-0003 frozen 9-module architecture and N-1 compatibility."
+    }
+  ]
+}

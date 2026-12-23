@@ -1,0 +1,1381 @@
+{
+  "_meta": {
+    "issue": 90,
+    "priority": "P0",
+    "status": "planned_proposal_for_issue_35",
+    "contract_baseline": "0.9.0",
+    "synthetic": true,
+    "note": "All IDs, titles, digests, and timestamps are synthetic. Proposed RPCs do not exist in v0.9.0.",
+    "existing_v0_9_read_only_methods": [
+      "system.health",
+      "system.version",
+      "task.get_handoff",
+      "memory.query_prompt",
+      "governor.snapshot",
+      "capability.list",
+      "agui.poll_events"
+    ],
+    "existing_v0_9_mutating_methods": [
+      "system.shutdown",
+      "policy.evaluate",
+      "policy.mint_subgrant",
+      "vault.resolve_ref",
+      "task.create",
+      "task.append_journal",
+      "task.acquire_lease",
+      "memory.put",
+      "memory.confirm_t2",
+      "governor.pause_all",
+      "governor.resume",
+      "capability.invoke",
+      "mesh.revoke_peer",
+      "agui.submit_panel_action"
+    ],
+    "existing_v0_9_task_states": [
+      "pending",
+      "running",
+      "paused_on_sleep",
+      "paused_by_governor",
+      "verifying",
+      "completed",
+      "failed",
+      "cancelled"
+    ],
+    "proposed_task_state_extensions_35": [
+      "paused_by_user"
+    ],
+    "agui_mock_buffer": {
+      "max_events": 1000,
+      "max_bytes": 16777216
+    }
+  },
+  "order_scope_contract": {
+    "default": "personal",
+    "project_scope_rule": "single_definite_project_filter_for_list_search_or_resource_project_for_get",
+    "session_get_rule": "project_when_resource_project_id_non_null_else_personal",
+    "response_fields": ["order_scope", "order_version", "personal_order_version", "project_order_version"],
+    "snapshot_cursor_binds": [
+      "profile_id",
+      "subject_id",
+      "permission_revision",
+      "snapshot_version",
+      "order_scope",
+      "order_version"
+    ],
+    "ambiguous_requests": {
+      "session.list": {
+        "request": {"jsonrpc": "2.0", "id": 122, "method": "session.list", "params": {"order_scope": "project", "limit": 20}},
+        "error": {"code": -32602, "message": "invalid params", "data": {"reason": "project_scope_requires_single_project"}}
+      },
+      "session.search": {
+        "request": {"jsonrpc": "2.0", "id": 123, "method": "session.search", "params": {"query": "отчёт", "order_scope": "project", "limit": 20}},
+        "error": {"code": -32602, "message": "invalid params", "data": {"reason": "project_scope_requires_single_project"}}
+      },
+      "session.get_personal": {
+        "request": {"jsonrpc": "2.0", "id": 124, "method": "session.get", "params": {"session_id": "sess-personal-empty", "order_scope": "project"}},
+        "error": {"code": -32602, "message": "invalid params", "data": {"reason": "project_scope_requires_project"}}
+      }
+    }
+  },
+  "sidebar_map": {
+    "primary": [
+      {"id": "sessions", "label": "Сессии", "data_source": "session.list / session.search", "v0_9_status": "missing"},
+      {"id": "inbox", "label": "Входящие", "data_source": "inbox.list / inbox.get", "v0_9_status": "partial_buffer_only"},
+      {"id": "projects", "label": "Проекты", "data_source": "project.list / project.get", "v0_9_status": "missing"}
+    ],
+    "secondary": [
+      {"id": "agents", "label": "Агенты", "data_source": "task_handoff agent_id/run_id projection (deferred list RPC)", "v0_9_status": "missing"},
+      {"id": "memory", "label": "Память", "data_source": "memory.query_prompt + inbox.list(t2_memory_proposal)", "v0_9_status": "partial"},
+      {"id": "lab", "label": "Лаборатория", "data_source": "deferred_bench_workspace", "v0_9_status": "deferred"},
+      {"id": "extensions", "label": "Расширения", "data_source": "capability.list + inbox.list(capability_diff)", "v0_9_status": "partial"},
+      {"id": "devices", "label": "Устройства", "data_source": "governor.snapshot + PeerQuotaUpdated + deferred node registry", "v0_9_status": "partial"},
+      {"id": "journal", "label": "Журнал", "data_source": "task.get_journal + redacted audit stream", "v0_9_status": "partial"}
+    ],
+    "utilities": [
+      {"id": "search", "data_source": "session.search", "v0_9_status": "missing"},
+      {"id": "recent_sessions", "data_source": "session.list(sort=last_activity)", "v0_9_status": "missing"},
+      {"id": "settings", "data_source": "system.version + system.health + governor.snapshot + local_ui_prefs", "v0_9_status": "partial_readonly"},
+      {"id": "create_task", "data_source": "task.create + optional session_id", "v0_9_status": "existing_without_session_id"}
+    ],
+    "layout_variants": [
+      {"variant": "sidebar", "uses_same_item_ids": ["sessions", "inbox", "projects", "agents", "memory", "lab", "extensions", "devices", "journal"]},
+      {"variant": "right_list", "uses_same_item_ids": ["sessions", "inbox", "projects", "agents", "memory", "lab", "extensions", "devices", "journal"]},
+      {"variant": "collapsed_menu", "uses_same_item_ids": ["sessions", "inbox", "projects", "agents", "memory", "lab", "extensions", "devices", "journal"]}
+    ]
+  },
+  "catalog_30_projects": {
+    "projects": [
+      {"project_id": "proj-01", "name": "Проект 01", "membership_revision": 2, "members": ["alice"]},
+      {"project_id": "proj-02", "name": "Проект 02", "membership_revision": 3, "members": ["alice", "bob"]},
+      {"project_id": "proj-03", "name": "Проект 03", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-04", "name": "Проект 04", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-05", "name": "Проект 05", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-06", "name": "Проект 06", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-07", "name": "Проект 07", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-08", "name": "Проект 08", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-09", "name": "Проект 09", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-10", "name": "Проект 10", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-11", "name": "Проект 11", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-12", "name": "Проект 12", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-13", "name": "Проект 13", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-14", "name": "Проект 14", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-15", "name": "Проект 15", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-16", "name": "Проект 16", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-17", "name": "Проект 17", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-18", "name": "Проект 18", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-19", "name": "Проект 19", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-20", "name": "Проект 20", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-21", "name": "Проект 21", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-22", "name": "Проект 22", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-23", "name": "Проект 23", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-24", "name": "Проект 24", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-25", "name": "Проект 25", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-26", "name": "Проект 26", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-27", "name": "Проект 27", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-28", "name": "Проект 28", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-29", "name": "Проект 29", "membership_revision": 1, "members": ["alice"]},
+      {"project_id": "proj-30", "name": "Пустой проект 30", "membership_revision": 1, "members": ["alice"]}
+    ],
+    "sessions": [
+      {
+        "session_id": "sess-personal-empty",
+        "project_id": null,
+        "title": "Личный черновик",
+        "version": 1,
+        "lifecycle_state": "active",
+        "personal_view_version": 1,
+        "personal_archived": false,
+        "source_visibility": "personal",
+        "visible_to": ["alice"],
+        "pinned": false,
+        "manual_rank": null,
+        "created_at_ms": 1766500000000,
+        "last_activity_at_ms": 1766500000000,
+        "display_date_ms": null,
+        "active_tasks": 0,
+        "pending_decisions": 0,
+        "metrics_source": "unavailable"
+      },
+      {
+        "session_id": "sess-pin-01",
+        "project_id": "proj-01",
+        "title": "Закреплённая проверка",
+        "version": 4,
+        "lifecycle_state": "active",
+        "personal_view_version": 3,
+        "personal_archived": false,
+        "source_visibility": "project_restricted",
+        "visible_to": ["alice"],
+        "pinned": true,
+        "manual_rank": 1,
+        "created_at_ms": 1766500100000,
+        "last_activity_at_ms": 1766500500000,
+        "display_date_ms": null,
+        "active_tasks": 1,
+        "pending_decisions": 2,
+        "metrics_source": "live_task_counters"
+      },
+      {
+        "session_id": "sess-pin-02",
+        "project_id": "proj-02",
+        "title": "Общий релиз",
+        "version": 3,
+        "lifecycle_state": "active",
+        "personal_view_version": 1,
+        "personal_archived": false,
+        "source_visibility": "project_restricted",
+        "visible_to": ["alice", "bob"],
+        "pinned": true,
+        "manual_rank": 2,
+        "created_at_ms": 1766500200000,
+        "last_activity_at_ms": 1766500400000,
+        "display_date_ms": null,
+        "active_tasks": 0,
+        "pending_decisions": 0,
+        "metrics_source": "otel_v1_cached"
+      },
+      {
+        "session_id": "sess-dup-a",
+        "project_id": "proj-02",
+        "title": "Разбор отчёта",
+        "version": 2,
+        "lifecycle_state": "active",
+        "personal_view_version": 1,
+        "personal_archived": false,
+        "source_visibility": "project_restricted",
+        "visible_to": ["alice", "bob"],
+        "pinned": false,
+        "manual_rank": null,
+        "created_at_ms": 1766500300000,
+        "last_activity_at_ms": 1766500300000,
+        "display_date_ms": null,
+        "active_tasks": 0,
+        "pending_decisions": 0,
+        "metrics_source": "otel_v1_cached"
+      },
+      {
+        "session_id": "sess-dup-b",
+        "project_id": "proj-02",
+        "title": "Разбор отчёта",
+        "version": 2,
+        "lifecycle_state": "active",
+        "personal_view_version": 1,
+        "personal_archived": false,
+        "source_visibility": "project_restricted",
+        "visible_to": ["alice", "bob"],
+        "pinned": false,
+        "manual_rank": null,
+        "created_at_ms": 1766500300000,
+        "last_activity_at_ms": 1766500300000,
+        "display_date_ms": null,
+        "active_tasks": 1,
+        "pending_decisions": 0,
+        "metrics_source": "live_task_counters"
+      },
+      {
+        "session_id": "sess-arch-01",
+        "project_id": "proj-01",
+        "title": "Архивный разбор отчёта",
+        "version": 5,
+        "lifecycle_state": "archived",
+        "personal_view_version": 1,
+        "personal_archived": false,
+        "source_visibility": "personal",
+        "visible_to": ["alice"],
+        "pinned": false,
+        "manual_rank": null,
+        "created_at_ms": 1766490000000,
+        "last_activity_at_ms": 1766495000000,
+        "display_date_ms": null,
+        "active_tasks": 0,
+        "pending_decisions": 0,
+        "metrics_source": "otel_v1_cached"
+      },
+      {
+        "session_id": "sess-secret-01",
+        "project_id": "proj-01",
+        "title": "Закрытая заметка",
+        "version": 1,
+        "lifecycle_state": "active",
+        "personal_view_version": 1,
+        "personal_archived": false,
+        "source_visibility": "personal",
+        "visible_to": ["alice"],
+        "pinned": false,
+        "manual_rank": null,
+        "created_at_ms": 1766500250000,
+        "last_activity_at_ms": 1766500350000,
+        "display_date_ms": null,
+        "active_tasks": 0,
+        "pending_decisions": 1,
+        "metrics_source": "live_task_counters"
+      }
+    ],
+    "boundary_insert_during_pagination": {
+      "insert_after_page": 1,
+      "page_size": 3,
+      "new_session": {
+        "session_id": "sess-boundary-new",
+        "project_id": "proj-02",
+        "title": "Новая на границе",
+        "version": 1,
+        "lifecycle_state": "active",
+        "personal_view_version": 1,
+        "personal_archived": false,
+        "source_visibility": "project_restricted",
+        "visible_to": ["alice", "bob"],
+        "pinned": false,
+        "manual_rank": null,
+        "created_at_ms": 1766500310000,
+        "last_activity_at_ms": 1766500310000,
+        "display_date_ms": null,
+        "active_tasks": 0,
+        "pending_decisions": 0,
+        "metrics_source": "unavailable"
+      }
+    }
+  },
+  "three_parallel_tasks_scenario": {
+    "session_id": "sess-work-01",
+    "neighbor_session_id": "sess-neighbor-01",
+    "tasks": [
+      {"task_id": "task-a", "state": "running", "progress_steps": 3, "pending_decisions": 0},
+      {"task_id": "task-b", "state": "running", "progress_steps": 2, "pending_decisions": 1},
+      {"task_id": "task-c", "state": "running", "progress_steps": 4, "pending_decisions": 0}
+    ],
+    "stop_task_id": "task-c",
+    "task_state_note": "paused_by_user is a proposed additive TaskState variant for #35 (absent in v0.9.0; capability-gated behind sessions_catalog_v1/scoped_agui_v1).",
+    "expected_after_switch_and_return": {
+      "task-a": {"state": "running", "progress_steps": 3, "pending_decisions": 0},
+      "task-b": {"state": "running", "progress_steps": 2, "pending_decisions": 1},
+      "task-c": {"state": "paused_by_user", "progress_steps": 4, "pending_decisions": 0}
+    }
+  },
+  "rpc_examples": {
+    "project.list": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 10, "method": "project.list", "params": {"limit": 20}},
+      "result": {
+        "items": [{"project_id": "proj-02", "name": "Проект 02", "membership_revision": 3, "visible_sessions": 3, "sessions_awaiting_user": 0}],
+        "total_count": 30,
+        "snapshot_version": 42,
+        "next_page_cursor": "pc-20",
+        "stream_cursor": {
+          "profile_id": "prof-alice-1",
+          "subject_id": "alice",
+          "scope_id": "projects_catalog",
+          "permission_revision": 7,
+          "seq": 120,
+          "view_epoch": 3
+        }
+      },
+      "empty_result": {
+        "items": [],
+        "total_count": 0,
+        "snapshot_version": 42,
+        "next_page_cursor": null,
+        "stream_cursor": {
+          "profile_id": "prof-alice-1",
+          "subject_id": "alice",
+          "scope_id": "projects_catalog",
+          "permission_revision": 7,
+          "seq": 120,
+          "view_epoch": 3
+        }
+      },
+      "error": {"code": -32001, "message": "policy denied"}
+    },
+    "project.get": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 11, "method": "project.get", "params": {"project_id": "proj-02"}},
+      "result": {
+        "project_id": "proj-02",
+        "name": "Проект 02",
+        "membership_revision": 3,
+        "members": ["alice", "bob"],
+        "rules": {"default_visibility": "personal", "require_move_approval": true},
+        "share_objects": [
+          {
+            "share_id": "share-01",
+            "object_type": "static_sanitized_snapshot",
+            "recipient_subject_id": "bob",
+            "allow_llm_inject": false,
+            "allow_forward": false,
+            "allow_export": false
+          }
+        ],
+        "visible_sessions": 3,
+        "sessions_awaiting_user": 0,
+        "project_order_version": 5,
+        "order_scope": "project",
+        "order_version": 5,
+        "allowed_actions": ["read", "create_session"]
+      },
+      "error": {"code": -32006, "message": "not found"}
+    },
+    "session.list": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 12, "method": "session.list", "params": {"archive": "exclude", "awaiting_user": null, "limit": 20}},
+      "result": {
+        "items": [
+          {
+            "session_id": "sess-pin-01",
+            "project_id": "proj-01",
+            "title": "Закреплённая проверка",
+            "version": 4,
+            "lifecycle_state": "active",
+            "personal_view_version": 3,
+            "personal_archived": false,
+            "source_visibility": "project_restricted",
+            "pinned": true,
+            "manual_rank": 1,
+            "created_at_ms": 1766500100000,
+            "last_activity_at_ms": 1766500500000,
+            "display_date_ms": null,
+            "effective_sort_ts_ms": 1766500500000,
+            "active_tasks": 1,
+            "pending_decisions": 2,
+            "running": true,
+            "awaiting_user": true,
+            "allowed_actions": ["open", "rename", "archive", "move", "reorder"],
+            "metrics_source": "live_task_counters"
+          },
+          {
+            "session_id": "sess-pin-02",
+            "project_id": "proj-02",
+            "title": "Общий релиз",
+            "version": 3,
+            "lifecycle_state": "active",
+            "personal_view_version": 1,
+            "personal_archived": false,
+            "source_visibility": "project_restricted",
+            "pinned": true,
+            "manual_rank": 2,
+            "created_at_ms": 1766500200000,
+            "last_activity_at_ms": 1766500400000,
+            "display_date_ms": null,
+            "effective_sort_ts_ms": 1766500400000,
+            "active_tasks": 0,
+            "pending_decisions": 0,
+            "running": false,
+            "awaiting_user": false,
+            "allowed_actions": ["open", "rename", "archive", "move", "reorder"],
+            "metrics_source": "otel_v1_cached"
+          },
+          {
+            "session_id": "sess-secret-01",
+            "project_id": "proj-01",
+            "title": "Закрытая заметка",
+            "version": 1,
+            "lifecycle_state": "active",
+            "personal_view_version": 1,
+            "personal_archived": false,
+            "source_visibility": "personal",
+            "pinned": false,
+            "manual_rank": null,
+            "created_at_ms": 1766500250000,
+            "last_activity_at_ms": 1766500350000,
+            "display_date_ms": null,
+            "effective_sort_ts_ms": 1766500350000,
+            "active_tasks": 0,
+            "pending_decisions": 1,
+            "running": false,
+            "awaiting_user": true,
+            "allowed_actions": ["open", "rename", "archive", "move", "reorder"],
+            "metrics_source": "live_task_counters"
+          },
+          {
+            "session_id": "sess-dup-a",
+            "project_id": "proj-02",
+            "title": "Разбор отчёта",
+            "version": 2,
+            "lifecycle_state": "active",
+            "personal_view_version": 1,
+            "personal_archived": false,
+            "source_visibility": "project_restricted",
+            "pinned": false,
+            "manual_rank": null,
+            "created_at_ms": 1766500300000,
+            "last_activity_at_ms": 1766500300000,
+            "display_date_ms": null,
+            "effective_sort_ts_ms": 1766500300000,
+            "active_tasks": 0,
+            "pending_decisions": 0,
+            "running": false,
+            "awaiting_user": false,
+            "allowed_actions": ["open", "rename", "archive", "move", "reorder"],
+            "metrics_source": "otel_v1_cached"
+          },
+          {
+            "session_id": "sess-dup-b",
+            "project_id": "proj-02",
+            "title": "Разбор отчёта",
+            "version": 2,
+            "lifecycle_state": "active",
+            "personal_view_version": 1,
+            "personal_archived": false,
+            "source_visibility": "project_restricted",
+            "pinned": false,
+            "manual_rank": null,
+            "created_at_ms": 1766500300000,
+            "last_activity_at_ms": 1766500300000,
+            "display_date_ms": null,
+            "effective_sort_ts_ms": 1766500300000,
+            "active_tasks": 1,
+            "pending_decisions": 0,
+            "running": true,
+            "awaiting_user": false,
+            "allowed_actions": ["open", "rename", "archive", "move", "reorder"],
+            "metrics_source": "live_task_counters"
+          },
+          {
+            "session_id": "sess-personal-empty",
+            "project_id": null,
+            "title": "Личный черновик",
+            "version": 1,
+            "lifecycle_state": "active",
+            "personal_view_version": 1,
+            "personal_archived": false,
+            "source_visibility": "personal",
+            "pinned": false,
+            "manual_rank": null,
+            "created_at_ms": 1766500000000,
+            "last_activity_at_ms": 1766500000000,
+            "display_date_ms": null,
+            "effective_sort_ts_ms": 1766500000000,
+            "active_tasks": 0,
+            "pending_decisions": 0,
+            "running": false,
+            "awaiting_user": false,
+            "allowed_actions": ["open", "rename", "archive", "move", "reorder"],
+            "metrics_source": "unavailable"
+          }
+        ],
+        "total_count": 6,
+        "sessions_awaiting_user": 2,
+        "order_scope": "personal",
+        "order_version": 5,
+        "personal_order_version": 5,
+        "project_order_version": null,
+        "snapshot_version": 42,
+        "next_page_cursor": null,
+        "stream_cursor": {
+          "profile_id": "prof-alice-1",
+          "subject_id": "alice",
+          "scope_id": "sessions_catalog",
+          "permission_revision": 7,
+          "seq": 120,
+          "view_epoch": 3
+        }
+      },
+      "project_only_request": {"jsonrpc": "2.0", "id": 119, "method": "session.list", "params": {"project_id": "proj-02", "archive": "exclude", "limit": 20}},
+      "project_only_result": {
+        "items": [
+          {
+            "session_id": "sess-pin-02",
+            "project_id": "proj-02",
+            "title": "Общий релиз",
+            "version": 3,
+            "lifecycle_state": "active",
+            "personal_view_version": 1,
+            "personal_archived": false,
+            "source_visibility": "project_restricted",
+            "pinned": true,
+            "manual_rank": 2,
+            "created_at_ms": 1766500200000,
+            "last_activity_at_ms": 1766500400000,
+            "display_date_ms": null,
+            "effective_sort_ts_ms": 1766500400000,
+            "active_tasks": 0,
+            "pending_decisions": 0,
+            "running": false,
+            "awaiting_user": false,
+            "allowed_actions": ["open", "rename", "archive", "move", "reorder"],
+            "metrics_source": "otel_v1_cached"
+          },
+          {
+            "session_id": "sess-dup-a",
+            "project_id": "proj-02",
+            "title": "Разбор отчёта",
+            "version": 2,
+            "lifecycle_state": "active",
+            "personal_view_version": 1,
+            "personal_archived": false,
+            "source_visibility": "project_restricted",
+            "pinned": false,
+            "manual_rank": null,
+            "created_at_ms": 1766500300000,
+            "last_activity_at_ms": 1766500300000,
+            "display_date_ms": null,
+            "effective_sort_ts_ms": 1766500300000,
+            "active_tasks": 0,
+            "pending_decisions": 0,
+            "running": false,
+            "awaiting_user": false,
+            "allowed_actions": ["open", "rename", "archive", "move", "reorder"],
+            "metrics_source": "otel_v1_cached"
+          },
+          {
+            "session_id": "sess-dup-b",
+            "project_id": "proj-02",
+            "title": "Разбор отчёта",
+            "version": 2,
+            "lifecycle_state": "active",
+            "personal_view_version": 1,
+            "personal_archived": false,
+            "source_visibility": "project_restricted",
+            "pinned": false,
+            "manual_rank": null,
+            "created_at_ms": 1766500300000,
+            "last_activity_at_ms": 1766500300000,
+            "display_date_ms": null,
+            "effective_sort_ts_ms": 1766500300000,
+            "active_tasks": 1,
+            "pending_decisions": 0,
+            "running": true,
+            "awaiting_user": false,
+            "allowed_actions": ["open", "rename", "archive", "move", "reorder"],
+            "metrics_source": "live_task_counters"
+          }
+        ],
+        "total_count": 3,
+        "sessions_awaiting_user": 0,
+        "order_scope": "project",
+        "order_version": 5,
+        "personal_order_version": 5,
+        "project_order_version": 5,
+        "snapshot_version": 42,
+        "next_page_cursor": null,
+        "stream_cursor": {
+          "profile_id": "prof-alice-1",
+          "subject_id": "alice",
+          "scope_id": "sessions_catalog",
+          "permission_revision": 7,
+          "seq": 120,
+          "view_epoch": 3
+        }
+      },
+      "personal_only_request": {"jsonrpc": "2.0", "id": 120, "method": "session.list", "params": {"project_id": null, "archive": "exclude", "limit": 20}},
+      "personal_only_result": {
+        "items": [
+          {
+            "session_id": "sess-personal-empty",
+            "project_id": null,
+            "title": "Личный черновик",
+            "version": 1,
+            "lifecycle_state": "active",
+            "personal_view_version": 1,
+            "personal_archived": false,
+            "source_visibility": "personal",
+            "pinned": false,
+            "manual_rank": null,
+            "created_at_ms": 1766500000000,
+            "last_activity_at_ms": 1766500000000,
+            "display_date_ms": null,
+            "effective_sort_ts_ms": 1766500000000,
+            "active_tasks": 0,
+            "pending_decisions": 0,
+            "running": false,
+            "awaiting_user": false,
+            "allowed_actions": ["open", "rename", "archive", "move", "reorder"],
+            "metrics_source": "unavailable"
+          }
+        ],
+        "total_count": 1,
+        "sessions_awaiting_user": 0,
+        "order_scope": "personal",
+        "order_version": 5,
+        "personal_order_version": 5,
+        "project_order_version": null,
+        "snapshot_version": 42,
+        "next_page_cursor": null,
+        "stream_cursor": {
+          "profile_id": "prof-alice-1",
+          "subject_id": "alice",
+          "scope_id": "sessions_catalog",
+          "permission_revision": 7,
+          "seq": 120,
+          "view_epoch": 3
+        }
+      },
+      "archive_only_request": {"jsonrpc": "2.0", "id": 121, "method": "session.list", "params": {"archive": "only", "sort": "last_activity", "limit": 20}},
+      "archive_only_result": {
+        "items": [
+          {
+            "session_id": "sess-arch-01",
+            "project_id": "proj-01",
+            "title": "Архивный разбор отчёта",
+            "version": 5,
+            "lifecycle_state": "archived",
+            "personal_view_version": 1,
+            "personal_archived": false,
+            "source_visibility": "personal",
+            "pinned": false,
+            "manual_rank": null,
+            "created_at_ms": 1766490000000,
+            "last_activity_at_ms": 1766495000000,
+            "display_date_ms": null,
+            "effective_sort_ts_ms": 1766495000000,
+            "active_tasks": 0,
+            "pending_decisions": 0,
+            "running": false,
+            "awaiting_user": false,
+            "allowed_actions": ["open", "unarchive", "delete"],
+            "metrics_source": "otel_v1_cached"
+          }
+        ],
+        "total_count": 1,
+        "sessions_awaiting_user": 0,
+        "order_scope": "personal",
+        "order_version": 5,
+        "personal_order_version": 5,
+        "project_order_version": null,
+        "snapshot_version": 42,
+        "next_page_cursor": null,
+        "stream_cursor": {
+          "profile_id": "prof-alice-1",
+          "subject_id": "alice",
+          "scope_id": "sessions_catalog",
+          "permission_revision": 7,
+          "seq": 120,
+          "view_epoch": 3
+        }
+      },
+      "empty_result": {
+        "items": [],
+        "total_count": 0,
+        "sessions_awaiting_user": 0,
+        "order_scope": "personal",
+        "order_version": 5,
+        "personal_order_version": 5,
+        "project_order_version": null,
+        "snapshot_version": 42,
+        "next_page_cursor": null,
+        "stream_cursor": {
+          "profile_id": "prof-alice-1",
+          "subject_id": "alice",
+          "scope_id": "sessions_catalog",
+          "permission_revision": 7,
+          "seq": 120,
+          "view_epoch": 3
+        }
+      },
+      "error": {"code": -32001, "message": "policy denied"}
+    },
+    "session.search": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 13, "method": "session.search", "params": {"query": "разбор отчёта", "archive": "include", "limit": 20}},
+      "result": {
+        "items": [
+          {
+            "session_id": "sess-dup-a",
+            "project_id": "proj-02",
+            "title": "Разбор отчёта",
+            "version": 2,
+            "lifecycle_state": "active",
+            "personal_view_version": 1,
+            "personal_archived": false,
+            "source_visibility": "project_restricted",
+            "pinned": false,
+            "manual_rank": null,
+            "created_at_ms": 1766500300000,
+            "last_activity_at_ms": 1766500300000,
+            "display_date_ms": null,
+            "effective_sort_ts_ms": 1766500300000,
+            "active_tasks": 0,
+            "pending_decisions": 0,
+            "running": false,
+            "awaiting_user": false,
+            "allowed_actions": ["open", "rename", "archive", "move", "reorder"],
+            "metrics_source": "otel_v1_cached"
+          },
+          {
+            "session_id": "sess-dup-b",
+            "project_id": "proj-02",
+            "title": "Разбор отчёта",
+            "version": 2,
+            "lifecycle_state": "active",
+            "personal_view_version": 1,
+            "personal_archived": false,
+            "source_visibility": "project_restricted",
+            "pinned": false,
+            "manual_rank": null,
+            "created_at_ms": 1766500300000,
+            "last_activity_at_ms": 1766500300000,
+            "display_date_ms": null,
+            "effective_sort_ts_ms": 1766500300000,
+            "active_tasks": 1,
+            "pending_decisions": 0,
+            "running": true,
+            "awaiting_user": false,
+            "allowed_actions": ["open", "rename", "archive", "move", "reorder"],
+            "metrics_source": "live_task_counters"
+          },
+          {
+            "session_id": "sess-arch-01",
+            "project_id": "proj-01",
+            "title": "Архивный разбор отчёта",
+            "version": 5,
+            "lifecycle_state": "archived",
+            "personal_view_version": 1,
+            "personal_archived": false,
+            "source_visibility": "personal",
+            "pinned": false,
+            "manual_rank": null,
+            "created_at_ms": 1766490000000,
+            "last_activity_at_ms": 1766495000000,
+            "display_date_ms": null,
+            "effective_sort_ts_ms": 1766495000000,
+            "active_tasks": 0,
+            "pending_decisions": 0,
+            "running": false,
+            "awaiting_user": false,
+            "allowed_actions": ["open", "unarchive", "delete"],
+            "metrics_source": "otel_v1_cached"
+          }
+        ],
+        "total_count": 3,
+        "sessions_awaiting_user": 0,
+        "order_scope": "personal",
+        "order_version": 5,
+        "personal_order_version": 5,
+        "project_order_version": null,
+        "snapshot_version": 42,
+        "next_page_cursor": null,
+        "stream_cursor": {
+          "profile_id": "prof-alice-1",
+          "subject_id": "alice",
+          "scope_id": "sessions_catalog",
+          "permission_revision": 7,
+          "seq": 120,
+          "view_epoch": 3
+        }
+      },
+      "empty_result": {
+        "items": [],
+        "total_count": 0,
+        "sessions_awaiting_user": 0,
+        "order_scope": "personal",
+        "order_version": 5,
+        "personal_order_version": 5,
+        "project_order_version": null,
+        "snapshot_version": 42,
+        "next_page_cursor": null,
+        "stream_cursor": {
+          "profile_id": "prof-alice-1",
+          "subject_id": "alice",
+          "scope_id": "sessions_catalog",
+          "permission_revision": 7,
+          "seq": 120,
+          "view_epoch": 3
+        }
+      },
+      "error": {"code": -32602, "message": "invalid params"}
+    },
+    "session.get": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 14, "method": "session.get", "params": {"session_id": "sess-pin-01"}},
+      "result": {
+        "session_id": "sess-pin-01",
+        "project_id": "proj-01",
+        "title": "Закреплённая проверка",
+        "version": 4,
+        "lifecycle_state": "active",
+        "personal_view_version": 3,
+        "personal_archived": false,
+        "order_scope": "project",
+        "order_version": 2,
+        "personal_order_version": 5,
+        "project_order_version": 2,
+        "source_visibility": "project_restricted",
+        "pinned": true,
+        "manual_rank": 1,
+        "created_at_ms": 1766500100000,
+        "last_activity_at_ms": 1766500500000,
+        "display_date_ms": null,
+        "effective_sort_ts_ms": 1766500500000,
+        "active_tasks": 1,
+        "pending_decisions": 2,
+        "running": true,
+        "awaiting_user": true,
+        "allowed_actions": ["open", "rename", "archive", "move", "reorder"],
+        "loaded_on_open": ["messages_page_ref", "task_journals_ref", "artifact_refs", "cost_summary_ref"],
+        "metrics_source": "live_task_counters"
+      },
+      "error": {"code": -32006, "message": "not found"}
+    },
+    "session.messages": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 15, "method": "session.messages", "params": {"session_id": "sess-pin-01", "limit": 50}},
+      "result": {"session_id": "sess-pin-01", "permission_revision": 7, "messages": [{"message_id": "msg-1", "source_visibility": "personal"}], "next_page_cursor": null},
+      "empty_result": {"session_id": "sess-pin-01", "permission_revision": 7, "messages": [], "next_page_cursor": null},
+      "error": {"code": -32006, "message": "not found"}
+    },
+    "session.create": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 17, "method": "session.create", "params": {"project_id": null, "title": "Новая личная", "operation_key": "op-create-01", "params_schema_version": 1}},
+      "result": {"session_id": "sess-new-01", "project_id": null, "version": 1, "lifecycle_state": "active", "source_visibility": "personal", "task_id": null, "receipt_state": "committed"},
+      "with_initial_task_request": {"jsonrpc": "2.0", "id": 170, "method": "session.create", "params": {"project_id": "proj-01", "title": "Сессия с задачей", "initial_task_spec": {"goal": "Проверить отчёт"}, "operation_key": "op-create-02", "params_schema_version": 1}},
+      "with_initial_task_result": {"session_id": "sess-new-02", "project_id": "proj-01", "version": 1, "lifecycle_state": "active", "source_visibility": "personal", "task_id": "task-init-01", "receipt_state": "committed"},
+      "error": {"code": -32008, "message": "idempotency conflict"}
+    },
+    "session.send_message": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 18, "method": "session.send_message", "params": {"session_id": "sess-pin-01", "expected_version": 4, "text": "Уточни план", "operation_key": "op-msg-01", "params_schema_version": 1}},
+      "result": {"session_id": "sess-pin-01", "message_id": "msg-2", "version": 5, "source_visibility": "personal", "receipt_state": "committed"},
+      "error": {"code": -32002, "message": "governor paused"}
+    },
+    "session.resume": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 19, "method": "session.resume", "params": {"session_id": "sess-work-01", "expected_version": 2, "expected_epoch": 3, "expected_permission_revision": 7, "task_id": "task-c", "operation_key": "op-resume-01", "params_schema_version": 1}},
+      "result": {"session_id": "sess-work-01", "task_id": "task-c", "run_id": "run-5", "previous_run_id": "run-4", "fencing_epoch": 4, "version": 3, "receipt_state": "committed"},
+      "error": {"code": -32003, "message": "version conflict"}
+    },
+    "session.rename": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 20, "method": "session.rename", "params": {"session_id": "sess-pin-01", "expected_version": 5, "title": "Итоговая проверка", "operation_key": "op-ren-01", "params_schema_version": 1}},
+      "result": {"session_id": "sess-pin-01", "title": "Итоговая проверка", "version": 6, "receipt_state": "committed"},
+      "error": {"code": -32003, "message": "version conflict"}
+    },
+    "session.move": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 21, "method": "session.move", "params": {"session_id": "sess-move-1", "expected_version": 2, "source_project_id": "proj-01", "target_project_id": "proj-02", "target_membership_revision": 3, "active_task_policy": "pause_and_keep_owner", "operation_key": "op-move-01", "params_schema_version": 1}},
+      "result": {"session_id": "sess-move-1", "project_id": "proj-02", "version": 3, "permission_revision": 4, "source_visibility": "personal", "receipt_state": "committed"},
+      "error": {"code": -32001, "message": "policy denied", "data": {"reason": "move_blocked_incompatible_rights"}}
+    },
+    "session.archive": {
+      "status": "proposed_35",
+      "personal_request": {"jsonrpc": "2.0", "id": 22, "method": "session.archive", "params": {"session_id": "sess-pin-01", "scope": "personal", "expected_personal_view_version": 3, "operation_key": "op-arch-p-01", "params_schema_version": 1}},
+      "personal_result": {"session_id": "sess-pin-01", "scope": "personal", "personal_view_version": 4, "shared_version_unchanged": true, "tasks_stopped": false, "receipt_state": "committed"},
+      "shared_request": {"jsonrpc": "2.0", "id": 23, "method": "session.archive", "params": {"session_id": "sess-pin-01", "scope": "shared", "expected_version": 6, "operation_key": "op-arch-s-01", "params_schema_version": 1}},
+      "shared_result": {"session_id": "sess-pin-01", "scope": "shared", "lifecycle_state": "archived", "version": 7, "tasks_stopped": false, "receipt_state": "committed"},
+      "error": {"code": -32003, "message": "version conflict"}
+    },
+    "session.unarchive": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 24, "method": "session.unarchive", "params": {"session_id": "sess-pin-01", "scope": "shared", "expected_version": 7, "operation_key": "op-unarch-01", "params_schema_version": 1}},
+      "result": {"session_id": "sess-pin-01", "scope": "shared", "lifecycle_state": "active", "version": 8, "receipt_state": "committed"},
+      "error": {"code": -32003, "message": "version conflict"}
+    },
+    "session.delete": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 25, "method": "session.delete", "params": {"session_id": "sess-pin-01", "expected_version": 8, "mode": "soft", "active_task_policy": "pause_tasks", "operation_key": "op-del-01", "params_schema_version": 1}},
+      "result": {"session_id": "sess-pin-01", "lifecycle_state": "deleted_soft", "version": 9, "permission_revision": 8, "revoked_open_decisions": 2, "revoked_shares": 1, "tasks_paused": 1, "receipt_state": "committed"},
+      "error": {"code": -32003, "message": "version conflict", "data": {"conflict_kind": "active_tasks_exist"}}
+    },
+    "session.restore": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 26, "method": "session.restore", "params": {"session_id": "sess-pin-01", "expected_version": 9, "operation_key": "op-rest-01", "params_schema_version": 1}},
+      "result": {"session_id": "sess-pin-01", "lifecycle_state": "active", "version": 10, "permission_revision": 9, "resurrected_revoked_shares": false, "resurrected_revoked_decisions": false, "auto_started_tasks": false, "receipt_state": "committed"},
+      "error": {"code": -32003, "message": "version conflict"}
+    },
+    "session.purge": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 27, "method": "session.purge", "params": {"session_id": "sess-pin-01", "expected_version": 9, "sec_ui_receipt_id": "secui-purge-01", "operation_key": "op-purge-01", "params_schema_version": 1}},
+      "result": {"session_id": "sess-pin-01", "purged": true, "audit_and_costs_preserved": true, "receipt_state": "committed"},
+      "error": {"code": -32003, "message": "version conflict", "data": {"conflict_kind": "active_or_unreconciled_tasks"}}
+    },
+    "session.pin": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 28, "method": "session.pin", "params": {"session_id": "sess-dup-a", "scope": "personal", "pinned": true, "expected_order_version": 5, "operation_key": "op-pin-01", "params_schema_version": 1}},
+      "result": {"session_id": "sess-dup-a", "scope": "personal", "pinned": true, "manual_rank": 3, "order_version": 6, "receipt_state": "committed"},
+      "unpin_request": {"jsonrpc": "2.0", "id": 29, "method": "session.pin", "params": {"session_id": "sess-dup-a", "scope": "personal", "pinned": false, "expected_order_version": 6, "operation_key": "op-unpin-01", "params_schema_version": 1}},
+      "unpin_result": {"session_id": "sess-dup-a", "scope": "personal", "pinned": false, "manual_rank": null, "order_version": 7, "receipt_state": "committed"},
+      "project_scope_request": {"jsonrpc": "2.0", "id": 280, "method": "session.pin", "params": {"session_id": "s-scope-1", "scope": "project", "project_id": "proj-02", "pinned": true, "expected_order_version": 2, "operation_key": "op-pin-project-01", "params_schema_version": 1}},
+      "project_scope_result": {"session_id": "s-scope-1", "scope": "project", "project_id": "proj-02", "pinned": true, "manual_rank": 3, "order_version": 3, "receipt_state": "committed"},
+      "error": {"code": -32003, "message": "version conflict", "data": {"conflict_kind": "order_conflict"}}
+    },
+    "session.reorder": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 30, "method": "session.reorder", "params": {"session_id": "s-vis-2", "scope": "personal", "before_session_id": "s-vis-1", "expected_order_version": 5, "operation_key": "op-reorder-01", "params_schema_version": 1}},
+      "result": {"session_id": "s-vis-2", "scope": "personal", "manual_rank": 1, "order_version": 6, "receipt_state": "committed"},
+      "project_scope_request": {"jsonrpc": "2.0", "id": 300, "method": "session.reorder", "params": {"session_id": "s-scope-2", "scope": "project", "project_id": "proj-02", "before_session_id": "s-scope-3", "expected_order_version": 3, "operation_key": "op-reorder-project-01", "params_schema_version": 1}},
+      "project_scope_result": {"session_id": "s-scope-2", "scope": "project", "project_id": "proj-02", "manual_rank": 1, "order_version": 4, "receipt_state": "committed"},
+      "error": {"code": -32003, "message": "version conflict", "data": {"conflict_kind": "order_conflict"}}
+    },
+    "session.set_display_date": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 31, "method": "session.set_display_date", "params": {"session_id": "s-vis-1", "scope": "personal", "expected_personal_view_version": 3, "display_date_ms": 1766599999000, "operation_key": "op-date-01", "params_schema_version": 1}},
+      "result": {"session_id": "s-vis-1", "scope": "personal", "personal_view_version": 4, "display_date_ms": 1766599999000, "effective_sort_ts_ms": 1766599999000, "receipt_state": "committed"},
+      "reset_request": {"jsonrpc": "2.0", "id": 32, "method": "session.set_display_date", "params": {"session_id": "s-vis-1", "scope": "personal", "expected_personal_view_version": 4, "display_date_ms": null, "operation_key": "op-date-02", "params_schema_version": 1}},
+      "reset_result": {"session_id": "s-vis-1", "scope": "personal", "personal_view_version": 5, "display_date_ms": null, "effective_sort_ts_ms": 1766500010000, "receipt_state": "committed"},
+      "project_scope_request": {"jsonrpc": "2.0", "id": 310, "method": "session.set_display_date", "params": {"session_id": "s-scope-2", "scope": "project", "project_id": "proj-02", "expected_order_version": 4, "display_date_ms": 1766600002000, "operation_key": "op-date-project-01", "params_schema_version": 1}},
+      "project_scope_result": {"session_id": "s-scope-2", "scope": "project", "project_id": "proj-02", "order_version": 5, "display_date_ms": 1766600002000, "effective_sort_ts_ms": 1766600002000, "receipt_state": "committed"},
+      "project_scope_reset_request": {"jsonrpc": "2.0", "id": 311, "method": "session.set_display_date", "params": {"session_id": "s-scope-2", "scope": "project", "project_id": "proj-02", "expected_order_version": 5, "display_date_ms": null, "operation_key": "op-date-project-02", "params_schema_version": 1}},
+      "project_scope_reset_result": {"session_id": "s-scope-2", "scope": "project", "project_id": "proj-02", "order_version": 6, "display_date_ms": null, "effective_sort_ts_ms": 1766500020000, "receipt_state": "committed"},
+      "error": {"code": -32003, "message": "version conflict", "data": {"conflict_kind": "view_version_conflict"}}
+    },
+    "task.pause": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 33, "method": "task.pause", "params": {"task_id": "task-c", "expected_epoch": 3, "operation_key": "op-tpause-01", "params_schema_version": 1}},
+      "result": {"task_id": "task-c", "state": "paused_by_user", "fencing_epoch": 3, "receipt_state": "committed"},
+      "error": {"code": -32003, "message": "version conflict"}
+    },
+    "task.cancel": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 34, "method": "task.cancel", "params": {"task_id": "task-c", "expected_epoch": 3, "operation_key": "op-tcancel-01", "params_schema_version": 1}},
+      "result": {"task_id": "task-c", "state": "cancelled", "delivery_state": "not_sent", "fencing_epoch": 3, "receipt_state": "committed"},
+      "error": {"code": -32003, "message": "version conflict"}
+    },
+    "task.get_journal": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 16, "method": "task.get_journal", "params": {"task_id": "task-a", "limit": 50}},
+      "result": {
+        "task_id": "task-a",
+        "agent_id": "agent-exec-1",
+        "run_id": "run-2",
+        "previous_run_id": "run-1",
+        "fencing_epoch": 3,
+        "entries": [],
+        "verifier_verdict": null,
+        "resource_snapshot_ref": "snap-7",
+        "cost_summary": {"source": "otel_v1_cached", "usd_micros": 1200},
+        "artifact_refs": []
+      },
+      "error": {"code": -32006, "message": "not found"}
+    }
+  },
+  "view_and_order_conflict_scenario": {
+    "initial_order_version": 5,
+    "items": [
+      {"session_id": "s-vis-1", "visible_in_filter": true, "pinned": true, "manual_rank": 1, "created_at_ms": 1766500001000, "last_activity_at_ms": 1766500010000, "display_date_ms": null},
+      {"session_id": "s-hid-1", "visible_in_filter": false, "pinned": true, "manual_rank": 2, "created_at_ms": 1766500002000, "last_activity_at_ms": 1766500020000, "display_date_ms": null},
+      {"session_id": "s-vis-2", "visible_in_filter": true, "pinned": true, "manual_rank": 3, "created_at_ms": 1766500003000, "last_activity_at_ms": 1766500030000, "display_date_ms": null}
+    ],
+    "client_a_move": {"expected_order_version": 5, "move_id": "s-vis-2", "before_session_id": "s-vis-1"},
+    "client_b_stale_move": {"expected_order_version": 5, "move_id": "s-vis-1", "after_session_id": "s-vis-2", "expected_error_code": -32003, "conflict_kind": "order_conflict"},
+    "display_date_override": {"session_id": "s-vis-1", "display_date_ms": 1766599999000, "reset_value": null},
+    "immutable_fields": ["created_at_ms", "last_activity_at_ms", "audit_seq", "cost_usd_micros", "permission_expires_at_ms", "journal_order"],
+    "scope_round_trip": {
+      "base_sessions": [
+        {"session_id": "s-scope-1", "project_id": "proj-02", "title": "Область порядка 1", "created_at_ms": 1766500001000, "last_activity_at_ms": 1766500010000, "audit_seq": 1, "cost_usd_micros": 100, "permission_expires_at_ms": 1766600000000, "journal_order": [1]},
+        {"session_id": "s-scope-2", "project_id": "proj-02", "title": "Область порядка 2", "created_at_ms": 1766500002000, "last_activity_at_ms": 1766500020000, "audit_seq": 2, "cost_usd_micros": 200, "permission_expires_at_ms": 1766600000000, "journal_order": [2]},
+        {"session_id": "s-scope-3", "project_id": "proj-02", "title": "Область порядка 3", "created_at_ms": 1766500003000, "last_activity_at_ms": 1766500030000, "audit_seq": 3, "cost_usd_micros": 300, "permission_expires_at_ms": 1766600000000, "journal_order": [3]}
+      ],
+      "personal": {
+        "scope": "personal",
+        "subject_id": "alice",
+        "profile_id": "prof-alice-1",
+        "order_version": 5,
+        "personal_view_version": 3,
+        "rank_key": "manual_rank",
+        "items": [
+          {"session_id": "s-scope-1", "visible_in_filter": true, "pinned": true, "manual_rank": 1, "display_date_ms": null},
+          {"session_id": "s-scope-2", "visible_in_filter": true, "pinned": true, "manual_rank": 2, "display_date_ms": 1766599999000},
+          {"session_id": "s-scope-3", "visible_in_filter": true, "pinned": false, "manual_rank": null, "display_date_ms": null}
+        ]
+      },
+      "project": {
+        "scope": "project",
+        "project_id": "proj-02",
+        "order_version": 2,
+        "rank_key": "manual_rank",
+        "items": [
+          {"session_id": "s-scope-1", "visible_in_filter": true, "pinned": false, "manual_rank": null, "display_date_ms": null},
+          {"session_id": "s-scope-2", "visible_in_filter": true, "pinned": true, "manual_rank": 2, "display_date_ms": null},
+          {"session_id": "s-scope-3", "visible_in_filter": true, "pinned": true, "manual_rank": 1, "display_date_ms": 1766600000000}
+        ]
+      },
+      "other_user_preferences": {
+        "bob": {
+          "scope": "personal",
+          "subject_id": "bob",
+          "filter_project_id": "proj-02",
+          "order_version": 4,
+          "items": [
+            {"session_id": "s-scope-1", "pinned": true, "manual_rank": 1, "display_date_ms": null},
+            {"session_id": "s-scope-2", "pinned": false, "manual_rank": null, "display_date_ms": 1766599990000},
+            {"session_id": "s-scope-3", "pinned": true, "manual_rank": 2, "display_date_ms": null}
+          ]
+        }
+      },
+      "operations": {
+        "personal": {
+          "pin": {"session_id": "s-scope-3", "pinned": true, "expected_order_version": 5},
+          "reorder": {"session_id": "s-scope-3", "before_session_id": "s-scope-1", "expected_order_version": 6},
+          "display_date": {"session_id": "s-scope-1", "display_date_ms": 1766600001000, "expected_version": 3}
+        },
+        "project": {
+          "pin": {"session_id": "s-scope-1", "pinned": true, "expected_order_version": 2},
+          "reorder": {"session_id": "s-scope-2", "before_session_id": "s-scope-3", "expected_order_version": 3},
+          "display_date": {"session_id": "s-scope-2", "display_date_ms": 1766600002000, "expected_version": 4}
+        }
+      }
+    }
+  },
+  "sess01_two_decisions_linked_scenario": {
+    "scenario_id": "sess01_two_decisions_linked",
+    "description": "Independent sess-01 example. Separate from the base 6-session catalog in rpc_examples.session.list (seq 120, snapshot_version 42): own journal boundary seq 220, catalog snapshot_version 43 and inbox snapshot_version 22; shares one event boundary with inbox.list of two_requests_one_session_scenario.",
+    "independent_of": "rpc_examples.session.list.result",
+    "journal_id": "events-prof-alice-1-sess01",
+    "stream_seq": 220,
+    "catalog_snapshot_version": 43,
+    "inbox_snapshot_version": 22,
+    "linked_inbox_scenario": "two_requests_one_session_scenario",
+    "request": {"jsonrpc": "2.0", "id": 125, "method": "session.list", "params": {"archive": "exclude", "query": "два решения", "limit": 20}},
+    "result": {
+      "items": [
+        {
+          "session_id": "sess-01",
+          "project_id": "proj-01",
+          "title": "Сессия с двумя решениями",
+          "version": 2,
+          "lifecycle_state": "active",
+          "personal_view_version": 1,
+          "personal_archived": false,
+          "source_visibility": "project_restricted",
+          "pinned": false,
+          "manual_rank": null,
+          "created_at_ms": 1766501000000,
+          "last_activity_at_ms": 1766501040000,
+          "display_date_ms": null,
+          "effective_sort_ts_ms": 1766501040000,
+          "active_tasks": 0,
+          "pending_decisions": 2,
+          "running": false,
+          "awaiting_user": true,
+          "allowed_actions": ["open", "rename", "archive", "move", "reorder"],
+          "metrics_source": "live_task_counters"
+        }
+      ],
+      "total_count": 1,
+      "sessions_awaiting_user": 1,
+      "order_scope": "personal",
+      "order_version": 5,
+      "personal_order_version": 5,
+      "project_order_version": null,
+      "snapshot_version": 43,
+      "next_page_cursor": null,
+      "stream_cursor": {
+        "profile_id": "prof-alice-1",
+        "subject_id": "alice",
+        "scope_id": "sessions_catalog",
+        "permission_revision": 7,
+        "seq": 220,
+        "view_epoch": 3
+      }
+    }
+  },
+  "move_wider_audience_scenario": {
+    "session_id": "sess-move-1",
+    "source_project": {"project_id": "proj-01", "members": ["alice"], "membership_revision": 2},
+    "target_project": {"project_id": "proj-02", "members": ["alice", "bob"], "membership_revision": 3},
+    "source_visibility": "personal",
+    "artifacts_and_memory": ["mem-priv-1", "file-priv-1", "art-priv-1"],
+    "active_task_policy": "pause_and_keep_owner",
+    "cases": [
+      {"name": "missing_source_right", "actor_has_source_right": false, "actor_has_target_right": true, "allowed": false, "error_code": -32001},
+      {"name": "missing_target_right", "actor_has_source_right": true, "actor_has_target_right": false, "allowed": false, "error_code": -32001},
+      {"name": "incompatible_open_decision", "actor_has_source_right": true, "actor_has_target_right": true, "active_task_policy": "block_if_incompatible", "has_pending_sec_ui": true, "allowed": false, "error_code": -32001, "reason": "move_blocked_incompatible_rights"},
+      {"name": "allowed_move_keeps_history_private", "actor_has_source_right": true, "actor_has_target_right": true, "allowed": true, "auto_expose_old_history_to_bob": false, "source_visibility_after": "personal", "sanitized_summary_requires_separate_share": true}
+    ]
+  },
+  "task_policy_and_deleted_soft_scenario": {
+    "active_task_states": ["pending", "running", "verifying", "paused_by_governor", "paused_on_sleep"],
+    "auto_resumable_states": ["pending", "paused_by_governor", "paused_on_sleep"],
+    "task_policy_matrix": [
+      {
+        "name": "pending_l1_not_started_not_sent",
+        "state": "pending",
+        "execution_state": "not_started",
+        "delivery_state": "not_sent",
+        "trust_level": "L1",
+        "delete_without_policy": "active_tasks_exist",
+        "delete_pause_tasks": "paused_by_user",
+        "delete_cancel_tasks": "cancelled",
+        "move_pause_and_keep_owner": "paused_by_user",
+        "move_block_if_incompatible": "allowed",
+        "purge": "active_or_unreconciled_tasks"
+      },
+      {
+        "name": "pending_l4_not_started_not_sent",
+        "state": "pending",
+        "execution_state": "not_started",
+        "delivery_state": "not_sent",
+        "trust_level": "L4",
+        "delete_without_policy": "active_tasks_exist",
+        "delete_pause_tasks": "paused_by_user",
+        "delete_cancel_tasks": "cancelled",
+        "move_pause_and_keep_owner": "paused_by_user",
+        "move_block_if_incompatible": "move_blocked_incompatible_rights",
+        "purge": "active_or_unreconciled_tasks"
+      },
+      {
+        "name": "running_l4_dispatched_maybe_sent",
+        "state": "running",
+        "execution_state": "dispatched",
+        "delivery_state": "maybe_sent",
+        "trust_level": "L4",
+        "delete_without_policy": "active_tasks_exist",
+        "delete_pause_tasks": "paused_by_user",
+        "delete_cancel_tasks": "unknown_outcome",
+        "move_pause_and_keep_owner": "paused_by_user",
+        "move_block_if_incompatible": "move_blocked_incompatible_rights",
+        "purge": "active_or_unreconciled_tasks"
+      },
+      {
+        "name": "verifying_l3_dispatched_maybe_sent",
+        "state": "verifying",
+        "execution_state": "dispatched",
+        "delivery_state": "maybe_sent",
+        "trust_level": "L3",
+        "delete_without_policy": "active_tasks_exist",
+        "delete_pause_tasks": "paused_by_user",
+        "delete_cancel_tasks": "unknown_outcome",
+        "move_pause_and_keep_owner": "paused_by_user",
+        "move_block_if_incompatible": "move_blocked_incompatible_rights",
+        "purge": "active_or_unreconciled_tasks"
+      },
+      {
+        "name": "paused_by_governor_l4_not_started_not_sent",
+        "state": "paused_by_governor",
+        "execution_state": "not_started",
+        "delivery_state": "not_sent",
+        "trust_level": "L4",
+        "delete_without_policy": "active_tasks_exist",
+        "delete_pause_tasks": "paused_by_user",
+        "delete_cancel_tasks": "cancelled",
+        "move_pause_and_keep_owner": "paused_by_user",
+        "move_block_if_incompatible": "move_blocked_incompatible_rights",
+        "purge": "active_or_unreconciled_tasks"
+      },
+      {
+        "name": "paused_on_sleep_l3_not_started_not_sent",
+        "state": "paused_on_sleep",
+        "execution_state": "not_started",
+        "delivery_state": "not_sent",
+        "trust_level": "L3",
+        "delete_without_policy": "active_tasks_exist",
+        "delete_pause_tasks": "paused_by_user",
+        "delete_cancel_tasks": "cancelled",
+        "move_pause_and_keep_owner": "paused_by_user",
+        "move_block_if_incompatible": "move_blocked_incompatible_rights",
+        "purge": "active_or_unreconciled_tasks"
+      },
+      {
+        "name": "paused_by_user_l4_not_started_not_sent",
+        "state": "paused_by_user",
+        "execution_state": "not_started",
+        "delivery_state": "not_sent",
+        "trust_level": "L4",
+        "delete_without_policy": "allowed",
+        "delete_pause_tasks": "paused_by_user",
+        "delete_cancel_tasks": "unchanged",
+        "move_pause_and_keep_owner": "paused_by_user",
+        "move_block_if_incompatible": "allowed",
+        "purge": "allowed"
+      },
+      {
+        "name": "paused_by_user_dispatched_maybe_sent",
+        "state": "paused_by_user",
+        "execution_state": "dispatched",
+        "delivery_state": "maybe_sent",
+        "trust_level": "L2",
+        "delete_without_policy": "allowed",
+        "delete_pause_tasks": "paused_by_user",
+        "delete_cancel_tasks": "unchanged",
+        "move_pause_and_keep_owner": "paused_by_user",
+        "move_block_if_incompatible": "allowed",
+        "purge": "active_or_unreconciled_tasks"
+      }
+    ],
+    "deleted_soft_mutations": {
+      "denied_methods": [
+        "session.send_message",
+        "session.resume",
+        "session.delete",
+        "session.rename",
+        "session.move",
+        "session.archive",
+        "session.unarchive",
+        "session.pin",
+        "session.reorder",
+        "session.set_display_date",
+        "task.pause",
+        "task.cancel",
+        "session.batch_apply"
+      ],
+      "allowed_methods": ["session.restore", "session.purge"],
+      "error_code": -32003,
+      "reason": "session_deleted_soft",
+      "batch_skip_reason": "skipped_session_deleted_soft",
+      "restore_does_not_start_tasks_or_resurrect_revoked_decisions": true,
+      "purge_requires_deleted_soft": true,
+      "repeated_delete_error_reason": "session_deleted_soft",
+      "purged_mutations": {
+        "denied_methods": [
+          "session.send_message",
+          "session.resume",
+          "session.delete",
+          "session.rename",
+          "session.move",
+          "session.archive",
+          "session.unarchive",
+          "session.pin",
+          "session.reorder",
+          "session.set_display_date",
+          "session.restore",
+          "session.purge",
+          "task.pause",
+          "task.cancel",
+          "session.batch_apply"
+        ],
+        "error_code": -32003,
+        "reason": "session_purged",
+        "audit_preserved": true,
+        "terminal_no_state_change": true
+      }
+    },
+    "governor_resume_and_sleep_wake": {
+      "after_move_or_delete_states": {
+        "pending": "paused_by_user",
+        "running": "paused_by_user",
+        "verifying": "paused_by_user",
+        "paused_by_governor": "paused_by_user",
+        "paused_on_sleep": "paused_by_user"
+      },
+      "moved_or_deleted_resumed_by_governor": [],
+      "moved_or_deleted_resumed_by_sleep_wake": [],
+      "mock_v0_9_resume_resumes_all_paused_by_governor": true,
+      "proposed_resume_checks_current_session_and_permissions": true
+    },
+    "governor_resume_checks": {
+      "session": {"session_id": "sess-control", "lifecycle_state": "active", "project_id": "proj-01", "permission_revision": 3},
+      "cases": [
+        {"name": "governor_positive", "trigger": "governor_resume", "task": {"task_id": "t-gov-ok", "session_id": "sess-control", "state": "paused_by_governor", "permission_revision_at_pause": 3, "project_id_at_pause": "proj-01", "current_right_valid": true}, "expected_resumed": true},
+        {"name": "sleep_positive", "trigger": "sleep_wake", "task": {"task_id": "t-sleep-ok", "session_id": "sess-control", "state": "paused_on_sleep", "permission_revision_at_pause": 3, "project_id_at_pause": "proj-01", "current_right_valid": true}, "expected_resumed": true},
+        {"name": "governor_missing_bindings", "trigger": "governor_resume", "task": {"task_id": "t-gov-nobind", "session_id": "sess-control", "state": "paused_by_governor", "current_right_valid": true}, "expected_resumed": false},
+        {"name": "sleep_missing_bindings", "trigger": "sleep_wake", "task": {"task_id": "t-sleep-nobind", "session_id": "sess-control", "state": "paused_on_sleep", "current_right_valid": true}, "expected_resumed": false},
+        {"name": "governor_right_revoked", "trigger": "governor_resume", "task": {"task_id": "t-gov-revoked", "session_id": "sess-control", "state": "paused_by_governor", "permission_revision_at_pause": 3, "project_id_at_pause": "proj-01", "current_right_valid": false}, "expected_resumed": false},
+        {"name": "sleep_project_moved", "trigger": "sleep_wake", "task": {"task_id": "t-sleep-moved", "session_id": "sess-control", "state": "paused_on_sleep", "permission_revision_at_pause": 3, "project_id_at_pause": "proj-02", "current_right_valid": true}, "expected_resumed": false}
+      ]
+    }
+  },
+  "messages_pagination_scenario": {
+    "session_id": "sess-pin-01",
+    "subject": "alice",
+    "permission_revision": 7,
+    "page_size": 2,
+    "messages": [
+      {"message_id": "msg-1", "source_visibility": "personal", "visible_to": ["alice"]},
+      {"message_id": "msg-missing-audience", "source_visibility": "project_restricted"},
+      {"message_id": "msg-hidden-other", "source_visibility": "project_restricted", "visible_to": ["carol"]},
+      {"message_id": "msg-2", "source_visibility": "project_restricted", "visible_to": ["alice", "bob"]},
+      {"message_id": "msg-3", "source_visibility": "personal", "visible_to": ["alice"]}
+    ],
+    "expected_pages": [["msg-1", "msg-2"], ["msg-3"]],
+    "stale_permission_revision": 8
+  },
+  "resume_task_selection_scenario": {
+    "session": {"session_id": "sess-work-01", "lifecycle_state": "active", "project_id": "proj-01", "version": 2, "permission_revision": 7},
+    "tasks": [
+      {"task_id": "task-a", "session_id": "sess-work-01", "state": "running", "fencing_epoch": 3, "run_id": "run-2"},
+      {"task_id": "task-c", "session_id": "sess-work-01", "state": "paused_by_user", "fencing_epoch": 3, "run_id": "run-4"}
+    ],
+    "expected_version": 2,
+    "expected_epoch": 3,
+    "expected_permission_revision": 7,
+    "expected_resumed": {"task_id": "task-c", "run_id": "run-5", "previous_run_id": "run-4", "fencing_epoch": 4, "session_version": 3},
+    "errors": {
+      "ambiguous_tasks": {"code": -32602, "reason": "task_id_required"},
+      "no_resumable_task": {"code": -32003, "reason": "no_resumable_task"},
+      "epoch_conflict": {"code": -32003, "reason": "epoch_conflict"},
+      "governor_paused": {"code": -32002, "reason": "governor_paused"},
+      "version_conflict": {"code": -32003, "reason": "version_conflict"},
+      "permission_revision_conflict": {"code": -32003, "reason": "permission_revision_conflict"}
+    }
+  },
+  "stream_gap_and_profile_switch_scenario": {
+    "snapshot_seq": 100,
+    "oldest_available_seq": 95,
+    "events_between_snapshot_and_subscribe": [101],
+    "duplicate_delivery_seq": [101],
+    "evicted_cursor_seq": 90,
+    "profile_transitions": ["prof-alice-1", "prof-alice-2", "prof-alice-1"]
+  },
+  "late_response_scenarios": [
+    {"trigger": "move", "current_session_id": "sess-late-01", "current_task_id": "task-late-01", "old_session_id": "sess-late-01", "old_task_id": "task-late-01", "old_permission_revision": 3, "current_permission_revision": 3, "old_project_id": "proj-01", "current_project_id": "proj-02", "old_run_id": "run-1", "current_run_id": "run-1", "old_fencing_epoch": 2, "current_fencing_epoch": 2, "lifecycle_state": "active", "task_state_before": "pending", "expose_to_new_audience": false, "wake_task": false},
+    {"trigger": "archive", "current_session_id": "sess-late-01", "current_task_id": "task-late-01", "old_session_id": "sess-late-01", "old_task_id": "task-late-01", "old_permission_revision": 3, "current_permission_revision": 3, "old_project_id": "proj-01", "current_project_id": "proj-01", "old_run_id": "run-1", "current_run_id": "run-1", "old_fencing_epoch": 2, "current_fencing_epoch": 2, "lifecycle_state": "archived", "task_state_before": "pending", "expose_to_new_audience": false, "wake_task": false},
+    {"trigger": "delete", "current_session_id": "sess-late-01", "current_task_id": "task-late-01", "old_session_id": "sess-late-01", "old_task_id": "task-late-01", "old_permission_revision": 3, "current_permission_revision": 3, "old_project_id": "proj-01", "current_project_id": "proj-01", "old_run_id": "run-1", "current_run_id": "run-1", "old_fencing_epoch": 2, "current_fencing_epoch": 2, "lifecycle_state": "deleted_soft", "task_state_before": "pending", "expose_to_new_audience": false, "wake_task": false},
+    {"trigger": "restore", "current_session_id": "sess-late-01", "current_task_id": "task-late-01", "old_session_id": "sess-late-01", "old_task_id": "task-late-01", "old_permission_revision": 3, "current_permission_revision": 5, "old_project_id": "proj-01", "current_project_id": "proj-01", "old_run_id": "run-1", "current_run_id": "run-1", "old_fencing_epoch": 2, "current_fencing_epoch": 2, "lifecycle_state": "active", "task_state_before": "pending", "expose_to_new_audience": false, "wake_task": false},
+    {"trigger": "stale_run_id", "current_session_id": "sess-late-01", "current_task_id": "task-late-01", "old_session_id": "sess-late-01", "old_task_id": "task-late-01", "old_permission_revision": 3, "current_permission_revision": 3, "old_project_id": "proj-01", "current_project_id": "proj-01", "old_run_id": "run-1", "current_run_id": "run-2", "old_fencing_epoch": 2, "current_fencing_epoch": 2, "lifecycle_state": "active", "task_state_before": "pending", "expose_to_new_audience": false, "wake_task": false},
+    {"trigger": "stale_fencing_epoch", "current_session_id": "sess-late-01", "current_task_id": "task-late-01", "old_session_id": "sess-late-01", "old_task_id": "task-late-01", "old_permission_revision": 3, "current_permission_revision": 3, "old_project_id": "proj-01", "current_project_id": "proj-01", "old_run_id": "run-1", "current_run_id": "run-1", "old_fencing_epoch": 2, "current_fencing_epoch": 3, "lifecycle_state": "active", "task_state_before": "pending", "expose_to_new_audience": false, "wake_task": false},
+    {"trigger": "different_session", "current_session_id": "sess-late-01", "current_task_id": "task-late-01", "old_session_id": "sess-late-02", "old_task_id": "task-late-01", "old_permission_revision": 3, "current_permission_revision": 3, "old_project_id": "proj-01", "current_project_id": "proj-01", "old_run_id": "run-1", "current_run_id": "run-1", "old_fencing_epoch": 2, "current_fencing_epoch": 2, "lifecycle_state": "active", "task_state_before": "pending", "expose_to_new_audience": false, "wake_task": false},
+    {"trigger": "different_task", "current_session_id": "sess-late-01", "current_task_id": "task-late-01", "old_session_id": "sess-late-01", "old_task_id": "task-late-02", "old_permission_revision": 3, "current_permission_revision": 3, "old_project_id": "proj-01", "current_project_id": "proj-01", "old_run_id": "run-1", "current_run_id": "run-1", "old_fencing_epoch": 2, "current_fencing_epoch": 2, "lifecycle_state": "active", "task_state_before": "pending", "expose_to_new_audience": false, "wake_task": false},
+    {"trigger": "missing_session_id", "current_session_id": "sess-late-01", "current_task_id": "task-late-01", "old_task_id": "task-late-01", "old_permission_revision": 3, "current_permission_revision": 3, "old_project_id": "proj-01", "current_project_id": "proj-01", "old_run_id": "run-1", "current_run_id": "run-1", "old_fencing_epoch": 2, "current_fencing_epoch": 2, "lifecycle_state": "active", "task_state_before": "pending", "expose_to_new_audience": false, "wake_task": false},
+    {"trigger": "missing_task_id", "current_session_id": "sess-late-01", "current_task_id": "task-late-01", "old_session_id": "sess-late-01", "old_permission_revision": 3, "current_permission_revision": 3, "old_project_id": "proj-01", "current_project_id": "proj-01", "old_run_id": "run-1", "current_run_id": "run-1", "old_fencing_epoch": 2, "current_fencing_epoch": 2, "lifecycle_state": "active", "task_state_before": "pending", "expose_to_new_audience": false, "wake_task": false},
+    {"trigger": "paused_by_user", "current_session_id": "sess-late-01", "current_task_id": "task-late-01", "old_session_id": "sess-late-01", "old_task_id": "task-late-01", "old_permission_revision": 3, "current_permission_revision": 3, "old_project_id": "proj-01", "current_project_id": "proj-01", "old_run_id": "run-1", "current_run_id": "run-1", "old_fencing_epoch": 2, "current_fencing_epoch": 2, "lifecycle_state": "active", "task_state_before": "paused_by_user", "expose_to_new_audience": false, "wake_task": false},
+    {"trigger": "terminal_completed", "current_session_id": "sess-late-01", "current_task_id": "task-late-01", "old_session_id": "sess-late-01", "old_task_id": "task-late-01", "old_permission_revision": 3, "current_permission_revision": 3, "old_project_id": "proj-01", "current_project_id": "proj-01", "old_run_id": "run-1", "current_run_id": "run-1", "old_fencing_epoch": 2, "current_fencing_epoch": 2, "lifecycle_state": "active", "task_state_before": "completed", "expose_to_new_audience": false, "wake_task": false},
+    {"trigger": "terminal_failed", "current_session_id": "sess-late-01", "current_task_id": "task-late-01", "old_session_id": "sess-late-01", "old_task_id": "task-late-01", "old_permission_revision": 3, "current_permission_revision": 3, "old_project_id": "proj-01", "current_project_id": "proj-01", "old_run_id": "run-1", "current_run_id": "run-1", "old_fencing_epoch": 2, "current_fencing_epoch": 2, "lifecycle_state": "active", "task_state_before": "failed", "expose_to_new_audience": false, "wake_task": false},
+    {"trigger": "cancelled", "current_session_id": "sess-late-01", "current_task_id": "task-late-01", "old_session_id": "sess-late-01", "old_task_id": "task-late-01", "old_permission_revision": 3, "current_permission_revision": 3, "old_project_id": "proj-01", "current_project_id": "proj-01", "old_run_id": "run-1", "current_run_id": "run-1", "old_fencing_epoch": 2, "current_fencing_epoch": 2, "lifecycle_state": "active", "task_state_before": "cancelled", "expose_to_new_audience": false, "wake_task": false},
+    {"trigger": "allowed_open_wait", "current_session_id": "sess-late-01", "current_task_id": "task-late-01", "old_session_id": "sess-late-01", "old_task_id": "task-late-01", "old_permission_revision": 3, "current_permission_revision": 3, "old_project_id": "proj-01", "current_project_id": "proj-01", "old_run_id": "run-1", "current_run_id": "run-1", "old_fencing_epoch": 2, "current_fencing_epoch": 2, "lifecycle_state": "active", "task_state_before": "pending", "expose_to_new_audience": false, "wake_task": true}
+  ],
+  "control_semantics": {
+    "archive_is_executor_command": false,
+    "hide_is_executor_command": false,
+    "device_log_equals_task_journal": false,
+    "governor_resume_v0_9_rejects_non_empty_params": true,
+    "mock_governor_resume_resumes_all_paused_by_governor_without_session_check": true,
+    "mock_poll_events_returns_raw_seq_without_oldest_available_check": true
+  }
+}
