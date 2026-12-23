@@ -53,10 +53,43 @@ def _parse_rpc_methods() -> dict[str, bool]:
     return methods
 
 
+_BASELINE_V0_9_ERROR_CODES: dict[str, int] = {
+    "PARSE_ERROR": -32700,
+    "INVALID_REQUEST": -32600,
+    "METHOD_NOT_FOUND": -32601,
+    "INVALID_PARAMS": -32602,
+    "INTERNAL_ERROR": -32603,
+    "POLICY_DENIED": -32001,
+    "GOVERNOR_PAUSED": -32002,
+    "FENCING_CONFLICT": -32003,
+    "INVALID_VAULT_REF": -32004,
+    "BANK_CARD_DENY": -32005,
+    "NOT_FOUND": -32006,
+    "CAPACITY_LIMIT_EXCEEDED": -32007,
+}
+_OPT_IN_REPLAY_ERROR: tuple[str, int, str] = ("IDEMPOTENCY_CONFLICT", -32008, "rpc_replay_v1")
+
+
 def _parse_rpc_error_codes() -> dict[str, int]:
     text = RPC_MOD_RS.read_text(encoding="utf-8")
-    pat = re.compile(r"pub const ([A-Z0-9_]+): Self = Self\((-?\d+)\);")
-    return {name: int(code) for name, code in pat.findall(text)}
+    pat = re.compile(r"pub\s+const\s+([A-Z0-9_]+)\s*:\s*Self\s*=\s*Self\(\s*(-?\d+)\s*\)\s*;")
+    errors: dict[str, int] = {}
+    code_to_name: dict[int, str] = {}
+    for raw_line in text.splitlines():
+        if raw_line.lstrip().startswith("//"):
+            continue
+        for name, raw_code in pat.findall(raw_line):
+            code = int(raw_code)
+            if name in errors:
+                raise AssertionError(f"duplicate RPC error code name in rpc/mod.rs: {name}")
+            if code in code_to_name:
+                raise AssertionError(
+                    f"duplicate RPC error code value {code} in rpc/mod.rs: "
+                    f"{code_to_name[code]} and {name}"
+                )
+            errors[name] = code
+            code_to_name[code] = name
+    return errors
 
 
 def _parse_enum_wire_values(path: pathlib.Path, enum_name: str, style: str) -> set[str]:
@@ -514,13 +547,58 @@ class TestAutonomySpecAndFixtures(unittest.TestCase):
             self.assertFalse(item["in_v0_9"])
             self.assertNotIn(item["wire"], self.real_methods)
 
-        self.assertNotIn(-32008, self.real_errors.values())
+        opt_in_name, opt_in_code, opt_in_gate = _OPT_IN_REPLAY_ERROR
+        has_opt_in_name = opt_in_name in self.real_errors
+        has_opt_in_code = opt_in_code in self.real_errors.values()
+        # Allow -32008 only as the exact opt-in IDEMPOTENCY_CONFLICT constant for rpc_replay_v1;
+        # keep pure baseline v0.9.0 valid when absent, and reject any alias, mismatch, or extra code.
+        self.assertEqual(has_opt_in_name, has_opt_in_code)
+        if has_opt_in_name:
+            self.assertEqual(self.real_errors[opt_in_name], opt_in_code)
+            self.assertEqual(
+                [name for name, code in self.real_errors.items() if code == opt_in_code],
+                [opt_in_name],
+            )
+            expected_errors = {**_BASELINE_V0_9_ERROR_CODES, opt_in_name: opt_in_code}
+        else:
+            expected_errors = _BASELINE_V0_9_ERROR_CODES
+        self.assertEqual(self.real_errors, expected_errors)
         self.assertEqual(self.real_errors["POLICY_DENIED"], -32001)
         self.assertEqual(self.real_errors["NOT_FOUND"], -32006)
         self.assertEqual(self.real_errors["METHOD_NOT_FOUND"], -32601)
+
+        seen_proposed_names: set[str] = set()
+        seen_proposed_codes: set[int] = set()
+        seen_proposed_pairs: set[tuple[str, int]] = set()
         for err in self.exec_fx["rpc_reconciliation"]["proposed_error_codes"]:
-            self.assertFalse(err["in_v0_9"])
-            self.assertNotIn(err["code"], self.real_errors.values())
+            name = err["name"]
+            code = err["code"]
+            self.assertIs(type(code), int)
+            self.assertIs(err["in_v0_9"], False)
+            self.assertNotIn(name, seen_proposed_names)
+            self.assertNotIn(code, seen_proposed_codes)
+            seen_proposed_names.add(name)
+            seen_proposed_codes.add(code)
+            seen_proposed_pairs.add((name, code))
+
+            self.assertEqual(
+                name == opt_in_name,
+                code == opt_in_code,
+                f"opt-in error code name/number mismatch in fixture: {name}={code}",
+            )
+            name_in_rs = name in self.real_errors
+            code_in_rs = code in self.real_errors.values()
+            self.assertEqual(name_in_rs, code_in_rs, f"unpaired error code {name}={code}")
+            if (name, code) == (opt_in_name, opt_in_code):
+                self.assertEqual(err.get("client_version_gate"), opt_in_gate)
+                self.assertIs(err.get("v0_9_retroactive_change"), False)
+                if name_in_rs:
+                    self.assertEqual(self.real_errors[name], code)
+            else:
+                self.assertFalse(name_in_rs, f"unexpected error name in rpc/mod.rs: {name}")
+                self.assertFalse(code_in_rs, f"unexpected error code in rpc/mod.rs: {code}")
+        if has_opt_in_name:
+            self.assertIn((opt_in_name, opt_in_code), seen_proposed_pairs)
 
         for method_name in self.real_methods:
             self.assertIn(method_name, self.doc_text, f"missing method {method_name} in doc")
