@@ -82,6 +82,10 @@ impl RestorePolicyGate {
         })
     }
 
+    pub(super) fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
     fn verify_policy(&self) -> Result<(), StorageError> {
         let now_ms = self.clock.now_ms();
         let snapshot = self
@@ -552,6 +556,14 @@ impl ProfileTxHandler for RestoreHandler {
                     return Err(fail("uncertain_commit"));
                 }
                 let decision = boot_begin_tx(tx, &channel, &self.root, &authority)?;
+                let sync_ctx =
+                    TrustedContext::new(channel.actor_user_id(), channel.profile_id().clone(), 1)
+                        .map_err(|_| fail("invalid_actor"))?;
+                super::epoch_link::sync_dispatch_generation_if_present_tx(
+                    tx,
+                    &sync_ctx,
+                    self.policy_gate.now_ms(),
+                )?;
                 self.pending_commit = Some(PendingCommit {
                     operation_key,
                     timing: None,
@@ -679,6 +691,11 @@ impl RestoreHandler {
                         &cmd.request,
                         &cmd.authority,
                     )?;
+                super::epoch_link::sync_dispatch_generation_if_present_tx(
+                    tx,
+                    &cmd.ctx,
+                    self.policy_gate.now_ms(),
+                )?;
                 let journal_seq = schema::next_journal_seq(tx)?;
                 let outbox_payload = serde_json::json!({
                     "profile_id": switched.profile_id,

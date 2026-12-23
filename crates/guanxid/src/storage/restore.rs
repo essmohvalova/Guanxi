@@ -14,6 +14,7 @@
 //!   owned bytes are returned; raw artifact paths are never exposed.
 
 mod boot;
+mod epoch_link;
 mod lifecycle;
 mod schema;
 mod service;
@@ -22,6 +23,11 @@ mod types;
 mod verify;
 
 pub use self::boot::{boot_begin_tx, confirm_boot_tx};
+#[allow(unused_imports)]
+pub(crate) use self::epoch_link::{
+    admit_with_epoch_in_tx, sync_dispatch_generation_if_present_tx, verify_admission_epoch_tx,
+    EpochCheckedDispatchGuard, ExpectedGeneration,
+};
 pub use self::lifecycle::{
     check_epoch_tx, init_tx, load_confirmed_tx, prepare_tx, state_tx, switch_tx,
 };

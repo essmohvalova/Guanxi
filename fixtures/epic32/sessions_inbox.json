@@ -1,0 +1,721 @@
+{
+  "_meta": {
+    "issue": 91,
+    "priority": "P0",
+    "status": "planned_proposal_for_issue_35",
+    "contract_baseline": "0.9.0",
+    "synthetic": true,
+    "note": "All IDs, origins, and 64-hex digests are synthetic placeholders. Real SHA-256 tamper checks are computed over canonical payloads in test_sessions.py."
+  },
+  "forbidden_card_keys": [
+    "secret",
+    "raw_value",
+    "pan",
+    "cvv",
+    "token",
+    "password",
+    "api_key",
+    "tool_args",
+    "args_json",
+    "private_history",
+    "stderr_raw"
+  ],
+  "cards_5_types": [
+    {
+      "item_id": "inb-act-01",
+      "item_type": "action_approval",
+      "profile_id": "prof-alice-1",
+      "recipient_subject_id": "alice",
+      "project_id": "proj-01",
+      "session_id": "sess-01",
+      "task_id": "task-1",
+      "source_ref": {"agent_id": "agent-exec-1", "run_id": "run-1", "call_id": "call-1"},
+      "version": 1,
+      "safe_reason": "Отправить подготовленный отчёт во внешний репозиторий",
+      "created_at_ms": 1766501000000,
+      "expires_at_ms": 1766504600000,
+      "allowed_actions": ["approve", "reject"],
+      "requires_sec_ui": true,
+      "decision_state": "pending",
+      "execution_state": "not_started",
+      "delivery_state": "not_sent",
+      "bindings": {
+        "action_sha256": "2b531f25f78653cf61a91ba08619ddc565e0de8b48e6c775a2dacaed2fae4a7c"
+      },
+      "canonical_bound_payload": {
+        "action_class": "external_write",
+        "method": "POST",
+        "origin": "https://api.example.com",
+        "path": "/v1/reports",
+        "recipient_subject_id": "alice",
+        "trust_level": "L4"
+      }
+    },
+    {
+      "item_id": "inb-t2-01",
+      "item_type": "t2_memory_proposal",
+      "profile_id": "prof-alice-1",
+      "recipient_subject_id": "alice",
+      "project_id": "proj-01",
+      "session_id": "sess-01",
+      "task_id": "task-1",
+      "source_ref": {"memory_id": "mem-prop-1", "agent_id": "agent-exec-1", "run_id": "run-1"},
+      "version": 1,
+      "safe_reason": "Предложена заметка стиля отчёта (до подтверждения скрыта из промпта)",
+      "created_at_ms": 1766501010000,
+      "expires_at_ms": 1766587410000,
+      "allowed_actions": ["approve", "reject"],
+      "requires_sec_ui": false,
+      "memory_tier": "T2_PROPOSED",
+      "visible_in_prompt": false,
+      "decision_state": "pending",
+      "execution_state": "not_started",
+      "bindings": {
+        "proposal_version": 1,
+        "content_sha256": "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"
+      }
+    },
+    {
+      "item_id": "inb-cap-01",
+      "item_type": "capability_diff",
+      "profile_id": "prof-alice-1",
+      "recipient_subject_id": "alice",
+      "project_id": null,
+      "session_id": null,
+      "task_id": null,
+      "source_ref": {"capability_id": "ext.notes_sync"},
+      "version": 2,
+      "safe_reason": "Расширение запрашивает чтение папки заметок и egress к api.example.com",
+      "created_at_ms": 1766501020000,
+      "expires_at_ms": 1766587420000,
+      "allowed_actions": ["approve", "reject"],
+      "requires_sec_ui": true,
+      "decision_state": "pending",
+      "execution_state": "not_started",
+      "bindings": {
+        "manifest_version": "0.2.0",
+        "diff_sha256": "23456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01"
+      }
+    },
+    {
+      "item_id": "inb-tofu-01",
+      "item_type": "tofu_domain_binding",
+      "profile_id": "prof-alice-1",
+      "recipient_subject_id": "alice",
+      "project_id": null,
+      "session_id": null,
+      "task_id": null,
+      "source_ref": {"binding_id": "tofu-shop-1"},
+      "version": 1,
+      "safe_reason": "Разрешить разовую отправку в https://shop.example.com (OwnerLocalOnly)",
+      "created_at_ms": 1766501030000,
+      "expires_at_ms": 1766504630000,
+      "allowed_actions": ["approve", "reject"],
+      "requires_sec_ui": true,
+      "peer_scope": "owner_local_only",
+      "decision_state": "pending",
+      "execution_state": "not_started",
+      "bindings": {
+        "binding_version": 1,
+        "policy_sha256": "0543940ecae241893b1c838e1b3a2a8b00f471b9b0b2904eee6b5f2ea5920ab7"
+      },
+      "canonical_bound_payload": {
+        "origin": "https://shop.example.com",
+        "binding_version": 1,
+        "peer_scope": "owner_local_only",
+        "allowed_classes": ["secret_credential"],
+        "allowed_methods": ["POST"],
+        "path_prefixes": ["/api/submit"],
+        "max_budget": {
+          "max_usd_micros": 1000000,
+          "max_tokens": 50000,
+          "max_wall_time_ms": 60000,
+          "max_steps": 16
+        },
+        "expires_at_ms": 1766504630000
+      }
+    },
+    {
+      "item_id": "inb-err-01",
+      "item_type": "policy_error_notice",
+      "profile_id": "prof-alice-1",
+      "recipient_subject_id": "alice",
+      "project_id": "proj-01",
+      "session_id": "sess-01",
+      "task_id": "task-branch-err",
+      "source_ref": {"agent_id": "agent-exec-2", "run_id": "run-3"},
+      "version": 1,
+      "safe_reason": "Проверка политики завершилась ошибкой; действие заблокировано",
+      "created_at_ms": 1766501040000,
+      "expires_at_ms": null,
+      "allowed_actions": ["acknowledge_read"],
+      "requires_sec_ui": false,
+      "error_code": -32603,
+      "error_reason": "policy_eval_error",
+      "cannot_convert_to_approval": true,
+      "decision_state": "not_applicable",
+      "execution_state": "cancelled_pre_dispatch",
+      "bindings": {}
+    }
+  ],
+  "cursor_aba_scenario": {
+    "initial_cursor": {
+      "profile_id": "prof-alice-1",
+      "subject_id": "alice",
+      "scope_id": "inbox",
+      "permission_revision": 1,
+      "seq": 10,
+      "view_epoch": 1
+    },
+    "transitions": [
+      {"state": "A", "profile_id": "prof-alice-1", "subject_id": "alice", "scope_id": "inbox", "permission_revision": 1, "view_epoch": 1, "visible_events": [11]},
+      {"state": "B", "profile_id": "prof-bob-2", "subject_id": "bob", "scope_id": "inbox", "permission_revision": 2, "view_epoch": 2, "visible_events": [12]},
+      {"state": "A", "profile_id": "prof-alice-1", "subject_id": "alice", "scope_id": "inbox", "permission_revision": 3, "view_epoch": 3, "visible_events": [13]}
+    ],
+    "reconnect_with_initial_cursor_expects": {
+      "cursor_status": "snapshot_required",
+      "reason": "cursor_invalid",
+      "leaked_events": [],
+      "leaked_counts": false
+    }
+  },
+  "two_requests_one_session_scenario": {
+    "scenario_id": "sess01_two_requests_inbox",
+    "journal_id": "events-prof-alice-1-sess01",
+    "stream_seq": 220,
+    "inbox_snapshot_version": 22,
+    "linked_catalog_scenario": "sess01_two_decisions_linked_scenario",
+    "catalog_snapshot_version": 43,
+    "session_id": "sess-01",
+    "counters_filter": {"session_id": "sess-01"},
+    "full_inbox_initial_counts": {"pending_decisions": 4, "resolved_decisions": 0, "unread_notices": 1, "sessions_awaiting_user": 1},
+    "open_item_ids": ["inb-act-01", "inb-t2-01"],
+    "initial_counts": {"pending_decisions": 2, "resolved_decisions": 0, "unread_notices": 1, "sessions_awaiting_user": 1},
+    "after_ack_notice_counts": {"pending_decisions": 2, "resolved_decisions": 0, "unread_notices": 0, "sessions_awaiting_user": 1},
+    "decide_on_device_2": {"item_id": "inb-t2-01", "version": 1, "decision": "approve", "operation_key": "op-t2-device2-01"},
+    "reopen_after_dropped_events_counts": {"pending_decisions": 1, "resolved_decisions": 1, "unread_notices": 0, "sessions_awaiting_user": 1},
+    "replayed_event": {"event_type": "t2_proposal_queued", "item_id": "inb-t2-01", "version": 1, "seq": 50}
+  },
+  "concurrent_decide_race_scenario": {
+    "item_id": "inb-act-01",
+    "version": 1,
+    "device_1": {"operation_key": "op-race-approve-1", "decision": "approve", "response_lost_after_commit": true},
+    "device_2": {"operation_key": "op-race-reject-2", "decision": "reject"},
+    "expected_final_decisions_count": 1,
+    "expected_opposite_error_code": -32003,
+    "unknown_external_outcome_holds_reserve": true
+  },
+  "tamper_and_secui_bypass_scenarios": {
+    "tofu_original_origin": "https://shop.example.com",
+    "tofu_tampered_origin": "https://evil.example.com",
+    "spoofed_confirmed_by_accepted": false,
+    "legacy_confirm_t2_error_code": -32001,
+    "legacy_confirm_t2_reason": "inbox_decide_required",
+    "panel_callback_accepted_creates_trust": false,
+    "model_claim_creates_trust": false,
+    "rejected_t2_visible_in_prompt": false,
+    "policy_error_approve_error_code": -32001,
+    "bank_card_stale_receipt_reason": "sec_ui_receipt_mismatch",
+    "bank_card_valid_receipt_invalid_payload_reason": "bank_card_requires_budget_and_expiry",
+    "tofu_requires_sec_ui_even_if_flag_false": true,
+    "action_approval_l4_requires_sec_ui_even_if_flag_false": true,
+    "capability_diff_requires_l4_requires_sec_ui_even_if_flag_false": true
+  },
+  "branched_task_and_pause_all_scenario": {
+    "branches": [
+      {"branch_id": "branch-await-human", "status": "blocked_pending_approval", "may_start_new_actions": false},
+      {"branch_id": "branch-policy-error", "status": "blocked_policy_error", "may_start_new_actions": false},
+      {"branch_id": "branch-independent", "status": "running_allowed", "may_start_new_actions": true}
+    ],
+    "after_pause_all": {"governor_paused": true, "may_start_new_actions_any_branch": false}
+  },
+  "sec_ui_receipt_spec": {
+    "issued_by": "native_sec_ui_37",
+    "bound_fields": [
+      "profile_id",
+      "recipient_subject_id",
+      "request_instance_id",
+      "operation",
+      "decision",
+      "target_id",
+      "version",
+      "scope",
+      "expected_binding",
+      "binding_id",
+      "issued_at_ms",
+      "expires_at_ms",
+      "consumed_at_ms"
+    ],
+    "operations": ["inbox.decide", "session.purge", "vault.grant_domain_binding"],
+    "decisions": ["approve", "reject", "purge"],
+    "t2_expected_binding": "content_sha256",
+    "vault_grant_receipt_binding": {
+      "decision": "approve",
+      "target_id": "binding_id",
+      "version": "binding_version",
+      "scope": "owner_local_only",
+      "expected_binding_fields": [
+        "operation",
+        "profile_id",
+        "recipient_subject_id",
+        "binding_id",
+        "binding_version",
+        "scope",
+        "policy_sha256",
+        "inbox_item_id",
+        "inbox_item_version"
+      ]
+    },
+    "single_use": true,
+    "cross_op_invalidation_card_key": ["profile_id", "recipient_subject_id", "inbox_item_id", "inbox_item_version"],
+    "cross_op_invalidation_binding_key": ["profile_id", "recipient_subject_id", "binding_id"],
+    "error_codes": {
+      "missing": -32001,
+      "invalid_or_foreign": -32001,
+      "sec_ui_receipt_mismatch": -32001,
+      "binding_mismatch": -32003,
+      "replayed": -32003,
+      "expired": -32003
+    }
+  },
+  "tofu_atomic_commit": {
+    "single_exclusive_sqlcipher_tx": true,
+    "steps": [
+      "verify_peer_and_binding",
+      "verify_effective_taint_clean_user_intent",
+      "validate_domain_trust_binding",
+      "verify_binding_version_and_revocation",
+      "consume_sec_ui_receipt",
+      "write_destination_trust_store_with_hmac",
+      "mark_inbox_approved",
+      "write_operation_receipt_and_audit"
+    ],
+    "rollback_on_hmac_or_db_error": true,
+    "expired_card_commit_before_error": true,
+    "expired_transition_receipt_state": "committed",
+    "expired_transition_is_not_rejected_pre_commit": true,
+    "legacy_missing_binding_version_reissue": {"error_code": -32003, "reason": "binding_version_conflict"},
+    "revoked_reissue_rule": {
+      "requires_strictly_higher_binding_version": true,
+      "old_or_equal_error_reason": "binding_revoked",
+      "requires_fresh_sec_ui": true
+    },
+    "tofu_requires_sec_ui_even_if_card_flag_false": true,
+    "bank_card_requires_budget_and_expiry": {"code": -32602, "reason": "bank_card_requires_budget_and_expiry"},
+    "vault_grant_shares_same_helper": true,
+    "v0_9_single_max_budget_fallback": "fail_closed_overall_ceiling",
+    "empty_methods_or_prefixes_new_issuance": "reject_-32602",
+    "empty_methods_or_prefixes_legacy_stored": "fail_closed_deny_all",
+    "proposed_domain_binding_fields_35": ["cumulative_max_budget", "binding_version"]
+  },
+  "agui_poll_negotiation_examples": {
+    "scoped_valid": {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 30,
+        "method": "agui.poll_events",
+        "params": {
+          "since_seq": 10,
+          "limit": 50,
+          "params_schema_version": 1,
+          "client_capabilities": ["scoped_agui_v1"],
+          "stream_cursor": {"profile_id": "prof-alice-1", "subject_id": "alice", "scope_id": "inbox", "permission_revision": 3, "seq": 10, "view_epoch": 3}
+        }
+      },
+      "result": {
+        "cursor_status": "ok",
+        "events": [],
+        "next_seq": 10,
+        "next_cursor": {"profile_id": "prof-alice-1", "subject_id": "alice", "scope_id": "inbox", "permission_revision": 3, "seq": 10, "view_epoch": 3}
+      }
+    },
+    "scoped_omitted_since_seq": {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 33,
+        "method": "agui.poll_events",
+        "params": {
+          "limit": 50,
+          "params_schema_version": 1,
+          "client_capabilities": ["scoped_agui_v1"],
+          "stream_cursor": {"profile_id": "prof-alice-1", "subject_id": "alice", "scope_id": "inbox", "permission_revision": 3, "seq": 10, "view_epoch": 3}
+        }
+      },
+      "result": {
+        "cursor_status": "ok",
+        "events": [],
+        "next_seq": 10,
+        "next_cursor": {"profile_id": "prof-alice-1", "subject_id": "alice", "scope_id": "inbox", "permission_revision": 3, "seq": 10, "view_epoch": 3}
+      }
+    },
+    "scoped_snapshot_required": {
+      "result": {
+        "cursor_status": "snapshot_required",
+        "reason": "cursor_invalid",
+        "events": [],
+        "next_seq": 10,
+        "next_cursor": null
+      }
+    },
+    "legacy_bare_since_seq_on_shared_stream": {
+      "request": {"jsonrpc": "2.0", "id": 31, "method": "agui.poll_events", "params": {"since_seq": 10, "limit": 50}},
+      "error": {"code": -32602, "message": "invalid params", "data": {"reason": "scoped_cursor_required"}},
+      "note": "The old local agui.poll_events DTO is not suitable for shared/multi_profile/filtered projections; use agui.poll_projection_events, where any explicit since_seq is always -32001."
+    },
+    "legacy_single_profile_evicted_or_invalid": {
+      "request": {"jsonrpc": "2.0", "id": 32, "method": "agui.poll_events", "params": {"since_seq": 1, "limit": 50}},
+      "error": {"code": -32003, "message": "snapshot required", "data": {"reason": "snapshot_required", "cause": "history_evicted"}}
+    },
+    "new_client_to_v0_9_server": {
+      "serde_rule": "skip_serializing_if_none_for_since_seq_and_stream_cursor",
+      "request": {"jsonrpc": "2.0", "id": 34, "method": "agui.poll_events", "params": {"limit": 50}},
+      "note": "No since_seq:null, no stream_cursor, and no client_capabilities are sent to v0.9.0 responders."
+    },
+    "projection_poll_examples": {
+      "method": "agui.poll_projection_events",
+      "dto": "ProjectionPollRequest / ProjectionPollResponse",
+      "params_schema_version": 1,
+      "projection_kinds": ["shared", "multi_profile", "filtered"],
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 35,
+        "method": "agui.poll_projection_events",
+        "params": {
+          "params_schema_version": 1,
+          "projection_kind": "filtered",
+          "filter_id": "filter-active",
+          "opaque_cursor": null
+        }
+      },
+      "result": {
+        "events": [
+          {"viewer_seq": 1, "event_type": "task_status_updated", "state": "running"},
+          {"viewer_seq": 2, "event_type": "capability_diff"}
+        ],
+        "opaque_cursor": "oc-demo-opaque-cursor-1"
+      },
+      "since_seq_zero_rejected": {
+        "request": {
+          "jsonrpc": "2.0",
+          "id": 36,
+          "method": "agui.poll_projection_events",
+          "params": {
+            "params_schema_version": 1,
+            "projection_kind": "shared",
+            "since_seq": 0
+          }
+        },
+        "error": {"code": -32001, "message": "policy denied", "data": {"reason": "since_seq_not_allowed"}},
+        "leaks_events_position_or_counts": false
+      },
+      "local_method_for_shared_projection_error": {
+        "request": {
+          "jsonrpc": "2.0",
+          "id": 38,
+          "method": "agui.poll_events",
+          "params": {
+            "limit": 50,
+            "params_schema_version": 1,
+            "client_capabilities": ["scoped_agui_v1"],
+            "stream_cursor": {"profile_id": "prof-alice-1", "subject_id": "alice", "scope_id": "inbox", "permission_revision": 3, "seq": 10, "view_epoch": 3}
+          }
+        },
+        "error": {
+          "code": -32602,
+          "message": "method not suitable for projections; use agui.poll_projection_events",
+          "data": {"reason": "projection_dto_required", "use_method": "agui.poll_projection_events"}
+        },
+        "note": "The old local DTO is not suitable for shared/multi_profile/filtered projections; in agui.poll_projection_events any explicit since_seq (including 0) is always -32001 policy denied."
+      },
+      "foreign_or_stale_cursor_error": {
+        "request": {
+          "jsonrpc": "2.0",
+          "id": 37,
+          "method": "agui.poll_projection_events",
+          "params": {
+            "params_schema_version": 1,
+            "projection_kind": "multi_profile",
+            "opaque_cursor": "oc-foreign-or-stale"
+          }
+        },
+        "error": {"code": -32001, "message": "policy denied", "data": {"reason": "projection_cursor_invalid"}},
+        "leaks_events_position_or_counts": false
+      },
+      "invalid_params_schema_version": {
+        "error": {"code": -32602, "message": "invalid params", "data": {"reason": "unsupported_params_schema_version"}}
+      },
+      "external_fields": ["events[].viewer_seq", "opaque_cursor", "events[].event_type"],
+      "forbidden_external_fields": ["events[].seq", "next_seq", "stream_cursor"]
+    }
+  },
+  "rpc_examples": {
+    "inbox.list": {
+      "status": "proposed_35",
+      "pending_request": {"jsonrpc": "2.0", "id": 40, "method": "inbox.list", "params": {"state": "pending", "limit": 20}},
+      "pending_result": {
+        "items": [
+          {"item_id": "inb-act-01", "item_type": "action_approval", "version": 1, "project_id": "proj-01", "session_id": "sess-01", "task_id": "task-1", "source_ref": {"agent_id": "agent-exec-1", "run_id": "run-1", "call_id": "call-1"}, "safe_reason": "Отправить подготовленный отчёт во внешний репозиторий", "created_at_ms": 1766501000000, "expires_at_ms": 1766504600000, "allowed_actions": ["approve", "reject"], "decision_state": "pending", "execution_state": "not_started", "delivery_state": "not_sent", "requires_sec_ui": true},
+          {"item_id": "inb-t2-01", "item_type": "t2_memory_proposal", "version": 1, "project_id": "proj-01", "session_id": "sess-01", "task_id": "task-1", "source_ref": {"memory_id": "mem-prop-1", "agent_id": "agent-exec-1", "run_id": "run-1"}, "safe_reason": "Предложена заметка стиля отчёта (до подтверждения скрыта из промпта)", "created_at_ms": 1766501010000, "expires_at_ms": 1766587410000, "allowed_actions": ["approve", "reject"], "decision_state": "pending", "execution_state": "not_started", "requires_sec_ui": false},
+          {"item_id": "inb-cap-01", "item_type": "capability_diff", "version": 2, "project_id": null, "session_id": null, "task_id": null, "source_ref": {"capability_id": "ext.notes_sync"}, "safe_reason": "Расширение запрашивает чтение папки заметок и egress к api.example.com", "created_at_ms": 1766501020000, "expires_at_ms": 1766587420000, "allowed_actions": ["approve", "reject"], "decision_state": "pending", "execution_state": "not_started", "requires_sec_ui": true},
+          {"item_id": "inb-tofu-01", "item_type": "tofu_domain_binding", "version": 1, "project_id": null, "session_id": null, "task_id": null, "source_ref": {"binding_id": "tofu-shop-1"}, "safe_reason": "Разрешить разовую отправку в https://shop.example.com (OwnerLocalOnly)", "created_at_ms": 1766501030000, "expires_at_ms": 1766504630000, "allowed_actions": ["approve", "reject"], "decision_state": "pending", "execution_state": "not_started", "requires_sec_ui": true}
+        ],
+        "pending_decisions": 4,
+        "resolved_decisions": 0,
+        "unread_notices": 1,
+        "sessions_awaiting_user": 1,
+        "snapshot_version": 22,
+        "next_page_cursor": null,
+        "stream_cursor": {
+          "profile_id": "prof-alice-1",
+          "subject_id": "alice",
+          "scope_id": "inbox",
+          "permission_revision": 3,
+          "seq": 220,
+          "view_epoch": 3
+        }
+      },
+      "resolved_request": {"jsonrpc": "2.0", "id": 41, "method": "inbox.list", "params": {"state": "resolved", "limit": 20}},
+      "resolved_result": {
+        "items": [
+          {"item_id": "inb-t2-01", "item_type": "t2_memory_proposal", "version": 1, "project_id": "proj-01", "session_id": "sess-01", "task_id": "task-1", "source_ref": {"memory_id": "mem-prop-1", "agent_id": "agent-exec-1", "run_id": "run-1"}, "safe_reason": "Предложена заметка стиля отчёта (до подтверждения скрыта из промпта)", "created_at_ms": 1766501010000, "expires_at_ms": 1766587410000, "allowed_actions": [], "decision_state": "approved", "execution_state": "not_started", "requires_sec_ui": false}
+        ],
+        "pending_decisions": 3,
+        "resolved_decisions": 1,
+        "unread_notices": 1,
+        "sessions_awaiting_user": 1,
+        "snapshot_version": 23,
+        "next_page_cursor": null,
+        "stream_cursor": {
+          "profile_id": "prof-alice-1",
+          "subject_id": "alice",
+          "scope_id": "inbox",
+          "permission_revision": 3,
+          "seq": 221,
+          "view_epoch": 3
+        }
+      },
+      "notices_request": {"jsonrpc": "2.0", "id": 45, "method": "inbox.list", "params": {"state": "notices", "limit": 20}},
+      "notices_result": {
+        "items": [
+          {"item_id": "inb-err-01", "item_type": "policy_error_notice", "version": 1, "project_id": "proj-01", "session_id": "sess-01", "task_id": "task-branch-err", "source_ref": {"agent_id": "agent-exec-2", "run_id": "run-3"}, "safe_reason": "Проверка политики завершилась ошибкой; действие заблокировано", "created_at_ms": 1766501040000, "expires_at_ms": null, "allowed_actions": ["acknowledge_read"], "decision_state": "not_applicable", "execution_state": "cancelled_pre_dispatch", "requires_sec_ui": false, "error_code": -32603, "error_reason": "policy_eval_error"}
+        ],
+        "pending_decisions": 4,
+        "resolved_decisions": 0,
+        "unread_notices": 1,
+        "sessions_awaiting_user": 1,
+        "snapshot_version": 22,
+        "next_page_cursor": null,
+        "stream_cursor": {
+          "profile_id": "prof-alice-1",
+          "subject_id": "alice",
+          "scope_id": "inbox",
+          "permission_revision": 3,
+          "seq": 220,
+          "view_epoch": 3
+        }
+      },
+      "session_filtered_request": {"jsonrpc": "2.0", "id": 46, "method": "inbox.list", "params": {"state": "all", "session_id": "sess-01", "limit": 20}},
+      "session_filtered_result": {
+        "items": [
+          {"item_id": "inb-act-01", "item_type": "action_approval", "version": 1, "project_id": "proj-01", "session_id": "sess-01", "task_id": "task-1", "source_ref": {"agent_id": "agent-exec-1", "run_id": "run-1", "call_id": "call-1"}, "safe_reason": "Отправить подготовленный отчёт во внешний репозиторий", "created_at_ms": 1766501000000, "expires_at_ms": 1766504600000, "allowed_actions": ["approve", "reject"], "decision_state": "pending", "execution_state": "not_started", "requires_sec_ui": true},
+          {"item_id": "inb-t2-01", "item_type": "t2_memory_proposal", "version": 1, "project_id": "proj-01", "session_id": "sess-01", "task_id": "task-1", "source_ref": {"memory_id": "mem-prop-1", "agent_id": "agent-exec-1", "run_id": "run-1"}, "safe_reason": "Предложена заметка стиля отчёта (до подтверждения скрыта из промпта)", "created_at_ms": 1766501010000, "expires_at_ms": 1766587410000, "allowed_actions": ["approve", "reject"], "decision_state": "pending", "execution_state": "not_started", "requires_sec_ui": false},
+          {"item_id": "inb-err-01", "item_type": "policy_error_notice", "version": 1, "project_id": "proj-01", "session_id": "sess-01", "task_id": "task-branch-err", "source_ref": {"agent_id": "agent-exec-2", "run_id": "run-3"}, "safe_reason": "Проверка политики завершилась ошибкой; действие заблокировано", "created_at_ms": 1766501040000, "expires_at_ms": null, "allowed_actions": ["acknowledge_read"], "decision_state": "not_applicable", "execution_state": "cancelled_pre_dispatch", "requires_sec_ui": false, "error_code": -32603, "error_reason": "policy_eval_error"}
+        ],
+        "pending_decisions": 2,
+        "resolved_decisions": 0,
+        "unread_notices": 1,
+        "sessions_awaiting_user": 1,
+        "snapshot_version": 22,
+        "next_page_cursor": null,
+        "stream_cursor": {
+          "profile_id": "prof-alice-1",
+          "subject_id": "alice",
+          "scope_id": "inbox",
+          "permission_revision": 3,
+          "seq": 220,
+          "view_epoch": 3
+        }
+      },
+      "empty_result": {
+        "items": [],
+        "pending_decisions": 0,
+        "resolved_decisions": 0,
+        "unread_notices": 0,
+        "sessions_awaiting_user": 0,
+        "snapshot_version": 1,
+        "next_page_cursor": null,
+        "stream_cursor": {
+          "profile_id": "prof-empty-1",
+          "subject_id": "empty",
+          "scope_id": "inbox",
+          "permission_revision": 3,
+          "seq": 0,
+          "view_epoch": 1
+        }
+      },
+      "error": {"code": -32001, "message": "policy denied"}
+    },
+    "inbox.get": {
+      "status": "proposed_35",
+      "request": {"jsonrpc": "2.0", "id": 42, "method": "inbox.get", "params": {"item_id": "inb-tofu-01"}},
+      "result": {
+        "item_id": "inb-tofu-01",
+        "item_type": "tofu_domain_binding",
+        "profile_id": "prof-alice-1",
+        "recipient_subject_id": "alice",
+        "project_id": null,
+        "source_ref": {"binding_id": "tofu-shop-1"},
+        "version": 1,
+        "task_id": null,
+        "safe_reason": "Разрешить разовую отправку в https://shop.example.com (OwnerLocalOnly)",
+        "created_at_ms": 1766501030000,
+        "expires_at_ms": 1766504630000,
+        "peer_scope": "owner_local_only",
+        "requires_sec_ui": true,
+        "allowed_actions": ["approve", "reject"],
+        "decision_state": "pending",
+        "execution_state": "not_started",
+        "bindings": {"binding_version": 1, "policy_sha256": "0543940ecae241893b1c838e1b3a2a8b00f471b9b0b2904eee6b5f2ea5920ab7"},
+        "canonical_bound_payload": {
+          "origin": "https://shop.example.com",
+          "binding_version": 1,
+          "peer_scope": "owner_local_only",
+          "allowed_classes": ["secret_credential"],
+          "allowed_methods": ["POST"],
+          "path_prefixes": ["/api/submit"],
+          "max_budget": {
+            "max_usd_micros": 1000000,
+            "max_tokens": 50000,
+            "max_wall_time_ms": 60000,
+            "max_steps": 16
+          },
+          "expires_at_ms": 1766504630000
+        }
+      },
+      "error": {"code": -32006, "message": "not found"}
+    },
+    "inbox.decide": {
+      "status": "proposed_35",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 43,
+        "method": "inbox.decide",
+        "params": {
+          "item_id": "inb-act-01",
+          "version": 1,
+          "decision": "approve",
+          "expected_binding": "2b531f25f78653cf61a91ba08619ddc565e0de8b48e6c775a2dacaed2fae4a7c",
+          "operation_key": "op-decide-act-01",
+          "params_schema_version": 1,
+          "sec_ui_receipt_id": "secui-rcpt-01"
+        }
+      },
+      "result": {
+        "item_id": "inb-act-01",
+        "version": 1,
+        "decision_state": "approved",
+        "execution_state": "not_started",
+        "delivery_state": "not_sent",
+        "receipt_state": "committed",
+        "replayed": false
+      },
+      "error": {"code": -32001, "message": "policy denied", "data": {"reason": "sec_ui_required"}}
+    },
+    "inbox.ack_notice": {
+      "status": "proposed_35",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 44,
+        "method": "inbox.ack_notice",
+        "params": {"item_id": "inb-err-01", "version": 1, "operation_key": "op-ack-err-01", "params_schema_version": 1}
+      },
+      "result": {
+        "item_id": "inb-err-01",
+        "version": 1,
+        "decision_state": "not_applicable",
+        "read_at_ms": 1766501050000,
+        "receipt_state": "committed",
+        "replayed": false
+      },
+      "error": {"code": -32003, "message": "version conflict"}
+    },
+    "operation.get_receipt": {
+      "status": "proposed_35",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "operation.get_receipt",
+        "params": {"method": "inbox.decide", "operation_key": "op-decide-act-01"}
+      }
+    }
+  },
+  "operation_receipt_examples": {
+    "committed_result": {
+      "jsonrpc": "2.0",
+      "id": 21,
+      "result": {
+        "receipt_state": "committed",
+        "execution_state": "not_started",
+        "delivery_state": "not_sent",
+        "replayed": true,
+        "item_id": "inb-act-01",
+        "decision_state": "approved"
+      }
+    },
+    "foreign_profile_error": {
+      "jsonrpc": "2.0",
+      "id": 22,
+      "error": {
+        "code": -32006,
+        "message": "not found",
+        "data": {"receipt_state": "absent"}
+      }
+    },
+    "revoked_own_profile_error": {
+      "jsonrpc": "2.0",
+      "id": 23,
+      "error": {
+        "code": -32001,
+        "message": "policy denied"
+      }
+    },
+    "v0_9_method_not_found_error": {
+      "jsonrpc": "2.0",
+      "id": 24,
+      "error": {
+        "code": -32601,
+        "message": "method not found"
+      },
+      "client_local_state": "unsupported_server"
+    },
+    "conflict_error_proposed_35": {
+      "jsonrpc": "2.0",
+      "id": 25,
+      "error": {
+        "code": -32008,
+        "message": "idempotency conflict"
+      }
+    },
+    "committed_expired_error_result": {
+      "jsonrpc": "2.0",
+      "id": 26,
+      "result": {
+        "receipt_state": "committed",
+        "replayed": true,
+        "item_id": "inb-tofu-01",
+        "version": 1,
+        "decision_state": "expired",
+        "error": {"code": -32003, "message": "expired", "reason": "expired"}
+      }
+    }
+  },
+  "operation_key_replay_cases": {
+    "valid_receipt_states": ["committed", "in_progress", "rejected_pre_commit", "expired_ttl", "storage_unavailable"],
+    "committed_error_receipt_state": "committed",
+    "expired_transition_is_not_rejected_pre_commit": true,
+    "pre_commit_retry_only_after_true_pre_commit": true,
+    "precondition_fields_in_digest": ["fencing_epoch", "expected_epoch", "expected_pause_epoch", "view_epoch", "boot_id"],
+    "transport_fields_excluded_from_digest": ["jsonrpc", "id", "connection_seq", "attempt", "operation_key"],
+    "required_capability_flag": "rpc_replay_v1"
+  }
+}
