@@ -415,6 +415,20 @@ pub trait RpcExecutor: Send + Sync {
         request: &ShutdownRequest,
         is_notification: bool,
     ) -> Result<(), PortError>;
+
+    /// Optional profile/authority override guard invoked before DTO deserialization.
+    ///
+    /// Mock and test executors keep the v0.9 additive-field behavior (`Ok(())`); the isolated
+    /// local test profile executor uses this hook to reject top-level or `params` context
+    /// substitution fields before any command is parsed or executed.
+    fn validate_request_scope(
+        &self,
+        _method: RpcMethod,
+        _top_level_extra: &serde_json::Map<String, serde_json::Value>,
+        _params: Option<&serde_json::Value>,
+    ) -> Result<(), PortError> {
+        Ok(())
+    }
 }
 
 /// One reply for one request. The dispatcher owns correlation, framing and the byte limit.
@@ -644,6 +658,21 @@ pub fn dispatch_value_encoded(
             None,
         );
     };
+
+    if let Err(err) = engine.validate_request_scope(method, &obj, params.as_ref()) {
+        if is_notification {
+            return EncodedDispatchOutcome {
+                frame: None,
+                shutdown_requested: false,
+            };
+        }
+        return EncodedDispatchOutcome::error(
+            req_id.as_response_id(),
+            err.code,
+            err.message,
+            err.data,
+        );
+    }
 
     // Short-circuit pure read-only notifications BEFORE invoking the executor or parsing DTOs.
     // `system.shutdown.is_read_only()` is `false`, so shutdown notifications remain active.
