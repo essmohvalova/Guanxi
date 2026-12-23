@@ -26,6 +26,10 @@
 
 mod ledger;
 mod model;
+#[cfg(test)]
+mod tests;
+
+use guanxi_contract::{is_lower_sha256_hex, MAX_SAFE_JS_INT};
 
 pub use self::model::{
     AccountKind, BudgetAccountBalance, BudgetAccountRef, BudgetCoverage, BudgetUsage,
@@ -53,6 +57,137 @@ enum CoverageRejection {
     AccountLocked,
     LimitExceeded,
     Invalid(StorageError),
+}
+
+/// Binds a trusted budget context to a freshly admitted `#104` grant chain.
+///
+/// Every identifier and digest already carried by `context` must match `admitted`, including
+/// `action.policy` in canonical `"{generation}:{bundle_sha256}"` form. When `admitted` carries a
+/// `requested_budget`, `context.tariff.max_price` must match it exactly. When `admitted` carries
+/// a verified `DomainTrustBinding` snapshot (`ExternalWrite`), `context.binding` must be present,
+/// unrevoked, and match `binding_id`, `max_budget`, `verified_at_ms`, `expires_at_ms`, and
+/// `request_budget`; non-domain admissions reject `context.binding = Some(_)`. An empty
+/// `context.grants` list is allowed before binding and is populated strictly from
+/// `admitted.chain_limits()`; a non-empty list must match it exactly so authority limits can
+/// never be substituted. `DestinationTrustStore` and `binding_version` remain owned by `#106`,
+/// and no callbacks into `#106` are performed here.
+pub fn bind_admitted_grant(
+    mut context: TrustedBudgetContext,
+    admitted: &crate::storage::grants::AdmittedGrant,
+) -> Result<TrustedBudgetContext, StorageError> {
+    let policy = admitted.policy();
+    if policy.generation == 0
+        || policy.generation > MAX_SAFE_JS_INT
+        || !is_lower_sha256_hex(&policy.bundle_sha256)
+    {
+        return Err(invalid("admitted policy binding is invalid"));
+    }
+    let expected_policy = format!("{}:{}", policy.generation, policy.bundle_sha256);
+    if admitted.grant_version() == 0 {
+        return Err(invalid("admitted grant version must be >= 1"));
+    }
+    if admitted.chain_sha256() == [0u8; 32] {
+        return Err(invalid("admitted chain_sha256 must be non-zero"));
+    }
+
+    let actor = admitted.binding();
+    if context.owner_id != actor.owner_user_id || context.profile_id != actor.profile_id {
+        return Err(invalid("context scope does not match admitted actor"));
+    }
+    let action = &context.action;
+    if action.grant_id != admitted.grant_id()
+        || action.grant_version != admitted.grant_version()
+        || action.action_id != admitted.action_id()
+        || action.action_sha256 != admitted.action_sha256()
+        || action.target_digest != admitted.target_digest()
+        || action.policy != expected_policy
+        || action.chain_sha256 != admitted.chain_sha256()
+    {
+        return Err(invalid("context action does not match admitted grant"));
+    }
+    if action.actor.owner_user_id != actor.owner_user_id
+        || action.actor.profile_id != actor.profile_id
+        || action.actor.task_id != actor.task_id
+        || action.actor.session_id != actor.session_id
+        || action.actor.executor_id != actor.executor_id
+        || action.actor.executor_version != actor.executor_version
+        || action.actor.artifact_sha256 != actor.artifact_sha256
+    {
+        return Err(invalid("context actor does not match admitted actor"));
+    }
+
+    let chain_limits = admitted.chain_limits();
+    if chain_limits.is_empty() || chain_limits.len() > MAX_BUDGET_CHAIN_DEPTH {
+        return Err(invalid(
+            "admitted grant chain length is outside the allowed bound",
+        ));
+    }
+    if chain_limits.iter().any(|entry| entry.grant_version == 0) {
+        return Err(invalid("admitted chain grant version must be >= 1"));
+    }
+    let leaf = chain_limits
+        .last()
+        .ok_or_else(|| invalid("admitted grant chain is empty"))?;
+    if leaf.grant_id != admitted.grant_id() || leaf.grant_version != admitted.grant_version() {
+        return Err(invalid("admitted grant chain tail mismatch"));
+    }
+    let admitted_grants: Vec<TrustedGrant> = chain_limits
+        .iter()
+        .map(|entry| TrustedGrant {
+            grant_id: entry.grant_id.clone(),
+            grant_version: entry.grant_version,
+            limit: entry.limit,
+            started_at_ms: entry.started_at_ms,
+            expires_at_ms: entry.expires_at_ms,
+        })
+        .collect();
+    if !context.grants.is_empty() && context.grants != admitted_grants {
+        return Err(invalid("context grants do not match admitted grant chain"));
+    }
+    if let Some(admitted_budget) = admitted.requested_budget() {
+        if context.tariff.max_price != admitted_budget {
+            return Err(invalid(
+                "context tariff max_price does not match admitted requested_budget",
+            ));
+        }
+    }
+    match (admitted.domain_binding(), context.binding.as_ref()) {
+        (Some(domain), Some(binding)) => {
+            if binding.revoked {
+                return Err(invalid("context binding is revoked"));
+            }
+            if binding.binding_id != domain.binding_id
+                || binding.limit != domain.max_budget
+                || binding.verified_at_ms != domain.verified_at_ms
+                || binding.expires_at_ms != Some(domain.expires_at_ms)
+            {
+                return Err(invalid(
+                    "context binding does not match admitted domain binding",
+                ));
+            }
+            if admitted.requested_budget() != Some(domain.request_budget)
+                || context.tariff.max_price != domain.request_budget
+            {
+                return Err(invalid(
+                    "context tariff max_price does not match admitted domain budget",
+                ));
+            }
+        }
+        (Some(_), None) => {
+            return Err(invalid(
+                "context binding is required for admitted domain action",
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(invalid(
+                "context binding is not allowed for non-domain admission",
+            ));
+        }
+        (None, None) => {}
+    }
+    context.grants = admitted_grants;
+    let _normalized = model::normalize_context(&context)?;
+    Ok(context)
 }
 
 /// Idempotently initializes internal budget tables and the profile clock row.

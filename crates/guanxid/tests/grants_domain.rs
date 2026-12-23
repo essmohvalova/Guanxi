@@ -3206,3 +3206,76 @@ fn assert_lower_hex(value: &str) {
         .bytes()
         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
 }
+
+#[test]
+fn chain_depth_32_admits_and_depth_33_is_denied_without_row() {
+    let _guard = serialize_profile_test();
+    let fixture = make_fixture("depth-limit");
+    let policy = TestPolicy::new();
+    let a = binding("agent-a", 1);
+    let mut store = open_storage(&fixture._tmp, OpenMode::CreateNew);
+    store
+        .with_transaction(|tx| {
+            mint_root_grant(
+                tx,
+                &policy.authorizer,
+                &authority(),
+                &root_request(
+                    "depth-0",
+                    &a,
+                    &[path_string(&fixture.work)],
+                    TrustLevel::L2,
+                    Some(NOW_MS + 30 * 60_000),
+                    constraints(),
+                ),
+                &policy.binding,
+                NOW_MS,
+            )?;
+            for i in 1..32usize {
+                let mut req = child_request(
+                    &format!("depth-{}", i - 1),
+                    &format!("depth-{i}"),
+                    &a,
+                    &[path_string(&fixture.work)],
+                    TrustLevel::L2,
+                    Some(NOW_MS + 30 * 60_000),
+                    constraints(),
+                );
+                req.budget = parent_budget();
+                mint_child_grant(tx, &policy.authorizer, &a, &req, &policy.binding, NOW_MS)?;
+            }
+            let mut too_deep = child_request(
+                "depth-31",
+                "depth-32",
+                &a,
+                &[path_string(&fixture.work)],
+                TrustLevel::L2,
+                Some(NOW_MS + 30 * 60_000),
+                constraints(),
+            );
+            too_deep.budget = parent_budget();
+            expect_err(
+                mint_child_grant(
+                    tx,
+                    &policy.authorizer,
+                    &a,
+                    &too_deep,
+                    &policy.binding,
+                    NOW_MS,
+                ),
+                "GRANT_CHAIN_TOO_DEEP",
+            );
+            let extra = tx.query_row(
+                "SELECT COUNT(*) FROM guanxi_grants WHERE grant_id = 'depth-32'",
+                &[],
+            )?;
+            assert_eq!(extra.get_i64(0)?, 0);
+            Ok(())
+        })
+        .unwrap();
+
+    let action = read_action(&a, "depth-31", &fixture.d_file);
+    let admitted = admit_and_read(&mut store, &policy, &action, NOW_MS + 1_000);
+    assert_eq!(admitted.grant_id(), "depth-31");
+    store.close().unwrap();
+}

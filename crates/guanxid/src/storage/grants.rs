@@ -1,17 +1,25 @@
 //! Append-only local grant registry with immutable parent/version links, chain verification,
-//! transactional mint/revoke/admit operations, and a real Cedar `#85` admission adapter.
+//! transactional mint/revoke/admit operations, a real Cedar `#85` admission adapter, and stage-2
+//! `#102` command/receipt/outbox integration (`command.rs`).
 //!
-//! Stage 1 (`#104`) domain core only: every production operation receives the caller's
-//! [`StorageTx`] and never opens a connection, commits, or launches an external effect. Read-only
-//! path/root metadata checks (`#85` `target_guard`) run inside the caller's transaction. Shared
-//! journal, receipts, Outbox (`#102`), aggregate budget reservation (`#105`), and the final
-//! pre-effect revocation recheck (`#106`) are deliberately external to this module and are not
-//! duplicated here.
+//! Stage 2 (`#104 × #102`): every production operation receives the caller's [`StorageTx`] and
+//! never opens a connection, commits, or launches an external effect. Read-only path/root metadata
+//! checks (`#85` `target_guard`) run inside the caller's transaction. Aggregate budget
+//! reservation/settlement/hold (`#105`), the final pre-effect revocation recheck (`#106`), and
+//! `AtomicProfile`/`operation.get_receipt` grant dispatch (`#102`/`#109`) are deliberately
+//! external and not duplicated here.
 //!
 //! Callers MUST propagate domain errors with `?` inside their own transaction closure so a failed
 //! mint/revoke/admit rolls back every write and never commits partial state. Admission or issuance
-//! derived from terminal audit records, summaries, or untrusted DTOs instead of a fresh domain
-//! call is forbidden.
+//! derived from terminal audit records, summaries, receipts without full replay re-verification,
+//! or untrusted DTOs instead of a fresh domain call is forbidden.
+
+mod command;
+
+pub use self::command::{
+    mint_child_grant_atomic, mint_root_grant_atomic, revoke_grant_atomic, GrantCommandContext,
+    GrantCommandReceipt, GRANT_METHOD_MINT_ROOT, GRANT_METHOD_MINT_SUBGRANT, GRANT_METHOD_REVOKE,
+};
 
 use std::collections::BTreeSet;
 #[cfg(unix)]
@@ -48,10 +56,10 @@ use crate::authorization::{
 use super::{SqlRow, SqlValue, StorageError, StorageTx};
 
 const MAX_ID_LEN: usize = 128;
-const MAX_GRANT_ID_LEN: usize = 256;
+pub(super) const MAX_GRANT_ID_LEN: usize = 256;
 const MAX_REASON_CODE_LEN: usize = 64;
 const MAX_PATH_LIST_LEN: usize = 1024;
-const MAX_CHAIN_DEPTH: usize = 64;
+pub(crate) const MAX_CHAIN_DEPTH: usize = 32;
 
 const GRANTS_TABLE: &str = "guanxi_grants";
 const REVOCATIONS_TABLE: &str = "guanxi_grant_revocations";
@@ -245,14 +253,14 @@ impl RevocationKind {
         }
     }
 
-    const fn audit_event_kind(self) -> &'static str {
+    pub(super) const fn audit_event_kind(self) -> &'static str {
         match self {
             Self::Revoked => "revoke",
             Self::Cancelled => "cancel",
         }
     }
 
-    fn parse(raw: &str) -> Option<Self> {
+    pub(super) fn parse(raw: &str) -> Option<Self> {
         match raw {
             "revoked" => Some(Self::Revoked),
             "cancelled" => Some(Self::Cancelled),
@@ -349,6 +357,19 @@ pub(crate) struct GrantChainLimit {
     pub expires_at_ms: Option<u64>,
 }
 
+/// Verified domain-binding snapshot captured during `admit_grant_action_with_domain` for
+/// internal consumption by `#105` (`bind_admitted_grant`).
+///
+/// `DestinationTrustStore` persistence and `binding_version` remain owned by `#106`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdmittedDomainBinding {
+    pub binding_id: String,
+    pub max_budget: BudgetEnvelope,
+    pub verified_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub request_budget: BudgetEnvelope,
+}
+
 /// Non-reproducible admission result: private fields, no `Clone`, and at most one sealed
 /// single-use [`VerifiedTarget`] handle for file actions. It is not a standalone effect permit:
 /// `#106` must recheck revocation/cancellation immediately before the effect. Admission may only
@@ -368,6 +389,8 @@ pub struct AdmittedGrant {
     verified_target: Option<VerifiedTarget>,
     chain_limits: Vec<GrantChainLimit>,
     chain_sha256: [u8; 32],
+    requested_budget: Option<BudgetEnvelope>,
+    domain_binding: Option<AdmittedDomainBinding>,
 }
 
 impl AdmittedGrant {
@@ -425,6 +448,16 @@ impl AdmittedGrant {
     /// Deterministic domain-separated SHA-256 of the verified chain captured at admission.
     pub(crate) fn chain_sha256(&self) -> [u8; 32] {
         self.chain_sha256
+    }
+
+    /// Verified requested budget captured at admission time, if supplied by the action.
+    pub(crate) const fn requested_budget(&self) -> Option<BudgetEnvelope> {
+        self.requested_budget
+    }
+
+    /// Verified domain-binding snapshot captured at admission time (`ExternalWrite` only).
+    pub(crate) fn domain_binding(&self) -> Option<&AdmittedDomainBinding> {
+        self.domain_binding.as_ref()
     }
 }
 
@@ -539,6 +572,9 @@ pub fn mint_child_grant(
         return Err(deny("GRANT_DELEGATION_NOT_ALLOWED"));
     }
     let chain_ids = verify_chain(tx, &caller.profile_id, &parent, policy, now_ms)?;
+    if chain_ids.grant_ids.len() >= MAX_CHAIN_DEPTH {
+        return Err(deny("GRANT_CHAIN_TOO_DEEP"));
+    }
     let checked_ids = chain_ids
         .grant_ids
         .iter()
@@ -967,6 +1003,43 @@ pub(crate) fn admit_grant_action_with_domain(
         None
     };
 
+    let admitted_domain_binding = match domain {
+        Some((binding_rec, dispatch)) => {
+            let max_budget = binding_rec
+                .binding
+                .max_budget
+                .ok_or_else(|| deny("GRANT_DOMAIN_BUDGET_MISMATCH"))?;
+            let expires_at_ms = binding_rec
+                .binding
+                .expires_at_ms
+                .ok_or_else(|| deny("GRANT_DOMAIN_TTL_DENIED"))?;
+            if !is_clean_identifier(&binding_rec.binding.binding_id, MAX_GRANT_ID_LEN)
+                || binding_rec.binding.revoked
+                || action.requested_budget != Some(dispatch.request_budget)
+                || !max_budget.is_js_safe()
+                || !dispatch.request_budget.is_js_safe()
+                || !is_js_safe_u64(binding_rec.binding.verified_at_ms)
+                || !is_js_safe_u64(expires_at_ms)
+                || expires_at_ms <= binding_rec.binding.verified_at_ms
+                || now_ms < binding_rec.binding.verified_at_ms
+                || now_ms >= expires_at_ms
+            {
+                return Err(deny("GRANT_DOMAIN_BINDING_INCONSISTENT"));
+            }
+            Some(AdmittedDomainBinding {
+                binding_id: binding_rec.binding.binding_id.clone(),
+                max_budget,
+                verified_at_ms: binding_rec.binding.verified_at_ms,
+                expires_at_ms,
+                request_budget: dispatch.request_budget,
+            })
+        }
+        None if action.action_class == ActionClass::ExternalWrite => {
+            return Err(deny("GRANT_DOMAIN_BINDING_REQUIRED"));
+        }
+        None => None,
+    };
+
     let target_digest = field_digest("guanxi.grant.target.v1", &[&action.target_resource]);
     let action_digest = field_digest(
         "guanxi.grant.action.v1",
@@ -1005,6 +1078,8 @@ pub(crate) fn admit_grant_action_with_domain(
         verified_target,
         chain_limits,
         chain_sha256,
+        requested_budget: action.requested_budget,
+        domain_binding: admitted_domain_binding,
     };
     validate_admitted_chain_facts(&admitted, chain_sha256, now_ms)?;
     Ok(admitted)
@@ -1071,7 +1146,7 @@ pub fn load_grant_audit_event(
     Ok(event)
 }
 
-fn validate_audit_event(event: &GrantAuditEvent) -> Result<(), StorageError> {
+pub(super) fn validate_audit_event(event: &GrantAuditEvent) -> Result<(), StorageError> {
     if !matches!(
         event.event_kind.as_str(),
         "mint_root" | "mint_subgrant" | "revoke" | "cancel" | "admit"
@@ -1095,14 +1170,14 @@ fn validate_audit_event(event: &GrantAuditEvent) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn validate_authority(authority: &TrustedAuthority) -> Result<(), StorageError> {
+pub(super) fn validate_authority(authority: &TrustedAuthority) -> Result<(), StorageError> {
     if !is_clean_identifier(&authority.profile_id, MAX_ID_LEN) {
         return Err(deny("GRANT_INVALID_PROFILE_BINDING"));
     }
     Ok(())
 }
 
-fn require_current_profile(
+pub(super) fn require_current_profile(
     tx: &mut StorageTx<'_>,
     expected_profile_id: &str,
 ) -> Result<(), StorageError> {
@@ -1128,7 +1203,7 @@ fn require_current_profile(
     Ok(())
 }
 
-fn validate_policy(policy: &PolicyBinding) -> Result<(), StorageError> {
+pub(super) fn validate_policy(policy: &PolicyBinding) -> Result<(), StorageError> {
     if policy.generation == 0
         || !is_js_safe_u64(policy.generation)
         || !is_lower_sha256_hex(&policy.bundle_sha256)
@@ -1138,14 +1213,14 @@ fn validate_policy(policy: &PolicyBinding) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn validate_now(now_ms: u64) -> Result<(), StorageError> {
+pub(super) fn validate_now(now_ms: u64) -> Result<(), StorageError> {
     if !is_js_safe_u64(now_ms) {
         return Err(deny("GRANT_INVALID_TIME"));
     }
     Ok(())
 }
 
-fn validate_binding(binding: &TrustedActorBinding) -> Result<(), StorageError> {
+pub(super) fn validate_binding(binding: &TrustedActorBinding) -> Result<(), StorageError> {
     for value in [
         &binding.owner_user_id,
         &binding.profile_id,
@@ -1207,7 +1282,7 @@ fn validate_paths(paths: &[String]) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn resolve_root_pins(paths: &[String]) -> Result<Vec<RootPin>, StorageError> {
+pub(super) fn resolve_root_pins(paths: &[String]) -> Result<Vec<RootPin>, StorageError> {
     paths.iter().map(|path| resolve_root_pin(path)).collect()
 }
 
@@ -1348,7 +1423,7 @@ fn pins_attenuated(parent: &RootPin, child: &RootPin) -> bool {
     }
 }
 
-fn require_active_policy(
+pub(super) fn require_active_policy(
     authorizer: &CedarAuthorizer,
     policy: &PolicyBinding,
     now_ms: u64,
@@ -1364,7 +1439,7 @@ fn require_active_policy(
     Ok(snapshot)
 }
 
-fn recheck_policy_before_mint(
+pub(super) fn recheck_policy_before_mint(
     authorizer: &CedarAuthorizer,
     policy: &PolicyBinding,
     initial: &PolicySnapshot,
@@ -1381,7 +1456,7 @@ fn recheck_policy_before_mint(
     ensure_not_revoked_in_policy_store(&current, grant_ids.iter().copied())
 }
 
-fn ensure_not_revoked_in_policy_store<'a>(
+pub(super) fn ensure_not_revoked_in_policy_store<'a>(
     snapshot: &PolicySnapshot,
     grant_ids: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), StorageError> {
@@ -1418,7 +1493,7 @@ fn validate_expiry(expires_at_ms: Option<u64>, now_ms: u64) -> Result<(), Storag
     Ok(())
 }
 
-fn validate_root_request(
+pub(super) fn validate_root_request(
     request: &RootGrantRequest,
     authority: &TrustedAuthority,
     now_ms: u64,
@@ -1436,7 +1511,7 @@ fn validate_root_request(
     validate_constraints(&request.constraints)
 }
 
-fn validate_child_request_shape(
+pub(super) fn validate_child_request_shape(
     request: &ChildGrantRequest,
     caller: &TrustedActorBinding,
     now_ms: u64,
@@ -1728,7 +1803,7 @@ fn validate_parent_child(child: &StoredGrant, parent: &StoredGrant) -> Result<()
     Ok(())
 }
 
-fn verify_chain(
+pub(super) fn verify_chain(
     tx: &mut StorageTx<'_>,
     profile_id: &str,
     leaf: &StoredGrant,
@@ -1800,8 +1875,8 @@ fn verify_chain(
 }
 
 #[derive(Debug)]
-struct VerifiedChain {
-    grant_ids: Vec<String>,
+pub(super) struct VerifiedChain {
+    pub(super) grant_ids: Vec<String>,
     limits: Vec<GrantChainLimit>,
     chain_sha256: [u8; 32],
 }
@@ -1870,6 +1945,32 @@ fn validate_admitted_chain_facts(
         || admitted.chain_sha256() != expected_chain_sha256
     {
         return Err(corrupt());
+    }
+    if let Some(requested_budget) = admitted.requested_budget() {
+        validate_budget(&requested_budget)?;
+        if !requested_budget.is_narrower_or_equal(&leaf.limit) {
+            return Err(corrupt());
+        }
+    }
+    if let Some(domain) = admitted.domain_binding() {
+        if !is_clean_identifier(&domain.binding_id, MAX_GRANT_ID_LEN)
+            || !is_js_safe_u64(domain.verified_at_ms)
+            || !is_js_safe_u64(domain.expires_at_ms)
+            || domain.expires_at_ms <= domain.verified_at_ms
+            || now_ms < domain.verified_at_ms
+            || now_ms >= domain.expires_at_ms
+            || admitted.requested_budget() != Some(domain.request_budget)
+        {
+            return Err(corrupt());
+        }
+        validate_budget(&domain.max_budget)?;
+        validate_budget(&domain.request_budget)?;
+        if !domain
+            .request_budget
+            .is_narrower_or_equal(&domain.max_budget)
+        {
+            return Err(corrupt());
+        }
     }
     Ok(())
 }
@@ -1976,7 +2077,7 @@ fn insert_grant_row(tx: &mut StorageTx<'_>, grant: &StoredGrant) -> Result<(), S
     Ok(())
 }
 
-fn load_grant_optional(
+pub(super) fn load_grant_optional(
     tx: &mut StorageTx<'_>,
     profile_id: &str,
     grant_id: &str,
@@ -2109,7 +2210,7 @@ fn parse_grant_row(
     Ok(stored)
 }
 
-fn load_revocation(
+pub(super) fn load_revocation(
     tx: &mut StorageTx<'_>,
     profile_id: &str,
     grant_id: &str,
@@ -2249,29 +2350,29 @@ struct AuditInput<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct StoredGrant {
-    version: u64,
-    binding: TrustedActorBinding,
-    token: GrantToken,
-    root_pins: Vec<RootPin>,
-    constraints: GrantConstraints,
-    policy: PolicyBinding,
-    issued_at_ms: u64,
-    parent: Option<(String, u64)>,
+pub(super) struct StoredGrant {
+    pub(super) version: u64,
+    pub(super) binding: TrustedActorBinding,
+    pub(super) token: GrantToken,
+    pub(super) root_pins: Vec<RootPin>,
+    pub(super) constraints: GrantConstraints,
+    pub(super) policy: PolicyBinding,
+    pub(super) issued_at_ms: u64,
+    pub(super) parent: Option<(String, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct RootPin {
+pub(super) struct RootPin {
     canonical: Option<String>,
     dev: Option<u64>,
     ino: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
-struct LoadedRevocation {
-    kind: RevocationKind,
-    revoked_at_ms: u64,
-    reason_code: String,
+pub(super) struct LoadedRevocation {
+    pub(super) kind: RevocationKind,
+    pub(super) revoked_at_ms: u64,
+    pub(super) reason_code: String,
 }
 
 fn compute_grant_row_digest(grant: &StoredGrant) -> Result<String, StorageError> {
@@ -2346,7 +2447,7 @@ fn compute_grant_row_digest(grant: &StoredGrant) -> Result<String, StorageError>
     Ok(field_digest("guanxi.grant.row.v2", &fields))
 }
 
-fn binding_actor_digest(binding: &TrustedActorBinding) -> String {
+pub(super) fn binding_actor_digest(binding: &TrustedActorBinding) -> String {
     field_digest(
         "guanxi.grant.actor.v1",
         &[
@@ -2365,7 +2466,7 @@ fn binding_actor_digest(binding: &TrustedActorBinding) -> String {
     )
 }
 
-fn binding_recipient_digest(binding: &TrustedActorBinding) -> String {
+pub(super) fn binding_recipient_digest(binding: &TrustedActorBinding) -> String {
     field_digest(
         "guanxi.grant.recipient.v1",
         &[
@@ -2382,11 +2483,11 @@ fn binding_recipient_digest(binding: &TrustedActorBinding) -> String {
     )
 }
 
-fn none_digest() -> String {
+pub(super) fn none_digest() -> String {
     field_digest("guanxi.grant.none.v1", &["none"])
 }
 
-fn field_digest(domain: &str, fields: &[&str]) -> String {
+pub(super) fn field_digest(domain: &str, fields: &[&str]) -> String {
     let mut buf = Vec::new();
     append_field(&mut buf, domain);
     for field in fields {
@@ -2513,7 +2614,7 @@ fn is_reason_code(value: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
-fn validate_reason_code(value: &str) -> Result<(), StorageError> {
+pub(super) fn validate_reason_code(value: &str) -> Result<(), StorageError> {
     if !is_reason_code(value) {
         return Err(deny("GRANT_INVALID_REASON_CODE"));
     }
@@ -2550,11 +2651,11 @@ fn cedar_deny_code(eval: &crate::authorization::DecisionEvaluation) -> String {
     }
 }
 
-fn deny(code: &str) -> StorageError {
+pub(super) fn deny(code: &str) -> StorageError {
     StorageError::TransactionFailed(format!("grant denied: {code}"))
 }
 
-fn corrupt() -> StorageError {
+pub(super) fn corrupt() -> StorageError {
     deny("GRANT_REGISTRY_CORRUPT")
 }
 
@@ -3255,6 +3356,24 @@ mod tests {
             budget(2_000_000, 200_000, 600_000, 100)
         );
         assert_ne!(admitted.chain_sha256(), [0u8; 32]);
+        assert_eq!(admitted.requested_budget(), Some(dispatch.request_budget));
+        let admitted_binding = admitted
+            .domain_binding()
+            .expect("domain admission must retain verified binding snapshot");
+        assert_eq!(admitted_binding.binding_id, binding.binding.binding_id);
+        assert_eq!(
+            Some(admitted_binding.max_budget),
+            binding.binding.max_budget
+        );
+        assert_eq!(
+            admitted_binding.verified_at_ms,
+            binding.binding.verified_at_ms
+        );
+        assert_eq!(
+            Some(admitted_binding.expires_at_ms),
+            binding.binding.expires_at_ms
+        );
+        assert_eq!(admitted_binding.request_budget, dispatch.request_budget);
 
         let mut bad_binding = binding.clone();
         bad_binding.owner_user_id = "user-other".to_owned();

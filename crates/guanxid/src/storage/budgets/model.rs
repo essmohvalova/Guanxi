@@ -599,12 +599,12 @@ pub(crate) fn normalize_context(
     let binding = normalize_binding(context)?;
 
     let max_price = BudgetUsage::from_envelope(&context.tariff.max_price)?;
-    let material_digest = fingerprint(context, &source, &grants, binding.as_ref())?;
+    let material_digest = fingerprint(context, &source, &grants.raw, binding.as_ref())?;
 
     let binding_count = if binding.is_some() { 1 } else { 0 };
-    let mut accounts = Vec::with_capacity(1 + grants.len() + binding_count);
+    let mut accounts = Vec::with_capacity(1 + grants.effective.len() + binding_count);
     accounts.push(source);
-    accounts.extend(grants.iter().map(|(account, _)| account.clone()));
+    accounts.extend(grants.effective);
     if let Some(binding) = binding {
         accounts.push(binding);
     }
@@ -669,14 +669,22 @@ fn validate_tariff(tariff: &TrustedTariff) -> Result<(), StorageError> {
     validate_version(tariff.tariff_version, "tariff_version")
 }
 
+struct NormalizedGrants {
+    /// Raw deduplicated grants used for `material_digest` so changes to raw `expires_at_ms`
+    /// still produce idempotency conflicts even when the effective account deadline is capped.
+    raw: Vec<(NormalizedAccount, u64)>,
+    /// Grants whose `expires_at_ms` is capped to the minimum effective deadline along the chain.
+    effective: Vec<NormalizedAccount>,
+}
+
 fn normalize_grants(
     context: &TrustedBudgetContext,
     source: &NormalizedAccount,
-) -> Result<Vec<(NormalizedAccount, u64)>, StorageError> {
+) -> Result<NormalizedGrants, StorageError> {
     if context.grants.is_empty() || context.grants.len() > MAX_BUDGET_CHAIN_DEPTH {
         return Err(invalid("grant chain length is outside the allowed bound"));
     }
-    let mut normalized: Vec<(NormalizedAccount, u64)> = Vec::with_capacity(context.grants.len());
+    let mut raw: Vec<(NormalizedAccount, u64)> = Vec::with_capacity(context.grants.len());
     for grant in &context.grants {
         if !is_clean_identifier(&grant.grant_id, MAX_ID_LEN) {
             return Err(invalid("grant_id must be a clean bounded identifier"));
@@ -691,7 +699,7 @@ fn normalize_grants(
             started_at_ms: grant.started_at_ms,
             expires_at_ms: grant.expires_at_ms,
         };
-        if let Some((previous, previous_version)) = normalized
+        if let Some((previous, previous_version)) = raw
             .iter()
             .find(|entry| entry.0.account_id == account.account_id)
         {
@@ -704,9 +712,9 @@ fn normalize_grants(
             }
             return Err(invalid("conflicting duplicate grant account in chain"));
         }
-        normalized.push((account, grant.grant_version));
+        raw.push((account, grant.grant_version));
     }
-    let Some((tail, tail_version)) = normalized.last() else {
+    let Some((tail, tail_version)) = raw.last() else {
         return Err(invalid("empty grant chain"));
     };
     if tail.account_id.as_str() != context.action.grant_id.as_str()
@@ -719,22 +727,47 @@ fn normalize_grants(
     let mut previous_deadline =
         effective_deadline(source.limit, source.started_at_ms, source.expires_at_ms)?;
     let mut previous_limit = source.limit;
-    for (grant, _) in &normalized {
+    let mut previous_grant_expires: Option<u64> = None;
+    let mut effective_accounts = Vec::with_capacity(raw.len());
+    for (index, (grant, _)) in raw.iter().enumerate() {
         if grant.started_at_ms < previous_start {
             return Err(invalid("grant starts before its ancestor"));
-        }
-        let deadline = effective_deadline(grant.limit, grant.started_at_ms, grant.expires_at_ms)?;
-        if deadline > previous_deadline {
-            return Err(invalid("grant extends its ancestor deadline"));
         }
         if !grant.limit.fits_within(previous_limit) {
             return Err(invalid("grant widens its ancestor budget"));
         }
+        if index > 0
+            && previous_grant_expires
+                .zip(grant.expires_at_ms)
+                .is_some_and(|(prev_exp, cur_exp)| cur_exp > prev_exp)
+        {
+            return Err(invalid("grant extends its ancestor expiry"));
+        }
+        let own_deadline =
+            effective_deadline(grant.limit, grant.started_at_ms, grant.expires_at_ms)?;
+        let effective = own_deadline.min(previous_deadline);
+        if effective <= grant.started_at_ms {
+            return Err(invalid("grant starts at or after its ancestor deadline"));
+        }
+        let mut capped = grant.clone();
+        if effective < own_deadline {
+            capped.expires_at_ms = Some(effective);
+        }
         previous_start = grant.started_at_ms;
-        previous_deadline = deadline;
+        previous_deadline = effective;
         previous_limit = grant.limit;
+        previous_grant_expires = match (previous_grant_expires, grant.expires_at_ms) {
+            (Some(prev), Some(cur)) => Some(prev.min(cur)),
+            (Some(prev), None) => Some(prev),
+            (None, Some(cur)) => Some(cur),
+            (None, None) => None,
+        };
+        effective_accounts.push(capped);
     }
-    Ok(normalized)
+    Ok(NormalizedGrants {
+        raw,
+        effective: effective_accounts,
+    })
 }
 
 fn normalize_binding(

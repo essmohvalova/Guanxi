@@ -1062,3 +1062,112 @@ fn conflicting_ack_with_higher_amount_records_conservative_spend_once() {
         assert!(balance.locked);
     }
 }
+
+#[test]
+fn descendant_deadline_caps_to_minimum_ancestor_and_fingerprint_uses_raw_expiry() {
+    let profile_id = "profile-wall-cap";
+    let mut profile = TestProfile::create(profile_id);
+    let t0 = NOW;
+    let hour = 3_600_000;
+    let same_limit = envelope(100_000, 10_000, 60_000, 100);
+    let op_price = envelope(1_000, 1_000, 5_000, 5);
+    let make_chain = |operation_key: &str, child_exp: Option<u64>, grandchild_exp: Option<u64>| {
+        context_with(
+            profile_id,
+            operation_key,
+            "task-wall-cap",
+            source("source-cap", same_limit, t0, Some(t0 + hour)),
+            vec![
+                grant("grant-p", 1, same_limit, t0, Some(t0 + hour)),
+                grant("grant-c", 1, same_limit, t0 + 1_000, child_exp),
+                grant("grant-g", 1, same_limit, t0 + 2_000, grandchild_exp),
+            ],
+            None,
+            op_price,
+        )
+    };
+
+    let valid = make_chain("wall-cap-ok", Some(t0 + hour), Some(t0 + hour));
+    expect_reserved(
+        profile
+            .reserve(&reserve_request(&valid, t0 + 2_000))
+            .expect("delayed child and grandchild fit inside minimum ancestor deadline"),
+    );
+    assert_eq!(
+        profile
+            .balance(AccountKind::Grant, "grant-c")
+            .expect("child balance")
+            .wall_deadline_ms,
+        t0 + 60_000
+    );
+    assert_eq!(
+        profile
+            .balance(AccountKind::Grant, "grant-g")
+            .expect("grandchild balance")
+            .wall_deadline_ms,
+        t0 + 60_000
+    );
+
+    let mut changed_raw_expiry = make_chain("wall-cap-ok", Some(t0 + 120_000), Some(t0 + 120_000));
+    changed_raw_expiry.canonical_payload_sha256 = valid.canonical_payload_sha256.clone();
+    assert!(
+        profile
+            .reserve(&reserve_request(&changed_raw_expiry, t0 + 2_000))
+            .is_err(),
+        "changing raw expires_at_ms must conflict even when effective deadline is capped"
+    );
+
+    let edge_ok = make_chain("wall-cap-edge-ok", Some(t0 + hour), Some(t0 + hour));
+    expect_reserved(
+        profile
+            .reserve(&reserve_request(&edge_ok, t0 + 55_000))
+            .expect("ending exactly at ancestor deadline fits"),
+    );
+    let edge_over = make_chain("wall-cap-edge-no", Some(t0 + hour), Some(t0 + hour));
+    assert!(
+        profile
+            .reserve(&reserve_request(&edge_over, t0 + 55_001))
+            .is_err(),
+        "ending 1ms past ancestor deadline must fail"
+    );
+    let mut at_deadline_zero = make_chain("wall-cap-at-dl", Some(t0 + hour), Some(t0 + hour));
+    at_deadline_zero.tariff.max_price = envelope(1_000, 1_000, 0, 5);
+    assert!(
+        profile
+            .reserve(&reserve_request(&at_deadline_zero, t0 + 60_000))
+            .is_err(),
+        "starting at ancestor deadline must fail"
+    );
+
+    let child_extends_expiry = make_chain("wall-cap-exp", Some(t0 + hour + 1), Some(t0 + hour + 1));
+    assert!(profile
+        .reserve(&reserve_request(&child_extends_expiry, t0 + 2_000))
+        .is_err());
+
+    let skip_none_extends_expiry = make_chain("wall-cap-skip", None, Some(t0 + hour + 1));
+    assert!(
+        profile
+            .reserve(&reserve_request(&skip_none_extends_expiry, t0 + 2_000))
+            .is_err(),
+        "intermediate None expiry must not let grandchild extend grandparent expiry"
+    );
+
+    let born_at_deadline = context_with(
+        profile_id,
+        "wall-cap-born-late",
+        "task-wall-cap",
+        source("source-cap", same_limit, t0, Some(t0 + hour)),
+        vec![
+            grant("grant-p", 1, same_limit, t0, Some(t0 + hour)),
+            grant("grant-late", 1, same_limit, t0 + 60_000, Some(t0 + hour)),
+        ],
+        None,
+        envelope(1_000, 1_000, 0, 5),
+    );
+    assert!(
+        profile
+            .reserve(&reserve_request(&born_at_deadline, t0 + 60_000))
+            .is_err(),
+        "child starting at or after ancestor deadline must fail"
+    );
+}
