@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,27 +25,31 @@ use crate::storage::budgets::{
     CancelReservationRequest, ConfirmOutcome, ConfirmUsageRequest, OperationLookup,
     ReservationState, TrustedSource, TrustedTariff,
 };
+use crate::storage::dispatch::integration::{
+    budget_reservation_id, decode_action_sha256_hex, OwnedEventSpec, OwnedMarkRequest,
+    OwnedOutcomeReport, RealDeliveryOutcome, RealDispatchService,
+};
 use crate::storage::dispatch::{
     action_fingerprint, advance_generation_tx, deliver_marked_attempt, inspect_attempt_state_tx,
     mark_attempt_tx, migrate_dispatch_tx, reconcile_no_effect_tx, record_outcome_tx,
-    register_event_tx, settle_ack_tx, AckDecision, AttemptDecision, AttemptFacts, AttemptView,
-    CancelReservation, ConfirmedAck, CoverageOutcome, DispatchGuard, EpochDecision, EventSpec,
-    FirstByteBarrier, FirstByteDelivery, MarkPossibleSend, MarkPossibleSendOutcome, MarkRequest,
-    NoEffectReconciliation, OutcomeDecision, OutcomeReport, ReconcileDecision, RegistrationOutcome,
-    RetryCoverageRequest, SendObservation, UsageConfirmation, Verification,
+    register_event_tx, settle_ack_tx, AbortDecision, AckDecision, AttemptDecision, AttemptFacts,
+    AttemptView, CancelReservation, ConfirmedAck, CoverageOutcome, DispatchGuard, EpochDecision,
+    EventSpec, FirstByteBarrier, FirstByteDelivery, MarkPossibleSend, MarkPossibleSendOutcome,
+    MarkRequest, NoEffectReconciliation, OutcomeDecision, OutcomeReport, ReconcileDecision,
+    RegistrationOutcome, RetryCoverageRequest, SendObservation, UsageConfirmation, Verification,
 };
 use crate::storage::finalgate::{
-    self, DispatchTargetKind, ExpectedOperationFacts, FinalAdmissionRequest,
-    PreparedExecutorRequest, TrustedChannelFacts,
+    self, validate_request_facts, DispatchTargetKind, ExpectedOperationFacts,
+    FinalAdmissionRequest, OutboxRetryFacts, PreparedExecutorRequest, TrustedChannelFacts,
 };
 use crate::storage::grants::{
     self, GrantConstraints, PolicyBinding, RevocationKind, RevokeGrantRequest, RootGrantRequest,
     TrustedActorBinding, TrustedAuthority,
 };
 use crate::storage::trust::{
-    self, DestinationTrustHmacKey, GrantDomainTrustBindingRequest, IndependentTrustFreshness,
-    L4GrantConsent, TrustCommandEnvelope, TrustFreshness, TRUST_METHOD_GRANT, TRUST_METHOD_REVOKE,
-    TRUST_METHOD_USE,
+    self, DestinationTrustHmacKey, DestinationTrustHmacKeyResolver, GrantDomainTrustBindingRequest,
+    IndependentTrustFreshness, L4GrantConsent, TrustCommandEnvelope, TrustFreshness,
+    TRUST_METHOD_GRANT, TRUST_METHOD_REVOKE, TRUST_METHOD_USE,
 };
 use crate::storage::{
     AdmissionGate, CoalescePolicy, OpenMode, OperationKey, ProfileId, ProfileResolver,
@@ -65,8 +69,9 @@ use super::super::types::{
 };
 use super::super::verify::{canonical_artifact_bytes, canonical_envelope_sha256};
 use super::{
-    admit_with_epoch_in_tx, sync_dispatch_generation_if_present_tx, verify_admission_epoch_tx,
-    EpochCheckedDispatchGuard, ExpectedGeneration,
+    admit_with_epoch_in_tx, advance_dispatch_generation_checked_tx,
+    sync_dispatch_generation_if_present_tx, verify_admission_epoch_tx, EpochCheckedDispatchGuard,
+    ExpectedGeneration,
 };
 
 const T0: u64 = 1_766_500_000_000;
@@ -3288,4 +3293,1056 @@ fn queued_rollback_lt_1s_halts_old_epoch_finalgate_and_dispatch() {
     );
 
     host.shutdown();
+}
+
+struct StaticHmacResolver {
+    key_byte: u8,
+}
+
+impl DestinationTrustHmacKeyResolver for StaticHmacResolver {
+    fn resolve_hmac_key(
+        &self,
+        _profile_id: &ProfileId,
+    ) -> Result<DestinationTrustHmacKey, StorageError> {
+        DestinationTrustHmacKey::from_raw_bytes([self.key_byte; 32])
+    }
+}
+
+#[test]
+fn real_dispatch_service_enforces_epoch_link_on_first_launch_and_retry() {
+    let (bundle, host, b_ver, b_seq) = setup_full_profile("real-svc", true);
+    let root = bundle.dir.path().to_path_buf();
+    let ch = bundle.channel.clone();
+    let auth = bundle.authority.clone();
+    let pid = bundle.profile_id.clone();
+
+    let op_unstarted = "opk-rs-unstart-001";
+    let op_rw_closed_unsync = "opk-rs-rw-cu-00002";
+    let op_rw_closed_sync = "opk-rs-rw-cs-00003";
+    let op_unk_closed_sync = "opk-rs-unk-cs-0004";
+    let op_unk_fence_a4 = "opk-rs-unk-fa4-005";
+    let op_fresh_a4 = "opk-rs-fresh-a4-06";
+    let op_rw_protected = "opk-rs-rw-prot-007";
+
+    let now = bundle.clock.tick(10);
+    let events = host
+        .run(WorkClass::Control, "opk-rs-seed-0000001", move |tx| {
+            let sw = do_switch_with_journal_tx(
+                tx,
+                &ch,
+                &root,
+                &auth,
+                SwitchSpec {
+                    switch_op_key: "opk-rs-sw-a2-00001",
+                    expected_gen: SAFE_ID,
+                    expected_epoch: 1,
+                    target_gen: A_ID,
+                    now_ms: now,
+                },
+            )?;
+            assert_eq!(sw, (A_ID.to_owned(), 2));
+            let confirmed = do_boot_and_confirm_tx(tx, &ch, &root, &auth);
+            assert_eq!(confirmed, (A_ID.to_owned(), 2));
+            let mut ids = HashMap::new();
+            for op in [
+                op_unstarted,
+                op_rw_closed_unsync,
+                op_rw_closed_sync,
+                op_unk_closed_sync,
+                op_unk_fence_a4,
+                op_fresh_a4,
+                op_rw_protected,
+            ] {
+                let eid = seed_atomic_outbox_event_tx(
+                    tx,
+                    &pid,
+                    TRUST_METHOD_USE,
+                    op,
+                    "domain_trust.dispatch_requested",
+                );
+                ids.insert(op.to_owned(), eid);
+            }
+            Ok(ids)
+        })
+        .expect("seed A(2) and real dispatch outbox events");
+    host.shutdown();
+
+    let ctx = || TrustedContext::new(OWNER, bundle.profile_id.clone(), 1).expect("ctx");
+    let start_svc = || {
+        let storage = open_db(&bundle.db_path, &bundle.profile_id, OpenMode::OpenExisting);
+        RealDispatchService::new(
+            storage,
+            bundle.gate.clone(),
+            WriterConfig::default(),
+            Arc::clone(&bundle.policy_store),
+            Arc::new(InMemoryAuditSink::new(64)),
+            Arc::new(StaticHmacResolver {
+                key_byte: HMAC_KEY_BYTE,
+            }),
+            bundle.clock.clone(),
+        )
+        .expect("start RealDispatchService")
+    };
+    let make_req = |op_key: &str| {
+        admission_request(
+            &bundle.profile_id,
+            ROOT_GRANT_V1,
+            BINDING_V1,
+            b_ver,
+            &bundle.policy_v1,
+            op_key,
+        )
+    };
+    let make_freshness = || freshness_for(&bundle.profile_id, BINDING_V1, b_ver, b_seq);
+    let make_spec = |op_key: &str, chain_id: &str, gen: u64, now_ms: u64| {
+        let req = make_req(op_key);
+        let validated = validate_request_facts(&req, T0).expect("valid facts");
+        let action_sha256 =
+            decode_action_sha256_hex(&validated.action_sha256).expect("action sha256");
+        OwnedEventSpec {
+            method: TRUST_METHOD_USE.to_owned(),
+            operation_key: op_key.to_owned(),
+            event_id: events[op_key].clone(),
+            chain_id: chain_id.to_owned(),
+            chain_seq: 1,
+            recipient: format!("{}{}", req.prepared.origin, req.prepared.path),
+            action_sha256,
+            effect_key: format!("eff-{chain_id}"),
+            billing_key: format!("bill-{chain_id}"),
+            dedup_window_ms: 20_000,
+            deadline_ms: req.deadline_ms,
+            max_attempts: 3,
+            base_backoff_ms: 10,
+            max_backoff_ms: 50,
+            reserve_units: req.request_budget.max_usd_micros as i64,
+            fencing_epoch: 1,
+            authority_revision: req.authority_revision,
+            policy_revision: req.expected_policy.generation,
+            expected_generation: gen,
+            now_ms,
+        }
+    };
+    let make_mark = |spec: &OwnedEventSpec, executor: &str, attempt: u64, gen: u64, now_ms: u64| {
+        OwnedMarkRequest {
+            method: spec.method.clone(),
+            operation_key: spec.operation_key.clone(),
+            event_id: spec.event_id.clone(),
+            executor_id: executor.to_owned(),
+            fencing_epoch: spec.fencing_epoch,
+            authority_revision: spec.authority_revision,
+            policy_revision: spec.policy_revision,
+            expected_generation: gen,
+            expected_attempt: attempt,
+            expected_deadline_ms: spec.deadline_ms,
+            recipient: spec.recipient.clone(),
+            action_sha256: spec.action_sha256,
+            effect_key: spec.effect_key.clone(),
+            billing_key: spec.billing_key.clone(),
+            lease_ms: 500,
+            now_ms,
+        }
+    };
+    let retry_facts = || OutboxRetryFacts {
+        idempotency_confirmed: true,
+        budget_envelope: Some(budget(2, 10, 1_000, 1)),
+        budget_expires_at_ms: Some(T0 + 10_000),
+    };
+    let advance_clock = |target: u64| {
+        let cur = bundle.clock.now_ms();
+        if target > cur {
+            bundle.clock.tick(target - cur);
+        }
+        bundle.clock.now_ms()
+    };
+    let lookup = |op_key: &str| OperationLookup {
+        owner_id: OWNER.to_owned(),
+        profile_id: bundle.profile_id.as_str().to_owned(),
+        method: TRUST_METHOD_USE.to_owned(),
+        operation_key: op_key.to_owned(),
+    };
+    let event_next_ms = |svc: &RealDispatchService, op_key: &str| {
+        svc.inspect_events(ctx(), 100)
+            .expect("inspect events")
+            .into_iter()
+            .find(|ev| ev.event_id == events[op_key])
+            .expect("event status")
+            .next_attempt_ms
+    };
+
+    // Prepare epoch-2 unstarted, retry_wait, and unknown events through real RealDispatchService.
+    let svc = start_svc();
+    let now = bundle.clock.tick(10);
+    let spec_unstarted = make_spec(op_unstarted, "rs-unstart", 2, now);
+    let spec_rw_cu = make_spec(op_rw_closed_unsync, "rs-rw-cu", 2, now);
+    let spec_rw_cs = make_spec(op_rw_closed_sync, "rs-rw-cs", 2, now);
+    let spec_unk_cs = make_spec(op_unk_closed_sync, "rs-unk-cs", 2, now);
+    let spec_unk_fa4 = make_spec(op_unk_fence_a4, "rs-unk-fa4", 2, now);
+    for spec in [
+        &spec_unstarted,
+        &spec_rw_cu,
+        &spec_rw_cs,
+        &spec_unk_cs,
+        &spec_unk_fa4,
+    ] {
+        assert_eq!(
+            svc.register_event(
+                ctx(),
+                OwnedEventSpec {
+                    method: spec.method.clone(),
+                    operation_key: spec.operation_key.clone(),
+                    event_id: spec.event_id.clone(),
+                    chain_id: spec.chain_id.clone(),
+                    chain_seq: spec.chain_seq,
+                    recipient: spec.recipient.clone(),
+                    action_sha256: spec.action_sha256,
+                    effect_key: spec.effect_key.clone(),
+                    billing_key: spec.billing_key.clone(),
+                    dedup_window_ms: spec.dedup_window_ms,
+                    deadline_ms: spec.deadline_ms,
+                    max_attempts: spec.max_attempts,
+                    base_backoff_ms: spec.base_backoff_ms,
+                    max_backoff_ms: spec.max_backoff_ms,
+                    reserve_units: spec.reserve_units,
+                    fencing_epoch: spec.fencing_epoch,
+                    authority_revision: spec.authority_revision,
+                    policy_revision: spec.policy_revision,
+                    expected_generation: spec.expected_generation,
+                    now_ms: spec.now_ms,
+                },
+            )
+            .expect("register event"),
+            RegistrationOutcome::Registered
+        );
+    }
+
+    for (spec, obs) in [
+        (
+            &spec_rw_cu,
+            SendObservation::ConfirmedNotSent {
+                code: "conn_refused",
+                retry_after_ms: 10,
+            },
+        ),
+        (
+            &spec_rw_cs,
+            SendObservation::ConfirmedNotSent {
+                code: "conn_refused",
+                retry_after_ms: 10,
+            },
+        ),
+        (
+            &spec_unk_cs,
+            SendObservation::Ambiguous { code: "ack_lost" },
+        ),
+        (
+            &spec_unk_fa4,
+            SendObservation::Ambiguous { code: "ack_lost" },
+        ),
+    ] {
+        let RealDeliveryOutcome::Observed {
+            attempt_id,
+            reservation_id,
+            ..
+        } = svc.mark_and_deliver(
+            ctx(),
+            make_mark(spec, "exec-a2", 0, 2, now),
+            make_req(&spec.operation_key),
+            make_freshness(),
+            None,
+            None,
+            true,
+            |_| obs,
+        )
+        else {
+            panic!("expected observed attempt 1 for {}", spec.operation_key);
+        };
+        assert_eq!(
+            reservation_id,
+            budget_reservation_id(
+                OWNER,
+                bundle.profile_id.as_str(),
+                TRUST_METHOD_USE,
+                &spec.operation_key,
+            )
+        );
+        assert_eq!(
+            svc.record_outcome(
+                ctx(),
+                OwnedOutcomeReport {
+                    method: spec.method.clone(),
+                    operation_key: spec.operation_key.clone(),
+                    event_id: spec.event_id.clone(),
+                    attempt_id,
+                    attempt_no: 1,
+                    executor_id: "exec-a2".to_owned(),
+                    fencing_epoch: 1,
+                    observation: obs,
+                },
+                None,
+                now + 1,
+            )
+            .expect("record attempt 1 outcome"),
+            OutcomeDecision::Recorded
+        );
+    }
+    let rw_cu_ready = event_next_ms(&svc, op_rw_closed_unsync);
+    let rw_cs_ready = event_next_ms(&svc, op_rw_closed_sync);
+    svc.shutdown_drain().expect("shutdown after A(2) setup");
+
+    // 1a. Switch A(2) -> B(3) WITHOUT syncing dispatch generation (admission_open = 0).
+    let mut storage = open_db(&bundle.db_path, &bundle.profile_id, OpenMode::OpenExisting);
+    storage
+        .with_transaction(|tx| {
+            let st = switch_tx(
+                tx,
+                &bundle.channel,
+                bundle.dir.path(),
+                &SwitchRequest {
+                    expected_generation_id: A_ID.to_owned(),
+                    expected_epoch: 2,
+                    target_generation_id: B_ID.to_owned(),
+                },
+                &bundle.authority,
+            )?;
+            assert_eq!(st.generation_epoch, 3);
+            assert!(!st.admission_open);
+            Ok(())
+        })
+        .expect("switch A(2) -> B(3) without dispatch sync");
+    storage.close().expect("close after unsynced switch");
+
+    let svc = start_svc();
+    let retry_now = advance_clock(rw_cu_ready);
+    assert!(matches!(
+        svc.mark_and_deliver(
+            ctx(),
+            make_mark(&spec_rw_cu, "exec-b3", 1, 2, retry_now),
+            make_req(op_rw_closed_unsync),
+            make_freshness(),
+            Some(retry_facts()),
+            Some(T0 + 10_000),
+            true,
+            |_| panic!("unsynced closed admission retry must not transmit"),
+        ),
+        RealDeliveryOutcome::Refused("admission_closed")
+    ));
+    svc.shutdown_drain().expect("shutdown after unsynced retry");
+
+    // 1b. Sync dispatch generation to 3 while admission remains closed on B(3).
+    let mut storage = open_db(&bundle.db_path, &bundle.profile_id, OpenMode::OpenExisting);
+    let sync_now = bundle.clock.tick(1);
+    storage
+        .with_transaction(|tx| sync_dispatch_generation_if_present_tx(tx, &ctx(), sync_now))
+        .expect("sync dispatch generation to 3");
+    storage.close().expect("close after dispatch sync");
+
+    let svc = start_svc();
+    let retry_now = advance_clock(rw_cs_ready);
+    assert!(matches!(
+        svc.mark_and_deliver(
+            ctx(),
+            make_mark(&spec_rw_cs, "exec-b3", 1, 3, retry_now),
+            make_req(op_rw_closed_sync),
+            make_freshness(),
+            Some(retry_facts()),
+            Some(T0 + 10_000),
+            true,
+            |_| panic!("synced closed admission retry_wait must not transmit"),
+        ),
+        RealDeliveryOutcome::Refused("admission_closed")
+    ));
+    assert!(matches!(
+        svc.mark_and_deliver(
+            ctx(),
+            make_mark(&spec_unk_cs, "exec-b3", 1, 3, retry_now),
+            make_req(op_unk_closed_sync),
+            make_freshness(),
+            Some(retry_facts()),
+            Some(T0 + 10_000),
+            true,
+            |_| panic!("synced closed admission unknown retry must not transmit"),
+        ),
+        RealDeliveryOutcome::Refused("admission_closed")
+    ));
+    svc.shutdown_drain().expect("shutdown after synced closed");
+
+    // 2. Confirm B(3), switch B(3) -> A(4) (same digest A) with sync, and confirm A(4).
+    let mut storage = open_db(&bundle.db_path, &bundle.profile_id, OpenMode::OpenExisting);
+    let sw_now = bundle.clock.tick(10);
+    storage
+        .with_transaction(|tx| {
+            let b_ok =
+                do_boot_and_confirm_tx(tx, &bundle.channel, bundle.dir.path(), &bundle.authority);
+            assert_eq!(b_ok, (B_ID.to_owned(), 3));
+            let sw = do_switch_with_journal_tx(
+                tx,
+                &bundle.channel,
+                bundle.dir.path(),
+                &bundle.authority,
+                SwitchSpec {
+                    switch_op_key: "opk-rs-sw-a4-00001",
+                    expected_gen: B_ID,
+                    expected_epoch: 3,
+                    target_gen: A_ID,
+                    now_ms: sw_now,
+                },
+            )?;
+            assert_eq!(sw, (A_ID.to_owned(), 4));
+            let a_ok =
+                do_boot_and_confirm_tx(tx, &bundle.channel, bundle.dir.path(), &bundle.authority);
+            assert_eq!(a_ok, (A_ID.to_owned(), 4));
+            Ok(())
+        })
+        .expect("B(3) -> A(4) confirmed");
+    storage.close().expect("close after A(4) confirm");
+
+    let svc = start_svc();
+    let a4_now = bundle.clock.tick(10);
+    // Counterexample 2: unstarted epoch-2 event cannot launch under expected_generation = 4.
+    assert!(matches!(
+        svc.mark_and_deliver(
+            ctx(),
+            make_mark(&spec_unstarted, "exec-a4", 0, 4, a4_now),
+            make_req(op_unstarted),
+            make_freshness(),
+            None,
+            None,
+            true,
+            |_| panic!("old unstarted event must not transmit on A(4)"),
+        ),
+        RealDeliveryOutcome::Refused("fencing_conflict")
+    ));
+    assert!(svc
+        .reservation_status(lookup(op_unstarted))
+        .expect("unstarted rsv status")
+        .is_none());
+
+    // Counterexample 1b: unknown epoch-2 event cannot retry under confirmed A(4).
+    assert!(matches!(
+        svc.mark_and_deliver(
+            ctx(),
+            make_mark(&spec_unk_fa4, "exec-a4", 1, 4, a4_now),
+            make_req(op_unk_fence_a4),
+            make_freshness(),
+            Some(retry_facts()),
+            Some(T0 + 10_000),
+            true,
+            |_| panic!("old unknown event must not retry on A(4)"),
+        ),
+        RealDeliveryOutcome::Refused("fencing_conflict")
+    ));
+
+    // Positive control on confirmed A(4): new event delivers once; setup Protected retry_wait.
+    let spec_fresh_a4 = make_spec(op_fresh_a4, "rs-fresh-a4", 4, a4_now);
+    let spec_rw_prot = make_spec(op_rw_protected, "rs-rw-prot", 4, a4_now);
+    for spec in [&spec_fresh_a4, &spec_rw_prot] {
+        assert_eq!(
+            svc.register_event(
+                ctx(),
+                OwnedEventSpec {
+                    method: spec.method.clone(),
+                    operation_key: spec.operation_key.clone(),
+                    event_id: spec.event_id.clone(),
+                    chain_id: spec.chain_id.clone(),
+                    chain_seq: spec.chain_seq,
+                    recipient: spec.recipient.clone(),
+                    action_sha256: spec.action_sha256,
+                    effect_key: spec.effect_key.clone(),
+                    billing_key: spec.billing_key.clone(),
+                    dedup_window_ms: spec.dedup_window_ms,
+                    deadline_ms: spec.deadline_ms,
+                    max_attempts: spec.max_attempts,
+                    base_backoff_ms: spec.base_backoff_ms,
+                    max_backoff_ms: spec.max_backoff_ms,
+                    reserve_units: spec.reserve_units,
+                    fencing_epoch: spec.fencing_epoch,
+                    authority_revision: spec.authority_revision,
+                    policy_revision: spec.policy_revision,
+                    expected_generation: spec.expected_generation,
+                    now_ms: spec.now_ms,
+                },
+            )
+            .expect("register A(4) event"),
+            RegistrationOutcome::Registered
+        );
+    }
+    let mut positive_transmits = 0usize;
+    assert!(matches!(
+        svc.mark_and_deliver(
+            ctx(),
+            make_mark(&spec_fresh_a4, "exec-a4", 0, 4, a4_now),
+            make_req(op_fresh_a4),
+            make_freshness(),
+            None,
+            None,
+            true,
+            |_| {
+                positive_transmits += 1;
+                SendObservation::Ambiguous { code: "sent_a4" }
+            },
+        ),
+        RealDeliveryOutcome::Observed { .. }
+    ));
+    assert_eq!(positive_transmits, 1);
+
+    let prot_obs = SendObservation::ConfirmedNotSent {
+        code: "conn_refused",
+        retry_after_ms: 10,
+    };
+    let RealDeliveryOutcome::Observed {
+        attempt_id: prot_att,
+        ..
+    } = svc.mark_and_deliver(
+        ctx(),
+        make_mark(&spec_rw_prot, "exec-a4", 0, 4, a4_now),
+        make_req(op_rw_protected),
+        make_freshness(),
+        None,
+        None,
+        true,
+        |_| prot_obs,
+    )
+    else {
+        panic!("expected observed attempt 1 for protected-mode event");
+    };
+    assert_eq!(
+        svc.record_outcome(
+            ctx(),
+            OwnedOutcomeReport {
+                method: spec_rw_prot.method.clone(),
+                operation_key: spec_rw_prot.operation_key.clone(),
+                event_id: spec_rw_prot.event_id.clone(),
+                attempt_id: prot_att,
+                attempt_no: 1,
+                executor_id: "exec-a4".to_owned(),
+                fencing_epoch: 1,
+                observation: prot_obs,
+            },
+            None,
+            a4_now + 1,
+        )
+        .expect("record protected event retry_wait"),
+        OutcomeDecision::Recorded
+    );
+    let rw_prot_ready = event_next_ms(&svc, op_rw_protected);
+    svc.shutdown_drain().expect("shutdown after A(4) checks");
+
+    // 3. Transition into Protected mode (epoch 5) and verify retry is blocked.
+    let stale_auth = make_authority(
+        bundle.profile_id.as_str(),
+        &[&bundle.safe, &bundle.a, &bundle.b],
+        INDEX_VERSION - 1,
+    );
+    let mut storage = open_db(&bundle.db_path, &bundle.profile_id, OpenMode::OpenExisting);
+    let prot_now = advance_clock(rw_prot_ready);
+    storage
+        .with_transaction(|tx| {
+            let dec = boot_begin_tx(tx, &bundle.channel, bundle.dir.path(), &stale_auth)?;
+            assert_eq!(dec.mode, RestoreMode::Protected);
+            assert_eq!(dec.generation_epoch, 5);
+            sync_dispatch_generation_if_present_tx(tx, &ctx(), prot_now)
+        })
+        .expect("enter protected mode");
+    storage.close().expect("close after protected mode");
+
+    let svc = start_svc();
+    assert!(matches!(
+        svc.mark_and_deliver(
+            ctx(),
+            make_mark(&spec_rw_prot, "exec-p5", 1, 5, prot_now),
+            make_req(op_rw_protected),
+            make_freshness(),
+            Some(retry_facts()),
+            Some(T0 + 10_000),
+            true,
+            |_| panic!("protected mode retry must not transmit"),
+        ),
+        RealDeliveryOutcome::Refused("protected_mode")
+    ));
+    svc.shutdown_drain()
+        .expect("shutdown after protected check");
+
+    // 4. Verify persisted SQLCipher state across reopen (no generation hijack, reserves intact).
+    let mut reopened = open_db(&bundle.db_path, &bundle.profile_id, OpenMode::OpenExisting);
+    reopened
+        .with_transaction(|tx| {
+            let st = state_tx(tx, &bundle.channel)?;
+            assert_eq!(st.mode, RestoreMode::Protected);
+            assert_eq!(st.generation_epoch, 5);
+            let dgen = tx
+                .query_row(
+                    "SELECT generation FROM _guanxi_dispatch_meta WHERE singleton_id = 1;",
+                    &[],
+                )?
+                .get_i64(0)?;
+            assert_eq!(dgen, 5);
+            for (op, state, attempt, gen, rsv_state, err_code) in [
+                (
+                    op_unstarted,
+                    "pending",
+                    0i64,
+                    2i64,
+                    "none",
+                    "fencing_conflict",
+                ),
+                (
+                    op_rw_closed_unsync,
+                    "manual_reconcile",
+                    1,
+                    2,
+                    "held",
+                    "admission_closed",
+                ),
+                (
+                    op_rw_closed_sync,
+                    "manual_reconcile",
+                    1,
+                    2,
+                    "held",
+                    "admission_closed",
+                ),
+                (
+                    op_unk_closed_sync,
+                    "manual_reconcile",
+                    1,
+                    2,
+                    "held",
+                    "admission_closed",
+                ),
+                (
+                    op_unk_fence_a4,
+                    "manual_reconcile",
+                    1,
+                    2,
+                    "held",
+                    "fencing_conflict",
+                ),
+                (
+                    op_rw_protected,
+                    "manual_reconcile",
+                    1,
+                    4,
+                    "held",
+                    "protected_mode",
+                ),
+                (op_fresh_a4, "in_flight", 1, 4, "held", ""),
+            ] {
+                let row = tx.query_row(
+                    "SELECT state, current_attempt, generation, reservation_state, last_error_code
+                     FROM dispatch_events WHERE event_id = ?1;",
+                    &[SqlValue::Text(events[op].clone())],
+                )?;
+                assert_eq!(
+                    (
+                        row.get_text(0)?,
+                        row.get_i64(1)?,
+                        row.get_i64(2)?,
+                        row.get_text(3)?,
+                        row.get_text(4)?,
+                    ),
+                    (state, attempt, gen, rsv_state, err_code),
+                    "unexpected persisted state for {op}"
+                );
+                let rsv = budgets::reservation_status(tx, &lookup(op))?;
+                if op == op_unstarted {
+                    assert!(rsv.is_none(), "unstarted event must hold no reservation");
+                } else {
+                    assert_eq!(
+                        rsv.expect("reservation present").state,
+                        ReservationState::PossibleSend,
+                        "unexpected reservation state for {op}"
+                    );
+                }
+            }
+            Ok(())
+        })
+        .expect("verify persisted real dispatch + epoch_link state");
+    reopened.close().expect("close reopened");
+}
+
+#[test]
+fn advance_generation_updates_first_byte_barrier_and_respects_restore_epoch() {
+    let ctx = |pid: &ProfileId| TrustedContext::new(OWNER, pid.clone(), 1).expect("ctx");
+    let lookup = |pid: &ProfileId, op_key: &str| OperationLookup {
+        owner_id: OWNER.to_owned(),
+        profile_id: pid.as_str().to_owned(),
+        method: TRUST_METHOD_USE.to_owned(),
+        operation_key: op_key.to_owned(),
+    };
+
+    // Counterexample A: legacy dispatch profile (no #108) where advance_generation commits in the
+    // COMMIT -> first-byte window must deny the paused generation-1 attempt before transmit.
+    let dir = TempDir::new("adv-gen-barrier");
+    let legacy_db = dir.join("legacy.db");
+    let legacy_pid = ProfileId::new(format!("prof-adv-leg-{}", std::process::id())).expect("pid");
+    let hmac_key =
+        Arc::new(DestinationTrustHmacKey::from_raw_bytes([HMAC_KEY_BYTE; 32]).expect("hmac key"));
+    let (policy_store, _secret, policy_v1) = open_policy_store(dir.join("cedar-rev.json"));
+    let authorizer = Arc::new(CedarAuthorizer::new(
+        Arc::clone(&policy_store),
+        Arc::new(InMemoryAuditSink::new(64)),
+    ));
+    let clock = Arc::new(MutableClock::new(T0));
+    let leg_op = "opk-adv-leg-000001";
+
+    let mut legacy_storage = open_db(&legacy_db, &legacy_pid, OpenMode::CreateNew);
+    migrate_atomic(&mut legacy_storage, AtomicLimits::default()).expect("migrate atomic");
+    let (leg_b_ver, leg_b_seq, leg_event_id) = legacy_storage
+        .with_transaction(|tx| {
+            for method in [TRUST_METHOD_GRANT, TRUST_METHOD_REVOKE, TRUST_METHOD_USE] {
+                set_authority_tx(tx, OWNER, &legacy_pid, method, 1, false)?;
+            }
+            trust::migrate_domain_trust_bindings(tx)?;
+            grants::ensure_grant_schema(tx)?;
+            budgets::ensure_budget_schema(tx, legacy_pid.as_str())?;
+            migrate_dispatch_tx(tx)?;
+            let (b_ver, b_seq) = seed_binding(
+                tx,
+                &legacy_pid,
+                &hmac_key,
+                SeedBindingSpec {
+                    binding_id: BINDING_V1,
+                    grant_op_key: "opk-adv-bind-v1-0001",
+                    approval_id: "l4-adv-v1",
+                    policy: &policy_v1,
+                    now_ms: T0,
+                },
+            );
+            seed_root_grant(tx, &legacy_pid, &authorizer, ROOT_GRANT_V1, &policy_v1, T0);
+            let event_id = seed_atomic_outbox_event_tx(
+                tx,
+                &legacy_pid,
+                TRUST_METHOD_USE,
+                leg_op,
+                "domain_trust.dispatch_requested",
+            );
+            Ok((b_ver, b_seq, event_id))
+        })
+        .expect("seed legacy dispatch profile");
+    legacy_storage.close().expect("close seeded legacy profile");
+
+    let hook_fired = Arc::new(AtomicBool::new(false));
+    let svc_slot: Arc<OnceLock<Weak<RealDispatchService>>> = Arc::new(OnceLock::new());
+    let hook_fired_h = Arc::clone(&hook_fired);
+    let svc_slot_h = Arc::clone(&svc_slot);
+    let pid_h = legacy_pid.clone();
+    let leg_svc = Arc::new(
+        RealDispatchService::new_with_hooks(
+            open_db(&legacy_db, &legacy_pid, OpenMode::OpenExisting),
+            AdmissionGate::new(),
+            WriterConfig::default(),
+            Arc::clone(&policy_store),
+            Arc::new(InMemoryAuditSink::new(64)),
+            Arc::new(StaticHmacResolver {
+                key_byte: HMAC_KEY_BYTE,
+            }),
+            clock.clone(),
+            None,
+            Some(Arc::new(move || {
+                if hook_fired_h.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let s = svc_slot_h
+                    .get()
+                    .and_then(Weak::upgrade)
+                    .expect("service alive in hook");
+                assert_eq!(
+                    s.advance_generation(
+                        TrustedContext::new(OWNER, pid_h.clone(), 1).expect("hook ctx"),
+                        1,
+                        2,
+                        T0 + 5,
+                    )
+                    .expect("advance generation in post-commit window"),
+                    EpochDecision::Advanced
+                );
+            })),
+        )
+        .expect("start legacy RealDispatchService"),
+    );
+    let _ = svc_slot.set(Arc::downgrade(&leg_svc));
+
+    let leg_req = admission_request(
+        &legacy_pid,
+        ROOT_GRANT_V1,
+        BINDING_V1,
+        leg_b_ver,
+        &policy_v1,
+        leg_op,
+    );
+    let leg_validated = validate_request_facts(&leg_req, T0).expect("valid legacy facts");
+    let leg_action_sha =
+        decode_action_sha256_hex(&leg_validated.action_sha256).expect("legacy action sha256");
+    let leg_recipient = format!("{}{}", leg_req.prepared.origin, leg_req.prepared.path);
+    assert_eq!(
+        leg_svc
+            .register_event(
+                ctx(&legacy_pid),
+                OwnedEventSpec {
+                    method: TRUST_METHOD_USE.to_owned(),
+                    operation_key: leg_op.to_owned(),
+                    event_id: leg_event_id.clone(),
+                    chain_id: "adv-leg".to_owned(),
+                    chain_seq: 1,
+                    recipient: leg_recipient.clone(),
+                    action_sha256: leg_action_sha,
+                    effect_key: "eff-adv-leg".to_owned(),
+                    billing_key: "bill-adv-leg".to_owned(),
+                    dedup_window_ms: 20_000,
+                    deadline_ms: leg_req.deadline_ms,
+                    max_attempts: 3,
+                    base_backoff_ms: 10,
+                    max_backoff_ms: 50,
+                    reserve_units: leg_req.request_budget.max_usd_micros as i64,
+                    fencing_epoch: 1,
+                    authority_revision: leg_req.authority_revision,
+                    policy_revision: leg_req.expected_policy.generation,
+                    expected_generation: 1,
+                    now_ms: T0,
+                },
+            )
+            .expect("register legacy event"),
+        RegistrationOutcome::Registered
+    );
+    let RealDeliveryOutcome::BarrierDenied { proof, reason } = leg_svc.mark_and_deliver(
+        ctx(&legacy_pid),
+        OwnedMarkRequest {
+            method: TRUST_METHOD_USE.to_owned(),
+            operation_key: leg_op.to_owned(),
+            event_id: leg_event_id,
+            executor_id: "exec-leg-1".to_owned(),
+            fencing_epoch: 1,
+            authority_revision: leg_req.authority_revision,
+            policy_revision: leg_req.expected_policy.generation,
+            expected_generation: 1,
+            expected_attempt: 0,
+            expected_deadline_ms: leg_req.deadline_ms,
+            recipient: leg_recipient,
+            action_sha256: leg_action_sha,
+            effect_key: "eff-adv-leg".to_owned(),
+            billing_key: "bill-adv-leg".to_owned(),
+            lease_ms: 500,
+            now_ms: T0,
+        },
+        leg_req,
+        freshness_for(&legacy_pid, BINDING_V1, leg_b_ver, leg_b_seq),
+        None,
+        None,
+        true,
+        |_| panic!("stale generation attempt must not transmit after advance_generation"),
+    ) else {
+        panic!("expected barrier denial after post-commit advance_generation");
+    };
+    assert!(hook_fired.load(Ordering::SeqCst));
+    assert_eq!(reason, "stale_generation");
+    assert_eq!(
+        leg_svc
+            .abort_confirmed_not_sent(
+                ctx(&legacy_pid),
+                TRUST_METHOD_USE.to_owned(),
+                leg_op.to_owned(),
+                proof,
+                T0 + 6,
+            )
+            .expect("abort stale generation attempt"),
+        AbortDecision::Cancelled
+    );
+    assert_eq!(
+        leg_svc
+            .reservation_status(lookup(&legacy_pid, leg_op))
+            .expect("legacy rsv status")
+            .expect("legacy rsv present")
+            .state,
+        ReservationState::Cancelled
+    );
+    assert_eq!(
+        leg_svc
+            .advance_generation(ctx(&legacy_pid), 2, 1, T0 + 7)
+            .expect("refuse downgrade"),
+        EpochDecision::Refused("invalid_generation")
+    );
+    Arc::try_unwrap(leg_svc)
+        .ok()
+        .expect("unique legacy service ref")
+        .shutdown_drain()
+        .expect("shutdown legacy service");
+
+    // Counterexample B: initialized #108 profile must not let advance_generation outrun restore_meta
+    // or leave dispatch_gen > restore_epoch; exact catch-up to restore_epoch remains allowed.
+    let (bundle, host, _b_ver, _b_seq) = setup_full_profile("adv-gen-restore", true);
+    let root = bundle.dir.path().to_path_buf();
+    let ch = bundle.channel.clone();
+    let auth = bundle.authority.clone();
+    let now = bundle.clock.tick(10);
+    host.run(WorkClass::Control, "opk-ag-init-a2-001", move |tx| {
+        let sw = do_switch_with_journal_tx(
+            tx,
+            &ch,
+            &root,
+            &auth,
+            SwitchSpec {
+                switch_op_key: "opk-ag-sw-a2-00001",
+                expected_gen: SAFE_ID,
+                expected_epoch: 1,
+                target_gen: A_ID,
+                now_ms: now,
+            },
+        )?;
+        assert_eq!(sw, (A_ID.to_owned(), 2));
+        let confirmed = do_boot_and_confirm_tx(tx, &ch, &root, &auth);
+        assert_eq!(confirmed, (A_ID.to_owned(), 2));
+        Ok(())
+    })
+    .expect("seed confirmed A(2)");
+    host.shutdown();
+
+    let start_restore_svc = || {
+        RealDispatchService::new(
+            open_db(&bundle.db_path, &bundle.profile_id, OpenMode::OpenExisting),
+            bundle.gate.clone(),
+            WriterConfig::default(),
+            Arc::clone(&bundle.policy_store),
+            Arc::new(InMemoryAuditSink::new(64)),
+            Arc::new(StaticHmacResolver {
+                key_byte: HMAC_KEY_BYTE,
+            }),
+            bundle.clock.clone(),
+        )
+        .expect("start restore RealDispatchService")
+    };
+
+    let svc = start_restore_svc();
+    assert_eq!(
+        svc.advance_generation(ctx(&bundle.profile_id), 2, 5, now + 1)
+            .expect("outrun 2->5"),
+        EpochDecision::Refused("restore_epoch_mismatch")
+    );
+    assert_eq!(
+        svc.advance_generation(ctx(&bundle.profile_id), 2, 3, now + 2)
+            .expect("outrun 2->3"),
+        EpochDecision::Refused("restore_epoch_mismatch")
+    );
+    assert_eq!(
+        svc.advance_generation(ctx(&bundle.profile_id), 2, 1, now + 3)
+            .expect("downgrade 2->1"),
+        EpochDecision::Refused("invalid_generation")
+    );
+    expect_restore_code(
+        svc.advance_generation(
+            TrustedContext::new("other-owner", bundle.profile_id.clone(), 1).expect("other ctx"),
+            2,
+            3,
+            now + 4,
+        ),
+        "forbidden_owner",
+    );
+    svc.shutdown_drain()
+        .expect("shutdown after restore refusals");
+
+    let mut storage = open_db(&bundle.db_path, &bundle.profile_id, OpenMode::OpenExisting);
+    storage
+        .with_transaction(|tx| {
+            let st = state_tx(tx, &bundle.channel)?;
+            assert_eq!(st.generation_epoch, 2);
+            let dgen = tx
+                .query_row(
+                    "SELECT generation FROM _guanxi_dispatch_meta WHERE singleton_id = 1;",
+                    &[],
+                )?
+                .get_i64(0)?;
+            assert_eq!(dgen, 2);
+            assert_eq!(
+                verify_admission_epoch_tx(tx, &ctx(&bundle.profile_id), None)?,
+                Some(2)
+            );
+            sync_dispatch_generation_if_present_tx(tx, &ctx(&bundle.profile_id), now + 5)?;
+            let sw = switch_tx(
+                tx,
+                &bundle.channel,
+                bundle.dir.path(),
+                &SwitchRequest {
+                    expected_generation_id: A_ID.to_owned(),
+                    expected_epoch: 2,
+                    target_generation_id: B_ID.to_owned(),
+                },
+                &bundle.authority,
+            )?;
+            assert_eq!(sw.generation_epoch, 3);
+            Ok(())
+        })
+        .expect("verify no drift and switch A(2)->B(3) without sync");
+    storage.close().expect("close after unsynced switch");
+
+    let svc = start_restore_svc();
+    assert_eq!(
+        svc.advance_generation(ctx(&bundle.profile_id), 2, 5, now + 6)
+            .expect("outrun unsynced 2->5"),
+        EpochDecision::Refused("restore_epoch_mismatch")
+    );
+    assert_eq!(
+        svc.advance_generation(ctx(&bundle.profile_id), 2, 3, now + 7)
+            .expect("catch up 2->3"),
+        EpochDecision::Advanced
+    );
+    assert_eq!(
+        svc.advance_generation(ctx(&bundle.profile_id), 2, 3, now + 8)
+            .expect("stale expected after catch-up"),
+        EpochDecision::Refused("stale_generation")
+    );
+    svc.shutdown_drain().expect("shutdown after catch-up");
+
+    let mut reopened = open_db(&bundle.db_path, &bundle.profile_id, OpenMode::OpenExisting);
+    reopened
+        .with_transaction(|tx| {
+            let dgen = tx
+                .query_row(
+                    "SELECT generation FROM _guanxi_dispatch_meta WHERE singleton_id = 1;",
+                    &[],
+                )?
+                .get_i64(0)?;
+            assert_eq!(dgen, 3);
+            // Low-level dispatch::advance_generation_tx remains available for negative tests.
+            assert_eq!(
+                advance_generation_tx(tx, &ctx(&bundle.profile_id), 3, 5, now + 9)?,
+                EpochDecision::Advanced
+            );
+            expect_restore_code(
+                advance_dispatch_generation_checked_tx(
+                    tx,
+                    &ctx(&bundle.profile_id),
+                    5,
+                    6,
+                    now + 10,
+                ),
+                "state_corrupt",
+            );
+            tx.execute("DROP TABLE restore_boot;", &[])?;
+            expect_restore_code(
+                advance_dispatch_generation_checked_tx(
+                    tx,
+                    &ctx(&bundle.profile_id),
+                    5,
+                    6,
+                    now + 11,
+                ),
+                "state_corrupt",
+            );
+            tx.execute("DROP TABLE restore_artifact;", &[])?;
+            tx.execute("DROP TABLE restore_build;", &[])?;
+            tx.execute("DROP TABLE restore_meta;", &[])?;
+            tx.execute("DROP TABLE restore_journal;", &[])?;
+            expect_restore_code(
+                advance_dispatch_generation_checked_tx(
+                    tx,
+                    &ctx(&bundle.profile_id),
+                    5,
+                    6,
+                    now + 12,
+                ),
+                "not_initialized",
+            );
+            Ok(())
+        })
+        .expect("verify fail-closed drift and missing/partial restore tables");
+    reopened.close().expect("close reopened");
 }

@@ -49,6 +49,10 @@ use crate::storage::grants::{
     self, admit_grant_action_with_domain, PolicyBinding, RevokeGrantRequest, TrustedActionRequest,
     TrustedAuthority,
 };
+use crate::storage::restore::{
+    advance_dispatch_generation_checked_tx, verify_admission_epoch_tx, EpochCheckedDispatchGuard,
+    TrustedChannel,
+};
 use crate::storage::trust::{
     self, DestinationTrustAccessRequest, DestinationTrustHmacKey, DestinationTrustHmacKeyResolver,
     DomainTrustCommandAction, DomainTrustCommandOutcome, TrustAccessContext, TrustCommandEnvelope,
@@ -61,15 +65,14 @@ use crate::storage::{
 };
 
 use super::{
-    abort_confirmed_not_sent_tx, advance_epoch_tx, advance_generation_tx, deliver_marked_attempt,
-    inspect_events_page_tx, inspect_events_tx, mark_attempt_tx, reconcile_no_effect_tx,
-    record_outcome_tx, recover_tx, register_event_tx, settle_ack_checked_tx, AbortDecision,
-    AckDecision, AttemptDecision, AttemptFacts, AttemptView, CancelReservation, ConfirmedAck,
-    CoverageOutcome, DispatchGuard, EpochDecision, EventCursor, EventFilter, EventSpec,
-    EventStatus, FirstByteBarrier, FirstByteDelivery, MarkPossibleSend, MarkPossibleSendOutcome,
-    MarkRequest, NoEffectReconciliation, NotSentProof, OutcomeDecision, OutcomeReport,
-    ReconcileDecision, RegistrationOutcome, RetryCoverageRequest, SendObservation,
-    UsageConfirmation, Verification,
+    abort_confirmed_not_sent_tx, advance_epoch_tx, deliver_marked_attempt, inspect_events_page_tx,
+    inspect_events_tx, mark_attempt_tx, reconcile_no_effect_tx, record_outcome_tx, recover_tx,
+    register_event_tx, settle_ack_checked_tx, AbortDecision, AckDecision, AttemptDecision,
+    AttemptFacts, AttemptView, CancelReservation, ConfirmedAck, CoverageOutcome, DispatchGuard,
+    EpochDecision, EventCursor, EventFilter, EventSpec, EventStatus, FirstByteBarrier,
+    FirstByteDelivery, MarkPossibleSend, MarkPossibleSendOutcome, MarkRequest,
+    NoEffectReconciliation, NotSentProof, OutcomeDecision, OutcomeReport, ReconcileDecision,
+    RegistrationOutcome, RetryCoverageRequest, SendObservation, UsageConfirmation, Verification,
 };
 
 const INTEGRATION_ERR_PREFIX: &str = "dispatch-integration:";
@@ -132,6 +135,7 @@ struct ActiveLease {
     attempt_no: u64,
     executor_id: String,
     fencing_epoch: u64,
+    generation: u64,
     lease_expires_ms: u64,
 }
 
@@ -143,6 +147,7 @@ struct AuthorityFloor {
 
 #[derive(Default)]
 struct LeaseEpochState {
+    min_generation: u64,
     min_event_epoch: BTreeMap<String, u64>,
     closed_attempt_floor: BTreeMap<String, u64>,
     active_leases: BTreeMap<String, ActiveLease>,
@@ -159,6 +164,9 @@ pub(crate) struct LeaseEpochBarrier {
 impl LeaseEpochBarrier {
     fn register_lease(&self, event_id: &str, lease: ActiveLease) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if lease.generation < guard.min_generation {
+            return;
+        }
         if let Some(&min_epoch) = guard.min_event_epoch.get(event_id) {
             if lease.fencing_epoch < min_epoch {
                 return;
@@ -172,6 +180,7 @@ impl LeaseEpochBarrier {
         if let Some(existing) = guard.active_leases.get(event_id) {
             if lease.attempt_no < existing.attempt_no
                 || lease.fencing_epoch < existing.fencing_epoch
+                || lease.generation < existing.generation
             {
                 return;
             }
@@ -230,6 +239,17 @@ impl LeaseEpochBarrier {
                 *entry = attempt_no;
             }
         }
+    }
+
+    fn record_generation(&self, new_generation: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if new_generation > guard.min_generation {
+            guard.min_generation = new_generation;
+        }
+        let min_generation = guard.min_generation;
+        guard
+            .active_leases
+            .retain(|_, lease| lease.generation >= min_generation);
     }
 
     fn record_epoch(&self, event_id: &str, new_epoch: u64) {
@@ -291,6 +311,7 @@ impl LeaseEpochBarrier {
         committed: &CommittedAdmission,
         lease_expires_ms: u64,
         expected_authority_revision: u64,
+        expected_generation: u64,
         method: &str,
         receiver_epoch_barrier_available: bool,
         policy_store: &PolicyStore,
@@ -336,6 +357,9 @@ impl LeaseEpochBarrier {
         let Ok(guard) = self.state.lock() else {
             return Err("barrier_fault");
         };
+        if expected_generation < guard.min_generation {
+            return Err("stale_generation");
+        }
         if let Some(&min_epoch) = guard.min_event_epoch.get(view.event_id) {
             if view.fencing_epoch < min_epoch {
                 return Err("stale_epoch");
@@ -366,6 +390,7 @@ impl LeaseEpochBarrier {
             || active.attempt_no != view.attempt_no
             || active.executor_id != view.executor_id
             || active.fencing_epoch != view.fencing_epoch
+            || active.generation != expected_generation
             || active.lease_expires_ms != lease_expires_ms
         {
             return Err("lease_ownership_lost");
@@ -387,6 +412,7 @@ pub(crate) struct FinalFirstByteBarrier<'a> {
     committed: CommittedAdmission,
     lease_expires_ms: u64,
     expected_authority_revision: u64,
+    expected_generation: u64,
     method: &'a str,
     receiver_epoch_barrier_available: bool,
     lease_epoch_barrier: &'a LeaseEpochBarrier,
@@ -404,6 +430,7 @@ impl FirstByteBarrier for FinalFirstByteBarrier<'_> {
             &self.committed,
             self.lease_expires_ms,
             self.expected_authority_revision,
+            self.expected_generation,
             self.method,
             self.receiver_epoch_barrier_available,
             self.policy_store,
@@ -670,6 +697,7 @@ impl<'a> RealDispatchGuard<'a> {
         )
         .map_err(|_| deny_err(FinalDenyCode::OwnerOrChannelMismatch))?;
         let _meta = atomic::verify_command_access(tx, &trust_ctx, TRUST_METHOD_USE)?;
+        verify_admission_epoch_tx(tx, &trust_ctx, None)?;
 
         budgets::ensure_budget_schema(tx, req.channel.profile_id.as_str())?;
         let lookup = OperationLookup {
@@ -1462,7 +1490,8 @@ impl ProfileTxHandler for RealDispatchHandler {
                 if mark.now_ms > trusted_now_ms {
                     return Err(deny_err(FinalDenyCode::DeadlineExpired));
                 }
-                let mut guard = RealDispatchGuard::for_attempt(
+                let channel = TrustedChannel::new(ctx.profile_id().clone(), ctx.owner_id())?;
+                let inner_guard = RealDispatchGuard::for_attempt(
                     &self.policy_store,
                     &self.authorizer,
                     &self.admission_gate,
@@ -1482,6 +1511,7 @@ impl ProfileTxHandler for RealDispatchHandler {
                         fault_hook: self.fault_hook.as_ref(),
                     },
                 );
+                let mut guard = EpochCheckedDispatchGuard::new_for_dispatch(channel, inner_guard);
                 let req = MarkRequest {
                     method: &mark.method,
                     operation_key: &mark.operation_key,
@@ -1508,6 +1538,7 @@ impl ProfileTxHandler for RealDispatchHandler {
                 let committed = match &decision {
                     AttemptDecision::Marked(attempt) => {
                         let admitted = guard
+                            .inner_mut()
                             .take_committed_admission()
                             .ok_or_else(|| integration_err("missing_committed_admission"))?;
                         let expected_lease_expires = mark
@@ -1531,6 +1562,7 @@ impl ProfileTxHandler for RealDispatchHandler {
                                 attempt_no: attempt.attempt_no,
                                 executor_id: attempt.executor_id.clone(),
                                 fencing_epoch: attempt.fencing_epoch,
+                                generation: mark.expected_generation,
                                 lease_expires_ms,
                             },
                         );
@@ -1757,13 +1789,19 @@ impl ProfileTxHandler for RealDispatchHandler {
                 expected_generation,
                 new_generation,
                 now_ms,
-            } => Ok(DispatchOutput::Epoch(advance_generation_tx(
-                tx,
-                &ctx,
-                expected_generation,
-                new_generation,
-                now_ms,
-            )?)),
+            } => {
+                let decision = advance_dispatch_generation_checked_tx(
+                    tx,
+                    &ctx,
+                    expected_generation,
+                    new_generation,
+                    now_ms,
+                )?;
+                if decision == EpochDecision::Advanced {
+                    self.lease_epoch_barrier.record_generation(new_generation);
+                }
+                Ok(DispatchOutput::Epoch(decision))
+            }
             DispatchCommand::RevokeGrant {
                 authority,
                 request,
@@ -2105,6 +2143,7 @@ impl RealDispatchService {
             };
         let method_for_barrier = mark.method.clone();
         let authority_revision = mark.authority_revision;
+        let expected_generation = mark.expected_generation;
         let expected_lease_expires = match mark.now_ms.checked_add(mark.lease_ms) {
             Some(v) => v,
             None => return RealDeliveryOutcome::Refused("time_overflow"),
@@ -2187,6 +2226,7 @@ impl RealDispatchService {
             committed,
             lease_expires_ms,
             expected_authority_revision: authority_revision,
+            expected_generation,
             method: &method_for_barrier,
             receiver_epoch_barrier_available,
             lease_epoch_barrier: &self.lease_epoch_barrier,
