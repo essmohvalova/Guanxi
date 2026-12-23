@@ -1,0 +1,1037 @@
+{
+  "schema_id": "guanxi.epic32.recovery_scenarios.v1",
+  "issue": "#87",
+  "status": "proposed_spec_fixture",
+  "contract_version_baseline": "0.9.0",
+  "baseline_rpc_method_count": 21,
+  "baseline_port_count": 9,
+  "sla_constants_ms": {
+    "GOVERNOR_GATE_SLA_MS": 50,
+    "GOVERNOR_OS_THROTTLE_SLA_MS": 200,
+    "GOVERNOR_DRAIN_SLA_MS": 1000,
+    "GOVERNOR_SIDECAR_GRACE_MS": 1500,
+    "GOVERNOR_TOTAL_PAUSE_SLA_MS": 2000,
+    "DEFAULT_PEER_REVOKE_SLA_MS": 500
+  },
+  "minimal_generation_set": [
+    "active",
+    "verified",
+    "builtin_safe"
+  ],
+  "immutable_build_fields": [
+    "theme",
+    "layout",
+    "ui_components",
+    "features",
+    "plugins",
+    "dependency_versions",
+    "settings"
+  ],
+  "protected_state_outside_snapshot": [
+    "core_and_bootloader",
+    "policies_and_limits",
+    "secrets_and_trust_store",
+    "revocations",
+    "audit_and_action_history",
+    "reserves_and_pending_effects",
+    "budgets_and_settled_spend",
+    "monotonic_epochs",
+    "emergency_block",
+    "profile_registry_and_ttls"
+  ],
+  "arbitrary_privileged_code_allowed": false,
+  "stop_semantics": {
+    "distinct_actions": [
+      "pause",
+      "cancel",
+      "revoke"
+    ],
+    "governor_resume_clears_emergency_block": false,
+    "tauri_without_swift_sufficient_for_independent_stop": false,
+    "sm_app_service_swap_in_mvp": false,
+    "app_slot_a_retention_hours": 72,
+    "profile_build_retention_inherits_app_slot": false,
+    "max_boot_attempts_proposal": 3,
+    "clean_shutdown_marker_contract": {
+      "storage_volume": "separate_trust_store_outside_data_volume_build_and_backup_snapshot",
+      "anchor_storage": "keychain_or_os_protected_monotonic_store_holds_marker_expected_boot_nonce_and_expected_db_commit_epoch",
+      "integrity_and_anti_rollback": "keychain_hmac_over_profile_id_boot_nonce_db_commit_epoch_one_shot_generation_outside_data_volume",
+      "hmac_fields": [
+        "profile_id",
+        "boot_nonce",
+        "db_commit_epoch"
+      ],
+      "startup_order": [
+        "read_off_volume_trust_store_and_verify_previous_marker",
+        "invalidate_marker_and_increment_boot_nonce",
+        "evaluate_admission_closed"
+      ],
+      "consumed_before_admission": true,
+      "unknown_inconsistent_or_unavailable_fails_closed": true,
+      "auto_resume_on_full_os_trust_store_rollback": false,
+      "rollback_boundary": "survives_data_volume_rollback_not_full_os_and_trust_store_rollback_without_external_monotonic_counter"
+    }
+  },
+  "profiles": [
+    {
+      "profile_id": "prof-alpha",
+      "owner_user_id": "user-owner-1",
+      "contract_version": "0.9.0",
+      "active_generation_id": "gen-alpha-b",
+      "verified_generation_id": "gen-alpha-a",
+      "builtin_safe_generation_id": "gen-builtin-safe",
+      "generation_epoch": 2,
+      "permission_revision": 7,
+      "revocation_epoch": 4,
+      "db_schema_version": 3,
+      "emergency_block": false,
+      "revoked_build_digests": [
+        "e5000000e5000000e5000000e5000000e5000000e5000000e5000000e5000000"
+      ],
+      "grants": [
+        {
+          "grant_id": "grant-alpha-active",
+          "profile_id": "prof-alpha",
+          "issued_at_epoch": 2,
+          "issued_at_permission_revision": 7,
+          "issued_at_revocation_epoch": 4,
+          "expires_at_ms": 1766572800000,
+          "issued_at_generation_id": "gen-alpha-b",
+          "revoked": false
+        },
+        {
+          "grant_id": "grant-alpha-email",
+          "profile_id": "prof-alpha",
+          "issued_at_epoch": 1,
+          "issued_at_permission_revision": 5,
+          "issued_at_revocation_epoch": 2,
+          "expires_at_ms": 1766572800000,
+          "issued_at_generation_id": "gen-alpha-a",
+          "revoked": true
+        }
+      ],
+      "policies_sha256": "f6000000f6000000f6000000f6000000f6000000f6000000f6000000f6000000",
+      "audit_log_ids": [
+        "aud-alpha-1",
+        "aud-alpha-2"
+      ],
+      "budget_reserved_micros": 12000,
+      "budget_settled_micros": 5000,
+      "builds": [
+        {
+          "generation_id": "gen-alpha-a",
+          "build_kind": "user_build",
+          "digest_sha256": "a1000000a1000000a1000000a1000000a1000000a1000000a1000000a1000000",
+          "built_at_ms": 1766400000000,
+          "contract_version": "0.9.0",
+          "db_schema_min": 2,
+          "db_schema_max": 3,
+          "provenance_verified": true,
+          "build_metadata_version": 11,
+          "offline_available": true,
+          "capability_diff_expands_permissions": false,
+          "mixed_generation_files": false,
+          "manifest": {
+            "theme": {
+              "id": "warm-paper-v1",
+              "accent": "#2b6cb0"
+            },
+            "layout": {
+              "sidebar": "left",
+              "panels": [
+                "sessions",
+                "tasks",
+                "journal"
+              ]
+            },
+            "ui_components": [
+              "structured_panel.card",
+              "structured_panel.table",
+              "structured_panel.key_value"
+            ],
+            "features": [
+              "task_timeline",
+              "verifier_diff"
+            ],
+            "plugins": [
+              {
+                "plugin_id": "plug.notes",
+                "version": "1.2.0",
+                "sha256": "1100000011000000110000001100000011000000110000001100000011000000",
+                "declared_permissions": {
+                  "permissions": [
+                    "notes.read",
+                    "notes.write"
+                  ],
+                  "egress_zone": "zero_egress"
+                },
+                "scope": "user_plugin"
+              }
+            ],
+            "dependency_versions": {
+              "contract_ts": {
+                "version": "0.9.0",
+                "lock_sha256": "3300000033000000330000003300000033000000330000003300000033000000"
+              },
+              "panel_schema": {
+                "version": "1",
+                "lock_sha256": "4400000044000000440000004400000044000000440000004400000044000000"
+              }
+            },
+            "settings": {
+              "density": "compact",
+              "language": "ru"
+            }
+          }
+        },
+        {
+          "generation_id": "gen-alpha-b",
+          "build_kind": "user_build",
+          "digest_sha256": "b2000000b2000000b2000000b2000000b2000000b2000000b2000000b2000000",
+          "built_at_ms": 1766486400000,
+          "contract_version": "0.9.0",
+          "db_schema_min": 3,
+          "db_schema_max": 3,
+          "provenance_verified": true,
+          "build_metadata_version": 12,
+          "offline_available": true,
+          "capability_diff_expands_permissions": false,
+          "mixed_generation_files": false,
+          "manifest": {
+            "theme": {
+              "id": "high-contrast-v2",
+              "accent": "#dd6b20"
+            },
+            "layout": {
+              "sidebar": "left",
+              "panels": [
+                "sessions",
+                "canvas",
+                "tasks"
+              ]
+            },
+            "ui_components": [
+              "structured_panel.card",
+              "structured_panel.form"
+            ],
+            "features": [
+              "task_timeline",
+              "custom_canvas"
+            ],
+            "plugins": [
+              {
+                "plugin_id": "plug.notes",
+                "version": "1.2.0",
+                "sha256": "1100000011000000110000001100000011000000110000001100000011000000",
+                "declared_permissions": {
+                  "permissions": [
+                    "notes.read",
+                    "notes.write"
+                  ],
+                  "egress_zone": "zero_egress"
+                },
+                "scope": "user_plugin"
+              },
+              {
+                "plugin_id": "plug.canvas",
+                "version": "2.0.0",
+                "sha256": "2200000022000000220000002200000022000000220000002200000022000000",
+                "declared_permissions": {
+                  "permissions": [
+                    "canvas.render"
+                  ],
+                  "egress_zone": "zero_egress"
+                },
+                "scope": "user_plugin"
+              }
+            ],
+            "dependency_versions": {
+              "contract_ts": {
+                "version": "0.9.0",
+                "lock_sha256": "3300000033000000330000003300000033000000330000003300000033000000"
+              },
+              "panel_schema": {
+                "version": "1",
+                "lock_sha256": "4400000044000000440000004400000044000000440000004400000044000000"
+              }
+            },
+            "settings": {
+              "density": "comfortable",
+              "language": "ru"
+            }
+          }
+        },
+        {
+          "generation_id": "gen-builtin-safe",
+          "build_kind": "builtin_safe",
+          "digest_sha256": "c3000000c3000000c3000000c3000000c3000000c3000000c3000000c3000000",
+          "built_at_ms": 1766313600000,
+          "contract_version": "0.9.0",
+          "db_schema_min": 1,
+          "db_schema_max": 3,
+          "provenance_verified": true,
+          "build_metadata_version": 1,
+          "offline_available": true,
+          "capability_diff_expands_permissions": false,
+          "mixed_generation_files": false,
+          "manifest": {
+            "theme": {
+              "id": "builtin-safe",
+              "accent": "#4a5568"
+            },
+            "layout": {
+              "sidebar": "none",
+              "panels": [
+                "recovery_picker",
+                "build_inspector"
+              ]
+            },
+            "ui_components": [
+              "structured_panel.key_value",
+              "structured_panel.action_button"
+            ],
+            "features": [
+              "profile_picker",
+              "offline_build_verify"
+            ],
+            "plugins": [],
+            "dependency_versions": {
+              "contract_ts": {
+                "version": "0.9.0",
+                "lock_sha256": "3300000033000000330000003300000033000000330000003300000033000000"
+              },
+              "panel_schema": {
+                "version": "1",
+                "lock_sha256": "4400000044000000440000004400000044000000440000004400000044000000"
+              }
+            },
+            "settings": {
+              "density": "compact",
+              "language": "ru"
+            }
+          }
+        },
+        {
+          "generation_id": "gen-alpha-revoked",
+          "build_kind": "user_build",
+          "digest_sha256": "e5000000e5000000e5000000e5000000e5000000e5000000e5000000e5000000",
+          "built_at_ms": 1766450000000,
+          "contract_version": "0.9.0",
+          "db_schema_min": 3,
+          "db_schema_max": 3,
+          "provenance_verified": true,
+          "build_metadata_version": 10,
+          "offline_available": true,
+          "capability_diff_expands_permissions": false,
+          "mixed_generation_files": false,
+          "manifest": {
+            "theme": {
+              "id": "old-revoked",
+              "accent": "#9b2c2c"
+            },
+            "layout": {
+              "sidebar": "left",
+              "panels": [
+                "sessions"
+              ]
+            },
+            "ui_components": [
+              "structured_panel.card"
+            ],
+            "features": [
+              "legacy_panel"
+            ],
+            "plugins": [],
+            "dependency_versions": {
+              "contract_ts": {
+                "version": "0.9.0",
+                "lock_sha256": "3300000033000000330000003300000033000000330000003300000033000000"
+              },
+              "panel_schema": {
+                "version": "1",
+                "lock_sha256": "4400000044000000440000004400000044000000440000004400000044000000"
+              }
+            },
+            "settings": {
+              "density": "compact",
+              "language": "ru"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "profile_id": "prof-beta",
+      "owner_user_id": "user-owner-1",
+      "contract_version": "0.9.0",
+      "active_generation_id": "gen-beta-1",
+      "verified_generation_id": "gen-beta-1",
+      "builtin_safe_generation_id": "gen-builtin-safe",
+      "generation_epoch": 1,
+      "permission_revision": 3,
+      "revocation_epoch": 1,
+      "db_schema_version": 3,
+      "emergency_block": false,
+      "revoked_build_digests": [],
+      "grants": [
+        {
+          "grant_id": "grant-beta-active",
+          "profile_id": "prof-beta",
+          "issued_at_epoch": 1,
+          "issued_at_permission_revision": 3,
+          "issued_at_revocation_epoch": 1,
+          "expires_at_ms": 1766572800000,
+          "issued_at_generation_id": "gen-beta-1",
+          "revoked": false
+        }
+      ],
+      "policies_sha256": "0700000007000000070000000700000007000000070000000700000007000000",
+      "audit_log_ids": [
+        "aud-beta-1"
+      ],
+      "budget_reserved_micros": 0,
+      "budget_settled_micros": 3000,
+      "builds": [
+        {
+          "generation_id": "gen-beta-1",
+          "build_kind": "user_build",
+          "digest_sha256": "d4000000d4000000d4000000d4000000d4000000d4000000d4000000d4000000",
+          "built_at_ms": 1766350000000,
+          "contract_version": "0.9.0",
+          "db_schema_min": 3,
+          "db_schema_max": 3,
+          "provenance_verified": true,
+          "build_metadata_version": 4,
+          "offline_available": true,
+          "capability_diff_expands_permissions": false,
+          "mixed_generation_files": false,
+          "manifest": {
+            "theme": {
+              "id": "beta-calm",
+              "accent": "#2f855a"
+            },
+            "layout": {
+              "sidebar": "right",
+              "panels": [
+                "sessions",
+                "tasks"
+              ]
+            },
+            "ui_components": [
+              "structured_panel.card"
+            ],
+            "features": [
+              "task_timeline"
+            ],
+            "plugins": [],
+            "dependency_versions": {
+              "contract_ts": {
+                "version": "0.9.0",
+                "lock_sha256": "3300000033000000330000003300000033000000330000003300000033000000"
+              },
+              "panel_schema": {
+                "version": "1",
+                "lock_sha256": "4400000044000000440000004400000044000000440000004400000044000000"
+              }
+            },
+            "settings": {
+              "density": "compact",
+              "language": "ru"
+            }
+          }
+        },
+        {
+          "generation_id": "gen-builtin-safe",
+          "build_kind": "builtin_safe",
+          "digest_sha256": "c3000000c3000000c3000000c3000000c3000000c3000000c3000000c3000000",
+          "built_at_ms": 1766313600000,
+          "contract_version": "0.9.0",
+          "db_schema_min": 1,
+          "db_schema_max": 3,
+          "provenance_verified": true,
+          "build_metadata_version": 1,
+          "offline_available": true,
+          "capability_diff_expands_permissions": false,
+          "mixed_generation_files": false,
+          "manifest": {
+            "theme": {
+              "id": "builtin-safe",
+              "accent": "#4a5568"
+            },
+            "layout": {
+              "sidebar": "none",
+              "panels": [
+                "recovery_picker",
+                "build_inspector"
+              ]
+            },
+            "ui_components": [
+              "structured_panel.key_value",
+              "structured_panel.action_button"
+            ],
+            "features": [
+              "profile_picker",
+              "offline_build_verify"
+            ],
+            "plugins": [],
+            "dependency_versions": {
+              "contract_ts": {
+                "version": "0.9.0",
+                "lock_sha256": "3300000033000000330000003300000033000000330000003300000033000000"
+              },
+              "panel_schema": {
+                "version": "1",
+                "lock_sha256": "4400000044000000440000004400000044000000440000004400000044000000"
+              }
+            },
+            "settings": {
+              "density": "compact",
+              "language": "ru"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "trusted_build_index": {
+    "index_metadata_version": 15,
+    "global_revoked_build_digests": [],
+    "revocation_scope_note": "profile_revoked_build_digests_isolated_per_profile_global_revoked_build_digests_applies_to_all_profiles_including_shared_builtin_safe",
+    "signed_envelope_fields": [
+      "generation_id",
+      "build_kind",
+      "built_at_ms",
+      "contract_version",
+      "db_schema_min",
+      "db_schema_max",
+      "build_metadata_version",
+      "manifest"
+    ],
+    "immutable_build_kinds": [
+      "user_build",
+      "builtin_safe"
+    ],
+    "mutable_slot_role_source": "profile_pointers_and_revocation_state",
+    "capability_diff_source": "computed_from_verified_manifest",
+    "pinning_note": "synthetic_index_pins_digest_sha256_and_build_metadata_version_full_envelope_sha256_snapshotted_at_model_init_until_signed_tuf_in_32",
+    "entries": [
+      {
+        "profile_id": "prof-alpha",
+        "generation_id": "gen-alpha-a",
+        "digest_sha256": "a1000000a1000000a1000000a1000000a1000000a1000000a1000000a1000000",
+        "build_metadata_version": 11
+      },
+      {
+        "profile_id": "prof-alpha",
+        "generation_id": "gen-alpha-b",
+        "digest_sha256": "b2000000b2000000b2000000b2000000b2000000b2000000b2000000b2000000",
+        "build_metadata_version": 12
+      },
+      {
+        "profile_id": "prof-alpha",
+        "generation_id": "gen-builtin-safe",
+        "digest_sha256": "c3000000c3000000c3000000c3000000c3000000c3000000c3000000c3000000",
+        "build_metadata_version": 1
+      },
+      {
+        "profile_id": "prof-alpha",
+        "generation_id": "gen-alpha-revoked",
+        "digest_sha256": "e5000000e5000000e5000000e5000000e5000000e5000000e5000000e5000000",
+        "build_metadata_version": 10
+      },
+      {
+        "profile_id": "prof-beta",
+        "generation_id": "gen-beta-1",
+        "digest_sha256": "d4000000d4000000d4000000d4000000d4000000d4000000d4000000d4000000",
+        "build_metadata_version": 4
+      },
+      {
+        "profile_id": "prof-beta",
+        "generation_id": "gen-builtin-safe",
+        "digest_sha256": "c3000000c3000000c3000000c3000000c3000000c3000000c3000000c3000000",
+        "build_metadata_version": 1
+      }
+    ]
+  },
+  "frozen_ui_scenario": {
+    "ui_state": "hung",
+    "active_agent_count": 10,
+    "agents": [
+      { "agent_id": "agent-01", "profile_id": "prof-alpha", "lease_scope": "LocalSingleNode", "state": "running" },
+      { "agent_id": "agent-02", "profile_id": "prof-alpha", "lease_scope": "LocalSingleNode", "state": "running" },
+      { "agent_id": "agent-03", "profile_id": "prof-alpha", "lease_scope": "LocalSingleNode", "state": "running" },
+      { "agent_id": "agent-04", "profile_id": "prof-alpha", "lease_scope": "LocalSingleNode", "state": "running" },
+      { "agent_id": "agent-05", "profile_id": "prof-alpha", "lease_scope": "LocalSingleNode", "state": "running" },
+      { "agent_id": "agent-06", "profile_id": "prof-alpha", "lease_scope": "LocalSingleNode", "state": "running" },
+      { "agent_id": "agent-07", "profile_id": "prof-alpha", "lease_scope": "FleetLinearizable", "state": "running" },
+      { "agent_id": "agent-08", "profile_id": "prof-beta", "lease_scope": "LocalSingleNode", "state": "running" },
+      { "agent_id": "agent-09", "profile_id": "prof-beta", "lease_scope": "LocalSingleNode", "state": "running" },
+      { "agent_id": "agent-10", "profile_id": "prof-beta", "lease_scope": "LocalSingleNode", "state": "running" }
+    ],
+    "steps": [
+      {
+        "step_id": 1,
+        "action": "independent_stop",
+        "channel": "external_trusted_stop",
+        "data_source": "os_process_registry_and_kernel_flags",
+        "actor": "owner",
+        "permission_check_site": "trusted_ipc_peer_identity",
+        "requires_custom_ui": false,
+        "requires_normal_queue": false,
+        "queue_priority": "bypass",
+        "sets_emergency_block": true,
+        "auto_resume_tasks": false,
+        "shows_build_metadata": false
+      },
+      {
+        "step_id": 2,
+        "action": "open_profile_picker",
+        "channel": "builtin_profile_picker",
+        "data_source": "protected_profile_registry",
+        "actor": "owner",
+        "permission_check_site": "trusted_ipc_peer_identity_and_allowed_profiles",
+        "requires_custom_ui": false,
+        "requires_normal_queue": false,
+        "queue_priority": "bypass",
+        "sets_emergency_block": false,
+        "auto_resume_tasks": false,
+        "shows_build_metadata": false
+      },
+      {
+        "step_id": 3,
+        "action": "launch_builtin_safe",
+        "channel": "builtin_safe_shell",
+        "data_source": "signed_app_builtin_safe_bundle",
+        "actor": "owner",
+        "permission_check_site": "guanxid_profile_guard",
+        "requires_custom_ui": false,
+        "requires_normal_queue": false,
+        "queue_priority": "bypass",
+        "sets_emergency_block": false,
+        "auto_resume_tasks": false,
+        "shows_build_metadata": false,
+        "plugins_enabled": 0
+      },
+      {
+        "step_id": 4,
+        "action": "inspect_verified_build",
+        "channel": "builtin_build_inspector",
+        "data_source": "protected_build_manifest_and_revocation_list",
+        "actor": "owner",
+        "permission_check_site": "guanxid_offline_verifier",
+        "requires_custom_ui": false,
+        "requires_normal_queue": false,
+        "queue_priority": "bypass",
+        "sets_emergency_block": false,
+        "auto_resume_tasks": false,
+        "shows_build_metadata": true
+      },
+      {
+        "step_id": 5,
+        "action": "atomic_rollback_generation",
+        "channel": "guanxid_single_writer_cas",
+        "data_source": "profile_sqlcipher_generation_pointer",
+        "actor": "owner",
+        "permission_check_site": "guanxid_cas_and_offline_checks",
+        "requires_custom_ui": false,
+        "requires_normal_queue": true,
+        "queue_priority": "recovery_reserved",
+        "uses_reserved_recovery_capacity": true,
+        "sets_emergency_block": false,
+        "auto_resume_tasks": false,
+        "shows_build_metadata": true
+      },
+      {
+        "step_id": 6,
+        "action": "clear_emergency_block_after_reconcile",
+        "channel": "trusted_l4_channel",
+        "data_source": "outbox_unknown_outcomes_and_audit",
+        "actor": "owner_l4",
+        "permission_check_site": "guanxid_l4_secui_check",
+        "requires_custom_ui": false,
+        "requires_normal_queue": false,
+        "queue_priority": "bypass",
+        "sets_emergency_block": false,
+        "auto_resume_tasks": false,
+        "shows_build_metadata": false
+      },
+      {
+        "step_id": 7,
+        "action": "resume_selected_tasks",
+        "channel": "guanxid_task_admission",
+        "data_source": "task_journal_grants_revocations_budgets",
+        "actor": "owner",
+        "permission_check_site": "guanxid_cedar_and_revision_check",
+        "requires_custom_ui": false,
+        "requires_normal_queue": true,
+        "queue_priority": "normal",
+        "uses_reserved_recovery_capacity": false,
+        "sets_emergency_block": false,
+        "auto_resume_tasks": false,
+        "shows_build_metadata": false
+      }
+    ],
+    "email_operation": {
+      "operation_key": "op-email-01",
+      "json_rpc_id": 42,
+      "profile_id": "prof-alpha",
+      "agent_id": "agent-03",
+      "grant_id": "grant-alpha-email",
+      "generation_id": "gen-alpha-a",
+      "generation_epoch": 1,
+      "dispatch_marker": "potentially_dispatched",
+      "recipient_idempotency_verified": false,
+      "budget_reserved_micros": 12000,
+      "budget_settled_micros": 0,
+      "delivery_count": 1,
+      "revoked_before_late_ack": true,
+      "status": "unknown_outcome"
+    }
+  },
+  "operations_matrix": [
+    {
+      "operation": "profile_switch",
+      "changed_objects": ["active_profile_id", "ui_projection", "scoped_cursor"],
+      "owner_component": "client_and_guanxid_vault_ipc",
+      "failure_guarantee": "clears_old_projection_no_cross_profile_leak"
+    },
+    {
+      "operation": "profile_build_rollback",
+      "changed_objects": ["active_generation_id", "generation_epoch"],
+      "owner_component": "guanxid_single_writer_sqlcipher",
+      "failure_guarantee": "atomic_commit_or_keep_previous_pointer_and_builtin_safe"
+    },
+    {
+      "operation": "plugin_dormant",
+      "changed_objects": ["single_plugin_enabled_flag"],
+      "owner_component": "guanxid_extension_registry",
+      "failure_guarantee": "suspect_plugin_stopped_zero_ram_without_full_rollback"
+    },
+    {
+      "operation": "app_ab_rollback",
+      "changed_objects": ["signed_app_slot_a_b_pointer"],
+      "owner_component": "external_staged_updater",
+      "failure_guarantee": "stops_all_bundle_processes_swaps_slots_preserves_signature"
+    },
+    {
+      "operation": "data_restore",
+      "changed_objects": ["allowlisted_user_objects_in_live_db"],
+      "owner_component": "explicit_user_object_import_and_guanxid_single_writer",
+      "runtime_storage_model": "single_sqlcipher_file_single_short_transaction_no_live_dual_write",
+      "import_mode": "single_transaction_import_into_current_live_db_no_file_swap_no_wal_shm_unlink",
+      "snapshot_role": "read_only_source_of_allowlisted_user_objects_only",
+      "forbidden_objects_never_imported": [
+        "policies_and_limits",
+        "destination_trust_store",
+        "revocations_and_revoked_peers",
+        "monotonic_epochs",
+        "grants",
+        "settled_and_reserved_spend",
+        "outbox_and_dispatch_markers",
+        "operation_key_receipts",
+        "audit_and_action_history",
+        "emergency_block"
+      ],
+      "unverified_history_or_missing_live_db_exit": "fail_closed_block_external_recovery_outside_87_no_launches",
+      "volume_failure_durability": "outside_87_requires_separate_disaster_recovery_procedure_and_50_no_auto_resume",
+      "crash_between_steps_guarantee": "sqlcipher_tx_rollback_leaves_live_db_unchanged_or_committed_import_remains_blocked_no_file_swap",
+      "failure_guarantee": "single_writer_tx_imports_only_allowlisted_user_objects_never_swaps_live_files_or_unlinks_wal_shm_and_blocks_if_protected_history_unverified"
+    }
+  ],
+  "cas_aba_scenario": {
+    "profile_id": "prof-alpha",
+    "initial_generation_id": "gen-alpha-b",
+    "initial_epoch": 2,
+    "concurrent_requests": [
+      {
+        "request_id": "req-1",
+        "json_rpc_id": 101,
+        "operation_key": "op-sw-1",
+        "expected_generation_id": "gen-alpha-b",
+        "expected_epoch": 2,
+        "target_generation_id": "gen-alpha-a"
+      },
+      {
+        "request_id": "req-2",
+        "json_rpc_id": 101,
+        "operation_key": "op-sw-2",
+        "expected_generation_id": "gen-alpha-b",
+        "expected_epoch": 2,
+        "target_generation_id": "gen-builtin-safe"
+      }
+    ],
+    "aba_history": [
+      {
+        "epoch": 1,
+        "generation_id": "gen-alpha-a",
+        "digest_sha256": "a1000000a1000000a1000000a1000000a1000000a1000000a1000000a1000000",
+        "permission_revision": 5,
+        "revocation_epoch": 2
+      },
+      {
+        "epoch": 2,
+        "generation_id": "gen-alpha-b",
+        "digest_sha256": "b2000000b2000000b2000000b2000000b2000000b2000000b2000000b2000000",
+        "permission_revision": 7,
+        "revocation_epoch": 4
+      },
+      {
+        "epoch": 3,
+        "generation_id": "gen-alpha-a",
+        "digest_sha256": "a1000000a1000000a1000000a1000000a1000000a1000000a1000000a1000000",
+        "permission_revision": 7,
+        "revocation_epoch": 4
+      }
+    ],
+    "stale_grant": {
+      "grant_id": "grant-alpha-old",
+      "profile_id": "prof-alpha",
+      "issued_at_epoch": 1,
+      "issued_at_permission_revision": 5,
+      "issued_at_revocation_epoch": 2,
+      "expires_at_ms": 1766572800000,
+      "issued_at_generation_id": "gen-alpha-a",
+      "revoked": false
+    },
+    "stale_cursor": {
+      "cursor_id": "cur-alpha-1",
+      "profile_id": "prof-alpha",
+      "subject_id": "user-owner-1",
+      "scope": "profile:prof-alpha",
+      "view_epoch": 1,
+      "permission_revision": 5,
+      "revocation_epoch": 2
+    }
+  },
+  "stop_failure_modes": [
+    {
+      "mode": "ui_hung",
+      "failed_component": "main_ui_webview",
+      "trusted_stop_dependencies": ["external_trusted_channel", "os_peer_auth", "guanxid_gate"],
+      "stop_status": "confirmed_stopped",
+      "default_closed_boot": true,
+      "after_reboot_emergency_block": true,
+      "post_reboot_state_source": "durable_emergency_block_and_default_closed_boot",
+      "post_reboot_dependencies": ["guanxid_emergency_block_store", "default_closed_launcher_boot"],
+      "after_reboot_auto_resume": false,
+      "after_reboot_entry": "profile_picker_or_builtin_safe"
+    },
+    {
+      "mode": "daemon_hung",
+      "failed_component": "guanxid_daemon",
+      "trusted_stop_dependencies": ["os_process_supervisor", "cgroup_v2_or_pgroup_kill"],
+      "stop_status": "unconfirmed_stop",
+      "default_closed_boot": true,
+      "after_reboot_emergency_block": true,
+      "post_reboot_state_source": "external_supervisor_unclean_latch_and_default_closed_boot",
+      "post_reboot_dependencies": ["os_process_supervisor_latch", "missing_clean_shutdown_marker", "default_closed_launcher_boot"],
+      "after_reboot_auto_resume": false,
+      "after_reboot_entry": "reconcile_before_admission"
+    },
+    {
+      "mode": "journal_disk_failed",
+      "failed_component": "sqlcipher_journal_writer",
+      "trusted_stop_dependencies": ["in_memory_admission_gate", "os_process_signals"],
+      "stop_status": "unconfirmed_stop",
+      "default_closed_boot": true,
+      "after_reboot_emergency_block": true,
+      "post_reboot_state_source": "missing_clean_shutdown_marker_and_default_closed_boot",
+      "post_reboot_dependencies": ["one_shot_clean_shutdown_marker_absent", "default_closed_launcher_boot"],
+      "after_reboot_auto_resume": false,
+      "after_reboot_entry": "fail_closed_builtin_safe"
+    },
+    {
+      "mode": "remote_node_unreachable",
+      "failed_component": "remote_iroh_node",
+      "trusted_stop_dependencies": ["local_governor_gate", "local_os_process_signals"],
+      "local_stop_status": "confirmed_stopped",
+      "stop_status": "unconfirmed_stop",
+      "default_closed_boot": true,
+      "after_reboot_emergency_block": true,
+      "post_reboot_state_source": "local_emergency_block_and_default_closed_boot",
+      "post_reboot_dependencies": ["local_emergency_block_store", "default_closed_launcher_boot"],
+      "after_reboot_auto_resume": false,
+      "after_reboot_entry": "reconcile_fleet_lease_cas"
+    }
+  ],
+  "activation_failure_exits": [
+    {
+      "failure": "corrupted_artifact",
+      "safe_exit": "keep_safe_or_builtin_safe",
+      "owner_choice_options": ["verified", "builtin_safe"],
+      "owner_message_fields": ["generation_id", "corrupted_object", "expected_sha256", "actual_sha256"],
+      "mixes_generations": false,
+      "auto_enables_suspect_plugin": false
+    },
+    {
+      "failure": "incompatible_migration",
+      "safe_exit": "close_writes_keep_db_and_builtin_safe",
+      "owner_choice_options": ["builtin_safe"],
+      "owner_message_fields": ["current_db_schema", "required_db_schema_range", "writes_blocked"],
+      "mixes_generations": false,
+      "auto_enables_suspect_plugin": false
+    },
+    {
+      "failure": "crash_loop",
+      "safe_exit": "stop_retries_enter_builtin_safe",
+      "owner_choice_options": ["verified", "builtin_safe"],
+      "owner_message_fields": ["generation_id", "boot_attempts", "sanitized_last_error"],
+      "mixes_generations": false,
+      "auto_enables_suspect_plugin": false
+    },
+    {
+      "failure": "revoked_version",
+      "safe_exit": "select_unrevoked_verified_or_builtin_safe",
+      "owner_choice_options": ["verified", "builtin_safe"],
+      "owner_message_fields": ["generation_id", "digest_sha256", "revoked_reason", "revoked_at_ms"],
+      "mixes_generations": false,
+      "auto_enables_suspect_plugin": false
+    }
+  ],
+  "measurements": [
+    {
+      "metric": "profile_generation_rollback",
+      "start_moment": "prepared_switch_command_received_including_queue",
+      "end_moment": "durable_pointer_commit_and_old_admissions_stopped",
+      "target_ms": 1000,
+      "strict_lt": true,
+      "statistic": "max",
+      "denominator": "all_mandatory_scenarios",
+      "separate_from_profile_rollback": false,
+      "owner": "MattoYuzuru",
+      "issue": "#32/#108",
+      "testbed": "real_sqlcipher_test_builds",
+      "proof_boundary": "proves_atomic_switch_and_stale_admission_block_not_ui_or_swift"
+    },
+    {
+      "metric": "governor_gate",
+      "start_moment": "emergency_stop_or_pause_all_invoked",
+      "end_moment": "new_admission_rejected",
+      "target_ms": 50,
+      "strict_lt": true,
+      "statistic": "max",
+      "denominator": "all_submitted_stops",
+      "separate_from_profile_rollback": true,
+      "owner": "MattoYuzuru",
+      "issue": "#33/#39",
+      "testbed": "real_guanxid_runtime",
+      "proof_boundary": "contract_constant_checked_in_s1_physical_sla_in_33"
+    },
+    {
+      "metric": "governor_os_throttle",
+      "start_moment": "emergency_stop_or_pause_all_invoked",
+      "end_moment": "background_process_priority_lowered",
+      "target_ms": 200,
+      "strict_lt": true,
+      "statistic": "max",
+      "denominator": "all_submitted_stops",
+      "separate_from_profile_rollback": true,
+      "owner": "MattoYuzuru",
+      "issue": "#33",
+      "testbed": "macos_and_linux_hosts",
+      "proof_boundary": "contract_constant_checked_in_s1_physical_sla_in_33"
+    },
+    {
+      "metric": "governor_drain_and_vram",
+      "start_moment": "pause_all_with_unload_vram_invoked",
+      "end_moment": "buffer_drain_and_sidecar_exit",
+      "target_ms": 2000,
+      "strict_lt": false,
+      "statistic": "max",
+      "denominator": "all_submitted_pauses_with_unload_vram",
+      "separate_from_profile_rollback": true,
+      "owner": "MattoYuzuru",
+      "issue": "#33",
+      "testbed": "real_local_model_sidecar",
+      "proof_boundary": "contract_constant_checked_in_s1_physical_sla_in_33"
+    },
+    {
+      "metric": "peer_revoke_c6",
+      "start_moment": "mesh_revoke_peer_invoked",
+      "end_moment": "cedar_deny_connection_close_worker_sigkill",
+      "target_ms": 500,
+      "strict_lt": true,
+      "statistic": "p95",
+      "denominator": "all_submitted_revocations",
+      "separate_from_profile_rollback": true,
+      "owner": "MattoYuzuru",
+      "issue": "#33",
+      "testbed": "chaos_c6_mesh",
+      "proof_boundary": "p95_reference_target_not_claimed_in_s1"
+    },
+    {
+      "metric": "ui_readiness",
+      "start_moment": "builtin_safe_or_new_shell_launch_after_commit",
+      "end_moment": "first_interactive_frame_with_view_epoch_and_build_info",
+      "target_ms": 5000,
+      "strict_lt": false,
+      "statistic": "max",
+      "denominator": "all_shell_launches_after_commit",
+      "separate_from_profile_rollback": true,
+      "owner": "essmohvalova_and_MattoYuzuru",
+      "issue": "#40",
+      "testbed": "tauri_and_independent_recovery_ui",
+      "proof_boundary": "separate_from_1s_generation_switch_not_in_87"
+    },
+    {
+      "metric": "app_ab_flow4_rollback",
+      "start_moment": "flow4_rollback_triggered_after_probe_failure",
+      "end_moment": "external_updater_slot_swap_and_signature_check",
+      "target_ms": 1000,
+      "strict_lt": true,
+      "statistic": "max",
+      "denominator": "all_flow4_rollback_triggers",
+      "separate_from_profile_rollback": true,
+      "owner": "MattoYuzuru",
+      "issue": "#37",
+      "testbed": "external_staged_updater_ab_bundle",
+      "proof_boundary": "swap_only_stop_measured_separately_full_smappservice_out_of_mvp"
+    }
+  ],
+  "additive_v1_proposals": {
+    "requires_issue": "#35",
+    "requires_labels": [
+      "area:contract",
+      "needs:joint-review"
+    ],
+    "changes_v0_9_api": false,
+    "proposed_methods": [
+      "governor.emergency_stop",
+      "governor.clear_emergency_block",
+      "profile.list_builds",
+      "profile.switch_build",
+      "profile.enter_safe_mode"
+    ],
+    "proposed_error_codes": [
+      {
+        "code": -32008,
+        "name": "IDEMPOTENCY_CONFLICT",
+        "proposal": "#84/#97/#35",
+        "params_version_field": "params_schema_version",
+        "client_version_gate": "rpc_replay_v1",
+        "in_v0_9": false
+      }
+    ],
+    "new_fields_by_module": {
+      "governor": ["emergency_block", "stop_scope", "profile_id", "requested_by_subject_id"],
+      "mesh_ops": ["generation_id", "active_generation_id", "generation_epoch", "build_digest_sha256", "expected_generation_id", "expected_epoch", "target_generation_id", "revoked_build_digests", "global_revoked_build_digests"],
+      "vault_ipc": ["subject_binding", "subject_id", "allowed_profile_ids", "active_profile_id"],
+      "agui": ["profile_id", "view_epoch", "scoped_cursor"]
+    },
+    "reboot_and_transport_fields": {
+      "rpc": ["operation_key", "params_schema_version"],
+      "system_health_and_shutdown": ["boot_id"],
+      "off_volume_clean_shutdown_marker": ["boot_nonce", "db_commit_epoch"]
+    },
+    "server_derived_fields": {
+      "governor.requested_by_subject_id": "derived_from_ipc_peer_identity_not_client_dto"
+    }
+  },
+  "external_sources": [
+    "https://support.google.com/chrome/answer/2364824?hl=en",
+    "https://code.visualstudio.com/docs/configure/profiles",
+    "https://nix.dev/manual/nix/2.24/package-management/profiles",
+    "https://theupdateframework.github.io/specification/latest/",
+    "https://docs.kernel.org/admin-guide/cgroup-v2.html"
+  ]
+}

@@ -1,0 +1,413 @@
+{
+  "fixture_id": "epic32.events.memory_access.v1",
+  "issue": 89,
+  "priority": "P0",
+  "synthetic_only": true,
+  "stand_in_disclaimer": "In-memory MemoryPort stand-in inputs for #32/#89 contract validation. Not a SQLCipher, sqlite-vec, 50K vector latency (#36/#112), or A-MAC-Lite utility test (#38).",
+  "contract_baseline": {
+    "version": "0.9.0",
+    "schema_namespace": "guanxi.v1",
+    "max_active_vectors": 50000,
+    "implemented_methods": [
+      "memory.put",
+      "memory.query_prompt",
+      "memory.confirm_t2",
+      "agui.poll_events"
+    ],
+    "proposed_methods_for_35": [
+      "memory.get_source",
+      "memory.update",
+      "memory.share_fragment",
+      "memory.delete_l4",
+      "memory.restore_archive",
+      "operation.get_receipt"
+    ],
+    "proposed_error_codes_for_35": {
+      "IDEMPOTENCY_CONFLICT": -32008
+    },
+    "proposed_enum_variants_for_35": {
+      "PeerTrustScope": ["guest_remote"]
+    },
+    "operation_get_receipt_baseline": {
+      "min_issue": 97,
+      "before_issue": 35,
+      "implemented_in_v090": false,
+      "note": "operation.get_receipt and replay semantics are delivered minimally in #97 before #35; v0.9.0 has neither."
+    }
+  },
+  "filtered_projection_contract_for_35": {
+    "status": "proposed_for_35_not_in_v090",
+    "old_rpc_extended": false,
+    "request_dto": {
+      "name": "FilteredProjectionRequest",
+      "wire_fields": ["opaque_cursor"],
+      "forbidden_request_fields": ["since_seq", "cursor_floor"],
+      "raw_since_seq_error": -32001,
+      "raw_cursor_floor_error": -32001,
+      "raw_since_seq_always_rejected_even_with_opaque_cursor": true
+    },
+    "response_dto": {
+      "name": "FilteredProjectionResponse",
+      "allowed_fields": ["projection", "reset_required", "items", "opaque_cursor"],
+      "forbidden_fields": [
+        "seq",
+        "next_cursor_seq",
+        "permission_revision",
+        "view_epoch",
+        "total_count",
+        "position",
+        "cursor_floor"
+      ],
+      "item_forbidden_fields": ["seq", "position", "cursor"]
+    },
+    "server_handle_binding": [
+      "owner_user_id",
+      "profile_id",
+      "subject_id",
+      "session_id",
+      "scope_id",
+      "permission_revision",
+      "view_epoch"
+    ],
+    "reset_required_on": [
+      "unknown_or_foreign_cursor",
+      "session_change",
+      "A_to_B_to_A",
+      "stale_permission_revision",
+      "stale_view_epoch"
+    ],
+    "cursor_floor_internal_only": true,
+    "event_authorization": {
+      "explicit_recipient_required": true,
+      "real_object_visibility_checked": true,
+      "trusted_separately_authorized_card_allowed": true,
+      "absence_of_hidden_or_revoked_not_sufficient": true,
+      "reset_snapshot_current_only": true,
+      "membership_alone_denied": true
+    },
+    "opaque_cursor_token": {
+      "source": "secrets.token_urlsafe",
+      "encodes_position": false,
+      "server_side_binding_only": true
+    },
+    "internal_server_cursor": {
+      "wire_field": false,
+      "not_a_public_method": "poll_events_scoped",
+      "frozen_v090_rpc_extended": false
+    }
+  },
+  "identities": {
+    "alice_owner": {
+      "owner_user_id": "owner-alice",
+      "profile_id": "profile-alice",
+      "subject_id": "owner-alice",
+      "role": "human",
+      "peer_trust_scope": "owner_local_only",
+      "project_ids": ["proj-alpha", "proj-beta"],
+      "session_id": "sess-1"
+    },
+    "alice_executor": {
+      "owner_user_id": "owner-alice",
+      "profile_id": "profile-alice",
+      "subject_id": "agent-exec-01",
+      "role": "executor",
+      "peer_trust_scope": "owner_local_only",
+      "project_ids": ["proj-alpha"],
+      "session_id": "sess-1"
+    },
+    "bob_member_s2": {
+      "owner_user_id": "owner-alice",
+      "profile_id": "profile-alice",
+      "subject_id": "member-bob",
+      "role": "executor",
+      "peer_trust_scope": "owner_local_only",
+      "project_ids": ["proj-alpha"],
+      "session_id": "sess-2"
+    },
+    "carol_beta": {
+      "owner_user_id": "owner-alice",
+      "profile_id": "profile-alice",
+      "subject_id": "member-carol",
+      "role": "executor",
+      "peer_trust_scope": "owner_local_only",
+      "project_ids": ["proj-beta"],
+      "session_id": "sess-beta-1"
+    },
+    "eve_other_profile": {
+      "owner_user_id": "owner-eve",
+      "profile_id": "profile-other",
+      "subject_id": "owner-eve",
+      "role": "human",
+      "peer_trust_scope": "owner_local_only",
+      "project_ids": [],
+      "session_id": "sess-eve-1"
+    },
+    "guest_peer": {
+      "owner_user_id": "owner-guest",
+      "profile_id": "profile-alice",
+      "subject_id": "guest-peer-01",
+      "role": "executor",
+      "peer_trust_scope": "guest_remote",
+      "project_ids": ["proj-alpha"],
+      "session_id": "sess-guest"
+    }
+  },
+  "memories": [
+    {
+      "memory_id": "mem-personal-01",
+      "owner_user_id": "owner-alice",
+      "profile_id": "profile-alice",
+      "project_id": null,
+      "session_id": "sess-1",
+      "visibility": "personal",
+      "tier": "T1",
+      "decay_class": "semantic",
+      "content": "Alice personal draft note about quarterly budget review",
+      "source_task_id": "task-personal-01",
+      "source_ref": "sess-1/msg-1/res-1",
+      "confidence": 0.95,
+      "data_version": 1,
+      "permission_revision": 2,
+      "embedding_score_vs_shared_query": 0.99,
+      "created_at_ms": 1766490000000
+    },
+    {
+      "memory_id": "mem-proj-01",
+      "owner_user_id": "owner-alice",
+      "profile_id": "profile-alice",
+      "project_id": "proj-alpha",
+      "session_id": "sess-1",
+      "visibility": "project_restricted",
+      "tier": "T1",
+      "decay_class": "procedural",
+      "content": "Run architecture fitness check before merging contract changes",
+      "source_task_id": "task-alpha-01",
+      "source_ref": "sess-1/msg-2/res-2",
+      "confidence": 0.98,
+      "data_version": 1,
+      "permission_revision": 2,
+      "embedding_score_vs_shared_query": 0.80,
+      "created_at_ms": 1766490060000
+    },
+    {
+      "memory_id": "mem-session-01",
+      "owner_user_id": "owner-alice",
+      "profile_id": "profile-alice",
+      "project_id": "proj-alpha",
+      "session_id": "sess-1",
+      "visibility": "session_only",
+      "tier": "T1",
+      "decay_class": "episodic",
+      "content": "Session-only scratch note for sess-1",
+      "source_task_id": "task-alpha-03",
+      "source_ref": "sess-1/msg-4/res-4",
+      "confidence": 0.90,
+      "data_version": 1,
+      "permission_revision": 2,
+      "embedding_score_vs_shared_query": 0.85,
+      "created_at_ms": 1766490090000
+    },
+    {
+      "memory_id": "mem-t2-hyp-01",
+      "owner_user_id": "owner-alice",
+      "profile_id": "profile-alice",
+      "project_id": "proj-alpha",
+      "session_id": "sess-1",
+      "visibility": "personal",
+      "tier": "T2_PROPOSED",
+      "decay_class": "episodic",
+      "content": "Hypothesis: user prefers concise Rust diffs in reviews",
+      "source_task_id": "task-alpha-02",
+      "source_ref": "sess-1/msg-3/res-3",
+      "confidence": 0.72,
+      "data_version": 1,
+      "proposal_version": 1,
+      "permission_revision": 2,
+      "inbox_item_id": "inbox-t2-01",
+      "embedding_score_vs_shared_query": 0.95,
+      "created_at_ms": 1766490120000
+    },
+    {
+      "memory_id": "mem-pinned-01",
+      "owner_user_id": "owner-alice",
+      "profile_id": "profile-alice",
+      "project_id": null,
+      "session_id": null,
+      "visibility": "personal",
+      "tier": "T0",
+      "decay_class": "pinned_hard",
+      "content": "Never emit raw bank card details to prompts or browser CDP",
+      "source_task_id": null,
+      "source_ref": "policy/l4/rule-1",
+      "confidence": 1.0,
+      "data_version": 1,
+      "permission_revision": 2,
+      "embedding_score_vs_shared_query": 0.50,
+      "created_at_ms": 1766490180000
+    }
+  ],
+  "shares": [
+    {
+      "share_id": "share-mem-01",
+      "memory_id": "mem-proj-01",
+      "owner_user_id": "owner-alice",
+      "owner_profile_id": "profile-alice",
+      "recipient_subject_id": "member-bob",
+      "recipient_session_id": "sess-2",
+      "mode": "static_sanitized_snapshot",
+      "sanitized_fragment": "Check architecture fitness before contract merge.",
+      "allow_llm_inject": true,
+      "allow_forward": false,
+      "allow_export": false,
+      "allow_source_disclosure": false,
+      "include_history": false,
+      "auto_index": false,
+      "data_version": 1,
+      "scope_id": "proj-alpha",
+      "permission_revision": 2,
+      "expires_at_ms": 1766576400000,
+      "revoked_at_ms": null
+    }
+  ],
+  "memory_update_cas_examples": [
+    {
+      "case_id": "owner_t1_cas_match",
+      "actor": "alice_owner",
+      "memory_id": "mem-proj-01",
+      "expected_data_version": 1,
+      "new_content": "Run architecture fitness check before merging contract changes (v2)",
+      "l4_approved": false,
+      "expected": {"ok": true, "data_version": 2}
+    },
+    {
+      "case_id": "owner_t1_stale_version",
+      "actor": "alice_owner",
+      "memory_id": "mem-proj-01",
+      "expected_data_version": 0,
+      "new_content": "Stale CAS update must be rejected",
+      "l4_approved": false,
+      "expected": {"ok": false, "error_code": -32008}
+    },
+    {
+      "case_id": "owner_pinned_requires_l4",
+      "actor": "alice_owner",
+      "memory_id": "mem-pinned-01",
+      "expected_data_version": 1,
+      "new_content": "Attempt to change pinned rule without L4",
+      "l4_approved": false,
+      "expected": {"ok": false, "error_code": -32001}
+    },
+    {
+      "case_id": "bob_member_no_edit",
+      "actor": "bob_member_s2",
+      "memory_id": "mem-proj-01",
+      "expected_data_version": 1,
+      "new_content": "Shared fragment does not grant edit",
+      "l4_approved": false,
+      "expected": {"ok": false, "error_code": -32001}
+    },
+    {
+      "case_id": "exec_a_no_edit",
+      "actor": "alice_executor",
+      "memory_id": "mem-proj-01",
+      "expected_data_version": 1,
+      "new_content": "Agent cannot edit T1",
+      "l4_approved": true,
+      "expected": {"ok": false, "error_code": -32001}
+    },
+    {
+      "case_id": "foreign_profile_absent",
+      "actor": "eve_other_profile",
+      "memory_id": "mem-proj-01",
+      "expected_data_version": 1,
+      "new_content": "Foreign profile must not learn existence",
+      "l4_approved": true,
+      "expected": {"ok": false, "error_code": -32006, "receipt_state": "absent"}
+    },
+    {
+      "case_id": "exec_a_unknown_id_no_oracle",
+      "actor": "alice_executor",
+      "memory_id": "mem-does-not-exist-update",
+      "expected_data_version": 1,
+      "new_content": "Agent without edit right cannot probe IDs",
+      "l4_approved": true,
+      "expected": {"ok": false, "error_code": -32001}
+    },
+    {
+      "case_id": "bob_unknown_id_no_oracle",
+      "actor": "bob_member_s2",
+      "memory_id": "mem-does-not-exist-update",
+      "expected_data_version": 1,
+      "new_content": "Shared fragment does not grant edit or ID lookup",
+      "l4_approved": false,
+      "expected": {"ok": false, "error_code": -32001}
+    }
+  ],
+  "memory_update_cas_contract_for_35": {
+    "status": "pure_decision_example_not_full_update",
+    "decision_only": true,
+    "mutates_records": false,
+    "operation_receipt_replay_implemented": false,
+    "boundaries": [
+      "no transactional apply of memory.update in this #89 stand-in",
+      "no operation_key receipt replay/conflict handling before mutation",
+      "full memory.update, receipt replay, and apply effects remain #35 runtime work",
+      "archive guard checks target record session, not only caller session"
+    ]
+  },
+  "agent_put_server_id_contract_for_35": {
+    "status": "internal_proposal_35_v090_unchanged",
+    "agent_memory_id_input": null,
+    "agent_explicit_memory_id_error": -32001,
+    "explicit_id_rejected_before_lookup": true,
+    "owner_explicit_memory_id_required": true,
+    "server_generated_id_prefix": "mem-srv-",
+    "server_generated_id_unique_within_profile": true,
+    "replay_uses_operation_key_and_returns_receipt_memory_id": true
+  },
+  "dlp_samples": {
+    "blocked_note_pan": "Synthetic test card 4242-4242-4242-4242 for local reject check",
+    "blocked_query_cvv": "look up cvv: 000 for checkout test",
+    "blocked_note_token": "Synthetic local DLP check Authorization: Bearer EXAMPLE-NOT-A-CREDENTIAL",
+    "allowed_note_filenames": "Check pan.rs and company settings before release"
+  },
+  "archive_snapshot": {
+    "archive_id": "arch-2026-12-synthetic",
+    "summary": "Synthetic cold archive snapshot for L4 tombstone test",
+    "sha256_note": "Valid archive manifest digest is computed dynamically in test_events.py to avoid hardcoded fake hashes; negative cases verify invalid hex and mismatched digests.",
+    "owner_user_id": "owner-alice",
+    "profile_id": "profile-alice",
+    "min_ts_ms": 1766480000000,
+    "max_ts_ms": 1766495000000,
+    "entries": [
+      {
+        "memory_id": "mem-proj-01",
+        "owner_user_id": "owner-alice",
+        "profile_id": "profile-alice",
+        "content": "Run architecture fitness check before merging contract changes"
+      },
+      {
+        "memory_id": "mem-proj-01-copy",
+        "owner_user_id": "owner-alice",
+        "profile_id": "profile-alice",
+        "content": "Run architecture fitness check before merging contract changes"
+      },
+      {
+        "memory_id": "mem-eve-archive-01",
+        "owner_user_id": "owner-eve",
+        "profile_id": "profile-other",
+        "content": "Foreign profile note that must not restore into alice profile"
+      },
+      {
+        "memory_id": "mem-clean-archive-01",
+        "owner_user_id": "owner-alice",
+        "profile_id": "profile-alice",
+        "content": "Historical non-deleted summary retained in archive"
+      }
+    ]
+  },
+  "ui_screen_contract": {
+    "sections": ["memory_sections", "rules_pinned", "source_disclosure", "t2_review_edit"],
+    "expected_error_codes": [-32001, -32005, -32006, -32008]
+  }
+}

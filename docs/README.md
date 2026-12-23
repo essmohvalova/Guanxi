@@ -17,11 +17,19 @@
 - [График ДРИП, Спринт-Гант и Cut-Line](process/drip-schedule-and-roadmap.md) — официальные вехи ФКН ВШЭ (Smart LMS), 10 спринтов (`S0..S5`), 5 Sync Gates и антикризисный `P0/P1/P2` Cut-Line.
 
 ### 2. Архитектура `Guanxi v3.1` (Запланировано · Freeze-Ready)
+- [Права на память](architecture/memory-access.md) и [подписки на события](architecture/wake-subscriptions.md) — спецификации #89 и #98 с проверяемыми примерами. Реальные измерения Dendrem остаются в #36.
 - [Обзор архитектуры v3.1 (7 блоков, 4 флоу, 7 швов)](architecture/guanxi-v3.1-overview.md) — единая карта системы + ссылка на доску UniDraw.
+- [Сессии и пакетные изменения](architecture/session-lifecycle.md) и [входящие после перезапуска](architecture/inbox-recovery.md) — проект для #35 с тестовыми сценариями #90, #91 и #99.
 - [Спецификация `crates/guanxi-contract` v1](architecture/contract-v1-spec.md) — 9 модулей + DLP/TOFU-шов, 3 POSIX-хелпера, `StructuredPanel` (`depth<=32/nodes<=512`), `&self` порты, JSON Schema/TS и `N-1`.
 - [OS, Tier-0 TCB, Cedar, 3-Mode Vault, DLP/TOFU и Governor](architecture/os-security-vault-governor.md) — безопасность, Keyed-`BLAKE3` EDM, Human TOFU, нативный SecUI, SLA `<50ms/<200ms/<=2s`, отказ от `05-ebpf-jev`.
+- [Доступ к ресурсам и точка исполнения полномочий (`#86`)](architecture/resource-access.md) — спецификация `#32` (`Запланировано`, без реализации в продукте): 12 ресурсов, единый путь, делегирование, обходы macOS/Linux (`#53` Win), `CapabilityDiff` и `N-1`.
+- [Классы секретов, метки и проверка без раскрытия (`#94`)](architecture/secret-handling.md) — спецификация `#32` (`Запланировано`, без реализации в продукте): 8 классов, 6 типов секретов, буфер без оракула, `DestinationTrustStore`, OTP-гонка, Mode C и тесты утечек.
 - [Оркестрация Gen-1, KV-Cache, Память Dendrem и UI](architecture/harness-memory-and-ui.md) — `BP1=1h+BP2=5m`, `guanxi cap run`, `Dendrem <=50K`, `A-MAC-Lite`/ACT-R, Tauri 2 (120/144 Гц чеклист + путь миграции Zed GPUI) и `StructuredPanel`.
+- [Обмен контекстом](architecture/context-sharing.md) и [группы агентов](architecture/agent-groups.md) — границы видимости, ответ дочернего агента и отзыв доступа (#88, #95, #96).
 - [Сеть `iroh`, Placement, Групповые квоты, Sleep Handoff и Апгрейд](architecture/mesh-sync-and-upgrades.md) — `WSS 443`/`X25519`, квоты и отзыв `<500 мс`, `LocalSingleNode`/`FleetLinearizable`, `Staged Swap`.
+- [Профиль, проект, сессия и права на результат (#78)](architecture/session-ownership.md) — модель владения, примеры выдачи и отзыва прав, совместимость с прежними клиентами.
+- [Граница отката сборки профиля, безопасного запуска и обновления приложения (#87)](architecture/profile-recovery.md) — спецификация `#32`: независимый `Stop`, выбор профиля, `builtin_safe`, 5 операций, эпохи CAS/`A → B → A`, замеры `ADR-0010` и `N−1` предложения `#35`.
+- [Автономный запуск на сутки, план и реакция на блокировку (#101)](architecture/autonomous-operation.md) — спецификация S1 (запланировано, не реализовано в `v0.9.0`): план 24 ч, матрица `L0–L4`/`effective_taint()`, 6 причин отказа, 2 ветки в тихом режиме, сверка 6 экранов с `methods.rs`, сценарий `ADR-0010` и фикстуры `fixtures/epic32/autonomy*.json`.
 - [Обзор и переиспользование (ранний baseline)](architecture/overview-and-reuse.md) — исходный документ принципов переиспользования.
 
 ### 3. RFC, ADR и реестр внешней документации
