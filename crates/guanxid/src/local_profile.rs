@@ -22,6 +22,11 @@ pub fn run_local_test_profile() -> ExitCode {
 
 #[cfg(unix)]
 mod atomic_rpc;
+#[cfg(unix)]
+mod protected_rpc;
+
+#[cfg(unix)]
+pub(crate) use protected_rpc::LocalTestConsentProof;
 
 #[cfg(unix)]
 mod imp {
@@ -54,6 +59,10 @@ mod imp {
         classify_atomic_frame, handle_atomic_frame, parse_bootstrap_v2_tail,
         AtomicBootstrapOptions, AtomicSession,
     };
+    use super::protected_rpc::{
+        classify_protected_frame, handle_protected_frame, parse_bootstrap_v3_tail,
+        ProtectedBootstrapOptions, ProtectedReadyInfo, ProtectedSession,
+    };
     use crate::authorization::{
         sha256_bytes, stage_and_validate, standard_policy_bundle_candidate,
         standard_trusted_policy_config, to_lower_hex, ActionFactsProvider, CedarAuthorizer,
@@ -79,7 +88,9 @@ mod imp {
     const BOOTSTRAP_MAGIC: &[u8; 4] = b"GXLP";
     const BOOTSTRAP_VERSION_V1: u8 = 1;
     const BOOTSTRAP_VERSION_V2: u8 = 2;
-    const MAX_BOOTSTRAP_PAYLOAD_BYTES: usize = 128;
+    const BOOTSTRAP_VERSION_V3: u8 = 3;
+    const MAX_V1_V2_BOOTSTRAP_PAYLOAD_BYTES: usize = 128;
+    const MAX_BOOTSTRAP_PAYLOAD_BYTES: usize = 160;
     const MIN_NONCE_LEN: usize = 8;
     const MAX_NONCE_LEN: usize = 32;
     const MIN_SUBJECT_LEN: usize = 4;
@@ -91,7 +102,7 @@ mod imp {
     const STREAM_CHUNK_BYTES: usize = 8 * 1024;
 
     const PROFILE_DIR_PREFIX: &str = "guanxi-local-test-profile-";
-    const PROFILE_ID_PREFIX: &str = "local-test-";
+    pub(super) const PROFILE_ID_PREFIX: &str = "local-test-";
     const PROFILE_FILE_NAME: &str = "profile.db";
     const MARKER_TABLE: &str = "_guanxi_local_test_profile";
     const MARKER_VALUE: &str = "guanxi-local-test-profile-v1";
@@ -100,8 +111,8 @@ mod imp {
     pub(super) const SYNTHETIC_GRANT_ID: &str = "local-test-grant-1";
     pub(super) const SYNTHETIC_PROJECT_ID: &str = "local-test-project";
     const SYNTHETIC_TARGET_RESOURCE: &str = "/local-test-fixture/browser-input";
-    const POLICY_ISSUER: &str = "guanxi-local-test-profile";
-    const POLICY_KEY_ID: &str = "local-test-policy-key-1";
+    pub(super) const POLICY_ISSUER: &str = "guanxi-local-test-profile";
+    pub(super) const POLICY_KEY_ID: &str = "local-test-policy-key-1";
 
     /// Fixed synthetic ActionEnvelope accepted by the only positive `policy.evaluate` path.
     pub fn fixed_synthetic_envelope() -> ActionEnvelope {
@@ -152,6 +163,7 @@ mod imp {
         mode: OpenMode,
         subject: Option<String>,
         atomic: AtomicBootstrapOptions,
+        protected: Option<ProtectedBootstrapOptions>,
     }
 
     struct DerivedProfile {
@@ -162,8 +174,8 @@ mod imp {
 
     pub(super) struct LocalPolicy {
         pub(super) authorizer: Arc<CedarAuthorizer>,
-        bundle_version: String,
-        generation: u64,
+        pub(super) bundle_version: String,
+        pub(super) generation: u64,
     }
 
     struct LocalTestResolver {
@@ -694,8 +706,14 @@ mod imp {
             return Err(fail("invalid bootstrap magic"));
         }
         let version = payload[4];
-        if version != BOOTSTRAP_VERSION_V1 && version != BOOTSTRAP_VERSION_V2 {
+        if version != BOOTSTRAP_VERSION_V1
+            && version != BOOTSTRAP_VERSION_V2
+            && version != BOOTSTRAP_VERSION_V3
+        {
             return Err(fail("unsupported bootstrap version"));
+        }
+        if version != BOOTSTRAP_VERSION_V3 && payload.len() > MAX_V1_V2_BOOTSTRAP_PAYLOAD_BYTES {
+            return Err(fail("bootstrap payload exceeds size limit"));
         }
         let mode = match payload[5] {
             0 => OpenMode::CreateNew,
@@ -728,24 +746,9 @@ mod imp {
             .checked_add(1)
             .and_then(|value| value.checked_add(subject_len))
             .ok_or_else(|| fail("invalid bootstrap subject length"))?;
-        let atomic = match version {
-            BOOTSTRAP_VERSION_V1 => {
-                if payload.len() != expected_len {
-                    return Err(fail("invalid bootstrap payload length"));
-                }
-                AtomicBootstrapOptions::disabled()
-            }
-            BOOTSTRAP_VERSION_V2 => {
-                let expected_v2 = expected_len
-                    .checked_add(3)
-                    .ok_or_else(|| fail("invalid bootstrap payload length"))?;
-                if payload.len() != expected_v2 {
-                    return Err(fail("invalid bootstrap payload length"));
-                }
-                parse_bootstrap_v2_tail(&payload[expected_len..]).map_err(fail)?
-            }
-            _ => return Err(fail("unsupported bootstrap version")),
-        };
+        if payload.len() < expected_len {
+            return Err(fail("bootstrap payload is truncated"));
+        }
         let subject_bytes = &payload[subject_len_index + 1..expected_len];
         let subject = match subject_flag {
             0 => {
@@ -773,12 +776,50 @@ mod imp {
         }
         let key = Zeroizing::new(key_bytes);
         key_bytes.zeroize();
+        let (atomic, protected) = match version {
+            BOOTSTRAP_VERSION_V1 => {
+                if payload.len() != expected_len {
+                    return Err(fail("invalid bootstrap payload length"));
+                }
+                (AtomicBootstrapOptions::disabled(), None)
+            }
+            BOOTSTRAP_VERSION_V2 => {
+                let expected_v2 = expected_len
+                    .checked_add(3)
+                    .ok_or_else(|| fail("invalid bootstrap payload length"))?;
+                if payload.len() != expected_v2 {
+                    return Err(fail("invalid bootstrap payload length"));
+                }
+                (
+                    parse_bootstrap_v2_tail(&payload[expected_len..]).map_err(fail)?,
+                    None,
+                )
+            }
+            BOOTSTRAP_VERSION_V3 => {
+                let expected_v3 = expected_len
+                    .checked_add(37)
+                    .ok_or_else(|| fail("invalid bootstrap payload length"))?;
+                if payload.len() != expected_v3 {
+                    return Err(fail("invalid bootstrap payload length"));
+                }
+                let opts = parse_bootstrap_v3_tail(
+                    &payload[expected_len..],
+                    &key,
+                    mode,
+                    subject.is_some(),
+                )
+                .map_err(fail)?;
+                (AtomicBootstrapOptions::disabled(), Some(opts))
+            }
+            _ => return Err(fail("unsupported bootstrap version")),
+        };
         Ok(Bootstrap {
             key,
             nonce,
             mode,
             subject,
             atomic,
+            protected,
         })
     }
 
@@ -1080,6 +1121,7 @@ mod imp {
         policy: &LocalPolicy,
         subject_confirmed: bool,
         atomic_enabled: bool,
+        protected: Option<&ProtectedReadyInfo>,
     ) -> String {
         let mut value = serde_json::json!({
             "status": "ready",
@@ -1093,12 +1135,34 @@ mod imp {
             "pid": std::process::id(),
             "warning": "test-only local profile; trust boundary is the inherited parent process, not production identity",
         });
-        if atomic_enabled {
-            if let Some(obj) = value.as_object_mut() {
+        if let Some(obj) = value.as_object_mut() {
+            if atomic_enabled {
                 obj.insert("atomic_enabled".to_owned(), serde_json::Value::Bool(true));
                 obj.insert(
                     "atomic_schema_version".to_owned(),
                     serde_json::json!(ATOMIC_SCHEMA_VERSION),
+                );
+            }
+            if let Some(info) = protected {
+                obj.insert(
+                    "protected_enabled".to_owned(),
+                    serde_json::Value::Bool(true),
+                );
+                obj.insert(
+                    "restore_generation_epoch".to_owned(),
+                    serde_json::json!(info.restore_generation_epoch),
+                );
+                obj.insert(
+                    "restore_mode".to_owned(),
+                    serde_json::json!(info.restore_mode),
+                );
+                obj.insert(
+                    "settlement_ready".to_owned(),
+                    serde_json::Value::Bool(false),
+                );
+                obj.insert(
+                    "pending_integration".to_owned(),
+                    serde_json::json!("dispatch_finalgate_epochlink_107"),
                 );
             }
         }
@@ -1206,6 +1270,7 @@ mod imp {
         stream: &mut UnixStream,
         engine: &LocalTestExecutor,
         mut atomic_session: Option<&mut AtomicSession>,
+        protected_session: Option<&ProtectedSession>,
     ) -> ProfileResult<()> {
         stream
             .set_write_timeout(Some(RESPONSE_WRITE_TIMEOUT))
@@ -1218,6 +1283,14 @@ mod imp {
                     if let Some(session) = atomic_session.as_deref_mut() {
                         if let Some(method) = classify_atomic_frame(&frame) {
                             if let Some(response) = handle_atomic_frame(session, method, &frame) {
+                                write_all_frame(stream, &response)?;
+                            }
+                            continue;
+                        }
+                    }
+                    if let Some(session) = protected_session {
+                        if classify_protected_frame(&frame) {
+                            if let Some(response) = handle_protected_frame(session, &frame) {
                                 write_all_frame(stream, &response)?;
                             }
                             continue;
@@ -1264,10 +1337,35 @@ mod imp {
             mode,
             subject,
             atomic,
+            protected,
         } = read_bootstrap()?;
         let paths = derive_profile_paths(&nonce)?;
         let profile = open_profile(&key, &paths, mode, &nonce)?;
         drop(key);
+        if let Some(protected_opts) = protected {
+            let (protected_session, policy, ready_info) = ProtectedSession::start(
+                profile,
+                mode,
+                &paths.dir,
+                subject.as_deref(),
+                &paths.profile_id,
+                protected_opts,
+            )?;
+            let executor = LocalTestExecutor::new(&policy, subject.as_deref(), &paths.profile_id);
+            let ready = format_ready_json(
+                &policy,
+                executor.subject_confirmed(),
+                false,
+                Some(&ready_info),
+            );
+            write_ready_line(&ready)?;
+            let serve_result =
+                serve_local_rpc(&mut stream, &executor, None, Some(&protected_session));
+            let close_result = protected_session.shutdown_drain();
+            serve_result?;
+            close_result?;
+            return Ok(());
+        }
         let policy = build_policy()?;
         let executor = LocalTestExecutor::new(&policy, subject.as_deref(), &paths.profile_id);
         if atomic.enabled {
@@ -1279,17 +1377,18 @@ mod imp {
                 &paths.profile_id,
                 atomic,
             )?;
-            let ready = format_ready_json(&policy, executor.subject_confirmed(), true);
+            let ready = format_ready_json(&policy, executor.subject_confirmed(), true, None);
             write_ready_line(&ready)?;
-            let serve_result = serve_local_rpc(&mut stream, &executor, Some(&mut atomic_session));
+            let serve_result =
+                serve_local_rpc(&mut stream, &executor, Some(&mut atomic_session), None);
             let close_result = atomic_session.shutdown_drain();
             serve_result?;
             close_result?;
             return Ok(());
         }
-        let ready = format_ready_json(&policy, executor.subject_confirmed(), false);
+        let ready = format_ready_json(&policy, executor.subject_confirmed(), false, None);
         write_ready_line(&ready)?;
-        let serve_result = serve_local_rpc(&mut stream, &executor, None);
+        let serve_result = serve_local_rpc(&mut stream, &executor, None, None);
         let close_result = profile
             .close()
             .map_err(|err| fail(format!("failed to close local test profile: {err}")));

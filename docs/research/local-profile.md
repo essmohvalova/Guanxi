@@ -1,13 +1,13 @@
-# Локальный тестовый профиль `guanxid` (`#109`, этапы 1–2)
+# Локальный тестовый профиль `guanxid` (`#109`, opt-in `v1`/`v2`/`v3`)
 
-- **Задача:** `#109 [S1 · P0]` (родитель `#32`), этапы 1 и 2.
+- **Задача:** `#109 [S1 · P0]` (родитель `#32`).
 - **Решения:** [ADR-0007](../adrs/ADR-0007-core-persistence-and-delivery.md), [ADR-0009](../adrs/ADR-0009-authority-and-profile-recovery.md).
 - **Смежные материалы:** [OS, Tier-0 TCB и Cedar](../architecture/os-security-vault-governor.md), [заметки #80](cedar-policy-80-notes.md), [заметки #85](policy-decision-85-notes.md), [хранилище #79](storage-sqlcipher-build-and-memlock.md), [версия задачи при повторе #102](atomic-replay-version.md).
-- **Область кода:** `crates/guanxid/src/local_profile.rs`, `crates/guanxid/src/local_profile/atomic_rpc.rs`, минимальные дополнения в `crates/guanxid/src/storage/atomic.rs`, процессные тесты `crates/guanxid/tests/local_profile.rs` и `crates/guanxid/tests/local_profile/*.rs`.
+- **Область кода:** `crates/guanxid/src/local_profile.rs`, `crates/guanxid/src/local_profile/atomic_rpc.rs`, `crates/guanxid/src/local_profile/protected_rpc.rs`, минимальные дополнения в `crates/guanxid/src/storage/atomic.rs` и `crates/guanxid/src/storage/trust.rs`, процессные тесты `crates/guanxid/tests/local_profile.rs` и `crates/guanxid/tests/local_profile/*.rs`.
 
 ## Границы и доверие
 
-Это **не production-режим** и не окончательная приёмка `#109`. Доверенная граница — процесс-родитель, который создаёт два наследуемых канала и передаёт синтетический bootstrap. Из этого не следует production-идентичность пользователя: подтверждённый субъект — синтетический тестовый токен из bootstrap, а не доказательство личности.
+Это **не production-режим** и не полная приёмка `#109` (в этой копии ещё нет стыка `#107` между `dispatch`, `finalgate` и `epochlink`). Доверенная граница — процесс-родитель, который создаёт два наследуемых канала и передаёт синтетический bootstrap. Из этого не следует production-идентичность пользователя: подтверждённый субъект — синтетический тестовый токен из bootstrap, а не доказательство личности.
 
 Этап 1 (`bootstrap v1`, полностью изолирован, без изменений поведения):
 
@@ -26,7 +26,7 @@
 - проверяет доверенный профиль, полномочия, `expected_task_version` и эпоху внутри SQLCipher `IMMEDIATE`-транзакции по затронутым строкам; `task.get_handoff` перепроверяет права без записи;
 - отклоняет подмену профиля, владельца, эпохи, полномочий, `deliver_events`, `object_version` и секретных полей в top-level (`-32600`) и `params` (`-32602`), а также не делает тихого отката в `MockEngine`.
 
-Отложено и **не реализуется здесь**: защищённый получатель и доставка (`#107`), платежи/бюджет/внешняя сеть (`#106`/`#107`), реальное восстановление bootstrap (`#103`–`#108`), снятие `--mock` в UI/моделях (`#41`), новые сетевые слушатели и TCP.
+Вне границ `v1`/`v2` (и **не реализуется** без `#107`): реальный транспорт доставки и settlement (`#107`), `epochlink` для `#108`, внешняя сеть и реальные платежи, снятие `--mock` в UI/моделях (`#41`), новые сетевые слушатели и TCP. Доменные механизмы `#103`–`#106` и `#108` подключаются только в отдельном opt-in режиме `bootstrap v3` (см. ниже).
 
 ## CLI и каналы
 
@@ -88,4 +88,16 @@
 - `crates/guanxid/tests/local_profile/atomic_faults.rs` — рестарт с `task.create`/`task.append_journal`/`task.get_handoff`/`operation.get_receipt` и раздельными ключами (`op_key != request_id`), сбой после `COMMIT` до ответа, сбои и `disk full` до `COMMIT` с проверкой 0 частичных строк в SQLCipher, конфликты изменённого сырого поля и смены метода, TOCTOU (смена версии и отзыв права до `COMMIT`), реальная гонка двух потоков на одном ключе через `Barrier`;
 - `crates/guanxid/tests/local_profile/atomic_negative.rs` — подмена `profile_id`/эпохи/полномочий в DTO с проверкой нетронутой БД B, отсутствующий субъект, чужой владелец, монотонный отзыв `create`/`append`/`get_handoff`, сбой Cedar с очищенной причиной в `stderr`, отсутствие отката в mock и отказ до готовности (второй владелец, неверный ключ, битая БД, v1→v2 без схемы, невалидный `bootstrap v2`), гигиена секретов/токенов в ответах, БД, Outbox и `stderr`.
 
-Все дочерние процессы и каталоги убираются RAII-guard'ами с конечными тайм-аутами. Сборку, `unit.sh`, `cargo test -p guanxid --tests`, `git diff --check` и независимое ревью выполняет диспетчер; в этой сессии проверки не запускались.
+Все дочерние процессы и каталоги убираются RAII-guard'ами с конечными тайм-аутами.
+
+## Защищённая операция (`bootstrap v3`, opt-in)
+
+Изолированный **opt-in** режим `bootstrap v3` (`crates/guanxid/src/local_profile/protected_rpc.rs`, тесты `crates/guanxid/tests/local_profile/protected_flow.rs`) сохраняет поведение `v1`, `v2`, `crates/guanxi-contract`, `rpc.rs`, CLI-флагов и `--mock`:
+
+- **Кадр `bootstrap v3`:** длина payload до `160` байт (`v1`/`v2` сохраняют прежний лимит `128`), после субъекта передаются отдельный 32-байтный синтетический HMAC-ключ (`!= 0` и `!= sqlcipher_key`), флаги `0x01` (enable), `0x02` (отзыв binding), `0x04` (отзыв grant), `0x08` (отзыв `domain.send` в `PolicyStore`), `0x10` (отозванная сборка `#108`), `0x20` (устаревший независимый якорь свежести), код сбоя (`1` = аварийный выход `86` после SQLCipher `COMMIT` и `fsync` локального приёмника до ответа), `expected_restore_epoch` (`>= 1`), и независимый якорь `(anchor_binding_version, anchor_row_seq)`.
+- **Минимальное согласие в `storage/trust.rs`:** добавлен строго закрытый `#[cfg(unix)] pub(crate) fn L4GrantConsent::for_local_test_profile`, требующий приватный по конструктору `LocalTestConsentProof` (фиксированные `local-test-*` профиль, `binding_id`, `origin`, `method`, `path_prefix`, `PersonalPii`, `OwnerLocalOnly`, `version = 1`).
+- **Реальные домены:** `storage::trust` (`#103`), `storage::grants` (`#104`), `storage::budgets` (`#105`), `storage::finalgate::FinalAdmissionService` (`#106`), `storage::restore` (`#108`) с 7-компонентными каноническими артефактами в `<profile_dir>/restore-objects/<profile_id>` и фиксированным немаршрутизируемым origin `https://local-test.example` (`receiver.jsonl`, `0600`, `O_NOFOLLOW`).
+- **Инварианты `OpenExisting` и разбора bootstrap:** перед `restore::boot_begin_tx` выполняется предпроверка через `restore::load_confirmed_tx`: если профиль уже в подтверждённом валидном состоянии `#108`, отказ из-за флагов отзыва при `subject = None`, несовпадения `expected_restore_epoch`, ошибки ключа/контекста или неверного `HMAC` откатывается до `boot_begin_tx` и не сжигает бюджет попыток загрузки; при `revoked_build`, `Protected`, повреждённых артефактах или неподтверждённой загрузке выполнение переходит в `boot_begin_tx` (отдельная транзакция), сохраняя переход `revoked_build` → `Protected` (`generation_epoch = 2`, `admission_open = 0`, `last_reason = "revoked_build"`). Открытие без субъекта (`subject = None`) при успехе публикует реальные `restore_generation_epoch`/`restore_mode` при `subject_confirmed: false`, `service: None`, `channel: None` и `evaluator: None`. В `parse_bootstrap` проверяется `payload.len() < expected_len` до среза субъекта (ошибка усечённого кадра вместо panic).
+- **Проверки отказов в `protected_flow.rs`:** отзыв гранта (`profile`) и отзыв привязки (`s3rvb`) разведены по разным профилям; в процессе, выполнившем `submit_control_revoke_binding`, барьер `ControlRevocationBarrier` (`finalgate.rs`) возвращает `POLICY_DENIED` (`reason: "revoked"`), а после перезапуска со старым якорем `trust::verify_domain_binding_record` возвращает `POLICY_DENIED` (`reason: "hmac_or_binding_invalid"`). Фиксируются реальные версии записей, `post_commit_held: false`, `0` резервов и пустой приёмник.
+- **Граница реализации без `#107`:** в этой копии нет стыка `storage::dispatch` с `finalgate` и `epochlink`, поэтому второй `DispatchGuard` и обходной settlement не добавлялись. Внутренний метод `local_test.protected.submit` возвращает `reservation_state: "possible_send"` и `settlement_status: "pending_dispatch_integration_107"`; повтор того же `operation_key` после сбоя и рестарта отклоняется с `FENCING_CONFLICT` (`already_marked_reconciliation_required`) и даёт `1` запись приёмника и `1` резерв (`spent = 0`, `1` запись `atomic_outbox` только от `#103` `domain_trust.binding_changed`). Новых замеров производительности или задержек в этом документе нет.
+- **Остаётся до слияния `#107`:** подключение `DispatchGuard` к `finalgate`/`budgets`, `epochlink` для `#108`, сквозной перевод `possible_send` → `acked`/`settled` через `dispatch::settle_ack_tx` и проверка `1` Outbox-записи доставки на команду с доставкой (и `0` без доставки) в одном процессе.

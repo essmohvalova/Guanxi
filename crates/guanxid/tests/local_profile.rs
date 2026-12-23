@@ -697,7 +697,10 @@ fn unavailable_wrong_key_and_corruption_fail_before_ready() {
     assert!(status.success());
 
     let wrong_key = synthetic_key("wrong", &profile.nonce);
-    assert_ne!(wrong_key, profile.key);
+    assert!(
+        wrong_key != profile.key,
+        "synthetic wrong key must differ from profile key"
+    );
     let mut wrong = spawn_profile(&profile, &wrong_key, true, Some(SUBJECT));
     assert_ready_failure(&mut wrong, EXIT_TIMEOUT);
     drop(wrong);
@@ -909,3 +912,5 @@ mod atomic_common;
 mod atomic_faults;
 #[path = "local_profile/atomic_negative.rs"]
 mod atomic_negative;
+#[path = "local_profile/protected_flow.rs"]
+mod protected_flow;

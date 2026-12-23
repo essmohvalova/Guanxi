@@ -290,6 +290,25 @@ impl L4GrantConsent {
         Ok(())
     }
 
+    #[cfg(unix)]
+    pub(crate) fn for_local_test_profile(
+        proof: &crate::local_profile::LocalTestConsentProof,
+        binding: &DomainTrustBinding,
+        approval_id: &str,
+        decided_at_ms: u64,
+    ) -> Result<Self, StorageError> {
+        let (owner_id, profile_id, version) = proof.verified_scope(binding)?;
+        let action_sha256 = grant_consent_action_sha256(owner_id, profile_id, version, binding)?;
+        Ok(Self {
+            approval_id: approval_id.to_owned(),
+            action_sha256,
+            recovery_id: None,
+            trust_level: TrustLevel::L4,
+            approved: true,
+            decided_at_ms,
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn synthetic_for_test(
         owner_id: &str,
