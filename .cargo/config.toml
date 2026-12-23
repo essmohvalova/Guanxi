@@ -1,0 +1,5 @@
+# Cargo reads this file upward from CWD; run cargo from inside the repo root
+# and run `cargo clean -p libsqlite3-sys` before re-verifying cached builds.
+# `force = true` is intentional so external LIBSQLITE3_FLAGS cannot silently drop -DOMIT_MEMLOCK.
+[env]
+LIBSQLITE3_FLAGS = { value = "-DOMIT_MEMLOCK", force = true }

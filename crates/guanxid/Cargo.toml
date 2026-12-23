@@ -11,6 +11,7 @@ libc = "0.2"
 cedar-policy = "=4.16.0"
 guanxi-contract = { path = "../guanxi-contract" }
 hmac = "0.12"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled-sqlcipher-vendored-openssl"] }
 serde = "1.0"
 serde_json = "1.0"
 sha2 = "0.10"

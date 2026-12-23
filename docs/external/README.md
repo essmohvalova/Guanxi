@@ -11,7 +11,7 @@
 | `serde` + `serde_json` + `schemars` | MVP (`P0`) | `serde 1.0.x` + `schemars 1.2.x` (Draft 2020-12) | [serde-schemars.md](serde-schemars.md) | https://serde.rs · https://graham.cool/schemars |
 | `tokio` + `libc` (IPC runtime) | MVP (`P0`) | `tokio 1.x` (без `io-std`) + `libc 0.2.x` (Unix) | [tokio-libc.md](tokio-libc.md) | https://docs.rs/tokio · https://docs.rs/libc |
 | `iroh` P2P Mesh | MVP (`P0`) | `v1.7.x` (Rust) | [iroh.md](iroh.md) | https://www.iroh.computer |
-| SQLCipher + `sqlite-vec` | MVP (`P0`) | `sqlite-vec v0.1.9` | [sqlcipher-sqlite-vec.md](sqlcipher-sqlite-vec.md) | https://github.com/asg017/sqlite-vec |
+| SQLCipher + `sqlite-vec` | MVP (`P0`) | `SQLCipher 4.21.0` (`SQLite 3.54.1`, `rusqlite 0.44.0`, `openssl-src 400.1.0+4.1.0`, `zeroize 1.9.2`) · `sqlite-vec v0.1.9` (`#36`) | [sqlcipher-sqlite-vec.md](sqlcipher-sqlite-vec.md) | https://www.zetetic.net/sqlcipher/sqlcipher-api/ · https://github.com/asg017/sqlite-vec |
 | DuckDB + Parquet | MVP (`P0`) | `DuckDB 2.0 LTS` | [duckdb-parquet.md](duckdb-parquet.md) | https://duckdb.org |
 | Tauri 2 + AG-UI (+ GPUI `v2+`) | MVP (`P0/P1`) | `Tauri v2` + React 19 (`gpui v0.3` `v2+`) | [tauri-ag-ui.md](tauri-ag-ui.md) | https://v2.tauri.app · https://docs.ag-ui.com · https://gpui.rs |
 | Inspect AI + Terminal-Bench | MVP (`P0`) | `TB 4.1` + `SWE-bench Live` | [inspect-ai-terminal-bench.md](inspect-ai-terminal-bench.md) | https://inspect.aisi.org.uk · https://www.tbench.ai |
