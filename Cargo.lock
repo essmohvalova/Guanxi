@@ -493,6 +493,7 @@ dependencies = [
 name = "guanxid"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "cedar-policy",
  "guanxi-contract",
  "hmac",
