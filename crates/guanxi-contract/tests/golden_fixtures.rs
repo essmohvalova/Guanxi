@@ -1072,7 +1072,7 @@ fn n_minus_1_compat_fixture_ignores_unknown_fields_and_fills_defaults() {
                 let parsed: rpc::VersionCapabilitiesResponse = read_compat(case);
                 assert!(parsed.capabilities.is_empty());
                 assert!(!parsed.supports_rpc_replay_v1());
-                assert!(!parsed.allows_idempotent_replay_send());
+                assert!(!parsed.allows_idempotent_replay_send("task.create", true));
             }
             "n_minus_1_idempotent_rpc_request_legacy_without_key" => {
                 let parsed: rpc::IdempotentRpcRequest = read_compat(case);

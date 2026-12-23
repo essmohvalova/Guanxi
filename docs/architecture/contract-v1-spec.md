@@ -35,7 +35,7 @@
 
 - Сохранены `CONTRACT_VERSION = "0.9.0"`, 9 `CONTRACT_PORTS`, 8 трейтов `ports.rs`, 21-вариантный `RpcMethod`, существующие DTO (`TaskSpec`, `TaskJournalEntry`, `RpcRequest`, `VersionResponse`) и `fixtures/golden/contract_v0_1_smoke.json`.
 - Вместо правки `VersionResponse` (ломавшей бы литерал в `guanxid`) добавлен `VersionCapabilitiesResponse` с `#[serde(default)] capabilities: Vec<String>` и флагом `rpc_replay_v1`. Вместо 22-го варианта `RpcMethod` добавлена константа `OPERATION_GET_RECEIPT_METHOD = "operation.get_receipt"` и отдельный трейт `OperationReceiptPort`.
-- Старые серверы `v0.9.0` не отклоняют неизвестные поля (`N-1`), поэтому без проверки `capabilities` содержащего `rpc_replay_v1` клиент **не** отправляет мутирующую команду с расчётом на дедупликацию и не повторяет её при неизвестном исходе.
+- Старые серверы `v0.9.0` не отклоняют неизвестные поля (`N-1`), поэтому клиентский гейт `VersionCapabilitiesResponse::allows_idempotent_replay_send(method, client_opt_in)` разрешает отправку мутирующей команды с расчётом на дедупликацию **только** при одновременном выполнении трёх условий: явный opt-in клиента (`client_opt_in == true`), точная capability `rpc_replay_v1` через `supports_rpc_replay_v1()` и точное имя метода в белом списке только `task.create` и `task.append_journal`. Все остальные методы, включая неизвестные, похожие (near-miss) и `operation.get_receipt` (отдельное чтение квитанции), строго запрещены. Гейт **не** разрешает слепой повтор после неопределённого исхода: исход сначала устанавливается через `operation.get_receipt`, а повтор допустим только по правилам §3.3.
 
 ### 3.2. Ключ, параметры и область уникальности
 
