@@ -2143,25 +2143,37 @@ async fn broken_local_channel_after_commit_replays_saved_receipt() {
     };
     let request_bytes =
         append_frame(json!(10), OP_KEY, &entry_file(TASK_ID, "j-1", 1), Some(1)).into_bytes();
-    // Local in-memory pair created before dispatch; the request frame is sent and read back.
+    // Local pair: client (`local_reader`) sends the request and server (`local_writer`) replies.
     #[cfg(unix)]
     let (mut local_writer, mut local_reader) =
         tokio::net::UnixStream::pair().expect("unix stream pair");
     #[cfg(not(unix))]
     let (mut local_writer, mut local_reader) = duplex(request_bytes.len() + 64);
-    local_writer
+    local_reader
         .write_all(&request_bytes)
         .await
         .expect("send request frame");
     let mut received = vec![0u8; request_bytes.len()];
-    local_reader
+    local_writer
         .read_exact(&mut received)
         .await
         .expect("read request frame");
     assert_eq!(received, request_bytes);
     let (response, response_bytes) = stage_and_dispatch_bytes(&executor, &pid, &received);
     assert_eq!(response["result"]["task_id"], TASK_ID);
-    // Local in-memory pair only: peer is closed after COMMIT before the reply is sent.
+    // Parallel child spawns can duplicate the client fd before exec, so drop alone may leave the
+    // socket open; SHUT_RDWR closes the client receive half deterministically after COMMIT.
+    #[cfg(unix)]
+    {
+        let std_reader: std::os::unix::net::UnixStream = local_reader
+            .into_std()
+            .expect("convert client unix stream to std");
+        std_reader
+            .shutdown(std::net::Shutdown::Both)
+            .expect("shutdown client unix stream");
+        drop(std_reader);
+    }
+    #[cfg(not(unix))]
     drop(local_reader);
     assert!(local_writer.write_all(&response_bytes).await.is_err());
     drop(local_writer);
