@@ -759,6 +759,17 @@ mod tests {
         t_control > 0 && u128::from(t_core) * 100 <= u128::from(t_control) * 105
     }
 
+    #[test]
+    fn paired_digest_requires_full_sha256_match() {
+        let payload = vec![0x5au8; 8192];
+        let expected = sha256_bytes(&payload);
+        assert!(digest_matches_expected(&payload, &expected));
+        let mut mutated = payload.clone();
+        mutated[0] ^= 0x01;
+        assert_eq!(mutated.len(), 8192);
+        assert!(!digest_matches_expected(&mutated, &expected));
+    }
+
     fn scheduled_count(duration_ns: u64, rps: u64) -> u64 {
         let mut k = 0u64;
         while let Some(offset) = soak_schedule_offset_ns(k, rps) {
@@ -2976,6 +2987,10 @@ fn run_shared_vs_per_worker(
     writer.write_series(&rec)
 }
 
+fn digest_matches_expected(bytes: &[u8], expected: &[u8; 32]) -> bool {
+    sha256_bytes(bytes) == *expected
+}
+
 fn run_paired_overhead(
     writer: &mut ArtifactWriter,
     series_id: &str,
@@ -3004,6 +3019,7 @@ fn run_paired_overhead(
     fs::create_dir_all(&base_dir).map_err(|e| format!("create paired temp dir: {e}"))?;
     let target = base_dir.join("payload.bin");
     let payload = vec![0x5au8; 8192];
+    let expected_digest = sha256_bytes(&payload);
     fs::write(&target, &payload).map_err(|e| format!("write paired payload: {e}"))?;
 
     let store = Arc::new(PolicyStore::new_in_memory());
@@ -3050,8 +3066,7 @@ fn run_paired_overhead(
     // Deterministic synthetic useful work unit (SHA-256 over 8 KiB file read + digest check).
     let do_control_work = || -> bool {
         if let Ok(bytes) = fs::read(&target) {
-            let d = sha256_bytes(&bytes);
-            return d[0] != 0xff || d[1] != 0xff;
+            return digest_matches_expected(&bytes, &expected_digest);
         }
         false
     };
@@ -3061,10 +3076,7 @@ fn run_paired_overhead(
         let exec_ok = if d.outcome.allow_execution {
             d.verified_target
                 .and_then(|vt| vt.read_all().ok())
-                .map(|bytes| {
-                    let dig = sha256_bytes(&bytes);
-                    dig[0] != 0xff || dig[1] != 0xff
-                })
+                .map(|bytes| digest_matches_expected(&bytes, &expected_digest))
                 .unwrap_or(false)
         } else {
             false
