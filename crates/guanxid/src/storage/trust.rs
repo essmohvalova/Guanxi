@@ -50,6 +50,9 @@ use super::atomic::{
 };
 use super::{OperationKey, ProfileId, SqlRow, SqlValue, StorageError, StorageTx};
 
+#[cfg(target_os = "macos")]
+pub mod macos;
+
 type HmacSha256 = Hmac<Sha256>;
 
 const REDACTED: &str = "[REDACTED]";
