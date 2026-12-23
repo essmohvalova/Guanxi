@@ -572,7 +572,7 @@ pub(crate) fn admit_in_tx(
     #[cfg(test)]
     hit_fault(fault_hook, FinalAdmissionFaultPoint::AfterCedarAdmit)?;
 
-    // 5. Build TrustedBudgetContext from admitted.chain_limits() and chain_sha256().
+    // 5. Bind TrustedBudgetContext to the admitted #104 grant chain via budgets::bind_admitted_grant.
     let budget_ctx =
         build_trusted_budget_context(request, &binding_rec.binding, &admitted).map_err(deny_err)?;
 
