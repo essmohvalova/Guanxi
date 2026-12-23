@@ -35,6 +35,8 @@ pub(crate) struct OwnerGuard {
     canonical_path: PathBuf,
     #[cfg(unix)]
     inode: Option<(u64, u64)>,
+    #[cfg(unix)]
+    owner_pid: libc::pid_t,
     _lock_file: File,
 }
 
@@ -87,6 +89,8 @@ impl OwnerGuard {
             canonical_path,
             #[cfg(unix)]
             inode: existing_inode,
+            #[cfg(unix)]
+            owner_pid: current_pid(),
             _lock_file: lock_file,
         })
     }
@@ -105,12 +109,44 @@ impl OwnerGuard {
 
 impl Drop for OwnerGuard {
     fn drop(&mut self) {
+        // On Unix `flock` locks are attached to the open file description. Merely closing this
+        // descriptor does not release the lock if a duplicate (for example, inherited across
+        // fork before exec) is still open, so explicitly unlock. Only the acquiring PID may
+        // unlock; an inherited duplicate in another PID must not clear the parent's lock.
+        #[cfg(unix)]
+        if self.owner_pid == current_pid() {
+            unlock_os_lock(&self._lock_file);
+        }
         release_registry_slots(
             &self.profile_id,
             &self.canonical_path,
             #[cfg(unix)]
             self.inode,
         );
+    }
+}
+
+#[cfg(unix)]
+fn current_pid() -> libc::pid_t {
+    // SAFETY: `getpid()` takes no pointers and cannot fail.
+    unsafe { libc::getpid() }
+}
+
+/// Best-effort explicit unlock that never panics and retries on `EINTR`.
+#[cfg(unix)]
+fn unlock_os_lock(file: &File) {
+    loop {
+        // SAFETY: `file` owns a valid open file descriptor for the duration of this call.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        if rc == 0 {
+            return;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        // Drop must not panic; the descriptor still closes normally afterwards.
+        return;
     }
 }
 
@@ -343,5 +379,98 @@ fn acquire_os_lock(lock_path: &Path) -> Result<File, StorageError> {
             "lock profile file: {}",
             err.kind()
         ))),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct PrivateTestDir {
+        path: PathBuf,
+    }
+
+    impl PrivateTestDir {
+        fn new(tag: &str) -> Self {
+            let base = std::env::temp_dir();
+            for _ in 0..64 {
+                let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+                let dir = base.join(format!("gx-guard-{}-{seq}-{tag}", std::process::id()));
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(&dir) {
+                    Ok(()) => return Self { path: dir },
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("create private test dir: {}", err.kind()),
+                }
+            }
+            panic!("exhausted private test dir attempts for {tag}");
+        }
+    }
+
+    impl Drop for PrivateTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn explicit_unlock_releases_flock_while_duplicate_fd_is_open() {
+        let tmp = PrivateTestDir::new("dup-flock");
+        let lock_path = tmp.path.join(".test.db.gxlock");
+        let canonical = tmp.path.join("test.db");
+
+        let guard = OwnerGuard::acquire(
+            &ProfileId::new("prof-guard-test").expect("profile id"),
+            canonical,
+            None,
+        )
+        .expect("acquire owner guard");
+        let duplicate = guard._lock_file.try_clone().expect("clone lock descriptor");
+
+        assert_eq!(
+            acquire_os_lock(&lock_path).expect_err("second lock must fail while guard is alive"),
+            StorageError::AlreadyOwned
+        );
+
+        drop(guard);
+        // The duplicate descriptor is still open, but explicit LOCK_UN released the shared
+        // open file description immediately.
+        let reacquired = acquire_os_lock(&lock_path)
+            .expect("lock must be acquirable right after guard Drop while duplicate lives");
+        drop(reacquired);
+        drop(duplicate);
+    }
+
+    #[test]
+    fn foreign_pid_copy_drop_does_not_release_parent_lock() {
+        let tmp = PrivateTestDir::new("foreign-pid");
+        let lock_path = tmp.path.join(".test.db.gxlock");
+        let owner_file = acquire_os_lock(&lock_path).expect("acquire original lock");
+        let duplicate = owner_file.try_clone().expect("clone lock descriptor");
+
+        let pid = current_pid();
+        let foreign_pid = if pid == i32::MAX { pid - 1 } else { pid + 1 };
+        assert_ne!(foreign_pid, current_pid());
+
+        let foreign_copy = OwnerGuard {
+            profile_id: "prof-guard-foreign-copy".to_owned(),
+            canonical_path: tmp.path.join("foreign-copy.db"),
+            inode: None,
+            owner_pid: foreign_pid,
+            _lock_file: duplicate,
+        };
+        drop(foreign_copy);
+
+        assert_eq!(
+            acquire_os_lock(&lock_path).expect_err("foreign PID Drop must not release parent lock"),
+            StorageError::AlreadyOwned
+        );
+        drop(owner_file);
+        let after_release = acquire_os_lock(&lock_path).expect("parent close releases lock");
+        drop(after_release);
     }
 }
