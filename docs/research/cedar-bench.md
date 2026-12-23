@@ -2,7 +2,7 @@
 
 Инструмент `crates/guanxid/examples/cedar_bench/` и независимый Python-верификатор `bench/cedar_verify.py` измеряют и проверяют бюджет времени `cedar-policy = "=4.16.0"` и адаптера `#85` (`PolicyStore`, `CedarAuthorizer`, `DecisionPolicyEvaluator`, `AuditSink`, `PolicyOutcomeCode`) без моделей, сети, внешних эффектов и `MockEngine`.
 
-> **Статус:** реализация и верификатор подготовлены; прогоны на целевом оборудовании выполняются отдельно. Предварительные цифры до интеграции описаны в [#93](https://github.com/essmohvalova/Guanxi/issues/93) и [ADR-0010](../adrs/ADR-0010-runtime-measurement-and-c7.md) и **не** переносятся на незавершённые профили.
+> **[Первый полный замер на Mac](cedar93-results.md)** выявил пять превышений. Приёмка остаётся открытой.
 
 ## Границы таймеров (монотонные, наносекунды)
 
