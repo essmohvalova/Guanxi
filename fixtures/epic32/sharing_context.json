@@ -1,0 +1,517 @@
+{
+  "meta": {
+    "contract_version": "0.9.0",
+    "issue": 88,
+    "priority": "P0",
+    "status": "design_fixture_synthetic",
+    "proposal_target": "issue_35_additive_n_minus_1",
+    "notes": "Synthetic examples only. Not live wire DTOs in v0.9.0; no secrets or real credentials."
+  },
+  "boundary_matrix": [
+    {
+      "boundary": "same_session",
+      "actor_kind": "human",
+      "source_visibility": "personal",
+      "can_expand": "owner",
+      "expansion_basis": "authenticated_owner_channel",
+      "auto_inherits_session": false
+    },
+    {
+      "boundary": "same_session",
+      "actor_kind": "orchestrator",
+      "source_visibility": "personal",
+      "can_expand": "owner",
+      "expansion_basis": "session_grant_with_revision",
+      "auto_inherits_session": false
+    },
+    {
+      "boundary": "same_session",
+      "actor_kind": "subagent",
+      "source_visibility": "delegated_to_child",
+      "can_expand": "owner_or_attenuating_parent",
+      "expansion_basis": "task_scoped_subgrant_no_escalation",
+      "auto_inherits_session": false
+    },
+    {
+      "boundary": "sibling_session_same_project",
+      "actor_kind": "human",
+      "source_visibility": "project_restricted",
+      "can_expand": "owner",
+      "expansion_basis": "explicit_share_grant_per_session",
+      "auto_inherits_session": false
+    },
+    {
+      "boundary": "sibling_session_same_project",
+      "actor_kind": "orchestrator",
+      "source_visibility": "project_restricted",
+      "can_expand": "owner",
+      "expansion_basis": "explicit_share_grant_with_fields",
+      "auto_inherits_session": false
+    },
+    {
+      "boundary": "sibling_session_same_project",
+      "actor_kind": "subagent",
+      "source_visibility": "project_restricted",
+      "can_expand": "owner_or_attenuating_parent",
+      "expansion_basis": "explicit_snapshot_or_narrow_subgrant",
+      "auto_inherits_session": false
+    },
+    {
+      "boundary": "different_project",
+      "actor_kind": "human",
+      "source_visibility": "personal_or_project_restricted",
+      "can_expand": "owner",
+      "expansion_basis": "cross_project_explicit_share_grant",
+      "auto_inherits_session": false
+    },
+    {
+      "boundary": "different_project",
+      "actor_kind": "orchestrator",
+      "source_visibility": "personal_or_project_restricted",
+      "can_expand": "owner",
+      "expansion_basis": "cross_project_snapshot_only_by_default",
+      "auto_inherits_session": false
+    },
+    {
+      "boundary": "different_project",
+      "actor_kind": "subagent",
+      "source_visibility": "personal_or_project_restricted",
+      "can_expand": "owner",
+      "expansion_basis": "new_share_grant_after_preview",
+      "auto_inherits_session": false
+    },
+    {
+      "boundary": "different_profile",
+      "actor_kind": "human",
+      "source_visibility": "personal",
+      "can_expand": "source_profile_owner",
+      "expansion_basis": "explicit_export_snapshot_only",
+      "auto_inherits_session": false
+    },
+    {
+      "boundary": "different_profile",
+      "actor_kind": "orchestrator",
+      "source_visibility": "personal",
+      "can_expand": "source_profile_owner",
+      "expansion_basis": "explicit_sanitized_snapshot",
+      "auto_inherits_session": false
+    },
+    {
+      "boundary": "different_profile",
+      "actor_kind": "subagent",
+      "source_visibility": "personal",
+      "can_expand": "source_profile_owner",
+      "expansion_basis": "explicit_sanitized_snapshot",
+      "auto_inherits_session": false
+    },
+    {
+      "boundary": "different_node",
+      "actor_kind": "human",
+      "source_visibility": "personal_or_project_restricted",
+      "can_expand": "source_owner_and_recipient_policy",
+      "expansion_basis": "explicit_share_grant_not_node_trust",
+      "auto_inherits_session": false
+    },
+    {
+      "boundary": "different_node",
+      "actor_kind": "orchestrator",
+      "source_visibility": "personal_or_project_restricted",
+      "can_expand": "source_owner_and_recipient_policy",
+      "expansion_basis": "explicit_share_grant_owner_scoped_key",
+      "auto_inherits_session": false
+    },
+    {
+      "boundary": "different_node",
+      "actor_kind": "subagent",
+      "source_visibility": "personal_or_project_restricted",
+      "can_expand": "source_owner_and_recipient_policy",
+      "expansion_basis": "attenuated_remote_grant_with_live_recheck",
+      "auto_inherits_session": false
+    }
+  ],
+  "modes": {
+    "static_sanitized_snapshot": {
+      "default": true,
+      "retractable_after_export": false,
+      "rechecks_each_read": false,
+      "allows_future_events": false
+    },
+    "pinned_version_ref": {
+      "default": false,
+      "retractable_after_export": true,
+      "rechecks_each_read": true,
+      "allows_future_events": false
+    },
+    "live_grant": {
+      "default": false,
+      "retractable_after_export": true,
+      "rechecks_each_read": true,
+      "allows_future_events": true
+    }
+  },
+  "sample_log": [
+    {
+      "record_id": "rec-open-0959",
+      "ts": "2026-12-22T09:59:59Z",
+      "kind": "message",
+      "visibility": "shared_review",
+      "data_version": 1,
+      "verified_outcome": null,
+      "contains_secret": false,
+      "memory_tier": null,
+      "summary_text": "Pre-window draft check before 10:00.",
+      "restrictions": ["window_bound", "no_forward"]
+    },
+    {
+      "record_id": "rec-open-1030",
+      "ts": "2026-12-22T10:30:00Z",
+      "kind": "message",
+      "visibility": "shared_review",
+      "data_version": 2,
+      "verified_outcome": null,
+      "contains_secret": false,
+      "memory_tier": null,
+      "summary_text": "Table v2 prepared for review.",
+      "restrictions": ["no_forward", "cite_source_ref"]
+    },
+    {
+      "record_id": "rec-private-1040",
+      "ts": "2026-12-22T10:40:00Z",
+      "kind": "attachment",
+      "visibility": "personal",
+      "data_version": 1,
+      "verified_outcome": null,
+      "contains_secret": true,
+      "memory_tier": null,
+      "summary_text": "Private attachment containing SYNTH_TOKEN_DEMO_001.",
+      "restrictions": ["owner_only", "no_llm", "no_export"]
+    },
+    {
+      "record_id": "rec-t2prop-1045",
+      "ts": "2026-12-22T10:45:00Z",
+      "kind": "memory",
+      "visibility": "personal",
+      "data_version": 1,
+      "verified_outcome": null,
+      "contains_secret": false,
+      "memory_tier": "T2_PROPOSED",
+      "summary_text": "Unconfirmed hypothesis: reviewer prefers CSV.",
+      "restrictions": ["quarantined_no_prompt"]
+    },
+    {
+      "record_id": "rec-tool-1100",
+      "ts": "2026-12-22T11:00:00Z",
+      "kind": "tool_call",
+      "visibility": "shared_review",
+      "data_version": 2,
+      "verified_outcome": "pass",
+      "contains_secret": false,
+      "memory_tier": null,
+      "tool_name": "table.verify_checksum",
+      "tool_status": "ok",
+      "sanitized_args": {"table_ref": "artifact://table-v2", "mode": "strict"},
+      "sanitized_output": {"rows_checked": 120, "mismatch_count": 0},
+      "secret_args_canary": "SYNTH_SECRET_ARG_CANARY",
+      "handoff_envelope": {"task_id": "task-88-1", "from_cycle": 1, "to_cycle": 2},
+      "agui_stream": {"event_type": "agent_action_logged", "seq": 42},
+      "summary_text": "Checksum verification passed on table v2.",
+      "restrictions": ["no_forward", "no_replay"]
+    },
+    {
+      "record_id": "rec-edge-1200",
+      "ts": "2026-12-22T12:00:00Z",
+      "kind": "message",
+      "visibility": "shared_review",
+      "data_version": 3,
+      "verified_outcome": "pass",
+      "contains_secret": false,
+      "memory_tier": null,
+      "summary_text": "Exact end boundary record at 12:00:00Z.",
+      "restrictions": ["window_bound"]
+    },
+    {
+      "record_id": "rec-today-1030",
+      "ts": "2026-12-23T10:30:00Z",
+      "kind": "message",
+      "visibility": "shared_review",
+      "data_version": 4,
+      "verified_outcome": "pass",
+      "contains_secret": false,
+      "memory_tier": null,
+      "summary_text": "Today's follow-up event hidden from yesterday's window.",
+      "restrictions": ["window_bound"]
+    }
+  ],
+  "window": {
+    "start_inclusive": "2026-12-22T10:00:00Z",
+    "end_exclusive": "2026-12-22T12:00:00Z",
+    "probes": [
+      {"ts": "2026-12-22T09:59:59Z", "expected_allowed": false, "reason": "before_window_start"},
+      {"ts": "2026-12-22T11:00:00Z", "expected_allowed": true, "reason": "inside_window"},
+      {"ts": "2026-12-22T12:00:00Z", "expected_allowed": false, "reason": "at_exclusive_window_end"},
+      {"ts": "2026-12-23T10:30:00Z", "expected_allowed": false, "reason": "outside_window_today"}
+    ]
+  },
+  "grants": {
+    "owner": {
+      "subject_id": "user-owner",
+      "owner_subject_id": "user-owner",
+      "owner_profile_id": "prof-a",
+      "profile_id": "prof-a",
+      "scope_id": "sess-s1",
+      "session_revision": 1,
+      "grant_revision": 1,
+      "allowed_actions": [
+        "read_messages",
+        "read_summary",
+        "read_artifact",
+        "tool_name_status",
+        "tool_args",
+        "tool_output",
+        "use_in_llm",
+        "write_memory",
+        "execute_tool",
+        "approve_action",
+        "forward",
+        "export"
+      ],
+      "allow_raw_handoff": false,
+      "allow_raw_agui": false,
+      "supports_mandatory_restrictions": true
+    },
+    "snapshot": {
+      "subject_id": "user-reviewer",
+      "owner_subject_id": "user-owner",
+      "owner_profile_id": "prof-a",
+      "profile_id": "prof-b",
+      "scope_id": "share-88-snap",
+      "session_revision": 1,
+      "grant_revision": 1,
+      "mode": "static_sanitized_snapshot",
+      "purpose": "review_table_v2_snapshot_10_to_12",
+      "max_data_version": 2,
+      "expires_at": "2026-12-22T23:59:59Z",
+      "window_start": "2026-12-22T10:00:00Z",
+      "window_end": "2026-12-22T12:00:00Z",
+      "allow_live_tail": false,
+      "allowed_actions": ["read_messages", "read_summary", "tool_name_status"],
+      "allow_raw_handoff": false,
+      "allow_raw_agui": false,
+      "supports_mandatory_restrictions": true
+    },
+    "observer": {
+      "subject_id": "user-reviewer",
+      "owner_subject_id": "user-owner",
+      "owner_profile_id": "prof-a",
+      "profile_id": "prof-b",
+      "scope_id": "share-88-obs",
+      "session_revision": 1,
+      "grant_revision": 1,
+      "mode": "pinned_version_ref",
+      "purpose": "review_table_v2_window_10_to_12",
+      "max_data_version": 2,
+      "expires_at": "2026-12-22T23:59:59Z",
+      "window_start": "2026-12-22T10:00:00Z",
+      "window_end": "2026-12-22T12:00:00Z",
+      "allow_live_tail": false,
+      "allowed_actions": ["read_messages", "read_summary", "tool_name_status"],
+      "allow_raw_handoff": false,
+      "allow_raw_agui": false,
+      "supports_mandatory_restrictions": true
+    },
+    "observer_live": {
+      "subject_id": "user-reviewer",
+      "owner_subject_id": "user-owner",
+      "owner_profile_id": "prof-a",
+      "profile_id": "prof-b",
+      "scope_id": "share-88-obs-live",
+      "session_revision": 1,
+      "grant_revision": 1,
+      "mode": "live_grant",
+      "purpose": "review_table_v2_and_new_checks_today",
+      "max_data_version": 2,
+      "expires_at": "2026-12-22T23:59:59Z",
+      "window_start": "2026-12-22T10:00:00Z",
+      "window_end": "2026-12-22T12:00:00Z",
+      "allow_live_tail": true,
+      "live_from_ts": "2026-12-22T12:00:01Z",
+      "start_seq": 20,
+      "audience_digest": "aud-reviewer-only-v1",
+      "allowed_actions": ["read_messages", "read_summary", "tool_name_status"],
+      "allow_raw_handoff": false,
+      "allow_raw_agui": false,
+      "supports_mandatory_restrictions": true
+    },
+    "executor": {
+      "subject_id": "agent-exec-1",
+      "owner_subject_id": "user-owner",
+      "owner_profile_id": "prof-a",
+      "profile_id": "prof-a",
+      "scope_id": "task-88-1",
+      "session_revision": 1,
+      "grant_revision": 1,
+      "mode": "pinned_version_ref",
+      "purpose": "verify_table_v2",
+      "max_data_version": 2,
+      "expires_at": "2026-12-22T18:00:00Z",
+      "window_start": "2026-12-22T10:00:00Z",
+      "window_end": "2026-12-22T12:00:00Z",
+      "allow_live_tail": false,
+      "allowed_actions": [
+        "read_messages",
+        "read_artifact",
+        "tool_name_status",
+        "tool_args",
+        "tool_output",
+        "use_in_llm",
+        "execute_tool"
+      ],
+      "allow_raw_handoff": false,
+      "allow_raw_agui": false,
+      "supports_mandatory_restrictions": true
+    }
+  },
+  "compaction_expected": {
+    "included_record_ids": ["rec-open-1030", "rec-tool-1100"],
+    "excluded_record_ids": [
+      "rec-open-0959",
+      "rec-private-1040",
+      "rec-t2prop-1045",
+      "rec-edge-1200",
+      "rec-today-1030"
+    ],
+    "preserved_restrictions": ["cite_source_ref", "no_forward", "no_replay"],
+    "required_provenance_keys": ["source_ref", "data_version", "verified_outcome", "restrictions"]
+  },
+  "revocation_and_lifecycle": {
+    "snapshot_to_live_transition": {
+      "snapshot_scope_id": "share-88-snap",
+      "snapshot_seq_0": 20,
+      "snapshot_session_revision": 1,
+      "snapshot_grant_revision": 1,
+      "live_scope_id": "share-88-obs-live",
+      "live_session_revision": 1,
+      "live_grant_revision": 1,
+      "requires_separate_grant": true,
+      "requires_new_cursor": true,
+      "audience_change_requires_new_preview": true,
+      "expected_old_snapshot_cursor_allowed": false
+    },
+    "delete_active_share_or_session": {
+      "cancels_grant": true,
+      "cancels_subscription": true,
+      "blocks_reissue_from_core": true,
+      "bumps_session_revision_on_session_delete": true,
+      "invalidates_all_session_grants": true,
+      "already_exported_copy_retractable": false,
+      "remotely_delivered_bytes_retractable": false,
+      "expands_privileges": false,
+      "erases_revocation_audit": false,
+      "expected_error_code": -32001
+    },
+    "mid_stream_revoke": {
+      "cursor_after_batch_1": {
+        "profile_id": "prof-b",
+        "subject_id": "user-reviewer",
+        "scope_id": "share-88-obs-live",
+        "session_revision": 1,
+        "grant_revision": 1,
+        "last_seq": 21,
+        "viewer_seq": 1,
+        "opaque_cursor": "cur-share-88-obs-live-s1-g1-1"
+      },
+      "revoked_at_grant_revision": 2,
+      "session_revision_unchanged": 1,
+      "other_grants_affected": false,
+      "other_recipients_affected": false,
+      "expected_error_code": -32001,
+      "expected_events_returned": 0,
+      "expected_hidden_count_leaked": false,
+      "already_received_copy_retractable": false,
+      "remotely_delivered_bytes_retractable": false,
+      "future_agent_context_closed": true,
+      "closed_surfaces": ["search", "link", "history", "notification", "future_agent_context"]
+    },
+    "session_permission_change": {
+      "initial_session_revision": 1,
+      "updated_session_revision": 2,
+      "grant_revision_unchanged": 1,
+      "invalidates_old_links_and_grants": true,
+      "remotely_delivered_bytes_retractable": false,
+      "expected_error_code": -32001
+    },
+    "project_move_aba": {
+      "initial_project": "proj-a",
+      "initial_session_revision": 1,
+      "moved_to_project": "proj-b",
+      "moved_session_revision": 2,
+      "returned_to_project": "proj-a",
+      "returned_session_revision": 3,
+      "grant_revision_unchanged": 1,
+      "old_cursor_session_revision": 1,
+      "expected_allowed": false,
+      "expected_error_code": -32001,
+      "remotely_delivered_bytes_retractable": false
+    },
+    "relogin_after_revoke": {
+      "fresh_session_auth": true,
+      "grant_revoked_in_epoch": 4,
+      "current_revocation_epoch": 5,
+      "expected_allowed": false,
+      "expected_reason": "revocation_survives_restore"
+    },
+    "owner_offline_live_grant": {
+      "owner_reachable": false,
+      "mode": "live_grant",
+      "expected_allowed": false,
+      "expected_reason": "owner_unreachable_fail_closed"
+    },
+    "owner_offline_pinned_ref": {
+      "owner_reachable": false,
+      "mode": "pinned_version_ref",
+      "expected_allowed": false,
+      "expected_reason": "owner_unreachable_fail_closed"
+    },
+    "n_minus_1_missing_restriction": {
+      "client_supports_mandatory_restrictions": false,
+      "expected_allowed": false,
+      "expected_reason": "mandatory_restriction_unsupported"
+    },
+    "backup_restore_after_revoke": {
+      "backup_contains_active_grant": true,
+      "current_revocation_epoch": 5,
+      "grant_revoked_in_epoch": 4,
+      "expected_allowed": false,
+      "expected_reason": "revocation_survives_restore"
+    },
+    "ambient_access_denied": [
+      {"basis": "node_trust_only", "expected_allowed": false},
+      {"basis": "https_tofu_only", "expected_allowed": false},
+      {"basis": "shared_project_only", "expected_allowed": false}
+    ]
+  },
+  "scoped_stream_dto_gap": {
+    "v090_owner_local_input_field": "PollEventsRequest.since_seq",
+    "v090_owner_local_input_field_type": "u64_serde_default_not_option",
+    "input_options_for_issue_35": [
+      "separate_scoped_poll_request_dto_without_since_seq"
+    ],
+    "v090_required_output_fields": ["AgUiEnvelope.seq", "PollEventsResponse.next_seq"],
+    "v090_envelope_fields": ["seq", "timestamp_ms", "event"],
+    "raw_internal_seq_forbidden": true,
+    "options_for_issue_35": [
+      "separate_scoped_stream_dto_without_raw_seq"
+    ],
+    "option_2_status": "rejected_for_unmodified_n_minus_1_clients",
+    "option_2_failure_mode": "unmodified_n_minus_1_client_ignores_opaque_cursor_sends_next_seq_in_since_seq_and_fails_32001_on_page_2",
+    "recommended_option": "separate_scoped_stream_dto_without_raw_seq"
+  },
+  "ui_preview_actions": [
+    {"action": "preview_as_recipient", "rpc": "share.preview", "gap_issue": "#35/#39", "status": "proposed"},
+    {"action": "list_active_grants", "rpc": "share.list_active", "gap_issue": "#35/#39", "status": "proposed"},
+    {"action": "issue_static_snapshot", "rpc": "share.issue_snapshot", "gap_issue": "#35", "status": "proposed"},
+    {"action": "issue_pinned_version_ref", "rpc": "share.issue_pinned_ref", "gap_issue": "#35", "status": "proposed"},
+    {"action": "issue_live_grant", "rpc": "share.issue_live_grant", "gap_issue": "#35", "status": "proposed"},
+    {"action": "revoke_share_grant", "rpc": "share.revoke", "gap_issue": "#35", "status": "proposed"}
+  ]
+}
