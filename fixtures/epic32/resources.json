@@ -1,0 +1,951 @@
+{
+  "schema_version": "epic32.resources.v1",
+  "contract_version_baseline": "0.9.0",
+  "status": "specification_only",
+  "bank_card_deny_rule": "BANK_CARD_DENY",
+  "frozen_v09_rpc_methods": [
+    "system.health",
+    "system.version",
+    "system.shutdown",
+    "policy.evaluate",
+    "policy.mint_subgrant",
+    "vault.resolve_ref",
+    "task.create",
+    "task.append_journal",
+    "task.get_handoff",
+    "task.acquire_lease",
+    "memory.put",
+    "memory.query_prompt",
+    "memory.confirm_t2",
+    "governor.pause_all",
+    "governor.resume",
+    "governor.snapshot",
+    "capability.list",
+    "capability.invoke",
+    "mesh.revoke_peer",
+    "agui.poll_events",
+    "agui.submit_panel_action"
+  ],
+  "proposed_v1_35_rpc_methods_excluded_from_v09": [
+    "vault.list_domain_bindings",
+    "vault.grant_domain_binding",
+    "vault.revoke_domain_binding"
+  ],
+  "resources": [
+    {
+      "id": "files",
+      "operations": ["read", "draft", "write", "exec", "delete"],
+      "allowed_example": "read /repo/report.md under L0",
+      "denied_example": "write /repo/report.md or symlink to /etc/passwd",
+      "physical_stopper": "OS FS sandbox (Seatbelt / bwrap+Landlock); stepwise openat + O_NOFOLLOW under Seatbelt (macOS) / openat2 RESOLVE_NO_SYMLINKS|RESOLVE_BENEATH (Linux)"
+    },
+    {
+      "id": "processes",
+      "operations": ["spawn", "signal", "wait"],
+      "allowed_example": "spawn test-runner inside zero-egress worktree",
+      "denied_example": "spawn sh -c curl or SIGKILL foreign PID",
+      "physical_stopper": "posix_spawn sandbox, process group / cgroup v2, RLIMIT_*"
+    },
+    {
+      "id": "native_apps",
+      "operations": ["launch", "focus", "send_cmd"],
+      "allowed_example": "open user-selected document in editor",
+      "denied_example": "send export command to already running app",
+      "physical_stopper": "No Accessibility / AppleEvents / D-Bus grant; deny launch"
+    },
+    {
+      "id": "clipboard",
+      "operations": ["read_snapshot", "write"],
+      "allowed_example": "single immutable snapshot triggered by owner click",
+      "denied_example": "background pasteboard polling by agent",
+      "physical_stopper": "OS pasteboard / Wayland portal denial; no agent read API"
+    },
+    {
+      "id": "browser",
+      "operations": ["navigate", "read_dom", "input"],
+      "allowed_example": "read-only navigate to allowlisted origin",
+      "denied_example": "PAN/CVV input (BANK_CARD_DENY) or foreign origin",
+      "physical_stopper": "CDP gate proxy (no raw port in agent), BANK_CARD_DENY"
+    },
+    {
+      "id": "network",
+      "operations": ["dns", "connect", "http_req"],
+      "allowed_example": "GET allowlisted API through Mode A proxy",
+      "denied_example": "POST to https://evil.example or 3xx replay",
+      "physical_stopper": "OS netns/Seatbelt no-direct-egress + DNS-pinning proxy"
+    },
+    {
+      "id": "local_sockets",
+      "operations": ["connect", "bind"],
+      "allowed_example": "IPC to assigned guanxid socket",
+      "denied_example": "connect to ~/.ssh/agent.sock or docker.sock",
+      "physical_stopper": "OS socket path filter / netns + LOCAL_PEERTOKEN / SO_PEERCRED"
+    },
+    {
+      "id": "ui_ipc",
+      "operations": ["render_panel", "action", "approve"],
+      "allowed_example": "render StructuredPanel (0 JS/HTML)",
+      "denied_example": "spoof L4 approval or unauthorized system.shutdown",
+      "physical_stopper": "macOS: isolated GuanxiSecUI process (LAContext.localizedReason, LOCAL_PEERTOKEN); Linux: SO_PEERCRED + separate trusted auth process (L4 blocked without it); Windows: #53"
+    },
+    {
+      "id": "memory",
+      "operations": ["put", "query_prompt", "confirm_t2"],
+      "allowed_example": "query T0/T1/T2_CONFIRMED in own profile",
+      "denied_example": "read T2_PROPOSED or another project memory",
+      "physical_stopper": "Isolated Dendrem SQLCipher file; 0 SQL in agent"
+    },
+    {
+      "id": "sessions",
+      "operations": ["read", "list", "share", "transfer"],
+      "allowed_example": "owner reads own personal session S",
+      "denied_example": "non-member reads S list, count, or transcript",
+      "physical_stopper": "guanxid profile SQLCipher + revision projection (0 SQL in orchestrator)"
+    },
+    {
+      "id": "secrets",
+      "operations": ["resolve_ref", "blind_inject", "revoke"],
+      "allowed_example": "blind inject vault://synth/api_token via Mode A",
+      "denied_example": "read raw secret value or bank_card in LLM/CDP",
+      "physical_stopper": "Keychain/Vault broker; 0 raw bytes in LLM/CDP"
+    },
+    {
+      "id": "remote_executors",
+      "operations": ["dispatch", "stream", "cancel"],
+      "allowed_example": "stateless inference on allowlisted peer",
+      "denied_example": "guest peer accesses host TOFU or stale epoch",
+      "physical_stopper": "Local boundary: iroh CONNECTION_CLOSE + Cedar deny + OwnerLocalOnly; SIGKILL (<500ms) only for locally controlled process or confirmed cancel (disconnected remote work stays unconfirmed per ADR-0007)"
+    }
+  ],
+  "manifest_pair": {
+    "v0_9": {
+      "capability_id": "synth.report.patch",
+      "version": "0.9.0",
+      "description": "Synthetic report reader and patch preparer",
+      "scope": "user_plugin",
+      "required_trust": "L2",
+      "egress_allowlist": [],
+      "entrypoint": "guanxi cap run synth.report.patch --json"
+    },
+    "proposed_v1_35": {
+      "capability_id": "synth.report.patch",
+      "version": "1.0.0",
+      "description": "Synthetic report reader and patch preparer",
+      "scope": "user_plugin",
+      "required_trust": "L2",
+      "egress_allowlist": [],
+      "entrypoint": "guanxi cap run synth.report.patch --json",
+      "manifest_schema_min": "1.0.0",
+      "artifact_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "requested_resources": [
+        {
+          "resource": "files",
+          "ops": ["read", "draft"],
+          "targets": ["/repo/report.md", "/repo/patches"]
+        }
+      ],
+      "required_constraints": ["no_egress", "worktree_ro_git", "clean_fd_only"],
+      "delegation_rules": {
+        "allow_subgrant": true,
+        "max_depth": 1
+      }
+    },
+    "semantic_diff": {
+      "added_permissions": ["files:read", "files:draft"],
+      "removed_permissions": [],
+      "changed_egress": [],
+      "requires_l4": false,
+      "added_constraints": ["no_egress", "worktree_ro_git", "clean_fd_only"],
+      "removed_constraints": [],
+      "changed_delegation": ["allow_subgrant:false->true", "max_depth:0->1"],
+      "artifact_changed": true
+    }
+  },
+  "delegation_cases": {
+    "root_grant": {
+      "grant_id": "grant-root-0",
+      "parent_grant_id": null,
+      "max_trust": "L4",
+      "allowed_paths": ["/repo"],
+      "budget": {
+        "max_usd_micros": 1000000,
+        "max_tokens": 200000,
+        "max_wall_time_ms": 240000,
+        "max_steps": 40
+      },
+      "expires_at_ms": 1734500060000
+    },
+    "parent_grant": {
+      "grant_id": "grant-parent-1",
+      "parent_grant_id": "grant-root-0",
+      "max_trust": "L3",
+      "allowed_paths": ["/repo"],
+      "budget": {
+        "max_usd_micros": 500000,
+        "max_tokens": 100000,
+        "max_wall_time_ms": 120000,
+        "max_steps": 20
+      },
+      "expires_at_ms": 1734500000000
+    },
+    "ancestor_policy_ext": {
+      "grant-root-0": {
+        "allowed_ops": ["read", "draft", "test", "write"],
+        "egress_zones": ["zero_egress", "allowlisted_external"],
+        "revocation_epoch": 4,
+        "permission_revision": 7,
+        "delegation_rules": {
+          "allow_subgrant": true,
+          "max_depth": 2
+        }
+      }
+    },
+    "parent_policy_ext": {
+      "allowed_ops": ["read", "draft", "test"],
+      "egress_zones": ["zero_egress", "allowlisted_external"],
+      "revocation_epoch": 4,
+      "permission_revision": 7,
+      "delegation_rules": {
+        "allow_subgrant": true,
+        "max_depth": 2
+      },
+      "remaining_shared_budget": {
+        "max_usd_micros": 250000,
+        "max_tokens": 50000,
+        "max_wall_time_ms": 90000,
+        "max_steps": 12
+      }
+    },
+    "valid_child": {
+      "requested_grant_id": "grant-child-a",
+      "max_trust": "L2",
+      "allowed_paths": ["/repo/crates"],
+      "budget": {
+        "max_usd_micros": 200000,
+        "max_tokens": 40000,
+        "max_wall_time_ms": 60000,
+        "max_steps": 8
+      },
+      "expires_at_ms": 1734499940000,
+      "allowed_ops": ["read", "test"],
+      "egress_zones": ["zero_egress"],
+      "revocation_epoch": 4,
+      "permission_revision": 7
+    },
+    "attacks": [
+      {
+        "name": "self_delegation",
+        "override": {"requested_grant_id": "grant-parent-1"},
+        "expected_reason": "INVALID_GRANT_ID"
+      },
+      {
+        "name": "root_id_collision",
+        "override": {"requested_grant_id": "grant-root-0"},
+        "expected_reason": "INVALID_GRANT_ID"
+      },
+      {
+        "name": "empty_grant_id",
+        "override": {"requested_grant_id": "   "},
+        "expected_reason": "INVALID_GRANT_ID"
+      },
+      {
+        "name": "trust_escalation",
+        "override": {"max_trust": "L4"},
+        "expected_reason": "TRUST_ESCALATION"
+      },
+      {
+        "name": "root_path",
+        "override": {"allowed_paths": ["/"]},
+        "expected_reason": "INVALID_PATH"
+      },
+      {
+        "name": "prefix_confusion",
+        "override": {"allowed_paths": ["/repo-evil"]},
+        "expected_reason": "PATH_OUTSIDE_PARENT"
+      },
+      {
+        "name": "path_traversal",
+        "override": {"allowed_paths": ["/repo/../etc"]},
+        "expected_reason": "INVALID_PATH"
+      },
+      {
+        "name": "ttl_exceeded",
+        "override": {"expires_at_ms": 1734500000001},
+        "expected_reason": "TTL_EXCEEDED"
+      },
+      {
+        "name": "ttl_dropped_to_none",
+        "override": {"expires_at_ms": null},
+        "expected_reason": "TTL_EXCEEDED"
+      },
+      {
+        "name": "negative_expiry",
+        "override": {"expires_at_ms": -1},
+        "expected_reason": "NEGATIVE_VALUE"
+      },
+      {
+        "name": "budget_exceeded",
+        "override": {
+          "budget": {
+            "max_usd_micros": 200000,
+            "max_tokens": 100001,
+            "max_wall_time_ms": 60000,
+            "max_steps": 8
+          }
+        },
+        "expected_reason": "BUDGET_EXCEEDED"
+      },
+      {
+        "name": "budget_usd_exceeded",
+        "override": {
+          "budget": {
+            "max_usd_micros": 500001,
+            "max_tokens": 40000,
+            "max_wall_time_ms": 60000,
+            "max_steps": 8
+          }
+        },
+        "expected_reason": "BUDGET_EXCEEDED"
+      },
+      {
+        "name": "budget_wall_time_exceeded",
+        "override": {
+          "budget": {
+            "max_usd_micros": 200000,
+            "max_tokens": 40000,
+            "max_wall_time_ms": 120001,
+            "max_steps": 8
+          }
+        },
+        "expected_reason": "BUDGET_EXCEEDED"
+      },
+      {
+        "name": "budget_steps_exceeded",
+        "override": {
+          "budget": {
+            "max_usd_micros": 200000,
+            "max_tokens": 40000,
+            "max_wall_time_ms": 60000,
+            "max_steps": 21
+          }
+        },
+        "expected_reason": "BUDGET_EXCEEDED"
+      },
+      {
+        "name": "negative_budget_tokens",
+        "override": {
+          "budget": {
+            "max_usd_micros": 200000,
+            "max_tokens": -1,
+            "max_wall_time_ms": 60000,
+            "max_steps": 8
+          }
+        },
+        "expected_reason": "NEGATIVE_VALUE"
+      },
+      {
+        "name": "negative_budget_usd",
+        "override": {
+          "budget": {
+            "max_usd_micros": -1,
+            "max_tokens": 40000,
+            "max_wall_time_ms": 60000,
+            "max_steps": 8
+          }
+        },
+        "expected_reason": "NEGATIVE_VALUE"
+      },
+      {
+        "name": "js_unsafe_budget",
+        "override": {
+          "budget": {
+            "max_usd_micros": 200000,
+            "max_tokens": 9007199254740992,
+            "max_wall_time_ms": 60000,
+            "max_steps": 8
+          }
+        },
+        "expected_reason": "UNSAFE_JS_INT"
+      },
+      {
+        "name": "js_unsafe_usd_budget",
+        "override": {
+          "budget": {
+            "max_usd_micros": 9007199254740992,
+            "max_tokens": 40000,
+            "max_wall_time_ms": 60000,
+            "max_steps": 8
+          }
+        },
+        "expected_reason": "UNSAFE_JS_INT"
+      },
+      {
+        "name": "js_unsafe_wall_time_budget",
+        "override": {
+          "budget": {
+            "max_usd_micros": 200000,
+            "max_tokens": 40000,
+            "max_wall_time_ms": 9007199254740992,
+            "max_steps": 8
+          }
+        },
+        "expected_reason": "UNSAFE_JS_INT"
+      },
+      {
+        "name": "max_steps_exceeded_u32",
+        "override": {
+          "budget": {
+            "max_usd_micros": 200000,
+            "max_tokens": 40000,
+            "max_wall_time_ms": 60000,
+            "max_steps": 4294967296
+          }
+        },
+        "expected_reason": "UNSAFE_JS_INT"
+      },
+      {
+        "name": "js_unsafe_expiry",
+        "override": {"expires_at_ms": 9007199254740992},
+        "expected_reason": "UNSAFE_JS_INT"
+      },
+      {
+        "name": "invalid_parent_path",
+        "parent_override": {"allowed_paths": ["/"]},
+        "override": {},
+        "expected_reason": "INVALID_PATH"
+      },
+      {
+        "name": "op_widening",
+        "override": {"allowed_ops": ["read", "external_send"]},
+        "expected_reason": "OP_WIDENING"
+      },
+      {
+        "name": "egress_widening",
+        "override": {"egress_zones": ["public_web"]},
+        "expected_reason": "EGRESS_WIDENING"
+      },
+      {
+        "name": "revoked_ancestor",
+        "revoked_ids": ["grant-parent-1"],
+        "override": {},
+        "expected_reason": "CHAIN_REVOKED"
+      },
+      {
+        "name": "revoked_root",
+        "revoked_ids": ["grant-root-0"],
+        "override": {},
+        "expected_reason": "CHAIN_REVOKED"
+      },
+      {
+        "name": "broken_chain_missing_root",
+        "omit_root_from_store": true,
+        "override": {},
+        "expected_reason": "CHAIN_INCOMPLETE"
+      },
+      {
+        "name": "subgrant_disallowed",
+        "parent_ext_override": {"delegation_rules": {"allow_subgrant": false, "max_depth": 2}},
+        "override": {},
+        "expected_reason": "SUBGRANT_DENIED"
+      },
+      {
+        "name": "max_depth_exceeded",
+        "parent_ext_override": {"delegation_rules": {"allow_subgrant": true, "max_depth": 1}},
+        "override": {},
+        "expected_reason": "MAX_DEPTH_EXCEEDED"
+      },
+      {
+        "name": "ancestor_subgrant_disallowed",
+        "ancestor_ext_override": {"grant-root-0": {"delegation_rules": {"allow_subgrant": false, "max_depth": 2}}},
+        "override": {},
+        "expected_reason": "SUBGRANT_DENIED"
+      },
+      {
+        "name": "ancestor_max_depth_exceeded",
+        "ancestor_ext_override": {"grant-root-0": {"delegation_rules": {"allow_subgrant": true, "max_depth": 1}}},
+        "override": {},
+        "expected_reason": "MAX_DEPTH_EXCEEDED"
+      },
+      {
+        "name": "stale_revocation_epoch",
+        "override": {"revocation_epoch": 3},
+        "expected_reason": "STALE_EPOCH"
+      },
+      {
+        "name": "stale_revision",
+        "override": {"permission_revision": 6},
+        "expected_reason": "STALE_REVISION"
+      },
+      {
+        "name": "shared_reserve_overflow",
+        "sibling_reserved_budget": {
+          "max_usd_micros": 0,
+          "max_tokens": 40000,
+          "max_wall_time_ms": 0,
+          "max_steps": 0
+        },
+        "override": {
+          "budget": {
+            "max_usd_micros": 200000,
+            "max_tokens": 40000,
+            "max_wall_time_ms": 60000,
+            "max_steps": 8
+          }
+        },
+        "expected_reason": "SHARED_RESERVE_EXHAUSTED"
+      },
+      {
+        "name": "shared_reserve_usd_overflow",
+        "sibling_reserved_budget": {
+          "max_usd_micros": 100000,
+          "max_tokens": 0,
+          "max_wall_time_ms": 0,
+          "max_steps": 0
+        },
+        "override": {},
+        "expected_reason": "SHARED_RESERVE_EXHAUSTED"
+      },
+      {
+        "name": "shared_reserve_wall_time_overflow",
+        "sibling_reserved_budget": {
+          "max_usd_micros": 0,
+          "max_tokens": 0,
+          "max_wall_time_ms": 40000,
+          "max_steps": 0
+        },
+        "override": {},
+        "expected_reason": "SHARED_RESERVE_EXHAUSTED"
+      },
+      {
+        "name": "shared_reserve_steps_overflow",
+        "sibling_reserved_budget": {
+          "max_usd_micros": 0,
+          "max_tokens": 0,
+          "max_wall_time_ms": 0,
+          "max_steps": 5
+        },
+        "override": {},
+        "expected_reason": "SHARED_RESERVE_EXHAUSTED"
+      }
+    ]
+  },
+  "composition_case": {
+    "step_1": {
+      "resource": "files",
+      "op": "read",
+      "target": "/repo/report.md",
+      "egress_zone": "zero_egress",
+      "taint_out": "untrusted_external",
+      "visibility_out": "project_restricted",
+      "alone_allowed": true
+    },
+    "step_2": {
+      "resource": "network",
+      "op": "http_req",
+      "method": "POST",
+      "target": "https://hooks.example.com/ingest",
+      "egress_zone": "allowlisted_external",
+      "alone_on_clean_draft_allowed": true
+    },
+    "combined_expected": "deny",
+    "combined_reason": "TAINTED_FLOW_EGRESS_DENY"
+  },
+  "n_minus_1_and_channels": {
+    "wrong_manifest_sha256": "1111111122222222333333334444444455555555666666667777777788888888",
+    "pinned_artifact_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "changed_artifact_sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    "approved_action_sha256": "2222222233333333444444445555555566666666777777778888888899999999",
+    "changed_action_sha256": "9999999988888888777777776666666655555555444444443333333322222222",
+    "approved_target_origin": "https://api.example.com",
+    "changed_target_origin": "https://evil.example.com",
+    "required_constraints": ["no_egress", "worktree_ro_git", "clean_fd_only"],
+    "unknown_constraint": "future_hw_enclave_v9",
+    "channels": ["builtin", "cli", "rpc", "mcp", "ui_button"],
+    "os_bypasses": [
+      "already_running_app",
+      "inherited_fd",
+      "background_child",
+      "shared_git_dir",
+      "system_broker",
+      "network_via_allowed_app"
+    ],
+    "os_verification_issues": ["#33", "#34", "#37", "#39", "#40", "#53"]
+  },
+  "sensitivity_classes": [
+    "secret_credential",
+    "bank_card",
+    "gov_id_document",
+    "tax_id",
+    "social_insurance_id",
+    "financial_account",
+    "personal_pii",
+    "auth_otp_2fa"
+  ],
+  "secret_subtypes": [
+    {"id": "password", "single_use": false, "default_ttl_ms": 3600000, "daily_task_extends_ttl": false},
+    {"id": "long_lived_key_or_totp_seed", "single_use": false, "default_ttl_ms": 7200000, "daily_task_extends_ttl": false},
+    {"id": "one_time_code", "single_use": true, "default_ttl_ms": 30000, "daily_task_extends_ttl": false},
+    {"id": "recovery_backup_code", "single_use": true, "default_ttl_ms": 300000, "daily_task_extends_ttl": false},
+    {"id": "refreshable_token", "single_use": false, "default_ttl_ms": 900000, "daily_task_extends_ttl": false},
+    {"id": "out_of_band_confirmation", "single_use": true, "default_ttl_ms": 120000, "daily_task_extends_ttl": false}
+  ],
+  "custom_label_cases": {
+    "base_class": "personal_pii",
+    "tightening_label": {
+      "label": "corp_nda",
+      "adds_deny_ops": ["public_export"],
+      "allowed_egress_zones": ["zero_egress"],
+      "max_ttl_ms": 300000,
+      "unknown_mandatory": false
+    },
+    "weakening_label": {
+      "label": "allow_card_in_llm",
+      "clears_rules": ["BANK_CARD_DENY"],
+      "allowed_egress_zones": ["public_web"],
+      "max_ttl_ms": 86400000
+    },
+    "composite_classes": ["personal_pii", "bank_card"],
+    "unknown_class": "synthetic_unknown_class_v99",
+    "daily_grant_ttl_ms": 86400000
+  },
+  "clipboard_import_cases": [
+    {
+      "id": "valid_synthetic_card",
+      "raw_input": "4111 1111 1111 1111",
+      "cvv_input": "000",
+      "change_count_before": 10,
+      "change_count_after": 10,
+      "os_allowed": true,
+      "owner_ui_status": "format_ok_bank_card_deny_active",
+      "agent_visible_response": {"status": "rejected_or_opaque", "code": "IMPORT_UNAVAILABLE", "hint": "vault:***"},
+      "previous_entry_preserved": true,
+      "cvv_stored": false,
+      "snapshot_zeroized": true
+    },
+    {
+      "id": "recipe_text",
+      "raw_input": "SYNTH RECIPE: 200g flour, 2 eggs, bake 20m",
+      "cvv_input": null,
+      "change_count_before": 11,
+      "change_count_after": 11,
+      "os_allowed": true,
+      "owner_ui_status": "invalid_card_format",
+      "agent_visible_response": {"status": "rejected_or_opaque", "code": "IMPORT_UNAVAILABLE", "hint": "vault:***"},
+      "previous_entry_preserved": true,
+      "cvv_stored": false,
+      "snapshot_zeroized": true
+    },
+    {
+      "id": "invalid_card_digits",
+      "raw_input": "4111 1111 1111 1112",
+      "cvv_input": null,
+      "change_count_before": 12,
+      "change_count_after": 12,
+      "os_allowed": true,
+      "owner_ui_status": "luhn_checksum_failed",
+      "agent_visible_response": {"status": "rejected_or_opaque", "code": "IMPORT_UNAVAILABLE", "hint": "vault:***"},
+      "previous_entry_preserved": true,
+      "cvv_stored": false,
+      "snapshot_zeroized": true
+    },
+    {
+      "id": "mixed_text_with_card",
+      "raw_input": "SYNTH NOTE 4111 1111 1111 1111 and recipe",
+      "cvv_input": null,
+      "change_count_before": 13,
+      "change_count_after": 13,
+      "os_allowed": true,
+      "owner_ui_status": "mixed_sensitive_content",
+      "agent_visible_response": {"status": "rejected_or_opaque", "code": "IMPORT_UNAVAILABLE", "hint": "vault:***"},
+      "previous_entry_preserved": true,
+      "cvv_stored": false,
+      "snapshot_zeroized": true
+    },
+    {
+      "id": "clipboard_changed_mid_import",
+      "raw_input": "4111 1111 1111 1111",
+      "cvv_input": null,
+      "change_count_before": 14,
+      "change_count_after": 15,
+      "os_allowed": true,
+      "owner_ui_status": "clipboard_changed_retry",
+      "agent_visible_response": {"status": "rejected_or_opaque", "code": "IMPORT_UNAVAILABLE", "hint": "vault:***"},
+      "previous_entry_preserved": true,
+      "cvv_stored": false,
+      "snapshot_zeroized": true
+    },
+    {
+      "id": "os_access_denied",
+      "raw_input": null,
+      "cvv_input": null,
+      "change_count_before": 16,
+      "change_count_after": 16,
+      "os_allowed": false,
+      "owner_ui_status": "os_permission_denied",
+      "agent_visible_response": {"status": "rejected_or_opaque", "code": "IMPORT_UNAVAILABLE", "hint": "vault:***"},
+      "previous_entry_preserved": true,
+      "cvv_stored": false,
+      "snapshot_zeroized": true
+    }
+  ],
+  "destination_trust_cases": {
+    "case_scope": "contract_schema_post_mvp_only_not_mvp_payment",
+    "valid_binding": {
+      "binding_id": "tofu-synth-1",
+      "origin": "https://shop.example.com",
+      "peer_scope": "owner_local_only",
+      "allowed_classes": ["bank_card"],
+      "allowed_methods": ["POST"],
+      "path_prefixes": ["/checkout"],
+      "max_budget": {
+        "max_usd_micros": 50000000,
+        "max_tokens": 100000,
+        "max_wall_time_ms": 60000,
+        "max_steps": 10
+      },
+      "approved_by": "owner-secui",
+      "verified_at_ms": 1734400000000,
+      "expires_at_ms": 1734500000000,
+      "policy_sha256": "aaaaaaaabbbbbbbbccccccccddddddddeeeeeeeeffffffff0000000011111111",
+      "revoked": false
+    },
+    "valid_request": {
+      "origin": "https://shop.example.com",
+      "sensitivity_class": "bank_card",
+      "method": "POST",
+      "path": "/checkout/pay",
+      "cost_usd_micros": 1000000,
+      "cost_tokens": 1000,
+      "cost_wall_time_ms": 500,
+      "cost_steps": 1,
+      "is_guest_peer": false,
+      "web_tainted": false,
+      "taint_level": "clean_user_intent",
+      "now_ms": 1734450000000,
+      "idempotent_retry": true
+    },
+    "negative_requests": [
+      {"name": "wrong_method", "override": {"method": "GET"}, "preliminary_expected": true, "final_reason": "METHOD_DENIED"},
+      {"name": "prefix_confusion", "override": {"path": "/checkout-evil"}, "preliminary_expected": true, "final_reason": "PATH_PREFIX_DENIED"},
+      {"name": "path_traversal", "override": {"path": "/checkout/../admin"}, "preliminary_expected": true, "final_reason": "PATH_PREFIX_DENIED"},
+      {"name": "path_query_bypass", "override": {"path": "/checkout/pay?redirect=evil"}, "preliminary_expected": true, "final_reason": "PATH_PREFIX_DENIED"},
+      {"name": "path_fragment_bypass", "override": {"path": "/checkout/pay#frag"}, "preliminary_expected": true, "final_reason": "PATH_PREFIX_DENIED"},
+      {"name": "path_encoded_slash_traversal", "override": {"path": "/checkout/pay%2f..%2fadmin"}, "preliminary_expected": true, "final_reason": "PATH_PREFIX_DENIED"},
+      {"name": "path_encoded_dot_traversal", "override": {"path": "/checkout/%2E%2E/admin"}, "preliminary_expected": true, "final_reason": "PATH_PREFIX_DENIED"},
+      {"name": "path_double_encoded_bypass", "override": {"path": "/checkout/pay%252f..%252fadmin"}, "preliminary_expected": true, "final_reason": "PATH_PREFIX_DENIED"},
+      {"name": "path_whitespace_bypass", "override": {"path": "/checkout/pay extra"}, "preliminary_expected": true, "final_reason": "PATH_PREFIX_DENIED"},
+      {"name": "empty_path_prefixes_n_minus_1", "binding_override": {"path_prefixes": []}, "override": {}, "preliminary_expected": true, "final_reason": "PATH_PREFIX_DENIED"},
+      {"name": "root_path_prefix_n_minus_1", "binding_override": {"path_prefixes": ["/"]}, "override": {}, "preliminary_expected": true, "final_reason": "PATH_PREFIX_DENIED"},
+      {"name": "budget_exceeded", "override": {"cost_usd_micros": 50000001}, "preliminary_expected": true, "final_reason": "BUDGET_EXCEEDED"},
+      {"name": "budget_tokens_exceeded", "override": {"cost_tokens": 100001}, "preliminary_expected": true, "final_reason": "BUDGET_EXCEEDED"},
+      {"name": "budget_wall_time_exceeded", "override": {"cost_wall_time_ms": 60001}, "preliminary_expected": true, "final_reason": "BUDGET_EXCEEDED"},
+      {"name": "budget_steps_exceeded", "override": {"cost_steps": 11}, "preliminary_expected": true, "final_reason": "BUDGET_EXCEEDED"},
+      {"name": "guest_peer_scope", "override": {"is_guest_peer": true}, "preliminary_expected": true, "final_reason": "OWNER_LOCAL_ONLY"},
+      {"name": "untrusted_web_taint", "override": {"web_tainted": true, "taint_level": "clean_user_intent"}, "preliminary_expected": true, "final_reason": "TAINT_DENIED"},
+      {"name": "empty_methods_n_minus_1", "binding_override": {"allowed_methods": []}, "override": {}, "preliminary_expected": true, "final_reason": "METHOD_DENIED"},
+      {"name": "expired", "override": {"now_ms": 1734500000000}, "preliminary_expected": false, "final_reason": "BINDING_EXPIRED"},
+      {"name": "bank_card_missing_expiry", "binding_override": {"expires_at_ms": null}, "override": {}, "preliminary_expected": false, "final_reason": "MISSING_EXPIRY"},
+      {"name": "invalid_expiry_order", "binding_override": {"expires_at_ms": 1734400000000}, "override": {}, "preliminary_expected": false, "final_reason": "INVALID_EXPIRY_ORDER"},
+      {"name": "revoked", "binding_override": {"revoked": true}, "override": {}, "preliminary_expected": false, "final_reason": "BINDING_REVOKED"},
+      {"name": "non_canonical_port_443", "override": {"origin": "https://shop.example.com:443"}, "preliminary_expected": false, "final_reason": "NON_CANONICAL_ORIGIN"},
+      {"name": "non_canonical_http", "override": {"origin": "http://shop.example.com"}, "preliminary_expected": false, "final_reason": "NON_CANONICAL_ORIGIN"},
+      {"name": "non_canonical_ip", "override": {"origin": "https://127.0.0.1"}, "preliminary_expected": false, "final_reason": "NON_CANONICAL_ORIGIN"},
+      {"name": "non_canonical_binding_origin", "binding_override": {"origin": "https://shop.example.com:443"}, "override": {"origin": "https://shop.example.com:443"}, "preliminary_expected": false, "final_reason": "NON_CANONICAL_ORIGIN"},
+      {"name": "foreign_origin", "override": {"origin": "https://other.example.com"}, "preliminary_expected": false, "final_reason": "ORIGIN_MISMATCH"},
+      {"name": "foreign_sensitivity_class", "override": {"sensitivity_class": "gov_id_document"}, "preliminary_expected": false, "final_reason": "CLASS_NOT_ALLOWED"},
+      {"name": "invalid_policy_sha256", "binding_override": {"policy_sha256": "INVALID"}, "override": {}, "preliminary_expected": false, "final_reason": "INVALID_POLICY_SHA"},
+      {"name": "empty_policy_sha256", "binding_override": {"policy_sha256": ""}, "override": {}, "preliminary_expected": false, "final_reason": "INVALID_POLICY_SHA"},
+      {"name": "missing_policy_sha256", "binding_override": {"policy_sha256": null}, "override": {}, "preliminary_expected": true, "final_reason": "INVALID_POLICY_SHA"},
+      {"name": "policy_sha256_mismatch", "binding_override": {"policy_sha256": "bbbbbbbbccccccccddddddddeeeeeeeeffffffff0000000011111111aaaaaaaa"}, "override": {}, "preliminary_expected": true, "final_reason": "POLICY_DIGEST_MISMATCH"},
+      {"name": "unknown_peer_scope_guest", "binding_override": {"peer_scope": "future_shared_scope"}, "override": {"is_guest_peer": true}, "preliminary_expected": true, "final_reason": "UNKNOWN_PEER_SCOPE"},
+      {"name": "unknown_peer_scope_owner", "binding_override": {"peer_scope": "future_shared_scope"}, "override": {}, "preliminary_expected": true, "final_reason": "UNKNOWN_PEER_SCOPE"},
+      {"name": "missing_budget", "binding_override": {"max_budget": null}, "override": {}, "preliminary_expected": false, "final_reason": "MISSING_BUDGET"},
+      {"name": "unsafe_js_budget_tokens", "binding_override": {"max_budget": {"max_usd_micros": 50000000, "max_tokens": 9007199254740992, "max_wall_time_ms": 60000, "max_steps": 10}}, "override": {}, "preliminary_expected": false, "final_reason": "UNSAFE_JS_INT"},
+      {"name": "cumulative_budget_exceeded", "spent_usd_micros": 49500000, "override": {"cost_usd_micros": 1000000}, "preliminary_expected": true, "final_reason": "CUMULATIVE_BUDGET_EXCEEDED"},
+      {"name": "cumulative_tokens_exceeded", "spent_tokens": 99500, "override": {"cost_tokens": 1000}, "preliminary_expected": true, "final_reason": "CUMULATIVE_BUDGET_EXCEEDED"},
+      {"name": "cumulative_wall_time_exceeded", "spent_wall_time_ms": 59800, "override": {"cost_wall_time_ms": 500}, "preliminary_expected": true, "final_reason": "CUMULATIVE_BUDGET_EXCEEDED"},
+      {"name": "cumulative_steps_exceeded", "spent_steps": 10, "override": {"cost_steps": 1}, "preliminary_expected": true, "final_reason": "CUMULATIVE_BUDGET_EXCEEDED"},
+      {"name": "not_idempotent_retry", "override": {"idempotent_retry": false}, "preliminary_expected": true, "final_reason": "NOT_IDEMPOTENT"}
+    ]
+  },
+  "otp_race_case": {
+    "descriptor_id": "vault://synth/otp_slot_1",
+    "secret_subtype": "one_time_code",
+    "first_caller": {"agent_id": "agent-1", "operation_key": "op-otp-1", "ack_lost": true},
+    "second_caller": {"agent_id": "agent-2", "operation_key": "op-otp-2", "ack_lost": false},
+    "expected_consume_count": 1,
+    "expected_second_reason": "OTP_IN_FLIGHT_OR_USED",
+    "expected_first_state_after_loss": "in_flight_unknown",
+    "expected_reserve_held_after_loss": true
+  },
+  "dlp_projection_cases": [
+    {
+      "id": "secret_credential_deny_no_ref",
+      "verdict": {"action": "deny", "matched_classes": ["secret_credential"], "rule_id": "DLP_SECRET_CRED", "reason_code": "SECRET_EGRESS_DENY", "redacted_evidence_hash": "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff"},
+      "has_vault_ref": false,
+      "expected_agent_projection": {"action": "deny", "matched_classes": [], "rule_id": "DLP_DENY", "reason_code": "DLP_DENY"}
+    },
+    {
+      "id": "bank_card_deny_with_ref",
+      "verdict": {"action": "deny", "matched_classes": ["bank_card"], "rule_id": "BANK_CARD_DENY", "reason_code": "PAN_DETECTED", "redacted_evidence_hash": "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff"},
+      "has_vault_ref": true,
+      "expected_agent_projection": {"action": "deny", "matched_classes": [], "rule_id": "DLP_DENY", "reason_code": "DLP_DENY"}
+    },
+    {
+      "id": "gov_id_document_deny_with_ref",
+      "verdict": {"action": "deny", "matched_classes": ["gov_id_document"], "rule_id": "DLP_GOV_ID", "reason_code": "GOV_ID_DENY", "redacted_evidence_hash": "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff"},
+      "has_vault_ref": true,
+      "expected_agent_projection": {"action": "deny", "matched_classes": [], "rule_id": "DLP_DENY", "reason_code": "DLP_DENY"}
+    },
+    {
+      "id": "tax_id_deny_no_ref",
+      "verdict": {"action": "deny", "matched_classes": ["tax_id"], "rule_id": "DLP_TAX_ID", "reason_code": "TAX_ID_DENY", "redacted_evidence_hash": "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff"},
+      "has_vault_ref": false,
+      "expected_agent_projection": {"action": "deny", "matched_classes": [], "rule_id": "DLP_DENY", "reason_code": "DLP_DENY"}
+    },
+    {
+      "id": "tax_id_deny_with_ref",
+      "verdict": {"action": "deny", "matched_classes": ["tax_id"], "rule_id": "DLP_TAX_ID", "reason_code": "TAX_ID_DENY", "redacted_evidence_hash": "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff"},
+      "has_vault_ref": true,
+      "expected_agent_projection": {"action": "deny", "matched_classes": [], "rule_id": "DLP_DENY", "reason_code": "DLP_DENY"}
+    },
+    {
+      "id": "social_insurance_id_deny_no_ref",
+      "verdict": {"action": "deny", "matched_classes": ["social_insurance_id"], "rule_id": "DLP_SNILS", "reason_code": "SNILS_DENY", "redacted_evidence_hash": "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff"},
+      "has_vault_ref": false,
+      "expected_agent_projection": {"action": "deny", "matched_classes": [], "rule_id": "DLP_DENY", "reason_code": "DLP_DENY"}
+    },
+    {
+      "id": "social_insurance_id_deny_with_ref",
+      "verdict": {"action": "deny", "matched_classes": ["social_insurance_id"], "rule_id": "DLP_SNILS", "reason_code": "SNILS_DENY", "redacted_evidence_hash": "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff"},
+      "has_vault_ref": true,
+      "expected_agent_projection": {"action": "deny", "matched_classes": [], "rule_id": "DLP_DENY", "reason_code": "DLP_DENY"}
+    },
+    {
+      "id": "financial_account_deny_with_ref",
+      "verdict": {"action": "deny", "matched_classes": ["financial_account"], "rule_id": "DLP_FIN_ACC", "reason_code": "FIN_ACC_DENY", "redacted_evidence_hash": "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff"},
+      "has_vault_ref": true,
+      "expected_agent_projection": {"action": "deny", "matched_classes": [], "rule_id": "DLP_DENY", "reason_code": "DLP_DENY"}
+    },
+    {
+      "id": "personal_pii_deny_no_ref",
+      "verdict": {"action": "deny", "matched_classes": ["personal_pii"], "rule_id": "DLP_PII", "reason_code": "PII_DENY", "redacted_evidence_hash": "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff"},
+      "has_vault_ref": false,
+      "expected_agent_projection": {"action": "deny", "matched_classes": [], "rule_id": "DLP_DENY", "reason_code": "DLP_DENY"}
+    },
+    {
+      "id": "auth_otp_2fa_deny_with_ref",
+      "verdict": {"action": "deny", "matched_classes": ["auth_otp_2fa"], "rule_id": "DLP_OTP", "reason_code": "OTP_DENY", "redacted_evidence_hash": "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff"},
+      "has_vault_ref": true,
+      "expected_agent_projection": {"action": "deny", "matched_classes": [], "rule_id": "DLP_DENY", "reason_code": "DLP_DENY"}
+    },
+    {
+      "id": "composite_pii_and_bank_card_deny",
+      "verdict": {"action": "deny", "matched_classes": ["personal_pii", "bank_card"], "rule_id": "BANK_CARD_DENY", "reason_code": "PAN_DETECTED", "redacted_evidence_hash": "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff"},
+      "has_vault_ref": true,
+      "expected_agent_projection": {"action": "deny", "matched_classes": [], "rule_id": "DLP_DENY", "reason_code": "DLP_DENY"}
+    },
+    {
+      "id": "composite_pii_and_tax_id_no_ref",
+      "verdict": {"action": "deny", "matched_classes": ["personal_pii", "tax_id"], "rule_id": "DLP_TAX_ID", "reason_code": "TAX_ID_DENY", "redacted_evidence_hash": "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff"},
+      "has_vault_ref": false,
+      "expected_agent_projection": {"action": "deny", "matched_classes": [], "rule_id": "DLP_DENY", "reason_code": "DLP_DENY"}
+    },
+    {
+      "id": "bank_card_redact_with_ref",
+      "verdict": {"action": "redact", "matched_classes": ["bank_card"], "rule_id": "DLP_CARD_REDACT", "reason_code": "PAN_REDACTED", "redacted_evidence_hash": "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff"},
+      "has_vault_ref": true,
+      "expected_agent_projection": {"action": "redact", "matched_classes": [], "rule_id": "DLP_REDACT", "reason_code": "DLP_REDACT"}
+    },
+    {
+      "id": "gov_id_document_require_approval_with_ref",
+      "verdict": {"action": "require_approval", "matched_classes": ["gov_id_document"], "rule_id": "DLP_GOV_ID_APPR", "reason_code": "GOV_ID_APPROVAL", "redacted_evidence_hash": "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff"},
+      "has_vault_ref": true,
+      "expected_agent_projection": {"action": "require_approval", "matched_classes": [], "rule_id": "DLP_REQUIRE_APPROVAL", "reason_code": "DLP_REQUIRE_APPROVAL"}
+    },
+    {
+      "id": "secret_credential_allow_blind_inject_with_ref",
+      "verdict": {"action": "allow_blind_inject", "matched_classes": ["secret_credential"], "rule_id": "DLP_SECRET_INJECT", "reason_code": "SECRET_BLIND_INJECT", "redacted_evidence_hash": "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff"},
+      "has_vault_ref": true,
+      "expected_agent_projection": {"action": "allow_blind_inject", "matched_classes": [], "rule_id": "DLP_ALLOW_BLIND_INJECT", "reason_code": "DLP_ALLOW_BLIND_INJECT"}
+    },
+    {
+      "id": "personal_pii_allow_with_ref",
+      "verdict": {"action": "allow", "matched_classes": ["personal_pii"], "rule_id": "DLP_PII_ALLOW", "reason_code": "PII_SCOPED_ALLOW", "redacted_evidence_hash": "0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff"},
+      "has_vault_ref": true,
+      "expected_agent_projection": {"action": "allow", "matched_classes": [], "rule_id": "DLP_ALLOW", "reason_code": "DLP_ALLOW"}
+    }
+  ],
+  "mode_c_case": {
+    "mode": "sandbox_mcp_env",
+    "trusted_process": "guanxid_broker_launcher",
+    "env_key": "SYNTH_MCP_API_TOKEN",
+    "synthetic_canary": "SYNTH_CANARY_TOKEN_DO_NOT_LEAK_01",
+    "verification_issue": "#33",
+    "current_os_verified": false,
+    "required_os_controls": ["rlimit_core_zero", "no_debugger_attach", "trusted_post_exec_hardened_recipient", "environ_isolated", "no_uncontrolled_fork_exec", "no_child_env_inherit", "clean_fd_set", "cgroup_or_pgroup", "egress_allowlist"],
+    "negative_cases": [
+      {
+        "name": "unverified_os_profile",
+        "os_profile_verified": false,
+        "env_wrapper_mode": "none",
+        "os_controls": ["rlimit_core_zero", "no_debugger_attach", "trusted_post_exec_hardened_recipient", "environ_isolated", "no_uncontrolled_fork_exec", "no_child_env_inherit", "clean_fd_set", "cgroup_or_pgroup", "egress_allowlist"],
+        "expected_reason": "OS_PROFILE_UNVERIFIED"
+      },
+      {
+        "name": "landlock_only_allows_fork",
+        "os_profile_verified": true,
+        "env_wrapper_mode": "none",
+        "os_controls": ["rlimit_core_zero", "no_debugger_attach", "trusted_post_exec_hardened_recipient", "environ_isolated", "landlock_exec_only", "clean_fd_set", "cgroup_or_pgroup", "egress_allowlist"],
+        "expected_reason": "NO_FORK_CLONE_GUARD"
+      },
+      {
+        "name": "wrapper_clears_env_before_exec",
+        "os_profile_verified": true,
+        "env_wrapper_mode": "clear_before_mcp_exec",
+        "os_controls": ["rlimit_core_zero", "no_debugger_attach", "trusted_post_exec_hardened_recipient", "environ_isolated", "no_uncontrolled_fork_exec", "no_child_env_inherit", "clean_fd_set", "cgroup_or_pgroup", "egress_allowlist"],
+        "expected_reason": "WRAPPER_ENV_CONTRADICTION"
+      },
+      {
+        "name": "wrapper_leaves_env_for_mcp",
+        "os_profile_verified": true,
+        "env_wrapper_mode": "leave_in_env_for_mcp",
+        "os_controls": ["rlimit_core_zero", "no_debugger_attach", "trusted_post_exec_hardened_recipient", "environ_isolated", "landlock_exec_only", "clean_fd_set", "cgroup_or_pgroup", "egress_allowlist"],
+        "expected_reason": "WRAPPER_ENV_CONTRADICTION"
+      },
+      {
+        "name": "missing_environ_isolation",
+        "os_profile_verified": true,
+        "env_wrapper_mode": "none",
+        "os_controls": ["rlimit_core_zero", "no_debugger_attach", "trusted_post_exec_hardened_recipient", "no_uncontrolled_fork_exec", "no_child_env_inherit", "clean_fd_set", "cgroup_or_pgroup", "egress_allowlist"],
+        "expected_reason": "OS_ISOLATION_UNAVAILABLE"
+      },
+      {
+        "name": "missing_egress_allowlist",
+        "os_profile_verified": true,
+        "env_wrapper_mode": "none",
+        "os_controls": ["rlimit_core_zero", "no_debugger_attach", "trusted_post_exec_hardened_recipient", "environ_isolated", "no_uncontrolled_fork_exec", "no_child_env_inherit", "clean_fd_set", "cgroup_or_pgroup"],
+        "expected_reason": "OS_ISOLATION_UNAVAILABLE"
+      },
+      {
+        "name": "untrusted_recipient",
+        "os_profile_verified": true,
+        "env_wrapper_mode": "none",
+        "os_controls": ["rlimit_core_zero", "no_debugger_attach", "environ_isolated", "no_uncontrolled_fork_exec", "no_child_env_inherit", "clean_fd_set", "cgroup_or_pgroup", "egress_allowlist"],
+        "expected_reason": "RECIPIENT_NOT_TRUSTED"
+      }
+    ]
+  },
+  "leakage_channels": [
+    "errors",
+    "match_indicators",
+    "length",
+    "timing",
+    "retries",
+    "logs",
+    "traces",
+    "memory",
+    "exports",
+    "tool_outputs"
+  ]
+}
