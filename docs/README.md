@@ -17,6 +17,7 @@
 - [График ДРИП, Спринт-Гант и Cut-Line](process/drip-schedule-and-roadmap.md) — официальные вехи ФКН ВШЭ (Smart LMS), 10 спринтов (`S0..S5`), 5 Sync Gates и антикризисный `P0/P1/P2` Cut-Line.
 
 ### 2. Архитектура `Guanxi v3.1` (Запланировано · Freeze-Ready)
+- [Права на память](architecture/memory-access.md) и [подписки на события](architecture/wake-subscriptions.md) — спецификации #89 и #98 с проверяемыми примерами. Реальные измерения Dendrem остаются в #36.
 - [Обзор архитектуры v3.1 (7 блоков, 4 флоу, 7 швов)](architecture/guanxi-v3.1-overview.md) — единая карта системы + ссылка на доску UniDraw.
 - [Сессии и пакетные изменения](architecture/session-lifecycle.md) и [входящие после перезапуска](architecture/inbox-recovery.md) — проект для #35 с тестовыми сценариями #90, #91 и #99.
 - [Спецификация `crates/guanxi-contract` v1](architecture/contract-v1-spec.md) — 9 модулей + DLP/TOFU-шов, 3 POSIX-хелпера, `StructuredPanel` (`depth<=32/nodes<=512`), `&self` порты, JSON Schema/TS и `N-1`.

@@ -1,0 +1,353 @@
+{
+  "fixture_id": "epic32.events.wake_subscriptions.v1",
+  "issue": 98,
+  "priority": "P1",
+  "blocks_p0": false,
+  "synthetic_only": true,
+  "disclaimer": "Synthetic reference model inputs for #32/#98. Does not implement a production scheduler, live API calls, or analytics storage.",
+  "contract_baseline": {
+    "version": "0.9.0",
+    "schema_namespace": "guanxi.v1",
+    "connector_max_daily_tokens": 100000,
+    "trigger_kinds": ["cron", "file_watch", "webhook", "local_event"],
+    "governor_sla_ms": {
+      "gate": 50,
+      "os_throttle": 200,
+      "drain": 1000,
+      "sidecar_grace": 1500,
+      "total_pause": 2000
+    }
+  },
+  "cursor_floor_is_wire": false,
+  "internal_server_only_fields": ["cursor_floor"],
+  "wait_ceiling_policy": {
+    "reject_unbounded_wait": true,
+    "missing_ceiling_error": -32001,
+    "missing_ceiling_reason": "missing_wait_ceiling",
+    "default_when_still_missing": "reject_before_registration"
+  },
+  "wait_ceiling_negative_example": {
+    "definition": {
+      "expires_at_ms": null,
+      "end_at_ms": null,
+      "profile_max_wait_ms": null
+    },
+    "expected_error": -32001,
+    "expected_reason": "missing_wait_ceiling"
+  },
+  "connector_manifest": {
+    "connector_id": "local.docs_fs",
+    "display_name": "Local Docs FS",
+    "daily_token_subquota": 50000,
+    "egress_allowlist": []
+  },
+  "wait_definitions": {
+    "one_shot_wait": {
+      "trigger_id": "trig-wait-reviews-01",
+      "kind": {
+        "kind": "local_event",
+        "topic": "reviews.completed"
+      },
+      "expected_sources": ["review-1", "review-2"],
+      "wakeup_key": "wk-reviews-01",
+      "cursor_floor": 0,
+      "permission_revision": 2,
+      "zero_token_filter": "review_state in {approved, changes_requested}",
+      "owner_user_id": "owner-alice",
+      "profile_id": "profile-alice",
+      "payer_subject_id": "owner-alice",
+      "trusted_server_fields": ["owner_user_id", "profile_id", "payer_subject_id", "permission_revision"],
+      "max_budget": {
+        "max_usd_micros": 50000,
+        "max_tokens": 4000,
+        "max_wall_time_ms": 60000,
+        "max_steps": 4
+      },
+      "expires_at_ms": 3600000,
+      "counts_toward_wall_time": false,
+      "stop_condition": "all_expected_outcomes_or_timeout_or_cancel",
+      "enabled": true
+    },
+    "event_subscription": {
+      "trigger_id": "trig-sub-docs-01",
+      "kind": {
+        "kind": "file_watch",
+        "path_glob": "docs/**/*.md"
+      },
+      "connector_id": "local.docs_fs",
+      "wakeup_key": "wk-docs-01",
+      "cursor_floor": 0,
+      "permission_revision": 2,
+      "zero_token_filter": "ext == .md && content_changed",
+      "owner_user_id": "owner-alice",
+      "profile_id": "profile-alice",
+      "payer_subject_id": "owner-alice",
+      "trusted_server_fields": ["owner_user_id", "profile_id", "payer_subject_id", "permission_revision"],
+      "max_budget": {
+        "max_usd_micros": 50000,
+        "max_tokens": 4000,
+        "max_wall_time_ms": 60000,
+        "max_steps": 4
+      },
+      "min_interval_ms": 60000,
+      "max_batch": 20,
+      "expires_at_ms": 86400000,
+      "counts_toward_wall_time": false,
+      "stop_condition": "unsubscribe_or_revoke_or_task_done_or_budget_exhausted",
+      "enabled": true
+    },
+    "cron_schedule": {
+      "trigger_id": "trig-cron-digest-01",
+      "kind": {
+        "kind": "cron",
+        "expression": "0 * * * *"
+      },
+      "timezone": "America/New_York",
+      "dst_spring_forward_policy": "shift_to_next_valid",
+      "dst_fall_back_policy": "run_once_first_utc",
+      "miss_policy": "run_latest_only",
+      "catchup_window_ms": 3600000,
+      "max_catchup_runs": 3,
+      "overlap_policy": "skip",
+      "max_concurrent_runs": 2,
+      "schedule_version": 1,
+      "end_at_ms": null,
+      "profile_max_wait_ms": 604800000,
+      "wakeup_key": "wk-cron-digest-01",
+      "cursor_floor": 0,
+      "permission_revision": 2,
+      "zero_token_filter": "has_new_results == true",
+      "owner_user_id": "owner-alice",
+      "profile_id": "profile-alice",
+      "payer_subject_id": "owner-alice",
+      "trusted_server_fields": [
+        "owner_user_id",
+        "profile_id",
+        "payer_subject_id",
+        "permission_revision",
+        "schedule_version"
+      ],
+      "max_budget": {
+        "max_usd_micros": 100000,
+        "max_tokens": 8000,
+        "max_wall_time_ms": 120000,
+        "max_steps": 8
+      },
+      "counts_toward_wall_time": false,
+      "stop_condition": "pause_or_cancel_or_version_bump_or_budget_exhausted",
+      "enabled": true
+    }
+  },
+  "sleep_24h_scenario": {
+    "start_ms": 0,
+    "end_ms": 86400000,
+    "tick_interval_ms": 900000,
+    "restart_at_ms": 43200000,
+    "incoming_events": [],
+    "expected_timer_checks": 96,
+    "expected_llm_calls": 0,
+    "expected_input_tokens_triggered": 0,
+    "expected_output_tokens_triggered": 0
+  },
+  "dst_cases": {
+    "timezone": "America/New_York",
+    "spring_forward_nonexistent_local": {
+      "year": 2026,
+      "month": 3,
+      "day": 8,
+      "hour": 2,
+      "minute": 30
+    },
+    "fall_back_ambiguous_local": {
+      "year": 2026,
+      "month": 11,
+      "day": 1,
+      "hour": 1,
+      "minute": 30
+    }
+  },
+  "kv_cache_usage_cases": {
+    "deepseek_stream_300_700": {
+      "provider": "deepseek_anthropic_messages",
+      "requested_ttl": "1h",
+      "expected_effective_ttl": "unknown",
+      "cache_control_honored": false,
+      "message_start_usage": {
+        "input_tokens": 100,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0
+      },
+      "message_delta_usage": {
+        "input_tokens": 300,
+        "cache_read_input_tokens": 700,
+        "cache_creation_input_tokens": 0
+      },
+      "expected_total_input": 1000,
+      "expected_cache_read_ratio": 0.7
+    },
+    "deepseek_missing_cache_counter": {
+      "provider": "deepseek_anthropic_messages",
+      "requested_ttl": "5m",
+      "expected_effective_ttl": "unknown",
+      "message_delta_usage": {
+        "input_tokens": 300,
+        "cache_read_input_tokens": null,
+        "cache_creation_input_tokens": 0
+      },
+      "expected_total_input": null,
+      "expected_cache_read_ratio": null
+    },
+    "claude_1h_then_5m_warm": {
+      "provider": "claude_api",
+      "breakpoints_ttl": ["1h", "5m"],
+      "expected_ordering_valid": true,
+      "expected_breakpoint_ttls": ["1h", "5m"],
+      "expected_prefix_ttl": "1h",
+      "expected_tail_ttl": "5m",
+      "usage": {
+        "input_tokens": 120,
+        "cache_read_input_tokens": 2400,
+        "cache_creation_input_tokens": 0
+      },
+      "expected_total_input": 2520,
+      "expected_cache_read_ratio": 0.9523809523809523
+    },
+    "claude_5m_before_1h_invalid": {
+      "provider": "claude_api",
+      "breakpoints_ttl": ["5m", "1h"],
+      "expected_ordering_valid": false
+    },
+    "claude_cold_start_1h_write": {
+      "provider": "claude_api",
+      "breakpoints_ttl": ["1h"],
+      "cold_start": true,
+      "usage": {
+        "input_tokens": 500,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 1000
+      },
+      "expected_total_input": 1500,
+      "expected_cache_read_ratio": 0.0
+    },
+    "claude_zero_denominator": {
+      "provider": "claude_api",
+      "breakpoints_ttl": ["5m"],
+      "usage": {
+        "input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0
+      },
+      "expected_total_input": 0,
+      "expected_cache_read_ratio": null
+    },
+    "deepseek_zero_denominator": {
+      "provider": "deepseek_anthropic_messages",
+      "message_delta_usage": {
+        "input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0
+      },
+      "expected_total_input": 0,
+      "expected_cache_read_ratio": null
+    },
+    "local_mlx_missing_counter": {
+      "provider": "local_mlx_lm_server",
+      "requested_ttl": "1h",
+      "expected_effective_ttl": "unknown",
+      "usage": {
+        "input_tokens": 500
+      },
+      "expected_total_input": null,
+      "expected_cache_read_ratio": null
+    }
+  },
+  "otel_sanitized_sample": {
+    "schema_namespace": "guanxi.v1",
+    "event_name": "guanxi.v1.wake.turn_completed",
+    "trace_id": "trace-wake-01",
+    "task_id": "task-alpha-01",
+    "model_id": "deepseek-flash",
+    "input_tokens": 300,
+    "output_tokens": 120,
+    "cached_tokens": 700,
+    "latency_ms": 410,
+    "cost_usd_micros": 95,
+    "timestamp_ms": 1766491000000,
+    "attributes": {
+      "guanxi.v1.session_id": "sess-1",
+      "guanxi.v1.agent_id": "agent-exec-01",
+      "guanxi.v1.run_id": "run-wake-01",
+      "guanxi.v1.usage_event_id": "usage-wake-01",
+      "guanxi.v1.llm_turns_count": "1",
+      "guanxi.v1.cache_write_tokens": "0",
+      "guanxi.v1.cache_ttl_effective": "unknown",
+      "guanxi.v1.usage_complete": "true",
+      "guanxi.v1.rollup_scope": "direct",
+      "guanxi.v1.passive_wait_ms": "600000",
+      "guanxi.v1.active_work_ms": "410",
+      "guanxi.v1.wakeup_latency_ms": "25"
+    }
+  },
+  "rollup_sample": {
+    "parent_task_id": "task-parent-01",
+    "events": [
+      {
+        "usage_event_id": "ue-p1",
+        "task_id": "task-parent-01",
+        "parent_task_id": null,
+        "input_tokens_total": 1000,
+        "output_tokens": 200,
+        "cost_usd_micros": 100,
+        "usage_complete": true
+      },
+      {
+        "usage_event_id": "ue-p1",
+        "task_id": "task-parent-01",
+        "parent_task_id": null,
+        "input_tokens_total": 1000,
+        "output_tokens": 200,
+        "cost_usd_micros": 100,
+        "usage_complete": true
+      },
+      {
+        "usage_event_id": "ue-c1",
+        "task_id": "task-child-01",
+        "parent_task_id": "task-parent-01",
+        "input_tokens_total": 400,
+        "output_tokens": 100,
+        "cost_usd_micros": 40,
+        "usage_complete": true
+      }
+    ],
+    "expected_parent_direct_input": 1000,
+    "expected_parent_subtree_input": 1400,
+    "expected_parent_subtree_cost_micros": 140
+  },
+  "rollup_unknown_sample": {
+    "parent_task_id": "task-parent-unknown",
+    "events": [
+      {
+        "usage_event_id": "ue-u1",
+        "task_id": "task-parent-unknown",
+        "parent_task_id": null,
+        "input_tokens_total": 1000,
+        "output_tokens": 200,
+        "cost_usd_micros": 100,
+        "usage_complete": true
+      },
+      {
+        "usage_event_id": "ue-u2",
+        "task_id": "task-child-unknown",
+        "parent_task_id": "task-parent-unknown",
+        "input_tokens_total": null,
+        "output_tokens": null,
+        "cost_usd_micros": null,
+        "usage_complete": false
+      }
+    ],
+    "expected_parent_direct_input": 1000,
+    "expected_parent_subtree_input": null,
+    "expected_parent_direct_cost_micros": 100,
+    "expected_parent_subtree_cost_micros": null
+  }
+}
