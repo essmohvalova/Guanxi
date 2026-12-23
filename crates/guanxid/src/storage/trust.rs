@@ -1,21 +1,30 @@
 //! Versioned HMAC-protected `domain_trust_bindings` store for `DestinationTrustStore` (`#103`).
 //!
-//! # Scope of stage 1
-//! - Domain actions operate strictly on a caller-owned [`StorageTx`] and return existing
-//!   [`StorageError`] values. There is no second writer, no internal `COMMIT`, no receipt,
-//!   journal, or outbox: shared atomic profile operations and late replay live in `#102`.
-//! - [`migrate_domain_trust_bindings`] creates only `domain_trust_bindings` with
-//!   `CREATE TABLE IF NOT EXISTS` inside the passed transaction; `_guanxi_storage_meta` and the
-//!   `#79` schema are untouched.
+//! # Scope of stage 2
+//! - Public write paths [`grant_domain_binding`] and [`revoke_domain_binding`] operate in the
+//!   caller-owned [`StorageTx`] through the shared `#102` command primitives with pinned methods
+//!   `vault.grant_domain_binding` and `vault.revoke_domain_binding`. There is no second writer and
+//!   no internal `COMMIT`; the external `ProfileWriter` commits or rolls the whole group back.
+//! - One fresh action writes one domain mutation, one cleaned `domain_trust_journal` audit row,
+//!   one shared receipt, and one outbox event with a unique `#102` sequence-derived id. Errors
+//!   return `Err` so the enclosing transaction rolls back fully (including after mutation).
+//! - [`list_domain_bindings`], [`get_domain_binding`], and [`verify_domain_binding_record`] require
+//!   pinned `verify_command_access` authorization after owner/profile/trusted-context checks.
+//!   Legacy stage-1 low-level helpers are private test-only compatibility wrappers in this module.
+//! - [`migrate_domain_trust_bindings`] creates only `domain_trust_bindings` and
+//!   `domain_trust_journal` with `CREATE TABLE IF NOT EXISTS ... STRICT` inside the passed
+//!   transaction; no indexes, `ALTER`, or `_guanxi_storage_meta` changes.
 //! - Every row is authenticated with HMAC-SHA256 using a separate host key resolved outside the
-//!   write transaction by a [`DestinationTrustHmacKeyResolver`] (never the SQLCipher key).
+//!   write transaction by a [`DestinationTrustHmacKeyResolver`] (never the SQLCipher key). No OS
+//!   Keychain adapter is implemented here; an unavailable key stays closed and fails before tx.
 //!   Verification uses `hmac::Mac::verify_slice`.
-//! - [`authorize_destination_trust`] is a storage/authorization pre-check, not the final `#33`
-//!   send admission: transactional budget reservation and last-point cancel/revoke race remain
-//!   in `#33`/`#104`.
+//! - [`verify_domain_binding_record`] is the transactional `#106` adapter returning a checked
+//!   [`DomainBindingRecord`] inside the same transaction (not a bearer permit). Final `#33`/`#104`
+//!   reservation, cancel/revoke last-point race, and delivery remain outside `#103`.
 //! - Restored database copies keep a valid HMAC; issuance therefore also requires per-binding
 //!   freshness evidence from an independent source outside this DB copy, or an L4 recovery
-//!   confirmation bound to that specific recovery attempt ([`TrustFreshness`]).
+//!   confirmation bound to that specific recovery attempt ([`TrustFreshness`]). `recovery_id`
+//!   one-shot consumption is not tracked by this store and requires trusted runtime tracking.
 
 use std::fmt;
 
@@ -25,6 +34,7 @@ use guanxi_contract::is_lower_sha256_hex;
 use guanxi_contract::policy::{BudgetEnvelope, TaintLevel, TrustLevel};
 use guanxi_contract::vault_ipc::{DataSensitivityClass, DomainTrustBinding, PeerTrustScope};
 use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -33,7 +43,12 @@ use crate::authorization::{
     DomainBindingRecord, DomainDenyCode, DomainDispatchFacts, OwnerContext,
 };
 
-use super::{ProfileId, SqlRow, SqlValue, StorageError, StorageTx};
+use super::atomic::{
+    begin_command, commit_command_usage, plan_command_usage, plan_outbox_event,
+    verify_command_access, write_command_receipt, write_outbox_event, CommandRequest, CommandStart,
+    TrustedContext,
+};
+use super::{OperationKey, ProfileId, SqlRow, SqlValue, StorageError, StorageTx};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -44,7 +59,22 @@ const CONSENT_DOMAIN: &[u8] = b"guanxi.domain_trust_bindings.consent.v1";
 const RECOVERY_CONSENT_DOMAIN: &[u8] = b"guanxi.domain_trust_bindings.recovery_consent.v1";
 const HMAC_FAILURE_DETAIL: &str = "domain trust binding hmac verification failed";
 const ROW_MALFORMED_DETAIL: &str = "domain trust binding row is malformed";
+const STORED_RESULT_INVALID_DETAIL: &str = "domain trust stored command result is malformed";
 const MAX_LISTED_BINDINGS: usize = 1024;
+
+/// Fixed `#35` method whose authority gates grant/extension transactions.
+pub const TRUST_METHOD_GRANT: &str = "vault.grant_domain_binding";
+/// Fixed `#35` method whose authority gates revocation transactions.
+pub const TRUST_METHOD_REVOKE: &str = "vault.revoke_domain_binding";
+/// Fixed `#35` method whose authority gates owner listing/reading of bindings.
+pub const TRUST_METHOD_LIST: &str = "vault.list_domain_bindings";
+/// Pinned internal authority scope for transactional binding usage (`#106` adapter; not an RPC).
+pub const TRUST_METHOD_USE: &str = "vault.use_domain_binding";
+const TRUST_OUTBOX_TOPIC: &str = "domain_trust.binding_changed";
+const ACTION_GRANT: &str = "grant";
+const ACTION_REVOKE: &str = "revoke";
+const COMMAND_GRANT_DOMAIN: &[u8] = b"guanxi.domain_trust_bindings.command.grant.v1";
+const COMMAND_REVOKE_DOMAIN: &[u8] = b"guanxi.domain_trust_bindings.command.revoke.v1";
 
 const MIGRATION_SQL: &str = concat!(
     "CREATE TABLE IF NOT EXISTS domain_trust_bindings (",
@@ -73,6 +103,21 @@ const MIGRATION_SQL: &str = concat!(
     "PRIMARY KEY (owner_id, profile_id, binding_id)",
     ") STRICT;"
 );
+const JOURNAL_MIGRATION_SQL: &str = concat!(
+    "CREATE TABLE IF NOT EXISTS domain_trust_journal (",
+    "owner_id TEXT NOT NULL, ",
+    "profile_id TEXT NOT NULL, ",
+    "journal_seq INTEGER NOT NULL CHECK (journal_seq >= 1), ",
+    "action TEXT NOT NULL CHECK (action IN ('grant', 'revoke')), ",
+    "binding_id TEXT NOT NULL, ",
+    "binding_version INTEGER NOT NULL CHECK (binding_version >= 1), ",
+    "row_sequence INTEGER NOT NULL CHECK (row_sequence >= 1), ",
+    "approval_id TEXT NOT NULL, ",
+    "recorded_at_ms INTEGER NOT NULL CHECK (recorded_at_ms >= 1), ",
+    "PRIMARY KEY (owner_id, profile_id, journal_seq)",
+    ") STRICT;"
+);
+#[cfg(test)]
 const SELECT_META_PROFILE_SQL: &str = concat!(
     "SELECT profile_id FROM _guanxi_storage_meta ",
     "WHERE singleton_id = 1 LIMIT 1;"
@@ -104,6 +149,15 @@ const SELECT_BINDING_PAGE_SQL: &str = concat!(
 const SELECT_MAX_SEQUENCE_SQL: &str = concat!(
     "SELECT COALESCE(MAX(row_sequence), 0) FROM domain_trust_bindings ",
     "WHERE profile_id = ?1 LIMIT 1;"
+);
+const SELECT_MAX_JOURNAL_SEQ_SQL: &str = concat!(
+    "SELECT COALESCE(MAX(journal_seq), 0) FROM domain_trust_journal ",
+    "WHERE owner_id = ?1 AND profile_id = ?2 LIMIT 1;"
+);
+const INSERT_JOURNAL_SQL: &str = concat!(
+    "INSERT INTO domain_trust_journal (owner_id, profile_id, journal_seq, action, ",
+    "binding_id, binding_version, row_sequence, approval_id, recorded_at_ms) ",
+    "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);"
 );
 const INSERT_BINDING_SQL: &str = concat!(
     "INSERT INTO domain_trust_bindings (owner_id, profile_id, binding_id, version, ",
@@ -472,6 +526,64 @@ impl fmt::Debug for TrustAuthorizationDecision {
     }
 }
 
+/// Trusted owner/profile scope for verified read/list/use entry points.
+#[derive(Clone, Copy)]
+pub struct TrustAccessContext<'a> {
+    pub ctx: &'a TrustedContext,
+    pub owner: &'a OwnerContext,
+    pub profile_id: &'a ProfileId,
+}
+
+/// Trusted command envelope for verified grant/revoke transactions.
+///
+/// The command method is pinned by the called function, never supplied by a DTO.
+#[derive(Clone, Copy)]
+pub struct TrustCommandEnvelope<'a> {
+    pub ctx: &'a TrustedContext,
+    pub owner: &'a OwnerContext,
+    pub profile_id: &'a ProfileId,
+    pub operation_key: &'a OperationKey,
+    pub params_schema_version: u32,
+}
+
+/// Historical domain action recorded in a shared command receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DomainTrustCommandAction {
+    Grant,
+    Revoke,
+}
+
+/// Cleaned command outcome: historical operation status only, never a bearer permit.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DomainTrustCommandOutcome {
+    pub action: DomainTrustCommandAction,
+    pub binding_id: String,
+    pub version: u64,
+    pub row_sequence: u64,
+    pub replayed: bool,
+}
+
+impl fmt::Debug for DomainTrustCommandOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DomainTrustCommandOutcome")
+            .field("action", &self.action)
+            .field("binding_id", &REDACTED)
+            .field("version", &self.version)
+            .field("row_sequence", &self.row_sequence)
+            .field("replayed", &self.replayed)
+            .finish()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredTrustCommandResult {
+    action: String,
+    binding_id: String,
+    version: u64,
+    row_sequence: u64,
+}
+
 struct CanonicalBytes {
     bytes: Vec<u8>,
 }
@@ -802,6 +914,7 @@ fn verify_local_owner<'a>(
 }
 
 /// Binds the passed transaction to the profile recorded in existing `#79` metadata.
+#[cfg(test)]
 fn verify_profile_binding(tx: &StorageTx<'_>, profile_id: &ProfileId) -> Result<(), StorageError> {
     let row = tx.query_row(SELECT_META_PROFILE_SQL, &[])?;
     if row.get_text(0)? != profile_id.as_str() {
@@ -1083,35 +1196,268 @@ fn deny_to_storage_error(code: DomainDenyCode) -> StorageError {
     trust_err(reason)
 }
 
-/// Creates `domain_trust_bindings` inside the caller-owned transaction (`IF NOT EXISTS` only).
-pub fn migrate_domain_trust_bindings(tx: &mut StorageTx<'_>) -> Result<(), StorageError> {
-    tx.execute(MIGRATION_SQL, &[])?;
+fn trust_level_tag(level: TrustLevel) -> &'static str {
+    match level {
+        TrustLevel::L0 => "L0",
+        TrustLevel::L1 => "L1",
+        TrustLevel::L2 => "L2",
+        TrustLevel::L3 => "L3",
+        TrustLevel::L4 => "L4",
+    }
+}
+
+fn sha256_fingerprint(bytes: Vec<u8>) -> Vec<u8> {
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    digest.to_vec()
+}
+
+fn grant_command_canonical_payload(
+    owner_id: &str,
+    profile_id: &str,
+    request: &GrantDomainTrustBindingRequest,
+    consent: &L4GrantConsent,
+) -> Result<Vec<u8>, StorageError> {
+    if !is_clean_identifier(owner_id, 256)
+        || !is_clean_identifier(profile_id, 256)
+        || !is_clean_identifier(&request.binding.binding_id, 256)
+        || !is_js_safe_u64(request.expected_version)
+        || !is_js_safe_u64(request.new_version)
+        || !is_clean_identifier(&consent.approval_id, 256)
+        || !is_lower_sha256_hex(&consent.action_sha256)
+        || consent.recovery_id.is_some()
+        || !is_js_safe_u64(consent.decided_at_ms)
+    {
+        return Err(trust_err("invalid domain trust command parameters"));
+    }
+    let mut enc = CanonicalBytes::new(COMMAND_GRANT_DOMAIN);
+    enc.write_str(owner_id);
+    enc.write_str(profile_id);
+    enc.write_str(&request.binding.binding_id);
+    enc.write_u64(request.expected_version);
+    enc.write_u64(request.new_version);
+    encode_binding_core(&mut enc, &request.binding)?;
+    enc.write_str(&consent.approval_id);
+    enc.write_str(&consent.action_sha256);
+    enc.write_str(trust_level_tag(consent.trust_level));
+    enc.write_bool(consent.approved);
+    enc.write_u64(consent.decided_at_ms);
+    Ok(sha256_fingerprint(enc.into_bytes()))
+}
+
+fn revoke_command_canonical_payload(
+    owner_id: &str,
+    profile_id: &str,
+    binding_id: &str,
+    expected_version: u64,
+) -> Result<Vec<u8>, StorageError> {
+    if !is_clean_identifier(owner_id, 256)
+        || !is_clean_identifier(profile_id, 256)
+        || !is_clean_identifier(binding_id, 256)
+        || expected_version == 0
+        || !is_js_safe_u64(expected_version)
+    {
+        return Err(trust_err("invalid domain trust command parameters"));
+    }
+    let mut enc = CanonicalBytes::new(COMMAND_REVOKE_DOMAIN);
+    enc.write_str(owner_id);
+    enc.write_str(profile_id);
+    enc.write_str(binding_id);
+    enc.write_u64(expected_version);
+    Ok(sha256_fingerprint(enc.into_bytes()))
+}
+
+/// Verifies trusted owner context before any metadata or binding read.
+fn verify_trusted_identity<'a>(
+    owner: &'a OwnerContext,
+    ctx: &TrustedContext,
+    profile_id: &ProfileId,
+) -> Result<VerifiedOwner<'a>, StorageError> {
+    let verified = verify_local_owner(owner, profile_id)?;
+    if ctx.profile_id() != profile_id {
+        return Err(StorageError::ProfileMismatch);
+    }
+    if ctx.owner_id() != verified.owner_id {
+        return Err(trust_err("domain trust owner mismatch"));
+    }
+    Ok(verified)
+}
+
+fn build_trust_result_json(
+    action: &str,
+    record: &StoredDomainTrustBinding,
+) -> Result<String, StorageError> {
+    let stored = StoredTrustCommandResult {
+        action: action.to_owned(),
+        binding_id: record.binding.binding_id.clone(),
+        version: record.version,
+        row_sequence: record.row_sequence,
+    };
+    serde_json::to_string(&stored)
+        .map_err(|_| trust_err("domain trust result serialization failed"))
+}
+
+fn parse_stored_trust_result(
+    result_json: &str,
+    replayed: bool,
+) -> Result<DomainTrustCommandOutcome, StorageError> {
+    let stored: StoredTrustCommandResult = serde_json::from_str(result_json)
+        .map_err(|_| integrity_err(STORED_RESULT_INVALID_DETAIL))?;
+    let action = match stored.action.as_str() {
+        ACTION_GRANT => DomainTrustCommandAction::Grant,
+        ACTION_REVOKE => DomainTrustCommandAction::Revoke,
+        _ => return Err(integrity_err(STORED_RESULT_INVALID_DETAIL)),
+    };
+    if !is_clean_identifier(&stored.binding_id, 256)
+        || stored.version == 0
+        || !is_js_safe_u64(stored.version)
+        || stored.row_sequence == 0
+        || !is_js_safe_u64(stored.row_sequence)
+    {
+        return Err(integrity_err(STORED_RESULT_INVALID_DETAIL));
+    }
+    Ok(DomainTrustCommandOutcome {
+        action,
+        binding_id: stored.binding_id,
+        version: stored.version,
+        row_sequence: stored.row_sequence,
+        replayed,
+    })
+}
+
+fn trust_outbox_payload(
+    action: &str,
+    record: &StoredDomainTrustBinding,
+) -> Result<String, StorageError> {
+    if action != ACTION_GRANT && action != ACTION_REVOKE {
+        return Err(trust_err("invalid domain trust audit action"));
+    }
+    let payload = serde_json::json!({
+        "action": action,
+        "binding_id": record.binding.binding_id.as_str(),
+        "binding_version": record.version,
+        "row_sequence": record.row_sequence,
+    });
+    serde_json::to_string(&payload)
+        .map_err(|_| trust_err("domain trust outbox serialization failed"))
+}
+
+fn add_cost(total: &mut usize, value: usize) -> Result<(), StorageError> {
+    *total = total
+        .checked_add(value)
+        .ok_or_else(|| trust_err("domain trust command size overflow"))?;
     Ok(())
 }
 
-/// Grants a new binding or extends an existing active one with exact version CAS and L4 consent.
-pub fn grant_domain_trust_binding(
+fn sql_values_cost(values: &[SqlValue]) -> Result<usize, StorageError> {
+    let mut total = 0usize;
+    for value in values {
+        let size = match value {
+            SqlValue::Null => 0,
+            SqlValue::Integer(_) | SqlValue::Real(_) => 8,
+            SqlValue::Text(text) => text.len(),
+            SqlValue::Blob(bytes) => bytes.len(),
+        };
+        add_cost(&mut total, size)?;
+    }
+    Ok(total)
+}
+
+fn journal_entry_cost(
+    record: &StoredDomainTrustBinding,
+    action: &str,
+) -> Result<usize, StorageError> {
+    let mut total = 0usize;
+    add_cost(&mut total, record.owner_id.len())?;
+    add_cost(&mut total, record.profile_id.len())?;
+    add_cost(&mut total, action.len())?;
+    add_cost(&mut total, record.binding.binding_id.len())?;
+    add_cost(&mut total, record.approval_id.len())?;
+    add_cost(&mut total, 32)?; // four i64 columns: journal_seq, version, row_sequence, time
+    Ok(total)
+}
+
+fn command_cost(
+    record: &StoredDomainTrustBinding,
+    action: &str,
+    canonical_len: usize,
+    result_len: usize,
+    event_payload_len: usize,
+    command: &CommandRequest<'_>,
+) -> Result<usize, StorageError> {
+    let row_values = row_sql_values(record, &[0u8; 32])?;
+    let mut total = sql_values_cost(&row_values)?;
+    add_cost(&mut total, journal_entry_cost(record, action)?)?;
+    add_cost(&mut total, canonical_len)?;
+    add_cost(&mut total, result_len)?;
+    add_cost(&mut total, event_payload_len)?;
+    add_cost(&mut total, command.ctx.owner_id().len())?;
+    add_cost(&mut total, command.ctx.profile_id().as_str().len())?;
+    add_cost(&mut total, command.method.len())?;
+    add_cost(&mut total, command.operation_key.as_str().len())?;
+    add_cost(&mut total, TRUST_OUTBOX_TOPIC.len())?;
+    add_cost(&mut total, 64)?;
+    Ok(total)
+}
+
+fn append_domain_trust_journal(
     tx: &mut StorageTx<'_>,
-    owner: &OwnerContext,
-    profile_id: &ProfileId,
+    record: &StoredDomainTrustBinding,
+    action: &str,
+    recorded_at_ms: u64,
+) -> Result<u64, StorageError> {
+    if action != ACTION_GRANT && action != ACTION_REVOKE {
+        return Err(trust_err("invalid domain trust audit action"));
+    }
+    if !is_js_safe_u64(recorded_at_ms) || recorded_at_ms == 0 {
+        return Err(trust_err("invalid trust timestamp"));
+    }
+    let scope = [
+        SqlValue::Text(record.owner_id.clone()),
+        SqlValue::Text(record.profile_id.clone()),
+    ];
+    let row = tx.query_row(SELECT_MAX_JOURNAL_SEQ_SQL, &scope)?;
+    let current = to_u64(row.get_i64(0)?)?;
+    let next = current
+        .checked_add(1)
+        .ok_or_else(|| trust_err("domain trust journal sequence overflow"))?;
+    if !is_js_safe_u64(next) {
+        return Err(trust_err("domain trust journal sequence overflow"));
+    }
+    let inserted = tx.execute(
+        INSERT_JOURNAL_SQL,
+        &[
+            SqlValue::Text(record.owner_id.clone()),
+            SqlValue::Text(record.profile_id.clone()),
+            SqlValue::Integer(to_i64(next)?),
+            SqlValue::Text(action.to_owned()),
+            SqlValue::Text(record.binding.binding_id.clone()),
+            SqlValue::Integer(to_i64(record.version)?),
+            SqlValue::Integer(to_i64(record.row_sequence)?),
+            SqlValue::Text(record.approval_id.clone()),
+            SqlValue::Integer(to_i64(recorded_at_ms)?),
+        ],
+    )?;
+    if inserted != 1 {
+        return Err(trust_err("domain trust journal insert failed"));
+    }
+    Ok(next)
+}
+
+enum GrantPlacement {
+    Insert,
+    Update { expected_version: u64 },
+}
+
+fn plan_grant_record(
+    tx: &mut StorageTx<'_>,
+    verified: &VerifiedOwner<'_>,
     key: &DestinationTrustHmacKey,
     request: &GrantDomainTrustBindingRequest,
-    consent: &L4GrantConsent,
-    now_ms: u64,
-) -> Result<StoredDomainTrustBinding, StorageError> {
-    let verified = verify_local_owner(owner, profile_id)?;
-    verify_profile_binding(tx, profile_id)?;
-    validate_grant_request(
-        request,
-        verified.owner_id,
-        verified.profile_id,
-        consent,
-        now_ms,
-    )?;
-    migrate_domain_trust_bindings(tx)?;
+    approval_id: &str,
+) -> Result<(StoredDomainTrustBinding, GrantPlacement), StorageError> {
     let binding_id = request.binding.binding_id.as_str();
-    let existing = fetch_existing_binding(tx, &verified, binding_id, key)?;
-    match &existing {
+    let existing = fetch_existing_binding(tx, verified, binding_id, key)?;
+    let placement = match &existing {
         Some(current) => {
             if current.binding.revoked {
                 return Err(trust_err("domain trust binding is revoked"));
@@ -1119,47 +1465,61 @@ pub fn grant_domain_trust_binding(
             if request.expected_version != current.version {
                 return Err(trust_err("domain trust binding version conflict"));
             }
+            GrantPlacement::Update {
+                expected_version: current.version,
+            }
         }
         None => {
             if request.expected_version != 0 {
                 return Err(trust_err("domain trust binding not found"));
             }
+            GrantPlacement::Insert
         }
-    }
+    };
     let row_sequence = next_row_sequence(tx, verified.profile_id)?;
     let record = StoredDomainTrustBinding {
         owner_id: verified.owner_id.to_owned(),
         profile_id: verified.profile_id.to_owned(),
         version: request.new_version,
         row_sequence,
-        approval_id: consent.approval_id.clone(),
+        approval_id: approval_id.to_owned(),
         binding: request.binding.clone(),
         revoked_at_ms: None,
     };
-    if existing.is_some() {
-        update_binding_row(tx, key, &record, request.expected_version)?;
-    } else {
-        insert_binding_row(tx, key, &record)?;
-    }
-    Ok(record)
+    Ok((record, placement))
 }
 
-/// Irreversibly revokes a binding at its exact current version.
-///
-/// A backwards local wall clock never blocks revocation. The terminal tombstone records
-/// `max(now_ms, verified_at_ms)` so rereading always satisfies the stored invariant and a
-/// later replay of an old grant cannot resurrect the binding.
-pub fn revoke_domain_trust_binding(
+fn apply_grant_mutation(
     tx: &mut StorageTx<'_>,
-    owner: &OwnerContext,
-    profile_id: &ProfileId,
+    key: &DestinationTrustHmacKey,
+    record: &StoredDomainTrustBinding,
+    placement: GrantPlacement,
+) -> Result<(), StorageError> {
+    match placement {
+        GrantPlacement::Insert => insert_binding_row(tx, key, record),
+        GrantPlacement::Update { expected_version } => {
+            update_binding_row(tx, key, record, expected_version)
+        }
+    }
+}
+
+enum RevokePlan {
+    AlreadyRevoked,
+    Update {
+        record: Box<StoredDomainTrustBinding>,
+        expected_version: u64,
+    },
+}
+
+fn plan_revoke_record(
+    tx: &mut StorageTx<'_>,
+    verified: &VerifiedOwner<'_>,
     key: &DestinationTrustHmacKey,
     binding_id: &str,
     expected_version: u64,
     now_ms: u64,
-) -> Result<StoredDomainTrustBinding, StorageError> {
-    let verified = verify_local_owner(owner, profile_id)?;
-    verify_profile_binding(tx, profile_id)?;
+    allow_repeat: bool,
+) -> Result<RevokePlan, StorageError> {
     if !is_clean_identifier(binding_id, 256) {
         return Err(trust_err("invalid domain trust binding identifier"));
     }
@@ -1169,15 +1529,17 @@ pub fn revoke_domain_trust_binding(
     if !is_js_safe_u64(now_ms) || now_ms == 0 {
         return Err(trust_err("invalid trust timestamp"));
     }
-    migrate_domain_trust_bindings(tx)?;
-    let Some(mut current) = fetch_existing_binding(tx, &verified, binding_id, key)? else {
+    let Some(mut current) = fetch_existing_binding(tx, verified, binding_id, key)? else {
         return Err(trust_err("domain trust binding not found"));
     };
     if current.version != expected_version {
         return Err(trust_err("domain trust binding version conflict"));
     }
     if current.binding.revoked {
-        return Ok(current);
+        if allow_repeat {
+            return Ok(RevokePlan::AlreadyRevoked);
+        }
+        return Err(trust_err("domain trust binding is revoked"));
     }
     let tombstone_revoked_at_ms = now_ms.max(current.binding.verified_at_ms);
     let next_version = expected_version
@@ -1192,21 +1554,17 @@ pub fn revoke_domain_trust_binding(
     current.row_sequence = row_sequence;
     current.binding.revoked = true;
     current.revoked_at_ms = Some(tombstone_revoked_at_ms);
-    update_binding_row(tx, key, &current, old_version)?;
-    Ok(current)
+    Ok(RevokePlan::Update {
+        record: Box::new(current),
+        expected_version: old_version,
+    })
 }
 
-/// Lists owner/profile bindings (including revoked status) after HMAC verification.
-///
-/// Guest peers are denied before any metadata or binding read.
-pub fn list_domain_trust_bindings(
-    tx: &mut StorageTx<'_>,
-    owner: &OwnerContext,
-    profile_id: &ProfileId,
+fn list_verified_bindings(
+    tx: &StorageTx<'_>,
+    verified: &VerifiedOwner<'_>,
     key: &DestinationTrustHmacKey,
 ) -> Result<Vec<StoredDomainTrustBinding>, StorageError> {
-    let verified = verify_local_owner(owner, profile_id)?;
-    verify_profile_binding(tx, profile_id)?;
     let owner_profile = [
         SqlValue::Text(verified.owner_id.to_owned()),
         SqlValue::Text(verified.profile_id.to_owned()),
@@ -1236,37 +1594,27 @@ pub fn list_domain_trust_bindings(
     Ok(records)
 }
 
-/// Returns one owner/profile binding after HMAC verification; guest/absent errors are hidden.
-pub fn get_domain_trust_binding(
+fn get_verified_binding(
     tx: &mut StorageTx<'_>,
-    owner: &OwnerContext,
-    profile_id: &ProfileId,
+    verified: &VerifiedOwner<'_>,
     key: &DestinationTrustHmacKey,
     binding_id: &str,
 ) -> Result<StoredDomainTrustBinding, StorageError> {
-    let verified = verify_local_owner(owner, profile_id)?;
-    verify_profile_binding(tx, profile_id)?;
     if !is_clean_identifier(binding_id, 256) {
         return Err(trust_err("invalid domain trust binding identifier"));
     }
-    fetch_existing_binding(tx, &verified, binding_id, key)?
+    fetch_existing_binding(tx, verified, binding_id, key)?
         .ok_or_else(|| trust_err("domain trust binding not found"))
 }
 
-/// Verifies integrity, freshness, version CAS, and full binding constraints before issuance.
-///
-/// This is a local pre-check only; transactional budget reservation, cancel/revoke race at the
-/// last send point, and delivery remain in `#33`/`#104`.
-pub fn authorize_destination_trust(
+fn authorize_binding_record(
     tx: &mut StorageTx<'_>,
     owner: &OwnerContext,
-    profile_id: &ProfileId,
+    verified: &VerifiedOwner<'_>,
     key: &DestinationTrustHmacKey,
     request: &DestinationTrustAccessRequest,
     freshness: TrustFreshness,
-) -> Result<TrustAuthorizationDecision, StorageError> {
-    let verified = verify_local_owner(owner, profile_id)?;
-    verify_profile_binding(tx, profile_id)?;
+) -> Result<StoredDomainTrustBinding, StorageError> {
     if !is_clean_identifier(&request.binding_id, 256) {
         return Err(trust_err("invalid domain trust binding identifier"));
     }
@@ -1276,7 +1624,7 @@ pub fn authorize_destination_trust(
     if !is_js_safe_u64(request.now_ms) || request.now_ms == 0 {
         return Err(trust_err("invalid trust timestamp"));
     }
-    let Some(record) = fetch_existing_binding(tx, &verified, &request.binding_id, key)? else {
+    let Some(record) = fetch_existing_binding(tx, verified, &request.binding_id, key)? else {
         return Err(trust_err("domain trust binding not found"));
     };
     match freshness {
@@ -1336,10 +1684,324 @@ pub fn authorize_destination_trust(
         request.now_ms,
     )
     .map_err(deny_to_storage_error)?;
+    Ok(record)
+}
+
+/// Creates `domain_trust_bindings` and `domain_trust_journal` inside the caller-owned transaction.
+///
+/// Uses only `CREATE TABLE IF NOT EXISTS ... STRICT`; no indexes, `ALTER`, or metadata changes.
+pub fn migrate_domain_trust_bindings(tx: &mut StorageTx<'_>) -> Result<(), StorageError> {
+    tx.execute(MIGRATION_SQL, &[])?;
+    tx.execute(JOURNAL_MIGRATION_SQL, &[])?;
+    Ok(())
+}
+
+/// Stage-1 low-level grant helper retained for stage-1 regression tests only.
+#[cfg(test)]
+fn grant_domain_trust_binding(
+    tx: &mut StorageTx<'_>,
+    owner: &OwnerContext,
+    profile_id: &ProfileId,
+    key: &DestinationTrustHmacKey,
+    request: &GrantDomainTrustBindingRequest,
+    consent: &L4GrantConsent,
+    now_ms: u64,
+) -> Result<StoredDomainTrustBinding, StorageError> {
+    let verified = verify_local_owner(owner, profile_id)?;
+    verify_profile_binding(tx, profile_id)?;
+    validate_grant_request(
+        request,
+        verified.owner_id,
+        verified.profile_id,
+        consent,
+        now_ms,
+    )?;
+    migrate_domain_trust_bindings(tx)?;
+    let (record, placement) =
+        plan_grant_record(tx, &verified, key, request, consent.approval_id.as_str())?;
+    apply_grant_mutation(tx, key, &record, placement)?;
+    Ok(record)
+}
+
+/// Stage-1 low-level revoke helper retained for stage-1 regression tests only.
+#[cfg(test)]
+fn revoke_domain_trust_binding(
+    tx: &mut StorageTx<'_>,
+    owner: &OwnerContext,
+    profile_id: &ProfileId,
+    key: &DestinationTrustHmacKey,
+    binding_id: &str,
+    expected_version: u64,
+    now_ms: u64,
+) -> Result<StoredDomainTrustBinding, StorageError> {
+    let verified = verify_local_owner(owner, profile_id)?;
+    verify_profile_binding(tx, profile_id)?;
+    migrate_domain_trust_bindings(tx)?;
+    match plan_revoke_record(
+        tx,
+        &verified,
+        key,
+        binding_id,
+        expected_version,
+        now_ms,
+        true,
+    )? {
+        RevokePlan::AlreadyRevoked => {
+            let current = fetch_existing_binding(tx, &verified, binding_id, key)?;
+            current.ok_or_else(|| trust_err("domain trust binding not found"))
+        }
+        RevokePlan::Update {
+            record,
+            expected_version: old_version,
+        } => {
+            update_binding_row(tx, key, &record, old_version)?;
+            Ok(*record)
+        }
+    }
+}
+
+/// Stage-1 low-level list helper retained for stage-1 regression tests only.
+#[cfg(test)]
+fn list_domain_trust_bindings(
+    tx: &mut StorageTx<'_>,
+    owner: &OwnerContext,
+    profile_id: &ProfileId,
+    key: &DestinationTrustHmacKey,
+) -> Result<Vec<StoredDomainTrustBinding>, StorageError> {
+    let verified = verify_local_owner(owner, profile_id)?;
+    verify_profile_binding(tx, profile_id)?;
+    list_verified_bindings(tx, &verified, key)
+}
+
+/// Stage-1 low-level get helper retained for stage-1 regression tests only.
+#[cfg(test)]
+fn get_domain_trust_binding(
+    tx: &mut StorageTx<'_>,
+    owner: &OwnerContext,
+    profile_id: &ProfileId,
+    key: &DestinationTrustHmacKey,
+    binding_id: &str,
+) -> Result<StoredDomainTrustBinding, StorageError> {
+    let verified = verify_local_owner(owner, profile_id)?;
+    verify_profile_binding(tx, profile_id)?;
+    get_verified_binding(tx, &verified, key, binding_id)
+}
+
+/// Stage-1 low-level authorization helper retained for stage-1 regression tests only.
+#[cfg(test)]
+fn authorize_destination_trust(
+    tx: &mut StorageTx<'_>,
+    owner: &OwnerContext,
+    profile_id: &ProfileId,
+    key: &DestinationTrustHmacKey,
+    request: &DestinationTrustAccessRequest,
+    freshness: TrustFreshness,
+) -> Result<TrustAuthorizationDecision, StorageError> {
+    let verified = verify_local_owner(owner, profile_id)?;
+    verify_profile_binding(tx, profile_id)?;
+    let record = authorize_binding_record(tx, owner, &verified, key, request, freshness)?;
     Ok(TrustAuthorizationDecision {
+        binding_id: record.binding.binding_id.clone(),
+        version: record.version,
+        row_sequence: record.row_sequence,
+    })
+}
+
+/// Grants a new binding or extends an active one through the shared `#102` command transaction.
+///
+/// The method is pinned to `vault.grant_domain_binding`. A fresh transaction validates active L4
+/// consent, HMAC, and exact version CAS, then writes one binding change, one cleaned audit journal
+/// row, one shared receipt, and one outbox event before returning. A known operation key returns
+/// only the stored cleaned historical status (including after the binding is revoked) and writes
+/// nothing. Any error returns `Err` so the external `ProfileWriter` transaction rolls back fully.
+pub fn grant_domain_binding(
+    tx: &mut StorageTx<'_>,
+    envelope: &TrustCommandEnvelope<'_>,
+    key: &DestinationTrustHmacKey,
+    request: &GrantDomainTrustBindingRequest,
+    consent: &L4GrantConsent,
+    now_ms: u64,
+) -> Result<DomainTrustCommandOutcome, StorageError> {
+    let verified = verify_trusted_identity(envelope.owner, envelope.ctx, envelope.profile_id)?;
+    let canonical =
+        grant_command_canonical_payload(verified.owner_id, verified.profile_id, request, consent)?;
+    let command = CommandRequest {
+        ctx: envelope.ctx,
+        method: TRUST_METHOD_GRANT,
+        operation_key: envelope.operation_key,
+        params_schema_version: envelope.params_schema_version,
+        canonical_payload: &canonical,
+    };
+    let meta = match begin_command(tx, &command)? {
+        CommandStart::Replay(stored) => {
+            return parse_stored_trust_result(&stored.result_json, true);
+        }
+        CommandStart::Fresh(meta) => meta,
+    };
+    validate_grant_request(
+        request,
+        verified.owner_id,
+        verified.profile_id,
+        consent,
+        now_ms,
+    )?;
+    migrate_domain_trust_bindings(tx)?;
+    let (record, placement) =
+        plan_grant_record(tx, &verified, key, request, consent.approval_id.as_str())?;
+    let result_json = build_trust_result_json(ACTION_GRANT, &record)?;
+    let event_payload = trust_outbox_payload(ACTION_GRANT, &record)?;
+    let event = plan_outbox_event(&meta, TRUST_OUTBOX_TOPIC, &event_payload)?;
+    let cost = command_cost(
+        &record,
+        ACTION_GRANT,
+        canonical.len(),
+        result_json.len(),
+        event_payload.len(),
+        &command,
+    )?;
+    let usage = plan_command_usage(&meta, cost)?;
+    apply_grant_mutation(tx, key, &record, placement)?;
+    let _journal_seq = append_domain_trust_journal(tx, &record, ACTION_GRANT, now_ms)?;
+    write_command_receipt(tx, &command, &result_json, Some(event.event_id.as_str()))?;
+    write_outbox_event(tx, envelope.ctx, &event)?;
+    commit_command_usage(tx, &meta, &usage, Some(&event))?;
+    Ok(DomainTrustCommandOutcome {
+        action: DomainTrustCommandAction::Grant,
         binding_id: record.binding.binding_id,
         version: record.version,
         row_sequence: record.row_sequence,
+        replayed: false,
+    })
+}
+
+/// Revokes a binding through the shared `#102` command transaction.
+///
+/// The method is pinned to `vault.revoke_domain_binding`. Repeating a revocation of an already
+/// revoked version under a new operation key is rejected without writing a second event. Replay
+/// of the original operation key returns the stored cleaned historical status only. Any error
+/// returns `Err` so the external `ProfileWriter` transaction rolls back fully. Fresh revocation
+/// requires current HMAC and exact version CAS; L4 consent is required for new/extended trust
+/// grants, not for the safety revocation path (`#103` / `ADR-0009`).
+pub fn revoke_domain_binding(
+    tx: &mut StorageTx<'_>,
+    envelope: &TrustCommandEnvelope<'_>,
+    key: &DestinationTrustHmacKey,
+    binding_id: &str,
+    expected_version: u64,
+    now_ms: u64,
+) -> Result<DomainTrustCommandOutcome, StorageError> {
+    let verified = verify_trusted_identity(envelope.owner, envelope.ctx, envelope.profile_id)?;
+    let canonical = revoke_command_canonical_payload(
+        verified.owner_id,
+        verified.profile_id,
+        binding_id,
+        expected_version,
+    )?;
+    let command = CommandRequest {
+        ctx: envelope.ctx,
+        method: TRUST_METHOD_REVOKE,
+        operation_key: envelope.operation_key,
+        params_schema_version: envelope.params_schema_version,
+        canonical_payload: &canonical,
+    };
+    let meta = match begin_command(tx, &command)? {
+        CommandStart::Replay(stored) => {
+            return parse_stored_trust_result(&stored.result_json, true);
+        }
+        CommandStart::Fresh(meta) => meta,
+    };
+    migrate_domain_trust_bindings(tx)?;
+    let (record, old_version) = match plan_revoke_record(
+        tx,
+        &verified,
+        key,
+        binding_id,
+        expected_version,
+        now_ms,
+        false,
+    )? {
+        RevokePlan::Update {
+            record,
+            expected_version: old_version,
+        } => (record, old_version),
+        RevokePlan::AlreadyRevoked => {
+            return Err(trust_err("domain trust binding is revoked"));
+        }
+    };
+    let result_json = build_trust_result_json(ACTION_REVOKE, &record)?;
+    let event_payload = trust_outbox_payload(ACTION_REVOKE, &record)?;
+    let event = plan_outbox_event(&meta, TRUST_OUTBOX_TOPIC, &event_payload)?;
+    let cost = command_cost(
+        &record,
+        ACTION_REVOKE,
+        canonical.len(),
+        result_json.len(),
+        event_payload.len(),
+        &command,
+    )?;
+    let usage = plan_command_usage(&meta, cost)?;
+    update_binding_row(tx, key, &record, old_version)?;
+    let _journal_seq = append_domain_trust_journal(tx, &record, ACTION_REVOKE, now_ms)?;
+    write_command_receipt(tx, &command, &result_json, Some(event.event_id.as_str()))?;
+    write_outbox_event(tx, envelope.ctx, &event)?;
+    commit_command_usage(tx, &meta, &usage, Some(&event))?;
+    Ok(DomainTrustCommandOutcome {
+        action: DomainTrustCommandAction::Revoke,
+        binding_id: record.binding.binding_id,
+        version: record.version,
+        row_sequence: record.row_sequence,
+        replayed: false,
+    })
+}
+
+/// Lists owner/profile bindings after identity, authority, and HMAC verification.
+pub fn list_domain_bindings(
+    tx: &mut StorageTx<'_>,
+    access: &TrustAccessContext<'_>,
+    key: &DestinationTrustHmacKey,
+) -> Result<Vec<StoredDomainTrustBinding>, StorageError> {
+    let verified = verify_trusted_identity(access.owner, access.ctx, access.profile_id)?;
+    let _meta = verify_command_access(tx, access.ctx, TRUST_METHOD_LIST)?;
+    migrate_domain_trust_bindings(tx)?;
+    list_verified_bindings(tx, &verified, key)
+}
+
+/// Returns one owner/profile binding after identity, authority, and HMAC verification.
+pub fn get_domain_binding(
+    tx: &mut StorageTx<'_>,
+    access: &TrustAccessContext<'_>,
+    key: &DestinationTrustHmacKey,
+    binding_id: &str,
+) -> Result<StoredDomainTrustBinding, StorageError> {
+    let verified = verify_trusted_identity(access.owner, access.ctx, access.profile_id)?;
+    let _meta = verify_command_access(tx, access.ctx, TRUST_METHOD_LIST)?;
+    migrate_domain_trust_bindings(tx)?;
+    get_verified_binding(tx, &verified, key, binding_id)
+}
+
+/// Transactional `#106` adapter: verifies one binding and returns a checked `DomainBindingRecord`.
+///
+/// Checks trusted owner context, pinned `vault.use_domain_binding` authority, profile binding,
+/// current HMAC, version/revocation, freshness, active policy, effective taint, exact dispatch
+/// action, and the caller's trusted cumulative spend before this operation. The returned record is
+/// a value valid within this transaction, not a bearer permit; reservation and delivery remain
+/// outside `#103`.
+pub fn verify_domain_binding_record(
+    tx: &mut StorageTx<'_>,
+    access: &TrustAccessContext<'_>,
+    key: &DestinationTrustHmacKey,
+    request: &DestinationTrustAccessRequest,
+    freshness: TrustFreshness,
+) -> Result<DomainBindingRecord, StorageError> {
+    let verified = verify_trusted_identity(access.owner, access.ctx, access.profile_id)?;
+    let _meta = verify_command_access(tx, access.ctx, TRUST_METHOD_USE)?;
+    migrate_domain_trust_bindings(tx)?;
+    let record = authorize_binding_record(tx, access.owner, &verified, key, request, freshness)?;
+    Ok(DomainBindingRecord {
+        binding: record.binding,
+        cumulative_spent: request.cumulative_spent,
+        owner_user_id: record.owner_id,
+        profile_id: record.profile_id,
     })
 }
 
@@ -1352,9 +2014,11 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use crate::storage::atomic::{migrate as migrate_atomic, set_authority_tx, AtomicLimits};
     use crate::storage::{
-        init_zeroizing_allocator, OpenMode, ProfileResolver, ProfileStorage, ResolvedProfile,
-        StorageConfig, StorageKey,
+        init_zeroizing_allocator, AdmissionGate, CoalescePolicy, OpenMode, ProfileResolver,
+        ProfileStorage, ProfileTxHandler, ProfileWriter, ResolvedProfile, SourceId, StorageConfig,
+        StorageKey, SubmitOutcome, WorkClass, WorkSpec, WriterCommand, WriterConfig,
     };
 
     const SQLCIPHER_KEY_BYTE: u8 = 0x41;
@@ -3102,5 +3766,1518 @@ mod tests {
         )
         .is_err());
         reopened.close().expect("close reopened");
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Stage2Counts {
+        bindings: i64,
+        journal: i64,
+        receipts: i64,
+        outbox: i64,
+        used_bytes: i64,
+        next_event_seq: i64,
+    }
+
+    fn stage2_counts(store: &mut ProfileStorage) -> Stage2Counts {
+        store
+            .with_transaction(|tx| {
+                let bindings = tx
+                    .query_row("SELECT COUNT(*) FROM domain_trust_bindings;", &[])?
+                    .get_i64(0)?;
+                let journal = tx
+                    .query_row("SELECT COUNT(*) FROM domain_trust_journal;", &[])?
+                    .get_i64(0)?;
+                let receipts = tx
+                    .query_row("SELECT COUNT(*) FROM atomic_receipts;", &[])?
+                    .get_i64(0)?;
+                let outbox = tx
+                    .query_row("SELECT COUNT(*) FROM atomic_outbox;", &[])?
+                    .get_i64(0)?;
+                let meta = tx.query_row(
+                    "SELECT used_bytes, next_event_seq FROM _guanxi_atomic_meta
+                     WHERE singleton_id = 1;",
+                    &[],
+                )?;
+                Ok(Stage2Counts {
+                    bindings,
+                    journal,
+                    receipts,
+                    outbox,
+                    used_bytes: meta.get_i64(0)?,
+                    next_event_seq: meta.get_i64(1)?,
+                })
+            })
+            .expect("read stage2 counts")
+    }
+
+    fn create_stage2_profile(
+        tmp: &TempDir,
+        db_name: &str,
+        profile_id: &ProfileId,
+        limits: AtomicLimits,
+    ) -> (PathBuf, ProfileStorage) {
+        let db = tmp.join(db_name);
+        let mut store = open_profile(&db, profile_id, SQLCIPHER_KEY_BYTE, OpenMode::CreateNew);
+        migrate_atomic(&mut store, limits).expect("migrate atomic schema");
+        store
+            .with_transaction(migrate_domain_trust_bindings)
+            .expect("migrate trust schema");
+        store
+            .with_transaction(|tx| {
+                for method in [
+                    TRUST_METHOD_GRANT,
+                    TRUST_METHOD_REVOKE,
+                    TRUST_METHOD_LIST,
+                    TRUST_METHOD_USE,
+                ] {
+                    set_authority_tx(tx, "owner-local", profile_id, method, 1, false)?;
+                }
+                Ok(())
+            })
+            .expect("seed trust authority");
+        (db, store)
+    }
+
+    fn trusted_ctx(profile_id: &ProfileId) -> TrustedContext {
+        TrustedContext::new("owner-local", profile_id.clone(), 1).expect("trusted context")
+    }
+
+    fn resolve_key(
+        profile_id: &ProfileId,
+        key_seed: Option<u8>,
+    ) -> Result<DestinationTrustHmacKey, StorageError> {
+        TestHmacResolver {
+            key_seed,
+            expected_profile: profile_id.clone(),
+        }
+        .resolve_hmac_key(profile_id)
+    }
+
+    fn v1_grant_request(binding: &DomainTrustBinding) -> GrantDomainTrustBindingRequest {
+        GrantDomainTrustBindingRequest {
+            expected_version: 0,
+            new_version: 1,
+            binding: binding.clone(),
+        }
+    }
+
+    fn access_ctx<'a>(
+        ctx: &'a TrustedContext,
+        owner: &'a OwnerContext,
+        profile_id: &'a ProfileId,
+    ) -> TrustAccessContext<'a> {
+        TrustAccessContext {
+            ctx,
+            owner,
+            profile_id,
+        }
+    }
+
+    fn command_env<'a>(
+        ctx: &'a TrustedContext,
+        owner: &'a OwnerContext,
+        profile_id: &'a ProfileId,
+        operation_key: &'a OperationKey,
+    ) -> TrustCommandEnvelope<'a> {
+        TrustCommandEnvelope {
+            ctx,
+            owner,
+            profile_id,
+            operation_key,
+            params_schema_version: 1,
+        }
+    }
+
+    fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
+    fn bump_authorities(
+        store: &mut ProfileStorage,
+        profile_id: &ProfileId,
+        revision: u64,
+        revoked_method: Option<&str>,
+    ) -> Result<(), StorageError> {
+        store.with_transaction(|tx| {
+            for method in [
+                TRUST_METHOD_GRANT,
+                TRUST_METHOD_REVOKE,
+                TRUST_METHOD_LIST,
+                TRUST_METHOD_USE,
+            ] {
+                let revoked = revoked_method == Some(method);
+                set_authority_tx(tx, "owner-local", profile_id, method, revision, revoked)?;
+            }
+            Ok(())
+        })
+    }
+
+    struct TrustWriterHandler {
+        key: DestinationTrustHmacKey,
+    }
+
+    enum TrustWriterCommand {
+        Grant {
+            ctx: TrustedContext,
+            owner: OwnerContext,
+            profile_id: ProfileId,
+            operation_key: OperationKey,
+            params_schema_version: u32,
+            request: Box<GrantDomainTrustBindingRequest>,
+            consent: Box<L4GrantConsent>,
+            now_ms: u64,
+            fail_after_mutation: bool,
+        },
+        Revoke {
+            ctx: TrustedContext,
+            owner: OwnerContext,
+            profile_id: ProfileId,
+            operation_key: OperationKey,
+            params_schema_version: u32,
+            binding_id: String,
+            expected_version: u64,
+            now_ms: u64,
+            fail_after_mutation: bool,
+        },
+    }
+
+    impl WriterCommand for TrustWriterCommand {
+        fn payload_bytes(&self) -> usize {
+            128
+        }
+    }
+
+    impl ProfileTxHandler for TrustWriterHandler {
+        type Command = TrustWriterCommand;
+        type Output = DomainTrustCommandOutcome;
+
+        fn execute_tx(
+            &mut self,
+            tx: &mut StorageTx<'_>,
+            cmd: Self::Command,
+        ) -> Result<Self::Output, StorageError> {
+            match cmd {
+                TrustWriterCommand::Grant {
+                    ctx,
+                    owner,
+                    profile_id,
+                    operation_key,
+                    params_schema_version,
+                    request,
+                    consent,
+                    now_ms,
+                    fail_after_mutation,
+                } => {
+                    let envelope = TrustCommandEnvelope {
+                        ctx: &ctx,
+                        owner: &owner,
+                        profile_id: &profile_id,
+                        operation_key: &operation_key,
+                        params_schema_version,
+                    };
+                    let outcome = grant_domain_binding(
+                        tx,
+                        &envelope,
+                        &self.key,
+                        request.as_ref(),
+                        consent.as_ref(),
+                        now_ms,
+                    )?;
+                    if fail_after_mutation {
+                        return Err(trust_err("simulated writer failure after trust mutation"));
+                    }
+                    Ok(outcome)
+                }
+                TrustWriterCommand::Revoke {
+                    ctx,
+                    owner,
+                    profile_id,
+                    operation_key,
+                    params_schema_version,
+                    binding_id,
+                    expected_version,
+                    now_ms,
+                    fail_after_mutation,
+                } => {
+                    let envelope = TrustCommandEnvelope {
+                        ctx: &ctx,
+                        owner: &owner,
+                        profile_id: &profile_id,
+                        operation_key: &operation_key,
+                        params_schema_version,
+                    };
+                    let outcome = revoke_domain_binding(
+                        tx,
+                        &envelope,
+                        &self.key,
+                        &binding_id,
+                        expected_version,
+                        now_ms,
+                    )?;
+                    if fail_after_mutation {
+                        return Err(trust_err("simulated writer failure after trust mutation"));
+                    }
+                    Ok(outcome)
+                }
+            }
+        }
+    }
+
+    fn submit_trust_writer_command(
+        writer: &ProfileWriter<TrustWriterCommand, DomainTrustCommandOutcome>,
+        profile_id: &ProfileId,
+        operation_key: &OperationKey,
+        command: TrustWriterCommand,
+    ) -> SubmitOutcome<DomainTrustCommandOutcome> {
+        let payload_bytes = command.payload_bytes();
+        let spec = WorkSpec {
+            profile_id: profile_id.clone(),
+            source_id: SourceId::trusted_core("trust-test").expect("trusted source"),
+            work_class: WorkClass::NewCommand,
+            operation_key: operation_key.clone(),
+            ordering_key: None,
+            coalesce: CoalescePolicy::None,
+            deadline: None,
+            extra_buffer_bytes: 0,
+        };
+        let handle = writer.handle();
+        let permit = handle
+            .try_reserve(spec, payload_bytes)
+            .expect("reserve permit");
+        let submitted = handle
+            .submit_reserved(permit, command)
+            .expect("submit command");
+        submitted.wait()
+    }
+
+    #[test]
+    fn stage2_command_grant_replay_conflict_revoke_restart() {
+        init_zeroizing_allocator().expect("install zeroizing allocator");
+        let tmp = TempDir::new("stage2-cmd");
+        let pid = ProfileId::new("prof-trust-stage2").expect("profile id");
+        let owner = owner_context(pid.as_str());
+        let ctx = trusted_ctx(&pid);
+        let key = resolve_key(&pid, Some(HMAC_KEY_SEED)).expect("resolve key before tx");
+        let binding = sample_binding("bind-stage2");
+        let (db_path, mut store) =
+            create_stage2_profile(&tmp, "profile.db", &pid, AtomicLimits::default());
+        let grant_key = OperationKey::new("opk-trust-grant-000001").expect("op key");
+        let request = v1_grant_request(&binding);
+        let consent = consent_for(&owner, 1, &binding, "appr-stage2-grant", T0);
+        let grant = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &grant_key);
+                grant_domain_binding(tx, &envelope, &key, &request, &consent, T0)
+            })
+            .expect("fresh grant");
+        assert_eq!(grant.action, DomainTrustCommandAction::Grant);
+        assert_eq!(grant.binding_id, "bind-stage2");
+        assert_eq!(
+            (grant.version, grant.row_sequence, grant.replayed),
+            (1, 1, false)
+        );
+        let counts1 = stage2_counts(&mut store);
+        assert_eq!(
+            (
+                counts1.bindings,
+                counts1.journal,
+                counts1.receipts,
+                counts1.outbox
+            ),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(counts1.next_event_seq, 2);
+        assert!(counts1.used_bytes > 0);
+        let artifacts = store
+            .with_transaction(|tx| {
+                let receipt = tx.query_row(
+                    "SELECT canonical_payload, result_json FROM atomic_receipts
+                     WHERE method = ?1 AND operation_key = ?2;",
+                    &[
+                        SqlValue::Text(TRUST_METHOD_GRANT.to_owned()),
+                        SqlValue::Text("opk-trust-grant-000001".to_owned()),
+                    ],
+                )?;
+                let canonical = match receipt.get(0) {
+                    Some(SqlValue::Blob(bytes)) => bytes.clone(),
+                    _ => panic!("canonical blob missing"),
+                };
+                let result_json = receipt.get_text(1)?.to_owned();
+                let outbox = tx.query_row(
+                    "SELECT event_id, payload_json FROM atomic_outbox WHERE event_seq = 1;",
+                    &[],
+                )?;
+                let event_id = outbox.get_text(0)?.to_owned();
+                let payload_json = outbox.get_text(1)?.to_owned();
+                Ok((canonical, result_json, event_id, payload_json))
+            })
+            .expect("read artifacts");
+        let (canonical, result_json, event_id, event_payload) = artifacts;
+        assert_eq!(canonical.len(), 32);
+        assert_eq!(event_id, "evt:1");
+        for needle in [
+            "shop.example.com",
+            "/checkout",
+            "appr-stage2-grant",
+            POLICY_SHA,
+        ] {
+            assert!(
+                !bytes_contain(&canonical, needle.as_bytes()),
+                "canonical leaked {needle}"
+            );
+            assert!(!result_json.contains(needle), "result leaked {needle}");
+            assert!(!event_payload.contains(needle), "event leaked {needle}");
+        }
+        assert!(!bytes_contain(&canonical, b"POST"));
+        assert!(!result_json.contains("POST"));
+        assert!(!event_payload.contains("POST"));
+
+        let replay = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &grant_key);
+                grant_domain_binding(tx, &envelope, &key, &request, &consent, T0 + 12_345)
+            })
+            .expect("grant replay with a new now_ms");
+        assert_eq!(replay.action, DomainTrustCommandAction::Grant);
+        assert_eq!(
+            (replay.version, replay.row_sequence, replay.replayed),
+            (1, 1, true)
+        );
+        assert_eq!(stage2_counts(&mut store), counts1);
+
+        let mut other_binding = binding.clone();
+        other_binding.origin = "https://other.example.com".to_owned();
+        let other_request = v1_grant_request(&other_binding);
+        let other_consent = consent_for(&owner, 1, &other_binding, "appr-stage2-grant", T0);
+        let conflict = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &grant_key);
+                grant_domain_binding(tx, &envelope, &key, &other_request, &other_consent, T0 + 1)
+            })
+            .expect_err("same key with different semantics must conflict");
+        assert!(conflict.to_string().contains("idempotency_conflict"));
+        assert_eq!(stage2_counts(&mut store), counts1);
+        let schema_conflict = store
+            .with_transaction(|tx| {
+                let mut envelope = command_env(&ctx, &owner, &pid, &grant_key);
+                envelope.params_schema_version = 2;
+                grant_domain_binding(tx, &envelope, &key, &request, &consent, T0 + 2)
+            })
+            .expect_err("schema version change under existing key must conflict");
+        assert!(schema_conflict.to_string().contains("idempotency_conflict"));
+        let schema2_key = OperationKey::new("opk-trust-grant-000002").expect("op key");
+        let schema_err = store
+            .with_transaction(|tx| {
+                let mut envelope = command_env(&ctx, &owner, &pid, &schema2_key);
+                envelope.params_schema_version = 2;
+                grant_domain_binding(tx, &envelope, &key, &request, &consent, T0 + 3)
+            })
+            .expect_err("unseen schema version must be rejected");
+        assert!(schema_err.to_string().contains("invalid_params"));
+        assert_eq!(stage2_counts(&mut store), counts1);
+
+        let revoke_key = OperationKey::new("opk-trust-revoke-000001").expect("op key");
+        let revoked = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &revoke_key);
+                revoke_domain_binding(tx, &envelope, &key, "bind-stage2", 1, T0 + 1_000)
+            })
+            .expect("fresh revoke");
+        assert_eq!(revoked.action, DomainTrustCommandAction::Revoke);
+        assert_eq!(
+            (revoked.version, revoked.row_sequence, revoked.replayed),
+            (2, 2, false)
+        );
+        let counts2 = stage2_counts(&mut store);
+        assert_eq!(
+            (
+                counts2.bindings,
+                counts2.journal,
+                counts2.receipts,
+                counts2.outbox
+            ),
+            (1, 2, 2, 2)
+        );
+        assert_eq!(counts2.next_event_seq, 3);
+        assert!(counts2.used_bytes > counts1.used_bytes);
+        let repeat_key = OperationKey::new("opk-trust-revoke-000002").expect("op key");
+        let repeat_err = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &repeat_key);
+                revoke_domain_binding(tx, &envelope, &key, "bind-stage2", 2, T0 + 2_000)
+            })
+            .expect_err("repeat revoke with a new key must not create a second event");
+        assert!(repeat_err.to_string().contains("revoked"));
+        let stale_err = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &repeat_key);
+                revoke_domain_binding(tx, &envelope, &key, "bind-stage2", 1, T0 + 2_000)
+            })
+            .expect_err("stale revoke version must conflict");
+        assert!(stale_err.to_string().contains("version conflict"));
+        assert_eq!(stage2_counts(&mut store), counts2);
+
+        let grant_replay_after_revoke = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &grant_key);
+                grant_domain_binding(tx, &envelope, &key, &request, &consent, T0 + 9_999)
+            })
+            .expect("historical grant replay after revoke");
+        assert_eq!(
+            (
+                grant_replay_after_revoke.action,
+                grant_replay_after_revoke.version,
+                grant_replay_after_revoke.replayed
+            ),
+            (DomainTrustCommandAction::Grant, 1, true)
+        );
+        let revoke_replay = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &revoke_key);
+                revoke_domain_binding(tx, &envelope, &key, "bind-stage2", 1, T0 + 10_000)
+            })
+            .expect("historical revoke replay");
+        assert_eq!(
+            (
+                revoke_replay.action,
+                revoke_replay.version,
+                revoke_replay.replayed
+            ),
+            (DomainTrustCommandAction::Revoke, 2, true)
+        );
+        assert_eq!(stage2_counts(&mut store), counts2);
+
+        store.close().expect("close before restart");
+        let mut reopened = open_profile(&db_path, &pid, SQLCIPHER_KEY_BYTE, OpenMode::OpenExisting);
+        let key_after =
+            resolve_key(&pid, Some(HMAC_KEY_SEED)).expect("resolve key before tx after restart");
+        let grant_restart = reopened
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &grant_key);
+                grant_domain_binding(tx, &envelope, &key_after, &request, &consent, T0 + 20_000)
+            })
+            .expect("historical grant replay after restart");
+        assert_eq!(
+            (
+                grant_restart.action,
+                grant_restart.version,
+                grant_restart.replayed
+            ),
+            (DomainTrustCommandAction::Grant, 1, true)
+        );
+        assert_eq!(stage2_counts(&mut reopened), counts2);
+        let listed = reopened
+            .with_transaction(|tx| {
+                let access = access_ctx(&ctx, &owner, &pid);
+                list_domain_bindings(tx, &access, &key_after)
+            })
+            .expect("list after restart");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].version, 2);
+        assert!(listed[0].binding.revoked);
+        let authorized = reopened.with_transaction(|tx| {
+            let access = access_ctx(&ctx, &owner, &pid);
+            verify_domain_binding_record(
+                tx,
+                &access,
+                &key_after,
+                &access_request("bind-stage2", 2, sample_dispatch(&binding), T0 + 30_000),
+                independent(&listed[0]),
+            )
+        });
+        assert!(authorized.is_err());
+        assert_eq!(stage2_counts(&mut reopened), counts2);
+        assert!(matches!(
+            resolve_key(&pid, None),
+            Err(StorageError::KeyUnavailable(_))
+        ));
+        reopened.close().expect("close reopened");
+    }
+
+    #[test]
+    fn stage2_rollback_after_mutation_and_capacity_rejection() {
+        init_zeroizing_allocator().expect("install zeroizing allocator");
+        let tmp = TempDir::new("stage2-atomic");
+        let pid = ProfileId::new("prof-trust-stage2-atomic").expect("profile id");
+        let owner = owner_context(pid.as_str());
+        let ctx = trusted_ctx(&pid);
+        let key = resolve_key(&pid, Some(HMAC_KEY_SEED)).expect("resolve key before tx");
+        let binding = sample_binding("bind-atomic");
+        let (_db, mut store) =
+            create_stage2_profile(&tmp, "profile.db", &pid, AtomicLimits::default());
+        let op_key = OperationKey::new("opk-trust-grant-atomic-1").expect("op key");
+        let request = v1_grant_request(&binding);
+        let consent = consent_for(&owner, 1, &binding, "appr-atomic", T0);
+        let failed = store
+            .with_transaction(|tx| -> Result<DomainTrustCommandOutcome, StorageError> {
+                let envelope = command_env(&ctx, &owner, &pid, &op_key);
+                let _outcome = grant_domain_binding(tx, &envelope, &key, &request, &consent, T0)?;
+                Err(trust_err(
+                    "simulated failure after domain mutation before commit",
+                ))
+            })
+            .expect_err("artificial post-mutation error must roll back");
+        assert!(failed.to_string().contains("simulated failure"));
+        let empty = stage2_counts(&mut store);
+        assert_eq!(
+            (empty.bindings, empty.journal, empty.receipts, empty.outbox),
+            (0, 0, 0, 0)
+        );
+        assert_eq!((empty.used_bytes, empty.next_event_seq), (0, 1));
+        let granted = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &op_key);
+                grant_domain_binding(tx, &envelope, &key, &request, &consent, T0)
+            })
+            .expect("same key succeeds after full rollback");
+        assert!(!granted.replayed);
+        let counts = stage2_counts(&mut store);
+        assert_eq!(
+            (
+                counts.bindings,
+                counts.journal,
+                counts.receipts,
+                counts.outbox
+            ),
+            (1, 1, 1, 1)
+        );
+
+        let small_pid = ProfileId::new("prof-trust-stage2-small").expect("profile id");
+        let small_owner = owner_context(small_pid.as_str());
+        let small_ctx = trusted_ctx(&small_pid);
+        let small_key =
+            resolve_key(&small_pid, Some(HMAC_KEY_SEED)).expect("resolve key before tx");
+        let limits = AtomicLimits {
+            max_logical_bytes: 1,
+            completion_reserve_logical_bytes: 0,
+            max_journal_entries_per_task: 10_000,
+            append_reserve_units: 0,
+            initial_budget_units: 0,
+        };
+        let (_small_db, mut small_store) =
+            create_stage2_profile(&tmp, "small.db", &small_pid, limits);
+        let small_binding = sample_binding("bind-small");
+        let small_request = v1_grant_request(&small_binding);
+        let small_consent = consent_for(&small_owner, 1, &small_binding, "appr-small", T0);
+        let small_op = OperationKey::new("opk-trust-grant-small-01").expect("op key");
+        let capacity_err = small_store
+            .with_transaction(|tx| {
+                let envelope = command_env(&small_ctx, &small_owner, &small_pid, &small_op);
+                grant_domain_binding(
+                    tx,
+                    &envelope,
+                    &small_key,
+                    &small_request,
+                    &small_consent,
+                    T0,
+                )
+            })
+            .expect_err("logical volume limit must reject before mutation");
+        assert!(capacity_err.to_string().contains("capacity_limit"));
+        let small_empty = stage2_counts(&mut small_store);
+        assert_eq!(
+            (
+                small_empty.bindings,
+                small_empty.journal,
+                small_empty.receipts,
+                small_empty.outbox
+            ),
+            (0, 0, 0, 0)
+        );
+        small_store.close().expect("close small");
+        store.close().expect("close");
+    }
+
+    #[test]
+    fn stage2_profile_writer_commits_and_rolls_back_post_mutation_failure() {
+        init_zeroizing_allocator().expect("install zeroizing allocator");
+        let tmp = TempDir::new("stage2-writer");
+        let pid = ProfileId::new("prof-trust-stage2-writer").expect("profile id");
+        let owner = owner_context(pid.as_str());
+        let ctx = trusted_ctx(&pid);
+        let binding = sample_binding("bind-writer");
+        let (db_path, store) =
+            create_stage2_profile(&tmp, "profile.db", &pid, AtomicLimits::default());
+        let key = resolve_key(&pid, Some(HMAC_KEY_SEED)).expect("resolve key before tx");
+        let writer: ProfileWriter<TrustWriterCommand, DomainTrustCommandOutcome> =
+            ProfileWriter::spawn(
+                store,
+                TrustWriterHandler { key },
+                AdmissionGate::new(),
+                WriterConfig::default(),
+            )
+            .expect("spawn profile writer");
+        let op_key = OperationKey::new("opk-trust-writer-grant-1").expect("op key");
+        let failed = submit_trust_writer_command(
+            &writer,
+            &pid,
+            &op_key,
+            TrustWriterCommand::Grant {
+                ctx: ctx.clone(),
+                owner: owner.clone(),
+                profile_id: pid.clone(),
+                operation_key: op_key.clone(),
+                params_schema_version: 1,
+                request: Box::new(v1_grant_request(&binding)),
+                consent: Box::new(consent_for(&owner, 1, &binding, "appr-writer", T0)),
+                now_ms: T0,
+                fail_after_mutation: true,
+            },
+        );
+        assert!(matches!(
+            failed,
+            SubmitOutcome::RolledBackBeforeCommit { .. }
+        ));
+        let committed = submit_trust_writer_command(
+            &writer,
+            &pid,
+            &op_key,
+            TrustWriterCommand::Grant {
+                ctx: ctx.clone(),
+                owner: owner.clone(),
+                profile_id: pid.clone(),
+                operation_key: op_key.clone(),
+                params_schema_version: 1,
+                request: Box::new(v1_grant_request(&binding)),
+                consent: Box::new(consent_for(&owner, 1, &binding, "appr-writer", T0)),
+                now_ms: T0,
+                fail_after_mutation: false,
+            },
+        );
+        let granted = match committed {
+            SubmitOutcome::Committed { value, .. } => value,
+            other => panic!("expected committed grant, got {other:?}"),
+        };
+        assert_eq!(
+            (granted.action, granted.version, granted.replayed),
+            (DomainTrustCommandAction::Grant, 1, false)
+        );
+        let replayed = submit_trust_writer_command(
+            &writer,
+            &pid,
+            &op_key,
+            TrustWriterCommand::Grant {
+                ctx: ctx.clone(),
+                owner: owner.clone(),
+                profile_id: pid.clone(),
+                operation_key: op_key.clone(),
+                params_schema_version: 1,
+                request: Box::new(v1_grant_request(&binding)),
+                consent: Box::new(consent_for(&owner, 1, &binding, "appr-writer", T0)),
+                now_ms: T0 + 50,
+                fail_after_mutation: false,
+            },
+        );
+        let replay_value = match replayed {
+            SubmitOutcome::Committed { value, .. } => value,
+            other => panic!("expected committed replay, got {other:?}"),
+        };
+        assert!(replay_value.replayed);
+        assert_eq!(replay_value.version, 1);
+        let revoke_key = OperationKey::new("opk-trust-writer-revoke1").expect("op key");
+        let revoked = submit_trust_writer_command(
+            &writer,
+            &pid,
+            &revoke_key,
+            TrustWriterCommand::Revoke {
+                ctx: ctx.clone(),
+                owner: owner.clone(),
+                profile_id: pid.clone(),
+                operation_key: revoke_key.clone(),
+                params_schema_version: 1,
+                binding_id: "bind-writer".to_owned(),
+                expected_version: 1,
+                now_ms: T0 + 1_000,
+                fail_after_mutation: false,
+            },
+        );
+        let revoked_value = match revoked {
+            SubmitOutcome::Committed { value, .. } => value,
+            other => panic!("expected committed revoke, got {other:?}"),
+        };
+        assert_eq!(
+            (revoked_value.action, revoked_value.version),
+            (DomainTrustCommandAction::Revoke, 2)
+        );
+        writer.shutdown_drain().expect("shutdown writer");
+
+        let mut reopened = open_profile(&db_path, &pid, SQLCIPHER_KEY_BYTE, OpenMode::OpenExisting);
+        let counts = stage2_counts(&mut reopened);
+        assert_eq!(
+            (
+                counts.bindings,
+                counts.journal,
+                counts.receipts,
+                counts.outbox
+            ),
+            (1, 2, 2, 2)
+        );
+        let key_after = resolve_key(&pid, Some(HMAC_KEY_SEED)).expect("resolve key before tx");
+        let listed = reopened
+            .with_transaction(|tx| {
+                let access = access_ctx(&ctx, &owner, &pid);
+                list_domain_bindings(tx, &access, &key_after)
+            })
+            .expect("list after writer shutdown");
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].binding.revoked);
+        assert_eq!(listed[0].version, 2);
+        reopened.close().expect("close reopened");
+    }
+
+    #[test]
+    fn stage2_authority_guest_context_and_post_revoke_hmac_fail_closed() {
+        init_zeroizing_allocator().expect("install zeroizing allocator");
+        let tmp = TempDir::new("stage2-deny");
+        let pid = ProfileId::new("prof-trust-stage2-deny").expect("profile id");
+        let owner = owner_context(pid.as_str());
+        let ctx = trusted_ctx(&pid);
+        let key = resolve_key(&pid, Some(HMAC_KEY_SEED)).expect("resolve key before tx");
+        let binding = sample_binding("bind-deny");
+        let (_db_path, mut store) =
+            create_stage2_profile(&tmp, "profile.db", &pid, AtomicLimits::default());
+
+        let bare_pid = ProfileId::new("prof-trust-bare").expect("profile id");
+        let bare_guest = guest_context(bare_pid.as_str());
+        let bare_ctx = trusted_ctx(&bare_pid);
+        let mut bare = open_profile(
+            &tmp.join("bare.db"),
+            &bare_pid,
+            SQLCIPHER_KEY_BYTE,
+            OpenMode::CreateNew,
+        );
+        let guest_err = bare
+            .with_transaction(|tx| {
+                let access = access_ctx(&bare_ctx, &bare_guest, &bare_pid);
+                list_domain_bindings(tx, &access, &key)
+            })
+            .expect_err("guest denied before storage read");
+        assert!(guest_err.to_string().contains("owner access denied"));
+        bare.close().expect("close bare");
+
+        let initial = stage2_counts(&mut store);
+        assert_eq!(
+            (
+                initial.bindings,
+                initial.journal,
+                initial.receipts,
+                initial.outbox
+            ),
+            (0, 0, 0, 0)
+        );
+        let guest = guest_context(pid.as_str());
+        let guest_op = OperationKey::new("opk-trust-guest-grant-1").expect("op key");
+        let guest_err = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &guest, &pid, &guest_op);
+                grant_domain_binding(
+                    tx,
+                    &envelope,
+                    &key,
+                    &v1_grant_request(&binding),
+                    &consent_for(&guest, 1, &binding, "appr-guest", T0),
+                    T0,
+                )
+            })
+            .expect_err("guest grant denied");
+        assert!(guest_err.to_string().contains("owner access denied"));
+        assert_eq!(stage2_counts(&mut store), initial);
+
+        let mut wrong_owner = owner_context(pid.as_str());
+        wrong_owner.user_id = "other-owner".to_owned();
+        let mismatch_owner = store
+            .with_transaction(|tx| {
+                let access = access_ctx(&ctx, &wrong_owner, &pid);
+                list_domain_bindings(tx, &access, &key)
+            })
+            .expect_err("owner mismatch denied");
+        assert!(mismatch_owner.to_string().contains("owner mismatch"));
+        let other_pid = ProfileId::new("prof-trust-other").expect("profile id");
+        let other_ctx =
+            TrustedContext::new("owner-local", other_pid.clone(), 1).expect("other trusted ctx");
+        let mismatch_profile = store
+            .with_transaction(|tx| {
+                let access = access_ctx(&other_ctx, &owner, &pid);
+                list_domain_bindings(tx, &access, &key)
+            })
+            .expect_err("profile mismatch denied");
+        assert!(matches!(mismatch_profile, StorageError::ProfileMismatch));
+
+        let grant_key = OperationKey::new("opk-trust-deny-grant-01").expect("op key");
+        let request = v1_grant_request(&binding);
+        let consent = consent_for(&owner, 1, &binding, "appr-deny", T0);
+        let grant = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &grant_key);
+                grant_domain_binding(tx, &envelope, &key, &request, &consent, T0)
+            })
+            .expect("grant");
+        assert_eq!(grant.version, 1);
+        let counts1 = stage2_counts(&mut store);
+        assert_eq!(
+            (
+                counts1.bindings,
+                counts1.journal,
+                counts1.receipts,
+                counts1.outbox
+            ),
+            (1, 1, 1, 1)
+        );
+
+        let wrong_key = resolve_key(&pid, Some(OTHER_HMAC_KEY_SEED)).expect("resolve wrong key");
+        let wrong_list = store
+            .with_transaction(|tx| {
+                let access = access_ctx(&ctx, &owner, &pid);
+                list_domain_bindings(tx, &access, &wrong_key)
+            })
+            .expect_err("wrong hmac key must fail list");
+        assert!(wrong_list.to_string().contains("hmac"));
+        let wrong_get = store
+            .with_transaction(|tx| {
+                let access = access_ctx(&ctx, &owner, &pid);
+                get_domain_binding(tx, &access, &wrong_key, "bind-deny")
+            })
+            .expect_err("wrong hmac key must fail get");
+        assert!(wrong_get.to_string().contains("hmac"));
+        assert_eq!(stage2_counts(&mut store), counts1);
+
+        bump_authorities(&mut store, &pid, 2, None).expect("bump authorities to rev2");
+        let stale_replay = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &grant_key);
+                grant_domain_binding(tx, &envelope, &key, &request, &consent, T0 + 10)
+            })
+            .expect_err("stale authority revision must be denied");
+        assert!(stale_replay.to_string().contains("policy_denied"));
+        let ctx2 = TrustedContext::new("owner-local", pid.clone(), 2).expect("ctx rev2");
+        let replayed = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx2, &owner, &pid, &grant_key);
+                grant_domain_binding(tx, &envelope, &key, &request, &consent, T0 + 10)
+            })
+            .expect("current authority replay");
+        assert!(replayed.replayed);
+
+        let revoke_key = OperationKey::new("opk-trust-deny-revoke-1").expect("op key");
+        let revoked = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx2, &owner, &pid, &revoke_key);
+                revoke_domain_binding(tx, &envelope, &key, "bind-deny", 1, T0 + 1_000)
+            })
+            .expect("revoke");
+        assert_eq!((revoked.version, revoked.replayed), (2, false));
+        let counts2 = stage2_counts(&mut store);
+        assert_eq!(
+            (
+                counts2.bindings,
+                counts2.journal,
+                counts2.receipts,
+                counts2.outbox
+            ),
+            (1, 2, 2, 2)
+        );
+        let repeat_key = OperationKey::new("opk-trust-deny-revoke-2").expect("op key");
+        assert!(store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx2, &owner, &pid, &repeat_key);
+                revoke_domain_binding(tx, &envelope, &key, "bind-deny", 2, T0 + 1_100)
+            })
+            .is_err());
+        assert_eq!(stage2_counts(&mut store), counts2);
+
+        let revoked_row = store
+            .with_transaction(|tx| {
+                let access = access_ctx(&ctx2, &owner, &pid);
+                get_domain_binding(tx, &access, &key, "bind-deny")
+            })
+            .expect("get revoked row");
+        assert!(revoked_row.binding.revoked);
+        let wrong_list_after_revoke = store
+            .with_transaction(|tx| {
+                let access = access_ctx(&ctx2, &owner, &pid);
+                list_domain_bindings(tx, &access, &wrong_key)
+            })
+            .expect_err("wrong hmac key must fail after revoke");
+        assert!(wrong_list_after_revoke.to_string().contains("hmac"));
+        let wrong_adapter_after_revoke = store.with_transaction(|tx| {
+            let access = access_ctx(&ctx2, &owner, &pid);
+            verify_domain_binding_record(
+                tx,
+                &access,
+                &wrong_key,
+                &access_request("bind-deny", 2, sample_dispatch(&binding), T0 + 2_000),
+                independent(&revoked_row),
+            )
+        });
+        assert!(wrong_adapter_after_revoke.is_err());
+
+        bump_authorities(&mut store, &pid, 3, Some(TRUST_METHOD_GRANT))
+            .expect("revoke grant authority");
+        let ctx3 = TrustedContext::new("owner-local", pid.clone(), 3).expect("ctx rev3");
+        let revoked_authority_replay = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx3, &owner, &pid, &grant_key);
+                grant_domain_binding(tx, &envelope, &key, &request, &consent, T0 + 20)
+            })
+            .expect_err("replay after grant authority revocation must fail");
+        assert!(revoked_authority_replay
+            .to_string()
+            .contains("policy_denied"));
+        let fresh_grant_key = OperationKey::new("opk-trust-deny-grant-02").expect("op key");
+        assert!(store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx3, &owner, &pid, &fresh_grant_key);
+                grant_domain_binding(
+                    tx,
+                    &envelope,
+                    &key,
+                    &v1_grant_request(&binding),
+                    &consent,
+                    T0 + 20,
+                )
+            })
+            .is_err());
+
+        bump_authorities(&mut store, &pid, 4, Some(TRUST_METHOD_LIST))
+            .expect("revoke list authority");
+        let ctx4 = TrustedContext::new("owner-local", pid.clone(), 4).expect("ctx rev4");
+        assert!(store
+            .with_transaction(|tx| {
+                let access = access_ctx(&ctx4, &owner, &pid);
+                list_domain_bindings(tx, &access, &key)
+            })
+            .is_err());
+        assert!(store
+            .with_transaction(|tx| {
+                let access = access_ctx(&ctx4, &owner, &pid);
+                get_domain_binding(tx, &access, &key, "bind-deny")
+            })
+            .is_err());
+
+        bump_authorities(&mut store, &pid, 5, Some(TRUST_METHOD_REVOKE))
+            .expect("revoke revoke authority");
+        let ctx5 = TrustedContext::new("owner-local", pid.clone(), 5).expect("ctx rev5");
+        let revoked_revoke_replay = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx5, &owner, &pid, &revoke_key);
+                revoke_domain_binding(tx, &envelope, &key, "bind-deny", 1, T0 + 30)
+            })
+            .expect_err("revoke replay after authority revocation must fail");
+        assert!(revoked_revoke_replay.to_string().contains("policy_denied"));
+
+        bump_authorities(&mut store, &pid, 6, Some(TRUST_METHOD_USE))
+            .expect("revoke use authority");
+        let ctx6 = TrustedContext::new("owner-local", pid.clone(), 6).expect("ctx rev6");
+        assert!(store
+            .with_transaction(|tx| {
+                let access = access_ctx(&ctx6, &owner, &pid);
+                verify_domain_binding_record(
+                    tx,
+                    &access,
+                    &key,
+                    &access_request("bind-deny", 2, sample_dispatch(&binding), T0 + 2_000),
+                    independent(&revoked_row),
+                )
+            })
+            .is_err());
+        assert_eq!(stage2_counts(&mut store), counts2);
+
+        store
+            .with_transaction(|tx| {
+                tx.execute(
+                    "UPDATE domain_trust_bindings SET version = 99 WHERE binding_id = 'bind-deny';",
+                    &[],
+                )?;
+                Ok(())
+            })
+            .expect("tamper version after revoke");
+        let tampered_list = store
+            .with_transaction(|tx| {
+                let access = access_ctx(&ctx6, &owner, &pid);
+                list_domain_bindings(tx, &access, &key)
+            })
+            .expect_err("tampered version after revoke must fail hmac");
+        assert!(tampered_list.to_string().contains("hmac"));
+        let tampered_get = store
+            .with_transaction(|tx| {
+                let access = access_ctx(&ctx6, &owner, &pid);
+                get_domain_binding(tx, &access, &key, "bind-deny")
+            })
+            .expect_err("tampered version get must fail hmac");
+        assert!(tampered_get.to_string().contains("hmac"));
+        let tampered_revoke_key = OperationKey::new("opk-trust-deny-revoke-3").expect("op key");
+        let tampered_revoke = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx6, &owner, &pid, &tampered_revoke_key);
+                revoke_domain_binding(tx, &envelope, &key, "bind-deny", 2, T0 + 3_000)
+            })
+            .expect_err("fresh revoke with tampered row must fail hmac");
+        assert!(tampered_revoke.to_string().contains("hmac"));
+        assert_eq!(stage2_counts(&mut store), counts2);
+        store.close().expect("close");
+    }
+
+    fn adapter_result(
+        store: &mut ProfileStorage,
+        ctx: &TrustedContext,
+        owner: &OwnerContext,
+        profile_id: &ProfileId,
+        key: &DestinationTrustHmacKey,
+        request: &DestinationTrustAccessRequest,
+        freshness: TrustFreshness,
+    ) -> Result<DomainBindingRecord, StorageError> {
+        store.with_transaction(|tx| {
+            let access = access_ctx(ctx, owner, profile_id);
+            verify_domain_binding_record(tx, &access, key, request, freshness)
+        })
+    }
+
+    #[test]
+    fn stage2_adapter_verifies_action_policy_taint_budget_and_freshness() {
+        init_zeroizing_allocator().expect("install zeroizing allocator");
+        let tmp = TempDir::new("stage2-adapter");
+        let pid = ProfileId::new("prof-trust-stage2-adapter").expect("profile id");
+        let owner = owner_context(pid.as_str());
+        let ctx = trusted_ctx(&pid);
+        let key = resolve_key(&pid, Some(HMAC_KEY_SEED)).expect("resolve key before tx");
+        let binding = sample_binding("bind-adapter");
+        let (_db_path, mut store) =
+            create_stage2_profile(&tmp, "profile.db", &pid, AtomicLimits::default());
+        let grant_key = OperationKey::new("opk-trust-adapter-grant1").expect("op key");
+        let request = v1_grant_request(&binding);
+        let consent = consent_for(&owner, 1, &binding, "appr-adapter", T0);
+        store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &grant_key);
+                grant_domain_binding(tx, &envelope, &key, &request, &consent, T0)
+            })
+            .expect("grant");
+        let record = store
+            .with_transaction(|tx| {
+                let access = access_ctx(&ctx, &owner, &pid);
+                get_domain_binding(tx, &access, &key, "bind-adapter")
+            })
+            .expect("get binding");
+        assert_eq!(record.version, 1);
+        let valid_request = access_request("bind-adapter", 1, sample_dispatch(&binding), T0 + 100);
+        let verified = adapter_result(
+            &mut store,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &valid_request,
+            independent(&record),
+        )
+        .expect("verified adapter record");
+        assert_eq!(verified.binding, binding);
+        assert_eq!(verified.owner_user_id, owner.user_id);
+        assert_eq!(verified.profile_id, owner.profile_id);
+        assert_eq!(verified.cumulative_spent, zero_spent());
+
+        assert!(adapter_result(
+            &mut store,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &valid_request,
+            TrustFreshness::Unverified,
+        )
+        .is_err());
+        let mut wrong_policy = sample_dispatch(&binding);
+        wrong_policy.policy_sha256 = "b".repeat(64);
+        assert!(adapter_result(
+            &mut store,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &access_request("bind-adapter", 1, wrong_policy, T0 + 100),
+            independent(&record),
+        )
+        .is_err());
+        let mut active_changed =
+            access_request("bind-adapter", 1, sample_dispatch(&binding), T0 + 100);
+        active_changed.active_policy_sha256 = "c".repeat(64);
+        assert!(adapter_result(
+            &mut store,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &active_changed,
+            independent(&record),
+        )
+        .is_err());
+        for tainted in [TaintLevel::UntrustedWeb, TaintLevel::UntrustedExternal] {
+            let mut tainted_request =
+                access_request("bind-adapter", 1, sample_dispatch(&binding), T0 + 100);
+            tainted_request.effective_taint = tainted;
+            assert!(adapter_result(
+                &mut store,
+                &ctx,
+                &owner,
+                &pid,
+                &key,
+                &tainted_request,
+                independent(&record),
+            )
+            .is_err());
+        }
+        let mut origin_dispatch = sample_dispatch(&binding);
+        origin_dispatch.target_origin = "https://other.example.com".to_owned();
+        assert!(adapter_result(
+            &mut store,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &access_request("bind-adapter", 1, origin_dispatch, T0 + 100),
+            independent(&record),
+        )
+        .is_err());
+        let mut method_dispatch = sample_dispatch(&binding);
+        method_dispatch.method = "GET".to_owned();
+        assert!(adapter_result(
+            &mut store,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &access_request("bind-adapter", 1, method_dispatch, T0 + 100),
+            independent(&record),
+        )
+        .is_err());
+        let mut path_dispatch = sample_dispatch(&binding);
+        path_dispatch.path = "/checkout-evil".to_owned();
+        assert!(adapter_result(
+            &mut store,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &access_request("bind-adapter", 1, path_dispatch, T0 + 100),
+            independent(&record),
+        )
+        .is_err());
+        let mut class_dispatch = sample_dispatch(&binding);
+        class_dispatch.sensitivity_class = DataSensitivityClass::BankCard;
+        assert!(adapter_result(
+            &mut store,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &access_request("bind-adapter", 1, class_dispatch, T0 + 100),
+            independent(&record),
+        )
+        .is_err());
+        for now_ms in [T0.saturating_sub(1), T0 + 60_000, T0 + 60_001] {
+            assert!(adapter_result(
+                &mut store,
+                &ctx,
+                &owner,
+                &pid,
+                &key,
+                &access_request("bind-adapter", 1, sample_dispatch(&binding), now_ms),
+                independent(&record),
+            )
+            .is_err());
+        }
+        let mut single_over = sample_dispatch(&binding);
+        single_over.request_budget.max_usd_micros = 5_000_001;
+        assert!(adapter_result(
+            &mut store,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &access_request("bind-adapter", 1, single_over, T0 + 100),
+            independent(&record),
+        )
+        .is_err());
+        let mut cumulative_over =
+            access_request("bind-adapter", 1, sample_dispatch(&binding), T0 + 100);
+        cumulative_over.cumulative_spent = BudgetEnvelope {
+            max_usd_micros: 4_999_999,
+            max_tokens: 0,
+            max_wall_time_ms: 0,
+            max_steps: 0,
+        };
+        assert!(adapter_result(
+            &mut store,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &cumulative_over,
+            independent(&record),
+        )
+        .is_err());
+        let mut overflow_spent =
+            access_request("bind-adapter", 1, sample_dispatch(&binding), T0 + 100);
+        overflow_spent.cumulative_spent = BudgetEnvelope {
+            max_usd_micros: u64::MAX,
+            max_tokens: u64::MAX,
+            max_wall_time_ms: u64::MAX,
+            max_steps: u32::MAX,
+        };
+        assert!(adapter_result(
+            &mut store,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &overflow_spent,
+            independent(&record),
+        )
+        .is_err());
+        assert!(adapter_result(
+            &mut store,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &access_request("bind-adapter", 2, sample_dispatch(&binding), T0 + 100),
+            independent(&record),
+        )
+        .is_err());
+        let guest = guest_context(pid.as_str());
+        assert!(adapter_result(
+            &mut store,
+            &ctx,
+            &guest,
+            &pid,
+            &key,
+            &valid_request,
+            independent(&record),
+        )
+        .is_err());
+
+        let revoke_key = OperationKey::new("opk-trust-adapter-rev-1").expect("op key");
+        store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &revoke_key);
+                revoke_domain_binding(tx, &envelope, &key, "bind-adapter", 1, T0 + 1_000)
+            })
+            .expect("revoke");
+        let revoked_row = store
+            .with_transaction(|tx| {
+                let access = access_ctx(&ctx, &owner, &pid);
+                get_domain_binding(tx, &access, &key, "bind-adapter")
+            })
+            .expect("get revoked row");
+        assert!(revoked_row.binding.revoked);
+        let revoked_request =
+            access_request("bind-adapter", 2, sample_dispatch(&binding), T0 + 2_000);
+        let revoked_result = adapter_result(
+            &mut store,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &revoked_request,
+            independent(&revoked_row),
+        );
+        assert!(revoked_result.is_err());
+        assert!(revoked_result
+            .err()
+            .is_some_and(|err| err.to_string().contains("revoked")));
+        assert!(adapter_result(
+            &mut store,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &revoked_request,
+            independent(&record),
+        )
+        .is_err());
+
+        bump_authorities(&mut store, &pid, 2, Some(TRUST_METHOD_USE))
+            .expect("revoke use authority");
+        let ctx2 = TrustedContext::new("owner-local", pid.clone(), 2).expect("ctx rev2");
+        let denied = adapter_result(
+            &mut store,
+            &ctx2,
+            &owner,
+            &pid,
+            &key,
+            &revoked_request,
+            independent(&revoked_row),
+        );
+        assert!(denied
+            .err()
+            .is_some_and(|err| err.to_string().contains("policy_denied")));
+        let counts = stage2_counts(&mut store);
+        assert_eq!(
+            (
+                counts.bindings,
+                counts.journal,
+                counts.receipts,
+                counts.outbox
+            ),
+            (1, 2, 2, 2)
+        );
+        store.close().expect("close");
+    }
+
+    #[test]
+    fn stage2_command_extension_monotonic_version_and_stale_cas() {
+        init_zeroizing_allocator().expect("install zeroizing allocator");
+        let tmp = TempDir::new("stage2-extend");
+        let pid = ProfileId::new("prof-trust-stage2-extend").expect("profile id");
+        let owner = owner_context(pid.as_str());
+        let ctx = trusted_ctx(&pid);
+        let key = resolve_key(&pid, Some(HMAC_KEY_SEED)).expect("resolve key before tx");
+        let (_db_path, mut store) =
+            create_stage2_profile(&tmp, "profile.db", &pid, AtomicLimits::default());
+        let binding = sample_binding("bind-ext");
+        let grant_key = OperationKey::new("opk-trust-extend-grant1").expect("op key");
+        store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &grant_key);
+                grant_domain_binding(
+                    tx,
+                    &envelope,
+                    &key,
+                    &v1_grant_request(&binding),
+                    &consent_for(&owner, 1, &binding, "appr-ext1", T0),
+                    T0,
+                )
+            })
+            .expect("grant v1");
+
+        let mut extended = binding.clone();
+        extended.path_prefixes = vec!["/checkout".to_owned(), "/orders".to_owned()];
+        let extension_key = OperationKey::new("opk-trust-extend-grant2").expect("op key");
+        let extension_consent = consent_for(&owner, 2, &extended, "appr-ext2", T0);
+        let extension_request = GrantDomainTrustBindingRequest {
+            expected_version: 1,
+            new_version: 2,
+            binding: extended.clone(),
+        };
+        let extended_outcome = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &extension_key);
+                grant_domain_binding(
+                    tx,
+                    &envelope,
+                    &key,
+                    &extension_request,
+                    &extension_consent,
+                    T0 + 10,
+                )
+            })
+            .expect("extend to v2");
+        assert_eq!(
+            (
+                extended_outcome.action,
+                extended_outcome.version,
+                extended_outcome.row_sequence
+            ),
+            (DomainTrustCommandAction::Grant, 2, 2)
+        );
+        let counts_v2 = stage2_counts(&mut store);
+        assert_eq!(
+            (
+                counts_v2.bindings,
+                counts_v2.journal,
+                counts_v2.receipts,
+                counts_v2.outbox
+            ),
+            (1, 2, 2, 2)
+        );
+        let stored_v2 = store
+            .with_transaction(|tx| {
+                let access = access_ctx(&ctx, &owner, &pid);
+                get_domain_binding(tx, &access, &key, "bind-ext")
+            })
+            .expect("get v2");
+        assert_eq!(stored_v2.version, 2);
+        assert_eq!(
+            stored_v2.binding.path_prefixes,
+            vec!["/checkout".to_owned(), "/orders".to_owned()]
+        );
+
+        let stale_key = OperationKey::new("opk-trust-extend-stale1").expect("op key");
+        let stale_consent = consent_for(&owner, 2, &extended, "appr-ext-stale", T0);
+        let stale_request = GrantDomainTrustBindingRequest {
+            expected_version: 1,
+            new_version: 2,
+            binding: extended.clone(),
+        };
+        let stale_extension = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &stale_key);
+                grant_domain_binding(tx, &envelope, &key, &stale_request, &stale_consent, T0 + 20)
+            })
+            .expect_err("stale extension version must conflict");
+        assert!(stale_extension.to_string().contains("version conflict"));
+        assert_eq!(stage2_counts(&mut store), counts_v2);
+        let stale_revoke = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &stale_key);
+                revoke_domain_binding(tx, &envelope, &key, "bind-ext", 1, T0 + 30)
+            })
+            .expect_err("stale revoke version must conflict");
+        assert!(stale_revoke.to_string().contains("version conflict"));
+        assert_eq!(stage2_counts(&mut store), counts_v2);
+
+        let revoke_key = OperationKey::new("opk-trust-extend-revoke1").expect("op key");
+        let revoked = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &revoke_key);
+                revoke_domain_binding(tx, &envelope, &key, "bind-ext", 2, T0 + 1_000)
+            })
+            .expect("revoke v2");
+        assert_eq!((revoked.version, revoked.row_sequence), (3, 3));
+        let counts_v3 = stage2_counts(&mut store);
+        assert_eq!(
+            (
+                counts_v3.bindings,
+                counts_v3.journal,
+                counts_v3.receipts,
+                counts_v3.outbox
+            ),
+            (1, 3, 3, 3)
+        );
+        let old_replay = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &grant_key);
+                grant_domain_binding(
+                    tx,
+                    &envelope,
+                    &key,
+                    &v1_grant_request(&binding),
+                    &consent_for(&owner, 1, &binding, "appr-ext1", T0),
+                    T0 + 2_000,
+                )
+            })
+            .expect("v1 replay stays historical");
+        assert_eq!(
+            (
+                old_replay.version,
+                old_replay.row_sequence,
+                old_replay.replayed
+            ),
+            (1, 1, true)
+        );
+        assert_eq!(stage2_counts(&mut store), counts_v3);
+        store.close().expect("close");
+    }
+
+    #[test]
+    fn revoke_plan_stays_compact() {
+        let plan_size = std::mem::size_of::<RevokePlan>();
+        let record_size = std::mem::size_of::<StoredDomainTrustBinding>();
+        assert!(plan_size <= 32, "RevokePlan grew to {plan_size} bytes");
+        assert!(
+            plan_size < record_size,
+            "RevokePlan ({plan_size}) must stay smaller than record ({record_size})"
+        );
     }
 }
