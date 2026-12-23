@@ -49,7 +49,8 @@ mod imp {
     };
     use guanxi_contract::ports::{PolicyPort, PortError};
     use guanxi_contract::rpc::{
-        HealthResponse, RpcErrorCode, RpcMethod, ShutdownRequest, MAX_FRAME_BYTES,
+        HealthResponse, RpcErrorCode, RpcMethod, ShutdownRequest, VersionCapabilitiesResponse,
+        MAX_FRAME_BYTES, RPC_REPLAY_V1_CAPABILITY,
     };
     use guanxi_contract::task_handoff::TaskId;
     use guanxi_contract::{CONTRACT_VERSION, SCHEMA_NAMESPACE};
@@ -269,10 +270,16 @@ mod imp {
     struct LocalTestExecutor {
         evaluator: Option<DecisionPolicyEvaluator>,
         started_at: Instant,
+        atomic_replay_enabled: bool,
     }
 
     impl LocalTestExecutor {
-        fn new(policy: &LocalPolicy, subject: Option<&str>, profile_id: &ProfileId) -> Self {
+        fn new(
+            policy: &LocalPolicy,
+            subject: Option<&str>,
+            profile_id: &ProfileId,
+            atomic_replay_enabled: bool,
+        ) -> Self {
             let evaluator = subject.map(|subject_id| {
                 let owner = OwnerContext {
                     user_id: subject_id.to_owned(),
@@ -287,6 +294,7 @@ mod imp {
             Self {
                 evaluator,
                 started_at: Instant::now(),
+                atomic_replay_enabled,
             }
         }
 
@@ -304,12 +312,30 @@ mod imp {
                 uptime_ms: u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
             }
         }
+
+        fn version_capabilities(&self) -> VersionCapabilitiesResponse {
+            let capabilities = if self.atomic_replay_enabled {
+                vec![RPC_REPLAY_V1_CAPABILITY.to_owned()]
+            } else {
+                Vec::new()
+            };
+            VersionCapabilitiesResponse {
+                crate_version: env!("CARGO_PKG_VERSION").to_owned(),
+                contract_version: CONTRACT_VERSION.to_owned(),
+                schema_namespace: SCHEMA_NAMESPACE.to_owned(),
+                ports: Vec::new(),
+                capabilities,
+            }
+        }
     }
 
     impl RpcExecutor for LocalTestExecutor {
         fn execute(&self, command: Command, reply: Reply) -> EncodedReply {
             match command {
                 Command::SystemHealth => reply.result(Ok(self.health())),
+                Command::SystemVersion if self.atomic_replay_enabled => {
+                    reply.result(Ok(self.version_capabilities()))
+                }
                 Command::PolicyEvaluate(envelope) => {
                     if reply.is_notification() {
                         return reply.error(PortError::new(
@@ -382,6 +408,10 @@ mod imp {
                     None => Ok(()),
                 },
                 RpcMethod::SystemHealth => Ok(()),
+                RpcMethod::SystemVersion if self.atomic_replay_enabled => match non_null_params {
+                    Some(params) => validate_named_params_scope(params, &[]),
+                    None => Ok(()),
+                },
                 _ => {
                     if let Some(params) = non_null_params {
                         reject_forbidden_fields(params)?;
@@ -1351,7 +1381,8 @@ mod imp {
                 &paths.profile_id,
                 protected_opts,
             )?;
-            let executor = LocalTestExecutor::new(&policy, subject.as_deref(), &paths.profile_id);
+            let executor =
+                LocalTestExecutor::new(&policy, subject.as_deref(), &paths.profile_id, false);
             let ready = format_ready_json(
                 &policy,
                 executor.subject_confirmed(),
@@ -1367,7 +1398,8 @@ mod imp {
             return Ok(());
         }
         let policy = build_policy()?;
-        let executor = LocalTestExecutor::new(&policy, subject.as_deref(), &paths.profile_id);
+        let mut executor =
+            LocalTestExecutor::new(&policy, subject.as_deref(), &paths.profile_id, false);
         if atomic.enabled {
             let mut atomic_session = AtomicSession::start(
                 profile,
@@ -1377,6 +1409,7 @@ mod imp {
                 &paths.profile_id,
                 atomic,
             )?;
+            executor.atomic_replay_enabled = true;
             let ready = format_ready_json(&policy, executor.subject_confirmed(), true, None);
             write_ready_line(&ready)?;
             let serve_result =

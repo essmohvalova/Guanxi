@@ -9,14 +9,14 @@
 
 Это **не production-режим** и не полная приёмка `#109` (в этой копии ещё нет стыка `#107` между `dispatch`, `finalgate` и `epochlink`). Доверенная граница — процесс-родитель, который создаёт два наследуемых канала и передаёт синтетический bootstrap. Из этого не следует production-идентичность пользователя: подтверждённый субъект — синтетический тестовый токен из bootstrap, а не доказательство личности.
 
-Этап 1 (`bootstrap v1`, полностью изолирован, без изменений поведения):
+Режим `bootstrap v1` (полностью изолирован, без изменений поведения):
 
 1. открытие изолированного временного SQLCipher-профиля через `ProfileStorage` (`#79`);
 2. локальную загрузку стандартной политики `#85` через `stage_and_validate` и `PolicyStore::publish` с sanity-check;
 3. ограниченный NDJSON-вход через уже соединённый наследуемый локальный канал;
 4. `system.health`, единственный положительный `policy.evaluate` для фиксированного синтетического `ActionEnvelope`, и авторизованный `system.shutdown` с явным `id`.
 
-Этап 2 (строго **opt-in** через `bootstrap v2`, без изменения `crates/guanxi-contract`, `packages/contract-ts`, golden-фикстур, `rpc.rs`, CLI-флагов и `--mock` Gate 1):
+Режим `bootstrap v2` (строго **opt-in**, без изменения `crates/guanxi-contract`, `packages/contract-ts`, golden-фикстур, `rpc.rs`, CLI-флагов и `--mock` Gate 1):
 
 - подключает `storage::atomic` (`#102`) к `--local-test-profile` для `task.create`, `task.append_journal`, `task.get_handoff` и `operation.get_receipt` на реальном SQLCipher, реальной однопоточной очереди `ProfileWriter` и реальной проверке Cedar;
 - разделяет `operation_key` и RPC `request_id`, а также запрещает повторное использование одного ключа между `task.create` и `task.append_journal` (`IDEMPOTENCY_CONFLICT`);
@@ -46,7 +46,7 @@
 | Смещение | Поле |
 | --- | --- |
 | `0..4` | magic `GXLP` |
-| `4` | версия `1` (часть 1) или `2` (opt-in этап 2) |
+| `4` | версия `1` (`bootstrap v1`) или `2` (opt-in `bootstrap v2`) |
 | `5` | режим: `0` = `CreateNew`, `1` = `OpenExisting` |
 | `6` | субъект: `0` = отсутствует, `1` = подтверждён |
 | `7` | длина nonce (`8..=32`) |
@@ -70,9 +70,11 @@
 ## Ограниченный RPC
 
 - `system.health` — безопасный ответ `HealthResponse` (`mock_mode: false`), доступен и без подтверждённого субъекта.
+- `system.version` — **только** при активном opt-in `bootstrap v2` (`FLAG_ATOMIC_ENABLE` и успешно запущенном `AtomicSession`): возвращает существующий `VersionCapabilitiesResponse` с `ports: []` (полные порты v0.9 вроде `task.acquire_lease` и `policy.mint_subgrant` здесь не включены) и `capabilities: ["rpc_replay_v1"]`, без секретов и данных профиля; дополнительные top-level поля (`-32600`), непустые/override `params` (`-32602`) и примитивные `params` (`-32600`) отклоняются, уведомления не получают ответ, явный `id: null` отвечает с `id: null`. На `bootstrap v1` и на `bootstrap v2` без `FLAG_ATOMIC_ENABLE` (replay не активен) `system.version` остаётся закрыт с `METHOD_NOT_FOUND` (`-32601`), и `rpc_replay_v1` не рекламируется. `--mock` не изменён и не рекламирует `capabilities`.
+- `rpc_replay_v1` на тестовом `bootstrap v2` **не** обещает общедоступную совместимость `v1.0` с универсальным DTO `TaskJournalEntry`: `expected_task_version` остаётся обязательным внутренним предусловием тестового среза `#102` до совместного ревью в `#35`. Клиент обязан проверять `VersionCapabilitiesResponse::allows_idempotent_replay_send(method, client_opt_in)` с явным opt-in, не понижать защиту при ошибке/отсутствии метода и читать `operation.get_receipt` до повтора после неопределённого ответа.
 - `policy.evaluate` — только один фиксированный корректный синтетический `ActionEnvelope`; запрос сверяется на точное равенство и проходит через реальный `DecisionPolicyEvaluator`/Cedar. Без подтверждённого субъекта или при любом изменении конверта — отказ `POLICY_DENIED`.
 - `system.shutdown` — только запрос (не уведомление) при подтверждённом субъекте; без подтверждения (с `id` и без него) и для уведомления — ни остановки, ни эффекта. Валидные уведомления не получают ответ и не исполняются.
-- Остальные методы, включая `system.version` и `vault.resolve_ref`, закрыты с `METHOD_NOT_FOUND` (`-32601`) до проверки формы `params` (после отказа по лишним top-level полям `-32600` и запрещённым override-ключам в `params` `-32602`); fallback в `MockEngine` отсутствует.
+- Остальные методы, включая `capability.list`, `task.acquire_lease` и `vault.resolve_ref`, закрыты с `METHOD_NOT_FOUND` (`-32601`) до проверки формы `params` (после отказа по лишним top-level полям `-32600` и запрещённым override-ключам в `params` `-32602`); fallback в `MockEngine` отсутствует. На `bootstrap v1` и на `bootstrap v2` без `FLAG_ATOMIC_ENABLE` `operation.get_receipt` и unkeyed `task.create`/`task.append_journal` возвращают `METHOD_NOT_FOUND` (`-32601`), а запросы с top-level `operation_key`/`params_schema_version` отклоняются строгой проверкой лишних top-level полей с `INVALID_REQUEST` (`-32600`).
 - Подмена профиля/полномочий через DTO отклоняется: любые дополнительные top-level поля (`-32600`), неизвестные поля `params`/`context` и запрещённые ключи `profile*`, `key`, `auth`, `subject`, `principal`, `owner` и т.п. (`-32602`). Отказ не завершает сеанс: последующий `system.health` и валидный запрос продолжают работать.
 - NDJSON обрабатывается через `dispatch_frame_encoded`/`parse_json_unique`, с лимитом `MAX_FRAME_BYTES`, абсолютным дедлайном неполного кадра, тайм-аутами чтения/записи и санитизацией ошибок.
 
@@ -80,13 +82,13 @@
 
 ## Процессные проверки
 
-`crates/guanxid/tests/local_profile.rs` сохраняет без изменений все десять базовых сценариев этапа 1 (`bootstrap v1`): `positive_policy_evaluate_shutdown_restart_and_isolated_profile`, `absent_subject_denies_policy_and_shutdown_while_session_continues`, `shutdown_requires_confirmed_request_with_explicit_id`, `rejects_profile_and_authority_override_in_top_level_and_params`, `rejects_unsupported_method_and_notification_without_mock_fallback`, `second_owner_denied_until_first_releases_profile`, `unavailable_wrong_key_and_corruption_fail_before_ready`, `invalid_bootstrap_inputs_fail_closed_without_ready`, `invalid_inherited_channels_fail_closed_without_ready`, `incompatible_cli_flags_fail_without_starting_local_profile`.
+`crates/guanxid/tests/local_profile.rs` сохраняет без изменений все десять базовых сценариев `bootstrap v1`: `positive_policy_evaluate_shutdown_restart_and_isolated_profile`, `absent_subject_denies_policy_and_shutdown_while_session_continues`, `shutdown_requires_confirmed_request_with_explicit_id`, `rejects_profile_and_authority_override_in_top_level_and_params`, `rejects_unsupported_method_and_notification_without_mock_fallback`, `second_owner_denied_until_first_releases_profile`, `unavailable_wrong_key_and_corruption_fail_before_ready`, `invalid_bootstrap_inputs_fail_closed_without_ready`, `invalid_inherited_channels_fail_closed_without_ready`, `incompatible_cli_flags_fail_without_starting_local_profile`.
 
-Новые модули этапа 2 (`bootstrap v2`), подключённые из `tests/local_profile.rs` без правки десяти базовых тестов:
+Модули `bootstrap v2`, подключённые из `tests/local_profile.rs`:
 
-- `crates/guanxid/tests/local_profile/atomic_common.rs` — общие хелперы `bootstrap v2`, RPC и прямой инспекции SQLCipher;
-- `crates/guanxid/tests/local_profile/atomic_faults.rs` — рестарт с `task.create`/`task.append_journal`/`task.get_handoff`/`operation.get_receipt` и раздельными ключами (`op_key != request_id`), сбой после `COMMIT` до ответа, сбои и `disk full` до `COMMIT` с проверкой 0 частичных строк в SQLCipher, конфликты изменённого сырого поля и смены метода, TOCTOU (смена версии и отзыв права до `COMMIT`), реальная гонка двух потоков на одном ключе через `Barrier`;
-- `crates/guanxid/tests/local_profile/atomic_negative.rs` — подмена `profile_id`/эпохи/полномочий в DTO с проверкой нетронутой БД B, отсутствующий субъект, чужой владелец, монотонный отзыв `create`/`append`/`get_handoff`, сбой Cedar с очищенной причиной в `stderr`, отсутствие отката в mock и отказ до готовности (второй владелец, неверный ключ, битая БД, v1→v2 без схемы, невалидный `bootstrap v2`), гигиена секретов/токенов в ответах, БД, Outbox и `stderr`.
+- `crates/guanxid/tests/local_profile/atomic_common.rs` — общие хелперы `bootstrap v2`, RPC и прямой инспекции SQLCipher (включая `inspect_budget_remaining`);
+- `crates/guanxid/tests/local_profile/atomic_faults.rs` — рестарт с `task.create`/`task.append_journal`/`task.get_handoff`/`operation.get_receipt` и раздельными ключами (`op_key != request_id`), сбой после `COMMIT` до ответа, сбои и `disk full` до `COMMIT` с проверкой 0 частичных строк в SQLCipher, конфликты изменённого сырого поля и смены метода, TOCTOU (смена версии и отзыв права до `COMMIT`), реальная гонка двух потоков на одном ключе через `Barrier`, а также `stage2_negotiated_replay_client_receiver_restart_and_n_minus_1` (согласование `system.version` через `VersionCapabilitiesResponse`/`allows_idempotent_replay_send`, потеря ответа после `COMMIT`, рестарт, повторное согласование, чтение квитанции до повтора, внутреннее `expected_task_version`, проверка N−1 против `v1`, `bootstrap v2` без `FLAG_ATOMIC_ENABLE` и `--mock --stdio`, в том числе keyed `task.create` → `-32600`, unkeyed `task.create` → `-32601` и `0` таблиц `atomic_%` на `v1`/неактивном `v2`, отсутствие opt-in, отсутствующий субъект и 0 лишних эффектов);
+- `crates/guanxid/tests/local_profile/atomic_negative.rs` — подмена `profile_id`/эпохи/полномочий в DTO с проверкой нетронутой БД B, отсутствующий субъект, чужой владелец, монотонный отзыв `create`/`append`/`get_handoff`, сбой Cedar с очищенной причиной в `stderr`, отсутствие отката в mock, проверки `system.version` на активном `bootstrap v2` (ответ, `null`/`{}`, `id: null`, уведомление, отказ по override/непустым/невалидным `params`) и отказ до готовности (второй владелец, неверный ключ, битая БД, v1→v2 без схемы, невалидный `bootstrap v2`), гигиена секретов/токенов в ответах, БД, Outbox и `stderr`.
 
 Все дочерние процессы и каталоги убираются RAII-guard'ами с конечными тайм-аутами.
 
