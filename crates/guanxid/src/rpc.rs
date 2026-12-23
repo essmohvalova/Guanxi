@@ -1,9 +1,9 @@
-//! JSON-RPC 2.0 NDJSON frame dispatcher for `guanxid --mock` (`Contract v0.9.0`, all 21 methods).
+//! JSON-RPC 2.0 NDJSON frame dispatcher for `guanxid` (`Contract v0.9.0`, all 21 methods).
 //!
 //! - Parses raw frames with [`guanxi_contract::parse_json_unique`] so duplicate object keys are
 //!   rejected at every depth (`-32700 PARSE_ERROR`, `id: null`).
 //! - Distinguishes missing `"id"` (Notification) from explicit `"id": null` (§4.1), short-circuits
-//!   pure read-only notifications before locking [`MockEngine`], and validates method/params shapes
+//!   pure read-only notifications before invoking the executor, and validates method/params shapes
 //!   via [`guanxi_contract::rpc::validate_method_params_shape`] while keeping `N-1` extra fields.
 //! - Sanitizes all wire error messages (never quoting raw `serde_json::Error` text or caller
 //!   strings) and encodes bounded NDJSON frames in a single pass via [`BoundedVecWriter`].
@@ -18,9 +18,7 @@ use guanxi_contract::memory_otel::MemoryEntry;
 use guanxi_contract::mesh_ops::PeerRevokeCommand;
 use guanxi_contract::parse_json_unique;
 use guanxi_contract::policy::ActionEnvelope;
-use guanxi_contract::ports::{
-    AgUiPort, CapabilityPort, GovernorPort, MemoryPort, PortError, TaskHandoffPort,
-};
+use guanxi_contract::ports::PortError;
 use guanxi_contract::rpc::{
     validate_method_params_shape, AcquireLeaseRequest, ConfirmT2Request, MemoryQueryRequest,
     MintSubgrantParams, PollEventsRequest, RpcErrorCode, RpcId, RpcMethod, RpcRequestId,
@@ -28,8 +26,6 @@ use guanxi_contract::rpc::{
 };
 use guanxi_contract::task_handoff::{TaskJournalEntry, TaskSpec};
 use guanxi_contract::vault_ipc::{DataSensitivityClass, VaultMode, VaultRef, VaultResolveRequest};
-
-use crate::engine::MockEngine;
 
 /// Worst-case numeric JSON-RPC `id` (`u64::MAX` = 20 ASCII digits) reserved when pre-checking
 /// whether a response or newly enqueued AG-UI event fits inside `MAX_FRAME_BYTES`.
@@ -381,23 +377,125 @@ where
     )
 }
 
-fn encode_port_result_with<F>(
+/// Arguments parsed against the wire DTO. Domain invariants are not checked here.
+/// Intentionally no Debug implementation for sensitive payloads.
+/// Shutdown has a separate authorization hook because it controls the transport itself.
+pub enum Command {
+    SystemHealth,
+    SystemVersion,
+    PolicyEvaluate(ActionEnvelope),
+    PolicyMintSubgrant(MintSubgrantParams),
+    VaultResolveRef(VaultResolveRequest),
+    TaskCreate(TaskSpec),
+    TaskAppendJournal(TaskJournalEntry),
+    TaskGetHandoff(TaskIdParams),
+    TaskAcquireLease(AcquireLeaseRequest),
+    MemoryPut(MemoryEntry),
+    MemoryQueryPrompt(MemoryQueryRequest),
+    MemoryConfirmT2(ConfirmT2Request),
+    GovernorPauseAll(PauseCommand),
+    GovernorResume,
+    GovernorSnapshot,
+    CapabilityList,
+    CapabilityInvoke(CapabilityInvocation),
+    MeshRevokePeer(PeerRevokeCommand),
+    AgUiPollEvents(PollEventsRequest),
+    AgUiSubmitPanelAction(PanelActionCallback),
+}
+
+/// Synchronous local boundary. Do not retain locks across external I/O or block on a peer.
+/// Executors enforce domain invariants, permissions and budgets before any effect.
+/// Only safe result DTOs may leave the executor. Shutdown needs explicit authorization,
+/// including notifications. A real profile also requires authenticated peer context
+/// from the transport, which the mock-only entry point does not supply yet.
+pub trait RpcExecutor: Send + Sync {
+    fn execute(&self, command: Command, reply: Reply) -> EncodedReply;
+    fn authorize_shutdown(
+        &self,
+        request: &ShutdownRequest,
+        is_notification: bool,
+    ) -> Result<(), PortError>;
+}
+
+/// One reply for one request. The dispatcher owns correlation, framing and the byte limit.
+pub struct Reply {
     id: Option<RpcId>,
     method: RpcMethod,
-    res: Result<F, PortError>,
-) -> Vec<u8>
-where
-    F: FnOnce(&mut BoundedVecWriter) -> serde_json::Result<()>,
-{
-    match res {
-        Ok(write_fn) => encode_ok_frame_with(id, method, write_fn),
-        Err(port_err) => encode_error_frame(id, port_err.code, port_err.message, port_err.data),
+    budget: Option<usize>,
+    is_notification: bool,
+}
+
+/// Only the bounded encoders in this module can construct the outbound frame.
+pub struct EncodedReply(Vec<u8>);
+
+impl Reply {
+    /// Missing id is a notification. An explicit JSON null still expects a reply.
+    pub fn is_notification(&self) -> bool {
+        self.is_notification
+    }
+
+    /// Mutators must check the result against this limit *before* committing.
+    /// None means even the envelope cannot fit.
+    pub fn result_budget(&self) -> Option<usize> {
+        self.budget
+    }
+
+    pub fn result<T: serde::Serialize>(self, result: Result<T, PortError>) -> EncodedReply {
+        match result {
+            Ok(value) => EncodedReply(encode_ok_frame_with(self.id, self.method, |w| {
+                serde_json::to_writer(w, &value)
+            })),
+            Err(err) => self.error(err),
+        }
+    }
+
+    /// Executor diagnostics may contain private input. Only the code crosses IPC.
+    pub fn error(self, err: PortError) -> EncodedReply {
+        EncodedReply(encode_error_frame(
+            self.id,
+            err.code,
+            "request failed".into(),
+            None,
+        ))
+    }
+
+    /// Retain the audited Gate 1 adapter's wire diagnostics for compatibility.
+    pub(crate) fn mock_result<T: serde::Serialize>(
+        self,
+        result: Result<T, PortError>,
+    ) -> EncodedReply {
+        match result {
+            Ok(value) => self.result(Ok(value)),
+            Err(err) => self.wire_error(err),
+        }
+    }
+
+    fn wire_error(self, err: PortError) -> EncodedReply {
+        EncodedReply(encode_error_frame(self.id, err.code, err.message, err.data))
+    }
+
+    // Only the in-crate cached AG-UI path needs direct access to the encoded id.
+    pub(crate) fn cached_events(
+        self,
+        encode: impl FnOnce(Option<&RpcId>) -> Result<Vec<u8>, PortError>,
+    ) -> EncodedReply {
+        match encode(self.id.as_ref()) {
+            Ok(bytes) if bytes.len() <= MAX_FRAME_BYTES => EncodedReply(bytes),
+            Ok(_) => self.wire_error(PortError::new(
+                RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
+                "response exceeds MAX_FRAME_BYTES",
+            )),
+            Err(err) => self.wire_error(err),
+        }
     }
 }
 
 /// Dispatches one raw NDJSON frame directly into bounded wire bytes (`<= MAX_FRAME_BYTES`,
 /// single-pass encoding for transport loops).
-pub fn dispatch_frame_encoded(engine: &MockEngine, raw_frame: &[u8]) -> EncodedDispatchOutcome {
+pub fn dispatch_frame_encoded(
+    engine: &dyn RpcExecutor,
+    raw_frame: &[u8],
+) -> EncodedDispatchOutcome {
     let line = strip_crlf(raw_frame);
 
     let text = match std::str::from_utf8(line) {
@@ -438,7 +536,7 @@ pub fn dispatch_frame_encoded(engine: &MockEngine, raw_frame: &[u8]) -> EncodedD
 
 /// Dispatches an already-parsed [`serde_json::Value`] into bounded NDJSON wire bytes.
 pub fn dispatch_value_encoded(
-    engine: &MockEngine,
+    engine: &dyn RpcExecutor,
     value: serde_json::Value,
 ) -> EncodedDispatchOutcome {
     let serde_json::Value::Object(mut obj) = value else {
@@ -547,7 +645,7 @@ pub fn dispatch_value_encoded(
         );
     };
 
-    // Short-circuit pure read-only notifications BEFORE locking MockEngine or parsing DTOs.
+    // Short-circuit pure read-only notifications BEFORE invoking the executor or parsing DTOs.
     // `system.shutdown.is_read_only()` is `false`, so shutdown notifications remain active.
     if is_notification && method.is_read_only() {
         return EncodedDispatchOutcome {
@@ -592,7 +690,7 @@ pub fn dispatch_value_encoded(
 }
 
 /// Dispatches one raw NDJSON frame and returns a typed [`DispatchOutcome`].
-pub fn dispatch_frame(engine: &MockEngine, raw_frame: &[u8]) -> DispatchOutcome {
+pub fn dispatch_frame(engine: &dyn RpcExecutor, raw_frame: &[u8]) -> DispatchOutcome {
     let encoded = dispatch_frame_encoded(engine, raw_frame);
     let response = encoded.frame.and_then(|bytes| {
         let line = strip_crlf(&bytes);
@@ -605,7 +703,7 @@ pub fn dispatch_frame(engine: &MockEngine, raw_frame: &[u8]) -> DispatchOutcome 
 }
 
 /// Dispatches an already-parsed [`serde_json::Value`] and returns a typed [`DispatchOutcome`].
-pub fn dispatch_value(engine: &MockEngine, value: serde_json::Value) -> DispatchOutcome {
+pub fn dispatch_value(engine: &dyn RpcExecutor, value: serde_json::Value) -> DispatchOutcome {
     let encoded = dispatch_value_encoded(engine, value);
     let response = encoded.frame.and_then(|bytes| {
         let line = strip_crlf(&bytes);
@@ -661,7 +759,7 @@ macro_rules! parse_optional_field {
 }
 
 fn dispatch_method_encoded(
-    engine: &MockEngine,
+    engine: &dyn RpcExecutor,
     method: RpcMethod,
     params: Option<serde_json::Value>,
     resp_id: Option<RpcId>,
@@ -675,321 +773,87 @@ fn dispatch_method_encoded(
     } else {
         ok_result_byte_budget(resp_id.as_ref())
     };
-    match method {
-        RpcMethod::SystemHealth => (
-            encode_port_result_with(
-                resp_id,
-                method,
-                engine
-                    .system_health()
-                    .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
-            ),
-            false,
-        ),
-        RpcMethod::SystemVersion => {
-            let v = engine.system_version();
-            (
-                encode_ok_frame_with(resp_id, method, |w| serde_json::to_writer(w, &v)),
-                false,
-            )
-        }
-        RpcMethod::SystemShutdown => match parse_defaultable!(ShutdownRequest, params) {
-            Ok(_req) => {
-                let ack = ShutdownAck {
-                    shutting_down: true,
-                };
-                if is_notification
-                    || fits_result_budget_with(result_budget, |w| serde_json::to_writer(w, &ack))
-                {
-                    (
-                        encode_ok_frame_with(resp_id, method, |w| serde_json::to_writer(w, &ack)),
-                        true,
-                    )
-                } else {
-                    (
-                        encode_error_frame(
-                            resp_id,
-                            RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
-                            "system.shutdown response exceeds MAX_FRAME_BYTES".to_owned(),
-                            None,
-                        ),
-                        false,
-                    )
-                }
+    let reply = Reply {
+        id: resp_id,
+        method,
+        budget: result_budget,
+        is_notification,
+    };
+    let command = match method {
+        RpcMethod::SystemHealth => Ok(Command::SystemHealth),
+        RpcMethod::SystemVersion => Ok(Command::SystemVersion),
+        RpcMethod::SystemShutdown => {
+            let req = match parse_defaultable!(ShutdownRequest, params) {
+                Ok(req) => req,
+                Err(err) => return (reply.wire_error(err).0, false),
+            };
+            let ack = ShutdownAck {
+                shutting_down: true,
+            };
+            if !is_notification
+                && !fits_result_budget_with(result_budget, |w| serde_json::to_writer(w, &ack))
+            {
+                let err = PortError::new(
+                    RpcErrorCode::CAPACITY_LIMIT_EXCEEDED,
+                    "system.shutdown response exceeds MAX_FRAME_BYTES",
+                );
+                return (reply.wire_error(err).0, false);
             }
-            Err(e) => (
-                encode_error_frame(resp_id, e.code, e.message, e.data),
-                false,
-            ),
-        },
-        RpcMethod::PolicyEvaluate => match parse_required!(ActionEnvelope, params) {
-            Ok(env) => (
-                encode_port_result_with(
-                    resp_id,
-                    method,
-                    engine
-                        .evaluate_with_budget(&env, result_budget)
-                        .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
-                ),
-                false,
-            ),
-            Err(e) => (
-                encode_error_frame(resp_id, e.code, e.message, e.data),
-                false,
-            ),
-        },
-        RpcMethod::PolicyMintSubgrant => match parse_required!(MintSubgrantParams, params) {
-            Ok(req) => (
-                encode_port_result_with(
-                    resp_id,
-                    method,
-                    engine
-                        .mint_subgrant_with_budget(&req, result_budget)
-                        .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
-                ),
-                false,
-            ),
-            Err(e) => (
-                encode_error_frame(resp_id, e.code, e.message, e.data),
-                false,
-            ),
-        },
-        RpcMethod::VaultResolveRef => match parse_vault_resolve_params(params) {
-            Ok(req) => (
-                encode_port_result_with(
-                    resp_id,
-                    method,
-                    engine
-                        .resolve_ref_with_budget(&req, result_budget)
-                        .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
-                ),
-                false,
-            ),
-            Err(e) => (
-                encode_error_frame(resp_id, e.code, e.message, e.data),
-                false,
-            ),
-        },
-        RpcMethod::TaskCreate => match parse_required!(TaskSpec, params) {
-            Ok(spec) => (
-                encode_port_result_with(
-                    resp_id,
-                    method,
-                    engine
-                        .create_task_with_budget(spec, result_budget)
-                        .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
-                ),
-                false,
-            ),
-            Err(e) => (
-                encode_error_frame(resp_id, e.code, e.message, e.data),
-                false,
-            ),
-        },
-        RpcMethod::TaskAppendJournal => match parse_required!(TaskJournalEntry, params) {
-            Ok(entry) => (
-                encode_port_result_with(
-                    resp_id,
-                    method,
-                    engine
-                        .append_journal_with_budget(entry, result_budget)
-                        .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
-                ),
-                false,
-            ),
-            Err(e) => (
-                encode_error_frame(resp_id, e.code, e.message, e.data),
-                false,
-            ),
-        },
-        RpcMethod::TaskGetHandoff => match parse_required!(TaskIdParams, params) {
-            Ok(req) => (
-                encode_port_result_with(
-                    resp_id,
-                    method,
-                    engine
-                        .get_handoff(&req.task_id)
-                        .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
-                ),
-                false,
-            ),
-            Err(e) => (
-                encode_error_frame(resp_id, e.code, e.message, e.data),
-                false,
-            ),
-        },
-        RpcMethod::TaskAcquireLease => match parse_required!(AcquireLeaseRequest, params) {
-            Ok(req) => (
-                encode_port_result_with(
-                    resp_id,
-                    method,
-                    engine
-                        .acquire_lease_with_budget(&req, result_budget)
-                        .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
-                ),
-                false,
-            ),
-            Err(e) => (
-                encode_error_frame(resp_id, e.code, e.message, e.data),
-                false,
-            ),
-        },
-        RpcMethod::MemoryPut => match parse_required!(MemoryEntry, params) {
-            Ok(entry) => (
-                encode_port_result_with(
-                    resp_id,
-                    method,
-                    engine
-                        .put_with_budget(entry, result_budget)
-                        .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
-                ),
-                false,
-            ),
-            Err(e) => (
-                encode_error_frame(resp_id, e.code, e.message, e.data),
-                false,
-            ),
-        },
-        RpcMethod::MemoryQueryPrompt => match parse_required!(MemoryQueryRequest, params) {
-            Ok(req) => (
-                encode_port_result_with(
-                    resp_id,
-                    method,
-                    engine
-                        .query_prompt(&req)
-                        .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
-                ),
-                false,
-            ),
-            Err(e) => (
-                encode_error_frame(resp_id, e.code, e.message, e.data),
-                false,
-            ),
-        },
-        RpcMethod::MemoryConfirmT2 => match parse_required!(ConfirmT2Request, params) {
-            Ok(req) => (
-                encode_port_result_with(
-                    resp_id,
-                    method,
-                    engine
-                        .confirm_t2_with_budget(&req, result_budget)
-                        .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
-                ),
-                false,
-            ),
-            Err(e) => (
-                encode_error_frame(resp_id, e.code, e.message, e.data),
-                false,
-            ),
-        },
-        RpcMethod::GovernorPauseAll => match parse_required!(PauseCommand, params) {
-            Ok(cmd) => (
-                encode_port_result_with(
-                    resp_id,
-                    method,
-                    engine
-                        .pause_all_with_budget(&cmd, result_budget)
-                        .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
-                ),
-                false,
-            ),
-            Err(e) => (
-                encode_error_frame(resp_id, e.code, e.message, e.data),
-                false,
-            ),
-        },
-        RpcMethod::GovernorResume => (
-            encode_port_result_with(
-                resp_id,
-                method,
-                engine
-                    .resume_with_budget(result_budget)
-                    .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
-            ),
-            false,
-        ),
-        RpcMethod::GovernorSnapshot => (
-            encode_port_result_with(
-                resp_id,
-                method,
-                engine
-                    .snapshot()
-                    .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
-            ),
-            false,
-        ),
-        RpcMethod::CapabilityList => (
-            encode_port_result_with(
-                resp_id,
-                method,
-                engine
-                    .list()
-                    .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
-            ),
-            false,
-        ),
-        RpcMethod::CapabilityInvoke => match parse_required!(CapabilityInvocation, params) {
-            Ok(inv) => (
-                encode_port_result_with(
-                    resp_id,
-                    method,
-                    engine
-                        .invoke_with_budget(&inv, result_budget)
-                        .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
-                ),
-                false,
-            ),
-            Err(e) => (
-                encode_error_frame(resp_id, e.code, e.message, e.data),
-                false,
-            ),
-        },
-        RpcMethod::MeshRevokePeer => match parse_required!(PeerRevokeCommand, params) {
-            Ok(cmd) => (
-                encode_port_result_with(
-                    resp_id,
-                    method,
-                    engine
-                        .revoke_peer_with_budget(&cmd, result_budget)
-                        .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
-                ),
-                false,
-            ),
-            Err(e) => (
-                encode_error_frame(resp_id, e.code, e.message, e.data),
-                false,
-            ),
-        },
-        RpcMethod::AgUiPollEvents => match parse_defaultable!(PollEventsRequest, params) {
-            Ok(req) => match engine.poll_events_wire(resp_id.as_ref(), &req) {
-                Ok(frame) => (frame, false),
-                Err(e) => (
-                    encode_error_frame(resp_id, e.code, e.message, e.data),
-                    false,
-                ),
-            },
-            Err(e) => (
-                encode_error_frame(resp_id, e.code, e.message, e.data),
-                false,
-            ),
-        },
-        RpcMethod::AgUiSubmitPanelAction => match parse_required!(PanelActionCallback, params) {
-            Ok(cb) => (
-                encode_port_result_with(
-                    resp_id,
-                    method,
-                    engine
-                        .submit_panel_action(&cb)
-                        .map(|v| move |w: &mut BoundedVecWriter| serde_json::to_writer(w, &v)),
-                ),
-                false,
-            ),
-            Err(e) => (
-                encode_error_frame(resp_id, e.code, e.message, e.data),
-                false,
-            ),
-        },
-    }
+            return match engine.authorize_shutdown(&req, is_notification) {
+                Ok(()) => (reply.result(Ok(ack)).0, true),
+                Err(err) => (reply.error(err).0, false),
+            };
+        }
+        RpcMethod::PolicyEvaluate => {
+            parse_required!(ActionEnvelope, params).map(Command::PolicyEvaluate)
+        }
+        RpcMethod::PolicyMintSubgrant => {
+            parse_required!(MintSubgrantParams, params).map(Command::PolicyMintSubgrant)
+        }
+        RpcMethod::VaultResolveRef => {
+            parse_vault_resolve_params(params).map(Command::VaultResolveRef)
+        }
+        RpcMethod::TaskCreate => parse_required!(TaskSpec, params).map(Command::TaskCreate),
+        RpcMethod::TaskAppendJournal => {
+            parse_required!(TaskJournalEntry, params).map(Command::TaskAppendJournal)
+        }
+        RpcMethod::TaskGetHandoff => {
+            parse_required!(TaskIdParams, params).map(Command::TaskGetHandoff)
+        }
+        RpcMethod::TaskAcquireLease => {
+            parse_required!(AcquireLeaseRequest, params).map(Command::TaskAcquireLease)
+        }
+        RpcMethod::MemoryPut => parse_required!(MemoryEntry, params).map(Command::MemoryPut),
+        RpcMethod::MemoryQueryPrompt => {
+            parse_required!(MemoryQueryRequest, params).map(Command::MemoryQueryPrompt)
+        }
+        RpcMethod::MemoryConfirmT2 => {
+            parse_required!(ConfirmT2Request, params).map(Command::MemoryConfirmT2)
+        }
+        RpcMethod::GovernorPauseAll => {
+            parse_required!(PauseCommand, params).map(Command::GovernorPauseAll)
+        }
+        RpcMethod::GovernorResume => Ok(Command::GovernorResume),
+        RpcMethod::GovernorSnapshot => Ok(Command::GovernorSnapshot),
+        RpcMethod::CapabilityList => Ok(Command::CapabilityList),
+        RpcMethod::CapabilityInvoke => {
+            parse_required!(CapabilityInvocation, params).map(Command::CapabilityInvoke)
+        }
+        RpcMethod::MeshRevokePeer => {
+            parse_required!(PeerRevokeCommand, params).map(Command::MeshRevokePeer)
+        }
+        RpcMethod::AgUiPollEvents => {
+            parse_defaultable!(PollEventsRequest, params).map(Command::AgUiPollEvents)
+        }
+        RpcMethod::AgUiSubmitPanelAction => {
+            parse_required!(PanelActionCallback, params).map(Command::AgUiSubmitPanelAction)
+        }
+    };
+    let frame = match command {
+        Ok(call) => engine.execute(call, reply),
+        Err(err) => reply.wire_error(err),
+    };
+    (frame.0, false)
 }
 
 fn strip_crlf(raw: &[u8]) -> &[u8] {
@@ -1052,8 +916,9 @@ fn parse_vault_resolve_params(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::MockServerConfig;
+    use crate::engine::{MockEngine, MockServerConfig};
     use guanxi_contract::agui::{AgUiEnvelope, AgUiEvent};
+    use guanxi_contract::ports::{AgUiPort, GovernorPort, MemoryPort, TaskHandoffPort};
     use guanxi_contract::ports::{PolicyPort, VaultPort};
     use guanxi_contract::rpc::PollEventsResponse;
 

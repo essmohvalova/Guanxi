@@ -1,5 +1,5 @@
 //! Two-phase safe IPC transport startup, bounded NDJSON framing, idle/mid-frame timeouts,
-//! and graceful shutdown for `guanxid --mock`.
+//! and graceful shutdown for `guanxid`.
 //!
 //! - **Phase 1 (single-threaded, before `Runtime::build()`):**
 //!   - UDS (`#[cfg(unix)]`): raw and canonical `sun_path` length checks (`< 104` macOS /
@@ -36,7 +36,7 @@ use tokio::sync::{mpsc, oneshot, watch, Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::cli::TransportMode;
-use crate::engine::MockEngine;
+use crate::rpc::RpcExecutor;
 use crate::rpc::{dispatch_frame_encoded, encode_error_frame};
 
 #[cfg(unix)]
@@ -922,30 +922,60 @@ fn write_ready_file_atomic(target: &Path, ready_json: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn format_ready_json(transport: &str, endpoint: &str) -> String {
-    serde_json::json!({
+/// Only transport settings cross this boundary, never storage or policy configuration.
+#[derive(Clone, Copy)]
+pub struct TransportLimits {
+    pub max_connections: usize,
+    pub idle_connection_timeout: Duration,
+    pub mid_frame_timeout: Duration,
+}
+
+pub trait Server: RpcExecutor + 'static {
+    fn transport_limits(&self) -> TransportLimits;
+    fn is_mock(&self) -> bool;
+}
+
+// Freeze settings once before advertising readiness. Later connections inherit
+// exactly the validated limits, even if the provider is reconfigured.
+struct ServerSnapshot<S> {
+    engine: Arc<S>,
+    limits: TransportLimits,
+}
+
+impl<S: Server> ServerSnapshot<S> {
+    fn capture(engine: Arc<S>) -> Self {
+        let limits = engine.transport_limits();
+        Self { engine, limits }
+    }
+}
+
+fn format_ready_json(transport: &str, endpoint: &str, mock_mode: bool) -> String {
+    let mut ready = serde_json::json!({
         "status": "ready",
-        "mock_mode": true,
+        "mock_mode": mock_mode,
         "contract_version": CONTRACT_VERSION,
         "transport": transport,
         "endpoint": endpoint,
         "pid": std::process::id(),
-        "warning": "in-memory mock mode without SQLCipher or AWS Cedar",
-    })
-    .to_string()
+    });
+    if mock_mode {
+        ready["warning"] = "in-memory mock mode without SQLCipher or AWS Cedar".into();
+    }
+    ready.to_string()
 }
 
 /// Phase 2 (inside `Runtime::block_on`): validates config, registers OS signals, adopts
 /// pre-bound listener, publishes readiness off-worker, and serves JSON-RPC 2.0 requests.
 pub async fn run_server(
     prepared: PreparedListener,
-    engine: Arc<MockEngine>,
+    engine: Arc<impl Server>,
     ready_file: Option<PathBuf>,
 ) -> io::Result<()> {
-    if engine.config().max_connections == 0 {
+    let server = ServerSnapshot::capture(engine);
+    if !(1..=Semaphore::MAX_PERMITS).contains(&server.limits.max_connections) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "max_connections must be at least 1",
+            "max_connections outside supported semaphore range",
         ));
     }
 
@@ -992,7 +1022,7 @@ pub async fn run_server(
     };
 
     // Step 3: Atomically write --ready-file on blocking pool (avoiding fsync on Tokio workers).
-    let ready_json = format_ready_json(transport_name, endpoint_str);
+    let ready_json = format_ready_json(transport_name, endpoint_str, server.engine.is_mock());
     if let Some(ready_path) = ready_file {
         let ready_payload = ready_json.clone();
         tokio::task::spawn_blocking(move || write_ready_file_atomic(&ready_path, &ready_payload))
@@ -1011,13 +1041,13 @@ pub async fn run_server(
     .map_err(io::Error::other)??;
 
     let result = match active {
-        ActiveTransport::Stdio => run_stdio_loop(engine, shutdown_tx, shutdown_rx).await,
+        ActiveTransport::Stdio => run_stdio_loop(server.engine, shutdown_tx, shutdown_rx).await,
         #[cfg(unix)]
         ActiveTransport::Unix { listener, .. } => {
-            run_accept_loop(listener, engine, shutdown_tx, shutdown_rx).await
+            run_accept_loop(listener, server, shutdown_tx, shutdown_rx).await
         }
         ActiveTransport::Tcp { listener, .. } => {
-            run_accept_loop(listener, engine, shutdown_tx, shutdown_rx).await
+            run_accept_loop(listener, server, shutdown_tx, shutdown_rx).await
         }
     };
 
@@ -1120,22 +1150,23 @@ impl AcceptListener for TcpListener {
 
 async fn run_accept_loop<L: AcceptListener>(
     listener: L,
-    engine: Arc<MockEngine>,
+    server: ServerSnapshot<impl Server>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let idle_tracker = Arc::new(IdleConnTracker::default());
-    run_accept_loop_with_tracker(listener, engine, idle_tracker, shutdown_tx, shutdown_rx).await
+    run_accept_loop_with_tracker(listener, server, idle_tracker, shutdown_tx, shutdown_rx).await
 }
 
 async fn run_accept_loop_with_tracker<L: AcceptListener>(
     listener: L,
-    engine: Arc<MockEngine>,
+    server: ServerSnapshot<impl Server>,
     idle_tracker: Arc<IdleConnTracker>,
     shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    let semaphore = Arc::new(Semaphore::new(engine.config().max_connections));
+    let ServerSnapshot { engine, limits } = server;
+    let semaphore = Arc::new(Semaphore::new(limits.max_connections));
     let mut tasks = JoinSet::new();
 
     loop {
@@ -1209,7 +1240,10 @@ async fn run_accept_loop_with_tracker<L: AcceptListener>(
             serve_connection_with_tracker(
                 read_half,
                 write_half,
-                conn_engine,
+                ServerSnapshot {
+                    engine: conn_engine,
+                    limits,
+                },
                 conn_tx,
                 conn_rx,
                 Some(conn_idle),
@@ -1382,7 +1416,7 @@ async fn drain_after_oversize<R: AsyncRead + Unpin>(
 pub async fn serve_connection<R, W>(
     read_half: R,
     write_half: W,
-    engine: Arc<MockEngine>,
+    engine: Arc<impl Server>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 ) where
@@ -1392,7 +1426,7 @@ pub async fn serve_connection<R, W>(
     serve_connection_with_tracker(
         read_half,
         write_half,
-        engine,
+        ServerSnapshot::capture(engine),
         shutdown_tx,
         shutdown_rx,
         None,
@@ -1404,7 +1438,7 @@ pub async fn serve_connection<R, W>(
 async fn serve_connection_with_tracker<R, W>(
     read_half: R,
     mut write_half: W,
-    engine: Arc<MockEngine>,
+    server: ServerSnapshot<impl Server>,
     shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
     idle_tracker: Option<Arc<IdleConnTracker>>,
@@ -1414,8 +1448,9 @@ async fn serve_connection_with_tracker<R, W>(
     W: AsyncWrite + Unpin,
 {
     let mut reader = BufReader::with_capacity(STREAM_BUF_CAPACITY, read_half);
-    let idle_connection_timeout = engine.config().idle_connection_timeout;
-    let mid_frame_timeout = engine.config().mid_frame_timeout;
+    let ServerSnapshot { engine, limits } = server;
+    let idle_connection_timeout = limits.idle_connection_timeout;
+    let mid_frame_timeout = limits.mid_frame_timeout;
 
     loop {
         match read_next_frame(
@@ -1456,7 +1491,7 @@ async fn serve_connection_with_tracker<R, W>(
                 break;
             }
             Ok(FrameRead::Frame { bytes, hit_eof }) => {
-                let outcome = dispatch_frame_encoded(&engine, &bytes);
+                let outcome = dispatch_frame_encoded(engine.as_ref(), &bytes);
                 let finish_write = outcome.shutdown_requested || hit_eof;
                 if let Some(ref frame) = outcome.frame {
                     // Normal responses cancel immediately on external shutdown; shutdown ACK gets
@@ -1592,7 +1627,7 @@ async fn send_stdio_frame(
 }
 
 async fn run_stdio_loop(
-    engine: Arc<MockEngine>,
+    engine: Arc<impl Server>,
     shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
@@ -1666,7 +1701,7 @@ async fn run_stdio_loop(
                 break;
             }
             StdinFrame::Bytes(raw) => {
-                let outcome = dispatch_frame_encoded(&engine, &raw);
+                let outcome = dispatch_frame_encoded(engine.as_ref(), &raw);
                 if let Some(resp_frame) = outcome.frame {
                     let timeout = if outcome.shutdown_requested {
                         STDIO_SHUTDOWN_ACK_TIMEOUT
@@ -1700,9 +1735,20 @@ async fn run_stdio_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::MockServerConfig;
+    use crate::engine::{MockEngine, MockServerConfig};
     use guanxi_contract::rpc::RpcResponse;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn readiness_identifies_the_selected_backend() {
+        for is_mock in [false, true] {
+            let frame = format_ready_json("stdio", "stdio", is_mock);
+            let ready: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(ready["status"], "ready");
+            assert_eq!(ready["mock_mode"], is_mock);
+            assert_eq!(ready.get("warning").is_some(), is_mock);
+        }
+    }
 
     struct PrivateTestDir {
         path: PathBuf,
@@ -1822,7 +1868,7 @@ mod tests {
         let handle2 = tokio::spawn(serve_connection_with_tracker(
             sr2,
             sw2,
-            engine2,
+            ServerSnapshot::capture(engine2),
             tx2,
             rx2,
             Some(Arc::clone(&tracker)),
@@ -2323,7 +2369,7 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let server_task = tokio::spawn(run_accept_loop(
             listener,
-            engine,
+            ServerSnapshot::capture(engine),
             shutdown_tx.clone(),
             shutdown_rx,
         ));
@@ -2444,7 +2490,7 @@ mod tests {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let server_task = tokio::spawn(run_accept_loop_with_tracker(
                 listener,
-                engine,
+                ServerSnapshot::capture(engine),
                 Arc::clone(&tracker),
                 shutdown_tx.clone(),
                 shutdown_rx,
@@ -2554,7 +2600,7 @@ mod tests {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let server_task = tokio::spawn(run_accept_loop_with_tracker(
                 listener,
-                engine,
+                ServerSnapshot::capture(engine),
                 Arc::clone(&tracker),
                 shutdown_tx.clone(),
                 shutdown_rx,
@@ -2701,7 +2747,7 @@ mod tests {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let server_task = tokio::spawn(run_accept_loop_with_tracker(
                 listener,
-                engine,
+                ServerSnapshot::capture(engine),
                 Arc::clone(&tracker),
                 shutdown_tx.clone(),
                 shutdown_rx,
@@ -2999,7 +3045,7 @@ mod tests {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let server_task = tokio::spawn(run_accept_loop(
                 listener,
-                engine,
+                ServerSnapshot::capture(engine),
                 shutdown_tx.clone(),
                 shutdown_rx,
             ));

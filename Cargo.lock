@@ -54,6 +54,7 @@ version = "0.1.0"
 dependencies = [
  "guanxi-contract",
  "libc",
+ "serde",
  "serde_json",
  "tokio",
 ]
