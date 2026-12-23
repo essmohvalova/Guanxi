@@ -21,6 +21,9 @@ pub fn run_local_test_profile() -> ExitCode {
 }
 
 #[cfg(unix)]
+mod atomic_rpc;
+
+#[cfg(unix)]
 mod imp {
     use std::fmt;
     use std::fs::{self, File};
@@ -47,6 +50,10 @@ mod imp {
     use guanxi_contract::{CONTRACT_VERSION, SCHEMA_NAMESPACE};
     use zeroize::{Zeroize, Zeroizing};
 
+    use super::atomic_rpc::{
+        classify_atomic_frame, handle_atomic_frame, parse_bootstrap_v2_tail,
+        AtomicBootstrapOptions, AtomicSession,
+    };
     use crate::authorization::{
         sha256_bytes, stage_and_validate, standard_policy_bundle_candidate,
         standard_trusted_policy_config, to_lower_hex, ActionFactsProvider, CedarAuthorizer,
@@ -58,6 +65,7 @@ mod imp {
     use crate::rpc::{
         dispatch_frame_encoded, encode_error_frame, Command, EncodedReply, Reply, RpcExecutor,
     };
+    use crate::storage::atomic::ATOMIC_SCHEMA_VERSION;
     use crate::storage::{
         OpenMode, ProfileId, ProfileResolver, ProfileStorage, ResolvedProfile, SqlValue,
         StorageConfig, StorageError, StorageKey,
@@ -69,7 +77,8 @@ mod imp {
     pub const LOCAL_TEST_POLICY_VERSION: &str = "local-test-policy-v1";
 
     const BOOTSTRAP_MAGIC: &[u8; 4] = b"GXLP";
-    const BOOTSTRAP_VERSION: u8 = 1;
+    const BOOTSTRAP_VERSION_V1: u8 = 1;
+    const BOOTSTRAP_VERSION_V2: u8 = 2;
     const MAX_BOOTSTRAP_PAYLOAD_BYTES: usize = 128;
     const MIN_NONCE_LEN: usize = 8;
     const MAX_NONCE_LEN: usize = 32;
@@ -88,8 +97,8 @@ mod imp {
     const MARKER_VALUE: &str = "guanxi-local-test-profile-v1";
 
     const SYNTHETIC_TASK_ID: &str = "local-test-task-1";
-    const SYNTHETIC_GRANT_ID: &str = "local-test-grant-1";
-    const SYNTHETIC_PROJECT_ID: &str = "local-test-project";
+    pub(super) const SYNTHETIC_GRANT_ID: &str = "local-test-grant-1";
+    pub(super) const SYNTHETIC_PROJECT_ID: &str = "local-test-project";
     const SYNTHETIC_TARGET_RESOURCE: &str = "/local-test-fixture/browser-input";
     const POLICY_ISSUER: &str = "guanxi-local-test-profile";
     const POLICY_KEY_ID: &str = "local-test-policy-key-1";
@@ -123,7 +132,7 @@ mod imp {
     }
 
     #[derive(Debug)]
-    struct ProfileError(String);
+    pub(super) struct ProfileError(String);
 
     impl fmt::Display for ProfileError {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -131,9 +140,9 @@ mod imp {
         }
     }
 
-    type ProfileResult<T> = Result<T, ProfileError>;
+    pub(super) type ProfileResult<T> = Result<T, ProfileError>;
 
-    fn fail(message: impl Into<String>) -> ProfileError {
+    pub(super) fn fail(message: impl Into<String>) -> ProfileError {
         ProfileError(message.into())
     }
 
@@ -142,6 +151,7 @@ mod imp {
         nonce: String,
         mode: OpenMode,
         subject: Option<String>,
+        atomic: AtomicBootstrapOptions,
     }
 
     struct DerivedProfile {
@@ -150,8 +160,8 @@ mod imp {
         profile_id: ProfileId,
     }
 
-    struct LocalPolicy {
-        authorizer: Arc<CedarAuthorizer>,
+    pub(super) struct LocalPolicy {
+        pub(super) authorizer: Arc<CedarAuthorizer>,
         bundle_version: String,
         generation: u64,
     }
@@ -349,17 +359,26 @@ mod imp {
                     "unsupported top-level request field",
                 ));
             }
-            let Some(params) = params else {
-                return Ok(());
-            };
-            if params.is_null() {
-                return Ok(());
-            }
+            let non_null_params = params.filter(|value| !value.is_null());
             match method {
-                RpcMethod::PolicyEvaluate => validate_policy_params_scope(params),
-                RpcMethod::SystemShutdown => validate_named_params_scope(params, &["reason"]),
-                RpcMethod::SystemHealth | RpcMethod::SystemVersion => Ok(()),
-                _ => reject_forbidden_fields(params),
+                RpcMethod::PolicyEvaluate => match non_null_params {
+                    Some(params) => validate_policy_params_scope(params),
+                    None => Ok(()),
+                },
+                RpcMethod::SystemShutdown => match non_null_params {
+                    Some(params) => validate_named_params_scope(params, &["reason"]),
+                    None => Ok(()),
+                },
+                RpcMethod::SystemHealth => Ok(()),
+                _ => {
+                    if let Some(params) = non_null_params {
+                        reject_forbidden_fields(params)?;
+                    }
+                    Err(PortError::new(
+                        RpcErrorCode::METHOD_NOT_FOUND,
+                        "method is not enabled in local-test-profile",
+                    ))
+                }
             }
         }
     }
@@ -456,7 +475,7 @@ mod imp {
         Ok(())
     }
 
-    fn is_forbidden_context_key(key: &str) -> bool {
+    pub(super) fn is_forbidden_context_key(key: &str) -> bool {
         matches!(
             key.to_ascii_lowercase().as_str(),
             "profile"
@@ -495,6 +514,14 @@ mod imp {
         authorizer: Arc<CedarAuthorizer>,
         owner: &OwnerContext,
     ) -> DecisionPolicyEvaluator {
+        build_evaluator_with_facts(authorizer, owner, Arc::new(FixedFactsProvider))
+    }
+
+    pub(super) fn build_evaluator_with_facts(
+        authorizer: Arc<CedarAuthorizer>,
+        owner: &OwnerContext,
+        facts: Arc<dyn ActionFactsProvider>,
+    ) -> DecisionPolicyEvaluator {
         let identity: Arc<dyn IdentityProvider> = Arc::new(FixedIdentityProvider {
             owner: owner.clone(),
         });
@@ -520,7 +547,6 @@ mod imp {
         let grant: Arc<dyn GrantProvider> = Arc::new(FixedGrantProvider { record });
         let domains: Arc<dyn DomainTrustProvider> = Arc::new(NoDomainProvider);
         let secui: Arc<dyn SecUiApprovalProvider> = Arc::new(NoSecUiProvider);
-        let facts: Arc<dyn ActionFactsProvider> = Arc::new(FixedFactsProvider);
         DecisionPolicyEvaluator::with_clock(
             authorizer,
             identity,
@@ -667,7 +693,8 @@ mod imp {
         if payload.get(0..4) != Some(BOOTSTRAP_MAGIC.as_slice()) {
             return Err(fail("invalid bootstrap magic"));
         }
-        if payload[4] != BOOTSTRAP_VERSION {
+        let version = payload[4];
+        if version != BOOTSTRAP_VERSION_V1 && version != BOOTSTRAP_VERSION_V2 {
             return Err(fail("unsupported bootstrap version"));
         }
         let mode = match payload[5] {
@@ -701,10 +728,25 @@ mod imp {
             .checked_add(1)
             .and_then(|value| value.checked_add(subject_len))
             .ok_or_else(|| fail("invalid bootstrap subject length"))?;
-        if payload.len() != expected_len {
-            return Err(fail("invalid bootstrap payload length"));
-        }
-        let subject_bytes = &payload[subject_len_index + 1..];
+        let atomic = match version {
+            BOOTSTRAP_VERSION_V1 => {
+                if payload.len() != expected_len {
+                    return Err(fail("invalid bootstrap payload length"));
+                }
+                AtomicBootstrapOptions::disabled()
+            }
+            BOOTSTRAP_VERSION_V2 => {
+                let expected_v2 = expected_len
+                    .checked_add(3)
+                    .ok_or_else(|| fail("invalid bootstrap payload length"))?;
+                if payload.len() != expected_v2 {
+                    return Err(fail("invalid bootstrap payload length"));
+                }
+                parse_bootstrap_v2_tail(&payload[expected_len..]).map_err(fail)?
+            }
+            _ => return Err(fail("unsupported bootstrap version")),
+        };
+        let subject_bytes = &payload[subject_len_index + 1..expected_len];
         let subject = match subject_flag {
             0 => {
                 if subject_len != 0 {
@@ -736,6 +778,7 @@ mod imp {
             nonce,
             mode,
             subject,
+            atomic,
         })
     }
 
@@ -957,7 +1000,7 @@ mod imp {
         Ok(storage)
     }
 
-    fn now_unix_ms() -> i64 {
+    pub(super) fn now_unix_ms() -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
@@ -1033,8 +1076,12 @@ mod imp {
         Ok(())
     }
 
-    fn format_ready_json(policy: &LocalPolicy, subject_confirmed: bool) -> String {
-        serde_json::json!({
+    fn format_ready_json(
+        policy: &LocalPolicy,
+        subject_confirmed: bool,
+        atomic_enabled: bool,
+    ) -> String {
+        let mut value = serde_json::json!({
             "status": "ready",
             "mode": LOCAL_TEST_MODE,
             "mock_mode": false,
@@ -1045,8 +1092,17 @@ mod imp {
             "transport": "inherited-unix-socketpair",
             "pid": std::process::id(),
             "warning": "test-only local profile; trust boundary is the inherited parent process, not production identity",
-        })
-        .to_string()
+        });
+        if atomic_enabled {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("atomic_enabled".to_owned(), serde_json::Value::Bool(true));
+                obj.insert(
+                    "atomic_schema_version".to_owned(),
+                    serde_json::json!(ATOMIC_SCHEMA_VERSION),
+                );
+            }
+        }
+        value.to_string()
     }
 
     fn write_ready_line(line: &str) -> ProfileResult<()> {
@@ -1146,7 +1202,11 @@ mod imp {
             .map_err(|_| fail("failed to write RPC response"))
     }
 
-    fn serve_local_rpc(stream: &mut UnixStream, engine: &LocalTestExecutor) -> ProfileResult<()> {
+    fn serve_local_rpc(
+        stream: &mut UnixStream,
+        engine: &LocalTestExecutor,
+        mut atomic_session: Option<&mut AtomicSession>,
+    ) -> ProfileResult<()> {
         stream
             .set_write_timeout(Some(RESPONSE_WRITE_TIMEOUT))
             .map_err(|_| fail("failed to configure RPC write timeout"))?;
@@ -1155,6 +1215,14 @@ mod imp {
         loop {
             match read_next_frame(stream, &mut pending, &mut scratch)? {
                 FrameRead::Frame(frame) => {
+                    if let Some(session) = atomic_session.as_deref_mut() {
+                        if let Some(method) = classify_atomic_frame(&frame) {
+                            if let Some(response) = handle_atomic_frame(session, method, &frame) {
+                                write_all_frame(stream, &response)?;
+                            }
+                            continue;
+                        }
+                    }
                     let outcome = dispatch_frame_encoded(engine, &frame);
                     if let Some(response) = outcome.frame {
                         write_all_frame(stream, &response)?;
@@ -1195,15 +1263,33 @@ mod imp {
             nonce,
             mode,
             subject,
+            atomic,
         } = read_bootstrap()?;
         let paths = derive_profile_paths(&nonce)?;
         let profile = open_profile(&key, &paths, mode, &nonce)?;
         drop(key);
         let policy = build_policy()?;
         let executor = LocalTestExecutor::new(&policy, subject.as_deref(), &paths.profile_id);
-        let ready = format_ready_json(&policy, executor.subject_confirmed());
+        if atomic.enabled {
+            let mut atomic_session = AtomicSession::start(
+                profile,
+                mode,
+                &policy,
+                subject.as_deref(),
+                &paths.profile_id,
+                atomic,
+            )?;
+            let ready = format_ready_json(&policy, executor.subject_confirmed(), true);
+            write_ready_line(&ready)?;
+            let serve_result = serve_local_rpc(&mut stream, &executor, Some(&mut atomic_session));
+            let close_result = atomic_session.shutdown_drain();
+            serve_result?;
+            close_result?;
+            return Ok(());
+        }
+        let ready = format_ready_json(&policy, executor.subject_confirmed(), false);
         write_ready_line(&ready)?;
-        let serve_result = serve_local_rpc(&mut stream, &executor);
+        let serve_result = serve_local_rpc(&mut stream, &executor, None);
         let close_result = profile
             .close()
             .map_err(|err| fail(format!("failed to close local test profile: {err}")));

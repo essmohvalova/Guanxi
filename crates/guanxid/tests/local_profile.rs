@@ -902,3 +902,10 @@ fn incompatible_cli_flags_fail_without_starting_local_profile() {
         assert!(!daemon.stderr_text().contains("\"status\":\"ready\""));
     }
 }
+
+#[path = "local_profile/atomic_common.rs"]
+mod atomic_common;
+#[path = "local_profile/atomic_faults.rs"]
+mod atomic_faults;
+#[path = "local_profile/atomic_negative.rs"]
+mod atomic_negative;

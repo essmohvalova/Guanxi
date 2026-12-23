@@ -1,22 +1,32 @@
-# Локальный тестовый профиль `guanxid` (`#109`, часть 1)
+# Локальный тестовый профиль `guanxid` (`#109`, этапы 1–2)
 
-- **Задача:** `#109 [S1 · P0]` (родитель `#32`), намеренно узкий срез части 1.
+- **Задача:** `#109 [S1 · P0]` (родитель `#32`), этапы 1 и 2.
 - **Решения:** [ADR-0007](../adrs/ADR-0007-core-persistence-and-delivery.md), [ADR-0009](../adrs/ADR-0009-authority-and-profile-recovery.md).
-- **Смежные материалы:** [OS, Tier-0 TCB и Cedar](../architecture/os-security-vault-governor.md), [заметки #80](cedar-policy-80-notes.md), [заметки #85](policy-decision-85-notes.md), [хранилище #79](storage-sqlcipher-build-and-memlock.md).
-- **Область кода:** `crates/guanxid/src/local_profile.rs`, минимальные подключения в `cli.rs`, `main.rs`, `lib.rs`, `rpc.rs`, процессные тесты `crates/guanxid/tests/local_profile.rs`.
+- **Смежные материалы:** [OS, Tier-0 TCB и Cedar](../architecture/os-security-vault-governor.md), [заметки #80](cedar-policy-80-notes.md), [заметки #85](policy-decision-85-notes.md), [хранилище #79](storage-sqlcipher-build-and-memlock.md), [версия задачи при повторе #102](atomic-replay-version.md).
+- **Область кода:** `crates/guanxid/src/local_profile.rs`, `crates/guanxid/src/local_profile/atomic_rpc.rs`, минимальные дополнения в `crates/guanxid/src/storage/atomic.rs`, процессные тесты `crates/guanxid/tests/local_profile.rs` и `crates/guanxid/tests/local_profile/*.rs`.
 
 ## Границы и доверие
 
 Это **не production-режим** и не окончательная приёмка `#109`. Доверенная граница — процесс-родитель, который создаёт два наследуемых канала и передаёт синтетический bootstrap. Из этого не следует production-идентичность пользователя: подтверждённый субъект — синтетический тестовый токен из bootstrap, а не доказательство личности.
 
-Срез проверяет только:
+Этап 1 (`bootstrap v1`, полностью изолирован, без изменений поведения):
 
 1. открытие изолированного временного SQLCipher-профиля через `ProfileStorage` (`#79`);
 2. локальную загрузку стандартной политики `#85` через `stage_and_validate` и `PolicyStore::publish` с sanity-check;
 3. ограниченный NDJSON-вход через уже соединённый наследуемый локальный канал;
 4. `system.health`, единственный положительный `policy.evaluate` для фиксированного синтетического `ActionEnvelope`, и авторизованный `system.shutdown` с явным `id`.
 
-Отложено в части 2/3 и не реализуется здесь: операции, задачи `task.create`/`task.append_journal`/`task.get_handoff`, ключи операций, квитанции, commit/crash-восстановление (`#102`), полномочия и отзыв, Outbox, деньги и доставка, реальное восстановление bootstrap (`#103`–`#108`), снятие `--mock` в UI/моделях (`#41`), сетевые слушатели и TCP.
+Этап 2 (строго **opt-in** через `bootstrap v2`, без изменения `crates/guanxi-contract`, `packages/contract-ts`, golden-фикстур, `rpc.rs`, CLI-флагов и `--mock` Gate 1):
+
+- подключает `storage::atomic` (`#102`) к `--local-test-profile` для `task.create`, `task.append_journal`, `task.get_handoff` и `operation.get_receipt` на реальном SQLCipher, реальной однопоточной очереди `ProfileWriter` и реальной проверке Cedar;
+- разделяет `operation_key` и RPC `request_id`, а также запрещает повторное использование одного ключа между `task.create` и `task.append_journal` (`IDEMPOTENCY_CONFLICT`);
+- сверяет повторы по каноническим байтам сырых параметров (`canonicalize_replay_request_payload`), хранимым в зашифрованном SQLCipher `atomic_receipts.canonical_payload` (в `atomic_journal`, `atomic_receipts.result_json`, `atomic_outbox`, `HandoffEnvelope` и логах тело/сводка и секреты отсутствуют);
+- сохраняет `expected_task_version` строго как внутреннее обязательное предусловие среза `#102` (не публичный DTO v0.9);
+- создаёт задачи с `fencing_epoch = 1`, `object_version = 1`, `deliver_events = 0` (`0` записей Outbox без доставки, без списания бюджета);
+- проверяет доверенный профиль, полномочия, `expected_task_version` и эпоху внутри SQLCipher `IMMEDIATE`-транзакции по затронутым строкам; `task.get_handoff` перепроверяет права без записи;
+- отклоняет подмену профиля, владельца, эпохи, полномочий, `deliver_events`, `object_version` и секретных полей в top-level (`-32600`) и `params` (`-32602`), а также не делает тихого отката в `MockEngine`.
+
+Отложено и **не реализуется здесь**: защищённый получатель и доставка (`#107`), платежи/бюджет/внешняя сеть (`#106`/`#107`), реальное восстановление bootstrap (`#103`–`#108`), снятие `--mock` в UI/моделях (`#41`), новые сетевые слушатели и TCP.
 
 ## CLI и каналы
 
@@ -36,15 +46,18 @@
 | Смещение | Поле |
 | --- | --- |
 | `0..4` | magic `GXLP` |
-| `4` | версия `1` |
+| `4` | версия `1` (часть 1) или `2` (opt-in этап 2) |
 | `5` | режим: `0` = `CreateNew`, `1` = `OpenExisting` |
 | `6` | субъект: `0` = отсутствует, `1` = подтверждён |
 | `7` | длина nonce (`8..=32`) |
 | `8..40` | синтетический 32-байтный ключ SQLCipher (не все нули, zeroize) |
 | `40..40+nonce_len` | nonce: только `[a-z0-9]`, без разделителей пути |
 | далее | длина субъекта `0..=32`, затем субъект `[a-z0-9]` (`4..=32` при подтверждении) |
+| только для версии `2` | `authority_flags` (1 байт: `0x01` enable, `0x02`/`0x04`/`0x08` отзыв `create`/`append`/`get_handoff`), `fault_target` (1 байт), `fault_code` (1 байт, только test-only opt-in) |
 
-Ключ и профиль не принимаются из RPC, CLI, env или файла с ключом. Подтверждённый субъект и профиль связываются с соединением один раз из bootstrap и не могут быть подменены данными запроса.
+Ключ и профиль не принимаются из RPC, CLI, env или файла с ключом. Подтверждённый субъект и профиль связываются с соединением один раз из bootstrap и не могут быть подменены данными запроса. Внутренние хуки сбоев `LocalTestFault` (`pub(crate)`) не входят во внешний API, CLI или RPC и неактивны без явного `bootstrap v2`.
+
+При `OpenExisting` в режиме `bootstrap v2` схема `storage::atomic` не мигрируется молча и отозванные полномочия не переоткрываются: неполная/отсутствующая схема и ошибки ключа/владельца/повреждения ведут к отказу до готовности.
 
 ## Изолированный профиль и политика
 
@@ -59,14 +72,20 @@
 - `system.health` — безопасный ответ `HealthResponse` (`mock_mode: false`), доступен и без подтверждённого субъекта.
 - `policy.evaluate` — только один фиксированный корректный синтетический `ActionEnvelope`; запрос сверяется на точное равенство и проходит через реальный `DecisionPolicyEvaluator`/Cedar. Без подтверждённого субъекта или при любом изменении конверта — отказ `POLICY_DENIED`.
 - `system.shutdown` — только запрос (не уведомление) при подтверждённом субъекте; без подтверждения (с `id` и без него) и для уведомления — ни остановки, ни эффекта. Валидные уведомления не получают ответ и не исполняются.
-- Остальные методы, включая `system.version`, закрыты (`METHOD_NOT_FOUND`); fallback в `MockEngine` отсутствует.
+- Остальные методы, включая `system.version` и `vault.resolve_ref`, закрыты с `METHOD_NOT_FOUND` (`-32601`) до проверки формы `params` (после отказа по лишним top-level полям `-32600` и запрещённым override-ключам в `params` `-32602`); fallback в `MockEngine` отсутствует.
 - Подмена профиля/полномочий через DTO отклоняется: любые дополнительные top-level поля (`-32600`), неизвестные поля `params`/`context` и запрещённые ключи `profile*`, `key`, `auth`, `subject`, `principal`, `owner` и т.п. (`-32602`). Отказ не завершает сеанс: последующий `system.health` и валидный запрос продолжают работать.
 - NDJSON обрабатывается через `dispatch_frame_encoded`/`parse_json_unique`, с лимитом `MAX_FRAME_BYTES`, абсолютным дедлайном неполного кадра, тайм-аутами чтения/записи и санитизацией ошибок.
 
-Владение профилем сохраняется до завершения сеанса; корректный `shutdown`/EOF закрывает `ProfileStorage` и освобождает блокировку владельца для законного повторного `OpenExisting`.
+Владение профилем сохраняется до завершения сеанса; корректный `shutdown`/EOF закрывает `ProfileStorage` (или `AtomicProfile::shutdown_drain` в режиме `bootstrap v2`) и освобождает блокировку владельца для законного повторного `OpenExisting`.
 
 ## Процессные проверки
 
-`crates/guanxid/tests/local_profile.rs` запускает настоящий `CARGO_BIN_EXE_guanxid` с приватными временными синтетическими профилями, анонимным pipe и socketpair. Десять сценариев: `positive_policy_evaluate_shutdown_restart_and_isolated_profile`, `absent_subject_denies_policy_and_shutdown_while_session_continues`, `shutdown_requires_confirmed_request_with_explicit_id`, `rejects_profile_and_authority_override_in_top_level_and_params`, `rejects_unsupported_method_and_notification_without_mock_fallback`, `second_owner_denied_until_first_releases_profile`, `unavailable_wrong_key_and_corruption_fail_before_ready`, `invalid_bootstrap_inputs_fail_closed_without_ready`, `invalid_inherited_channels_fail_closed_without_ready`, `incompatible_cli_flags_fail_without_starting_local_profile`. Покрыты положительный `policy.evaluate` с проверкой DTO v0.9 и правила Cedar, готовность только после открытия/политики, законная остановка и restart, отсутствующий субъект, неавторизованный `system.shutdown` с id и без id, подмена профиля/ключа/auth в top-level и params, неподдержанные методы и уведомления без mock-fallback, второй владелец, недоступный/неверный ключ, повреждение, частичный/пустой/лишний/слишком большой bootstrap и тайм-аут, недопустимые каналы (файл, TCP, именованный Unix-сокет с серверного и клиентского концов, `UnixDatagram`), несовместимые флаги, отсутствие утечки ключа в stderr/профиль. Все дочерние процессы и каталоги убираются RAII-guard'ами с конечными тайм-аутами.
+`crates/guanxid/tests/local_profile.rs` сохраняет без изменений все десять базовых сценариев этапа 1 (`bootstrap v1`): `positive_policy_evaluate_shutdown_restart_and_isolated_profile`, `absent_subject_denies_policy_and_shutdown_while_session_continues`, `shutdown_requires_confirmed_request_with_explicit_id`, `rejects_profile_and_authority_override_in_top_level_and_params`, `rejects_unsupported_method_and_notification_without_mock_fallback`, `second_owner_denied_until_first_releases_profile`, `unavailable_wrong_key_and_corruption_fail_before_ready`, `invalid_bootstrap_inputs_fail_closed_without_ready`, `invalid_inherited_channels_fail_closed_without_ready`, `incompatible_cli_flags_fail_without_starting_local_profile`.
 
-Сборку, `cargo test -p guanxid --tests` и ревью выполняет диспетчер; в этом срезе проверки не запускались.
+Новые модули этапа 2 (`bootstrap v2`), подключённые из `tests/local_profile.rs` без правки десяти базовых тестов:
+
+- `crates/guanxid/tests/local_profile/atomic_common.rs` — общие хелперы `bootstrap v2`, RPC и прямой инспекции SQLCipher;
+- `crates/guanxid/tests/local_profile/atomic_faults.rs` — рестарт с `task.create`/`task.append_journal`/`task.get_handoff`/`operation.get_receipt` и раздельными ключами (`op_key != request_id`), сбой после `COMMIT` до ответа, сбои и `disk full` до `COMMIT` с проверкой 0 частичных строк в SQLCipher, конфликты изменённого сырого поля и смены метода, TOCTOU (смена версии и отзыв права до `COMMIT`), реальная гонка двух потоков на одном ключе через `Barrier`;
+- `crates/guanxid/tests/local_profile/atomic_negative.rs` — подмена `profile_id`/эпохи/полномочий в DTO с проверкой нетронутой БД B, отсутствующий субъект, чужой владелец, монотонный отзыв `create`/`append`/`get_handoff`, сбой Cedar с очищенной причиной в `stderr`, отсутствие отката в mock и отказ до готовности (второй владелец, неверный ключ, битая БД, v1→v2 без схемы, невалидный `bootstrap v2`), гигиена секретов/токенов в ответах, БД, Outbox и `stderr`.
+
+Все дочерние процессы и каталоги убираются RAII-guard'ами с конечными тайм-аутами. Сборку, `unit.sh`, `cargo test -p guanxid --tests`, `git diff --check` и независимое ревью выполняет диспетчер; в этой сессии проверки не запускались.

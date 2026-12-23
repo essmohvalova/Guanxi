@@ -37,13 +37,16 @@ use guanxi_contract::ports::PortError;
 #[cfg(test)]
 use guanxi_contract::rpc::OperationKey as ContractOperationKey;
 use guanxi_contract::rpc::{
-    canonicalize_replay_request_payload, is_clean_rpc_method_name,
+    canonicalize_replay_request_payload, is_clean_rpc_method_name, validate_method_params_shape,
     validate_operation_get_receipt_params_shape, AppendJournalAck, DeliveryState,
     GetOperationReceiptRequest, IdempotentRpcRequest, OperationReceipt, OperationReceiptState,
-    RpcErrorCode, MAX_FRAME_BYTES, OPERATION_GET_RECEIPT_METHOD,
+    RpcErrorCode, RpcId, RpcMethod, RpcRequestId, TaskIdParams, TaskRecord, MAX_FRAME_BYTES,
+    OPERATION_GET_RECEIPT_METHOD,
 };
-use guanxi_contract::task_handoff::{TaskId, TaskJournalEntry};
-use guanxi_contract::{is_clean_identifier, is_js_safe_u64, MAX_SAFE_JS_INT};
+use guanxi_contract::task_handoff::{
+    CompactionSummary, HandoffEnvelope, TaskId, TaskJournalEntry, TaskSpec, TaskState,
+};
+use guanxi_contract::{is_clean_identifier, is_js_safe_u64, parse_json_unique, MAX_SAFE_JS_INT};
 use serde::Serialize;
 
 use crate::rpc::{fits_result_budget_with, ok_result_byte_budget};
@@ -56,13 +59,20 @@ use crate::storage::{SqlRow, SqlValue, StorageError, StorageTx};
 
 /// Version of the atomic module schema stored in `_guanxi_atomic_meta`.
 pub const ATOMIC_SCHEMA_VERSION: u32 = 1;
-/// The only mutating RPC method covered by this slice.
+/// Mutating RPC method creating a new task row without outbox delivery.
+pub const ATOMIC_METHOD_CREATE: &str = "task.create";
+/// The only mutating RPC method covered by the initial `#102` slice.
 pub const ATOMIC_METHOD_APPEND_JOURNAL: &str = "task.append_journal";
+/// Read-only RPC method reconstructing task handoff metadata without writes.
+pub const ATOMIC_METHOD_GET_HANDOFF: &str = "task.get_handoff";
 /// Maximum entries returned by one `cleanup_confirmed_outbox` call.
 pub(crate) const MAX_CLEANUP_BATCH: u32 = 1_000;
 
 const REFUSAL_PREFIX: &str = "atomic-refusal:";
 const INTERNAL_RECEIPT_KEY: &str = "atomic-internal-receipt-0001";
+const INTERNAL_HANDOFF_KEY: &str = "atomic-internal-hndf-0001";
+#[cfg(unix)]
+const INTERNAL_LOCAL_CTL_KEY: &str = "atomic-internal-lctl-0001";
 #[cfg(test)]
 const INTERNAL_ACK_KEY: &str = "atomic-internal-outbox-ack-01";
 const INTERNAL_CLEANUP_KEY: &str = "atomic-internal-outbox-cln1";
@@ -407,6 +417,78 @@ pub enum FaultPoint {
 #[cfg(test)]
 pub type AtomicFaultHook = Arc<dyn Fn(FaultPoint) + Send + Sync>;
 
+/// Opt-in internal fault injection point used strictly by `--local-test-profile` (`#109` stage 2).
+///
+/// Always `None` outside `AtomicProfile::start_for_local_test`; never exposed via public API,
+/// CLI flags, or RPC.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalTestFault {
+    None,
+    ExitAfterReserve,
+    ExitAfterTaskState,
+    ExitAfterJournal,
+    ExitAfterReceipt,
+    ExitAfterMeta,
+    DiskFullBeforeCommit,
+}
+
+/// Opaque validated `task.create` request prepared from one raw NDJSON frame.
+pub struct PreparedCreateTask {
+    ctx: TrustedContext,
+    operation_key: OperationKey,
+    params_schema_version: u32,
+    canonical_payload: Vec<u8>,
+    spec: TaskSpec,
+    created_at_ms: u64,
+    result_budget: Option<usize>,
+    payload_bytes: usize,
+}
+
+impl PreparedCreateTask {
+    pub fn operation_key(&self) -> &OperationKey {
+        &self.operation_key
+    }
+
+    fn declared_payload_bytes(&self) -> usize {
+        self.payload_bytes
+    }
+}
+
+impl fmt::Debug for PreparedCreateTask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedCreateTask")
+            .field("operation_key", &"<redacted>")
+            .field("params_schema_version", &self.params_schema_version)
+            .field("spec", &"<redacted>")
+            .field("canonical_payload_len", &self.canonical_payload.len())
+            .finish()
+    }
+}
+
+/// Opaque validated `task.get_handoff` request prepared from one raw NDJSON frame.
+pub struct PreparedGetHandoff {
+    ctx: TrustedContext,
+    task_id: TaskId,
+    result_budget: Option<usize>,
+    payload_bytes: usize,
+}
+
+impl PreparedGetHandoff {
+    fn declared_payload_bytes(&self) -> usize {
+        self.payload_bytes
+    }
+}
+
+impl fmt::Debug for PreparedGetHandoff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedGetHandoff")
+            .field("task_id", &"<redacted>")
+            .field("payload_bytes", &self.payload_bytes)
+            .finish()
+    }
+}
+
 /// Opaque validated `task.append_journal` request prepared from one raw NDJSON frame.
 ///
 /// Only validated typed fields needed for execution are retained; the full
@@ -429,6 +511,10 @@ pub struct PreparedAppendJournal {
 impl PreparedAppendJournal {
     pub fn operation_key(&self) -> &OperationKey {
         &self.operation_key
+    }
+
+    pub fn task_id(&self) -> &TaskId {
+        &self.task_id
     }
 
     fn declared_payload_bytes(&self) -> usize {
@@ -544,6 +630,133 @@ pub struct AtomicSnapshot {
     pub outbox: Vec<OutboxSnapshot>,
 }
 
+/// Parses and canonicalizes one raw `task.create` NDJSON frame with `#97` metadata.
+pub fn prepare_create_task_frame(
+    raw_frame: &[u8],
+    ctx: TrustedContext,
+    created_at_ms: u64,
+) -> Result<PreparedCreateTask, AtomicError> {
+    validate_context(&ctx)?;
+    if !is_js_safe_u64(created_at_ms) {
+        return Err(AtomicError::InvalidParams(
+            "created_at_ms must be <= MAX_SAFE_JS_INT",
+        ));
+    }
+    if raw_frame.len() > MAX_FRAME_BYTES {
+        return Err(AtomicError::InvalidParams("frame exceeds MAX_FRAME_BYTES"));
+    }
+    let text = std::str::from_utf8(raw_frame)
+        .map_err(|_| AtomicError::InvalidParams("invalid UTF-8 frame"))?;
+    let request: IdempotentRpcRequest = serde_json::from_str(text)
+        .map_err(|_| AtomicError::InvalidParams("invalid idempotent JSON-RPC request"))?;
+    request.validate().map_err(replay_error)?;
+    if request.method != ATOMIC_METHOD_CREATE {
+        return Err(AtomicError::InvalidParams("unsupported method"));
+    }
+    let response_id = request.response_id();
+    let result_budget = ok_result_byte_budget(response_id.as_ref());
+    let contract_key = request
+        .operation_key
+        .clone()
+        .ok_or(AtomicError::InvalidParams("missing operation_key"))?;
+    let operation_key = OperationKey::new(contract_key.as_str())
+        .map_err(|_| AtomicError::InvalidParams("invalid operation_key"))?;
+    reject_key_matching_request_id(&request.id, &operation_key)?;
+    let params_schema_version = request
+        .params_schema_version
+        .ok_or(AtomicError::InvalidParams("missing params_schema_version"))?;
+    if params_schema_version == 0 {
+        return Err(AtomicError::InvalidParams("invalid params_schema_version"));
+    }
+    let params = request
+        .params
+        .as_ref()
+        .filter(|value| value.is_object())
+        .ok_or(AtomicError::InvalidParams("params must be an object"))?;
+    validate_method_params_shape(RpcMethod::TaskCreate, Some(params))
+        .map_err(|_| AtomicError::InvalidParams("invalid TaskSpec shape"))?;
+    let canonical =
+        canonicalize_replay_request_payload(&request.method, params_schema_version, params)
+            .map_err(replay_error)?;
+    let spec: TaskSpec = serde_json::from_value(params.clone())
+        .map_err(|_| AtomicError::InvalidParams("invalid TaskSpec"))?;
+    validate_task_spec(&spec)?;
+    let payload_bytes = canonical
+        .len()
+        .checked_add(spec.task_id.as_str().len())
+        .and_then(|value| value.checked_add(operation_key.as_str().len()))
+        .and_then(|value| value.checked_add(ctx.owner_id.len()))
+        .and_then(|value| value.checked_add(ctx.profile_id.as_str().len()))
+        .ok_or(AtomicError::InvalidParams("command payload size overflow"))?;
+    Ok(PreparedCreateTask {
+        ctx,
+        operation_key,
+        params_schema_version,
+        canonical_payload: canonical.into_bytes(),
+        spec,
+        created_at_ms,
+        result_budget,
+        payload_bytes,
+    })
+}
+
+/// Parses one raw `task.get_handoff` NDJSON frame using the contract DTOs.
+pub fn prepare_get_handoff_frame(
+    raw_frame: &[u8],
+    ctx: TrustedContext,
+) -> Result<PreparedGetHandoff, AtomicError> {
+    validate_context(&ctx)?;
+    if raw_frame.len() > MAX_FRAME_BYTES {
+        return Err(AtomicError::InvalidParams("frame exceeds MAX_FRAME_BYTES"));
+    }
+    let text = std::str::from_utf8(raw_frame)
+        .map_err(|_| AtomicError::InvalidParams("invalid UTF-8 frame"))?;
+    let value =
+        parse_json_unique(text).map_err(|_| AtomicError::InvalidParams("invalid JSON frame"))?;
+    let serde_json::Value::Object(mut map) = value else {
+        return Err(AtomicError::InvalidParams("request must be a JSON object"));
+    };
+    if map.remove("jsonrpc").as_ref().and_then(|v| v.as_str()) != Some("2.0") {
+        return Err(AtomicError::InvalidParams("invalid jsonrpc version"));
+    }
+    let resp_id = match map.remove("id") {
+        None => return Err(AtomicError::InvalidParams("notification is not supported")),
+        Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Number(n)) => Some(RpcId::Number(
+            n.as_u64()
+                .ok_or(AtomicError::InvalidParams("invalid request id"))?,
+        )),
+        Some(serde_json::Value::String(s)) => Some(RpcId::String(s)),
+        Some(_) => return Err(AtomicError::InvalidParams("invalid request id")),
+    };
+    if map.remove("method").as_ref().and_then(|v| v.as_str()) != Some(ATOMIC_METHOD_GET_HANDOFF) {
+        return Err(AtomicError::InvalidParams("unsupported method"));
+    }
+    let params = map
+        .remove("params")
+        .ok_or(AtomicError::InvalidParams("missing handoff params"))?;
+    validate_method_params_shape(RpcMethod::TaskGetHandoff, Some(&params))
+        .map_err(|_| AtomicError::InvalidParams("invalid handoff params shape"))?;
+    let task_params: TaskIdParams = serde_json::from_value(params)
+        .map_err(|_| AtomicError::InvalidParams("invalid TaskIdParams"))?;
+    if !is_clean_identifier(task_params.task_id.as_str(), 256) {
+        return Err(AtomicError::InvalidParams("invalid task_id"));
+    }
+    let result_budget = ok_result_byte_budget(resp_id.as_ref());
+    let payload_bytes = ctx
+        .owner_id
+        .len()
+        .checked_add(ctx.profile_id.as_str().len())
+        .and_then(|value| value.checked_add(task_params.task_id.as_str().len()))
+        .ok_or(AtomicError::InvalidParams("command payload size overflow"))?;
+    Ok(PreparedGetHandoff {
+        ctx,
+        task_id: task_params.task_id,
+        result_budget,
+        payload_bytes,
+    })
+}
+
 /// Parses and canonicalizes one raw `task.append_journal` NDJSON frame with `#97` metadata.
 ///
 /// Metadata (`operation_key`, `params_schema_version`, canonical payload) and the typed
@@ -576,6 +789,7 @@ pub fn prepare_append_journal_frame(
         .ok_or(AtomicError::InvalidParams("missing operation_key"))?;
     let operation_key = OperationKey::new(contract_key.as_str())
         .map_err(|_| AtomicError::InvalidParams("invalid operation_key"))?;
+    reject_key_matching_request_id(&request.id, &operation_key)?;
     let params_schema_version = request
         .params_schema_version
         .ok_or(AtomicError::InvalidParams("missing params_schema_version"))?;
@@ -1181,6 +1395,32 @@ impl AtomicProfile {
             profile_id: profile_id.clone(),
             #[cfg(test)]
             fault_hook: None,
+            #[cfg(unix)]
+            local_test_fault: LocalTestFault::None,
+            #[cfg(unix)]
+            local_test_fault_method: None,
+        };
+        Self::spawn(storage, gate, writer_config, profile_id, handler)
+    }
+
+    /// Starts an already-migrated atomic profile for `--local-test-profile` with an optional
+    /// opt-in test-only fault point. Never auto-migrates or wipes an existing DB.
+    #[cfg(unix)]
+    pub(crate) fn start_for_local_test(
+        mut storage: ProfileStorage,
+        gate: AdmissionGate,
+        writer_config: WriterConfig,
+        local_test_fault: LocalTestFault,
+        local_test_fault_method: Option<&'static str>,
+    ) -> Result<Self, StorageError> {
+        let profile_id = storage.profile_id().clone();
+        verify_migrated_for_local_test(&mut storage)?;
+        let handler = AtomicHandler {
+            profile_id: profile_id.clone(),
+            #[cfg(test)]
+            fault_hook: None,
+            local_test_fault,
+            local_test_fault_method,
         };
         Self::spawn(storage, gate, writer_config, profile_id, handler)
     }
@@ -1198,6 +1438,10 @@ impl AtomicProfile {
         let handler = AtomicHandler {
             profile_id: profile_id.clone(),
             fault_hook,
+            #[cfg(unix)]
+            local_test_fault: LocalTestFault::None,
+            #[cfg(unix)]
+            local_test_fault_method: None,
         };
         Self::spawn(storage, gate, writer_config, profile_id, handler)
     }
@@ -1276,6 +1520,180 @@ impl AtomicProfile {
             }
         };
         finish_outcome(operation_key, handle.wait(), extract)
+    }
+
+    /// Submits `task.create` using the caller's exact [`WorkSpec`] (`NewCommand` only).
+    ///
+    /// Creates the task with `fencing_epoch = 1`, `object_version = 1`, `state = 'pending'`,
+    /// `deliver_events = 0`, zero outbox rows, and zero budget reserve debit.
+    pub fn submit_create_task(
+        &self,
+        spec: WorkSpec,
+        mut prepared: PreparedCreateTask,
+        result_budget: Option<usize>,
+    ) -> AtomicOutcome<TaskRecord> {
+        let operation_key = prepared.operation_key().clone();
+        if spec.profile_id != self.profile_id || prepared.ctx.profile_id() != &self.profile_id {
+            return AtomicOutcome::Refused {
+                operation_key,
+                error: AtomicError::ProfileMismatch,
+            };
+        }
+        if spec.operation_key != operation_key {
+            return AtomicOutcome::Refused {
+                operation_key,
+                error: AtomicError::InvalidParams("work spec operation_key mismatch"),
+            };
+        }
+        if spec.work_class != WorkClass::NewCommand {
+            return AtomicOutcome::Refused {
+                operation_key,
+                error: AtomicError::Queue(QueueError::InvalidWorkSpec(
+                    "task.create requires NewCommand work class",
+                )),
+            };
+        }
+        prepared.result_budget = effective_result_budget(prepared.result_budget, result_budget);
+        self.submit_work(
+            operation_key,
+            spec,
+            AtomicCommand::CreateTask {
+                prepared: Box::new(prepared),
+            },
+            |output| match output {
+                AtomicOutput::Create { record, replayed } => Ok((record, replayed)),
+                _ => Err(StorageError::TransactionFailed(
+                    "unexpected atomic output".to_owned(),
+                )),
+            },
+        )
+    }
+
+    /// Reads task handoff metadata after re-checking current DB authority inside the transaction.
+    ///
+    /// Performs zero database writes and returns only metadata-derived entries (no journal body).
+    pub fn get_handoff(
+        &self,
+        mut prepared: PreparedGetHandoff,
+        result_budget: Option<usize>,
+    ) -> AtomicOutcome<HandoffEnvelope> {
+        let operation_key = internal_operation_key(INTERNAL_HANDOFF_KEY);
+        if prepared.ctx.profile_id() != &self.profile_id {
+            return AtomicOutcome::Refused {
+                operation_key,
+                error: AtomicError::ProfileMismatch,
+            };
+        }
+        prepared.result_budget = effective_result_budget(prepared.result_budget, result_budget);
+        let spec = match internal_work_spec(
+            &self.profile_id,
+            operation_key.clone(),
+            INTERNAL_HANDOFF_KEY,
+            WorkClass::NewCommand,
+        ) {
+            Ok(spec) => spec,
+            Err(err) => {
+                return AtomicOutcome::Refused {
+                    operation_key,
+                    error: AtomicError::Queue(err),
+                };
+            }
+        };
+        self.submit_work(
+            operation_key,
+            spec,
+            AtomicCommand::GetHandoff {
+                prepared: Box::new(prepared),
+            },
+            |output| match output {
+                AtomicOutput::Handoff(handoff) => Ok((handoff, false)),
+                _ => Err(StorageError::TransactionFailed(
+                    "unexpected atomic output".to_owned(),
+                )),
+            },
+        )
+    }
+
+    /// Test-only TOCTOU helper revoking authority on the writer queue ahead of a command.
+    #[cfg(unix)]
+    pub(crate) fn revoke_authority_for_local_test(
+        &self,
+        ctx: TrustedContext,
+        method: &'static str,
+    ) -> AtomicOutcome<()> {
+        let operation_key = internal_operation_key(INTERNAL_LOCAL_CTL_KEY);
+        if ctx.profile_id() != &self.profile_id {
+            return AtomicOutcome::Refused {
+                operation_key,
+                error: AtomicError::ProfileMismatch,
+            };
+        }
+        let spec = match internal_work_spec(
+            &self.profile_id,
+            operation_key.clone(),
+            INTERNAL_LOCAL_CTL_KEY,
+            WorkClass::Control,
+        ) {
+            Ok(spec) => spec,
+            Err(err) => {
+                return AtomicOutcome::Refused {
+                    operation_key,
+                    error: AtomicError::Queue(err),
+                };
+            }
+        };
+        self.submit_work(
+            operation_key,
+            spec,
+            AtomicCommand::RevokeAuthorityForLocalTest { ctx, method },
+            |output| match output {
+                AtomicOutput::LocalTestControlAck => Ok(((), false)),
+                _ => Err(StorageError::TransactionFailed(
+                    "unexpected atomic output".to_owned(),
+                )),
+            },
+        )
+    }
+
+    /// Test-only TOCTOU helper bumping `object_version` on the writer queue ahead of an append.
+    #[cfg(unix)]
+    pub(crate) fn bump_task_version_for_local_test(
+        &self,
+        ctx: TrustedContext,
+        task_id: TaskId,
+    ) -> AtomicOutcome<()> {
+        let operation_key = internal_operation_key(INTERNAL_LOCAL_CTL_KEY);
+        if ctx.profile_id() != &self.profile_id {
+            return AtomicOutcome::Refused {
+                operation_key,
+                error: AtomicError::ProfileMismatch,
+            };
+        }
+        let spec = match internal_work_spec(
+            &self.profile_id,
+            operation_key.clone(),
+            INTERNAL_LOCAL_CTL_KEY,
+            WorkClass::Control,
+        ) {
+            Ok(spec) => spec,
+            Err(err) => {
+                return AtomicOutcome::Refused {
+                    operation_key,
+                    error: AtomicError::Queue(err),
+                };
+            }
+        };
+        self.submit_work(
+            operation_key,
+            spec,
+            AtomicCommand::BumpTaskVersionForLocalTest { ctx, task_id },
+            |output| match output {
+                AtomicOutput::LocalTestControlAck => Ok(((), false)),
+                _ => Err(StorageError::TransactionFailed(
+                    "unexpected atomic output".to_owned(),
+                )),
+            },
+        )
     }
 
     /// Submits `task.append_journal` using the caller's exact [`WorkSpec`] (never rewritten).
@@ -1501,6 +1919,19 @@ impl AtomicProfile {
     }
 }
 
+/// Verifies that the atomic schema already exists and matches this profile without migrating.
+#[cfg(unix)]
+pub(crate) fn verify_migrated_for_local_test(
+    storage: &mut ProfileStorage,
+) -> Result<(), StorageError> {
+    let profile_id = storage.profile_id().clone();
+    storage.with_transaction(|tx| {
+        require_file_profile(tx, &profile_id)?;
+        require_schema(tx)?;
+        Ok(())
+    })
+}
+
 fn ensure_migrated(
     storage: &mut ProfileStorage,
     profile_id: &ProfileId,
@@ -1520,11 +1951,27 @@ fn ensure_migrated(
 }
 
 enum AtomicCommand {
+    CreateTask {
+        prepared: Box<PreparedCreateTask>,
+    },
     AppendJournal {
         prepared: Box<PreparedAppendJournal>,
     },
+    GetHandoff {
+        prepared: Box<PreparedGetHandoff>,
+    },
     GetReceipt {
         prepared: Box<PreparedGetReceipt>,
+    },
+    #[cfg(unix)]
+    RevokeAuthorityForLocalTest {
+        ctx: TrustedContext,
+        method: &'static str,
+    },
+    #[cfg(unix)]
+    BumpTaskVersionForLocalTest {
+        ctx: TrustedContext,
+        task_id: TaskId,
     },
     #[cfg(test)]
     AckOutbox {
@@ -1542,8 +1989,22 @@ enum AtomicCommand {
 impl WriterCommand for AtomicCommand {
     fn payload_bytes(&self) -> usize {
         match self {
+            Self::CreateTask { prepared } => prepared.declared_payload_bytes(),
             Self::AppendJournal { prepared } => prepared.declared_payload_bytes(),
+            Self::GetHandoff { prepared } => prepared.declared_payload_bytes(),
             Self::GetReceipt { prepared } => prepared.declared_payload_bytes(),
+            #[cfg(unix)]
+            Self::RevokeAuthorityForLocalTest { ctx, method } => ctx
+                .owner_id()
+                .len()
+                .saturating_add(ctx.profile_id().as_str().len())
+                .saturating_add(method.len()),
+            #[cfg(unix)]
+            Self::BumpTaskVersionForLocalTest { ctx, task_id } => ctx
+                .owner_id()
+                .len()
+                .saturating_add(ctx.profile_id().as_str().len())
+                .saturating_add(task_id.as_str().len()),
             #[cfg(test)]
             Self::AckOutbox { ctx, event_id } => ctx
                 .owner_id()
@@ -1561,11 +2022,18 @@ impl WriterCommand for AtomicCommand {
 }
 
 enum AtomicOutput {
+    Create {
+        record: TaskRecord,
+        replayed: bool,
+    },
     Append {
         ack: AppendJournalAck,
         replayed: bool,
     },
+    Handoff(HandoffEnvelope),
     Receipt(OperationReceipt),
+    #[cfg(unix)]
+    LocalTestControlAck,
     #[cfg(test)]
     AckOutbox,
     CleanupOutbox {
@@ -1579,6 +2047,10 @@ struct AtomicHandler {
     profile_id: ProfileId,
     #[cfg(test)]
     fault_hook: Option<AtomicFaultHook>,
+    #[cfg(unix)]
+    local_test_fault: LocalTestFault,
+    #[cfg(unix)]
+    local_test_fault_method: Option<&'static str>,
 }
 
 impl AtomicHandler {
@@ -1586,6 +2058,21 @@ impl AtomicHandler {
     fn hit_fault(&self, point: FaultPoint) {
         if let Some(hook) = &self.fault_hook {
             hook(point);
+        }
+    }
+
+    #[cfg(unix)]
+    fn should_inject_local_fault(&self, method: &str, fault: LocalTestFault) -> bool {
+        self.local_test_fault == fault
+            && self
+                .local_test_fault_method
+                .is_none_or(|target| target == method)
+    }
+
+    #[cfg(unix)]
+    fn local_fault_exit(&self, method: &str, fault: LocalTestFault) {
+        if self.should_inject_local_fault(method, fault) {
+            std::process::exit(86);
         }
     }
 
@@ -1615,15 +2102,55 @@ impl ProfileTxHandler for AtomicHandler {
         cmd: AtomicCommand,
     ) -> Result<AtomicOutput, StorageError> {
         match cmd {
+            AtomicCommand::CreateTask { prepared } => {
+                let ctx_profile = prepared.ctx.profile_id().clone();
+                self.verify_profile(tx, Some(&ctx_profile))?;
+                self.exec_create_task(tx, *prepared)
+            }
             AtomicCommand::AppendJournal { prepared } => {
                 let ctx_profile = prepared.ctx.profile_id().clone();
                 self.verify_profile(tx, Some(&ctx_profile))?;
                 self.exec_append(tx, *prepared)
             }
+            AtomicCommand::GetHandoff { prepared } => {
+                let ctx_profile = prepared.ctx.profile_id().clone();
+                self.verify_profile(tx, Some(&ctx_profile))?;
+                self.exec_get_handoff(tx, *prepared)
+            }
             AtomicCommand::GetReceipt { prepared } => {
                 let ctx_profile = prepared.ctx.profile_id().clone();
                 self.verify_profile(tx, Some(&ctx_profile))?;
                 self.exec_get_receipt(tx, *prepared)
+            }
+            #[cfg(unix)]
+            AtomicCommand::RevokeAuthorityForLocalTest { ctx, method } => {
+                self.verify_profile(tx, Some(ctx.profile_id()))?;
+                set_authority_tx(
+                    tx,
+                    ctx.owner_id(),
+                    ctx.profile_id(),
+                    method,
+                    ctx.authority_revision(),
+                    true,
+                )?;
+                Ok(AtomicOutput::LocalTestControlAck)
+            }
+            #[cfg(unix)]
+            AtomicCommand::BumpTaskVersionForLocalTest { ctx, task_id } => {
+                self.verify_profile(tx, Some(ctx.profile_id()))?;
+                require_schema(tx)?;
+                let updated = tx.execute(
+                    "UPDATE atomic_tasks SET object_version = object_version + 1
+                     WHERE owner_id = ?1 AND task_id = ?2;",
+                    &[
+                        SqlValue::Text(ctx.owner_id().to_owned()),
+                        SqlValue::Text(task_id.as_str().to_owned()),
+                    ],
+                )?;
+                if updated != 1 {
+                    return Err(refuse(AtomicError::NotFound));
+                }
+                Ok(AtomicOutput::LocalTestControlAck)
             }
             #[cfg(test)]
             AtomicCommand::AckOutbox { ctx, event_id } => {
@@ -1654,6 +2181,199 @@ impl ProfileTxHandler for AtomicHandler {
 }
 
 impl AtomicHandler {
+    fn exec_create_task(
+        &self,
+        tx: &mut StorageTx<'_>,
+        prepared: PreparedCreateTask,
+    ) -> Result<AtomicOutput, StorageError> {
+        let PreparedCreateTask {
+            ctx,
+            operation_key,
+            params_schema_version,
+            canonical_payload,
+            spec,
+            created_at_ms,
+            result_budget,
+            payload_bytes: _,
+        } = prepared;
+        let request = CommandRequest {
+            ctx: &ctx,
+            method: ATOMIC_METHOD_CREATE,
+            operation_key: &operation_key,
+            params_schema_version,
+            canonical_payload: &canonical_payload,
+        };
+        let meta = match begin_command(tx, &request)? {
+            CommandStart::Replay(stored) => {
+                let record: TaskRecord =
+                    serde_json::from_str(&stored.result_json).map_err(|_| {
+                        StorageError::IntegrityCheckFailed {
+                            detail: "invalid stored receipt result".to_owned(),
+                        }
+                    })?;
+                ensure_result_budget(result_budget, &record)?;
+                return Ok(AtomicOutput::Create {
+                    record,
+                    replayed: true,
+                });
+            }
+            CommandStart::Fresh(meta) => meta,
+        };
+        ensure_distinct_task_operation_key(tx, &ctx, ATOMIC_METHOD_CREATE, operation_key.as_str())?;
+        let task_id = spec.task_id.clone();
+        let record = TaskRecord {
+            spec,
+            state: TaskState::Pending,
+            fencing_epoch: FencingEpoch::new(1),
+            created_at_ms,
+        };
+        ensure_result_budget(result_budget, &record)?;
+        let result_json = serde_json::to_string(&record).map_err(|_| {
+            StorageError::TransactionFailed("task record serialization failed".to_owned())
+        })?;
+        let cost = canonical_payload
+            .len()
+            .checked_add(result_json.len())
+            .and_then(|value| value.checked_add(task_id.as_str().len()))
+            .ok_or_else(|| {
+                refuse(AtomicError::InvalidParams(
+                    "operation storage size overflow",
+                ))
+            })?;
+        let usage = plan_command_usage(&meta, cost)?;
+
+        // Always create with fencing_epoch = 1, object_version = 1, and deliver_events = 0
+        // (zero outbox rows and zero budget reserve debit).
+        let seed = TaskSeed::new(task_id, 1, false);
+        seed_task_state_tx(tx, ctx.owner_id(), ctx.profile_id(), &seed)
+            .map_err(|err| map_constraint(err, "task already exists"))?;
+        #[cfg(unix)]
+        self.local_fault_exit(ATOMIC_METHOD_CREATE, LocalTestFault::ExitAfterTaskState);
+
+        write_command_receipt(tx, &request, &result_json, None)?;
+        #[cfg(unix)]
+        self.local_fault_exit(ATOMIC_METHOD_CREATE, LocalTestFault::ExitAfterReceipt);
+
+        commit_command_usage(tx, &meta, &usage, None)?;
+        #[cfg(unix)]
+        self.local_fault_exit(ATOMIC_METHOD_CREATE, LocalTestFault::ExitAfterMeta);
+
+        require_file_profile(tx, ctx.profile_id())?;
+        require_authority(tx, &ctx, ATOMIC_METHOD_CREATE)?;
+        #[cfg(unix)]
+        if self
+            .should_inject_local_fault(ATOMIC_METHOD_CREATE, LocalTestFault::DiskFullBeforeCommit)
+        {
+            return Err(StorageError::Database {
+                code: 13,
+                extended_code: 13,
+                message: "disk full",
+            });
+        }
+        Ok(AtomicOutput::Create {
+            record,
+            replayed: false,
+        })
+    }
+
+    fn exec_get_handoff(
+        &self,
+        tx: &mut StorageTx<'_>,
+        prepared: PreparedGetHandoff,
+    ) -> Result<AtomicOutput, StorageError> {
+        let PreparedGetHandoff {
+            ctx,
+            task_id,
+            result_budget,
+            payload_bytes: _,
+        } = prepared;
+        let _meta = verify_command_access(tx, &ctx, ATOMIC_METHOD_GET_HANDOFF)?;
+        let task_scope = [
+            SqlValue::Text(ctx.owner_id().to_owned()),
+            SqlValue::Text(task_id.as_str().to_owned()),
+        ];
+        let exists = count_rows(
+            tx,
+            "SELECT COUNT(*) FROM atomic_tasks WHERE owner_id = ?1 AND task_id = ?2;",
+            &task_scope,
+        )?;
+        if exists == 0 {
+            return Err(refuse(AtomicError::NotFound));
+        }
+        let task_row = tx.query_row(
+            "SELECT fencing_epoch, journal_count, journal_bytes
+             FROM atomic_tasks WHERE owner_id = ?1 AND task_id = ?2;",
+            &task_scope,
+        )?;
+        let task_epoch = u64_from_i64(task_row.get_i64(0)?)?;
+        if task_epoch == 0 {
+            return Err(StorageError::IntegrityCheckFailed {
+                detail: "invalid task fencing_epoch".to_owned(),
+            });
+        }
+        let journal_count = task_row.get_i64(1)?;
+        if journal_count < 0 {
+            return Err(StorageError::IntegrityCheckFailed {
+                detail: "invalid task journal_count".to_owned(),
+            });
+        }
+        let journal_bytes = u64_from_i64(task_row.get_i64(2)?)?;
+        let task_id_param = [SqlValue::Text(task_id.as_str().to_owned())];
+        let actual_count = count_rows(
+            tx,
+            "SELECT COUNT(*) FROM atomic_journal WHERE task_id = ?1;",
+            &task_id_param,
+        )?;
+        if actual_count != journal_count {
+            return Err(StorageError::IntegrityCheckFailed {
+                detail: "task journal count mismatch".to_owned(),
+            });
+        }
+        let mut confirmed_progress =
+            Vec::with_capacity(usize::try_from(journal_count).unwrap_or(0));
+        for offset in 0..journal_count {
+            let row = tx.query_row(
+                "SELECT chain_seq, entry_id, step_index
+                 FROM atomic_journal
+                 WHERE task_id = ?1
+                 ORDER BY chain_seq ASC LIMIT 1 OFFSET ?2;",
+                &[
+                    SqlValue::Text(task_id.as_str().to_owned()),
+                    SqlValue::Integer(offset),
+                ],
+            )?;
+            let chain_seq = u64_from_i64(row.get_i64(0)?)?;
+            let entry_id = row.get_text(1)?;
+            let step_index = u64_from_i64(row.get_i64(2)?)?;
+            confirmed_progress.push(format!(
+                "seq={chain_seq}:step={step_index}:entry={entry_id}"
+            ));
+        }
+        let to_cycle = u32::try_from(journal_count).unwrap_or(u32::MAX);
+        let handoff = HandoffEnvelope {
+            task_id,
+            from_cycle: 0,
+            to_cycle,
+            confirmed_progress,
+            open_requirements: Vec::new(),
+            artifact_refs: Vec::new(),
+            compaction: CompactionSummary {
+                original_tokens: journal_bytes,
+                compacted_tokens: journal_bytes,
+                preserved_requirements_count: to_cycle,
+                dropped_noise_notes: Vec::new(),
+            },
+            fencing_epoch: FencingEpoch::new(task_epoch),
+        };
+        handoff
+            .validate()
+            .map_err(|_| StorageError::IntegrityCheckFailed {
+                detail: "invalid handoff envelope".to_owned(),
+            })?;
+        ensure_result_budget(result_budget, &handoff)?;
+        Ok(AtomicOutput::Handoff(handoff))
+    }
+
     fn exec_append(
         &self,
         tx: &mut StorageTx<'_>,
@@ -1695,6 +2415,12 @@ impl AtomicHandler {
             }
             CommandStart::Fresh(meta) => meta,
         };
+        ensure_distinct_task_operation_key(
+            tx,
+            &ctx,
+            ATOMIC_METHOD_APPEND_JOURNAL,
+            operation_key.as_str(),
+        )?;
 
         let task_scope = [
             SqlValue::Text(ctx.owner_id().to_owned()),
@@ -1834,6 +2560,11 @@ impl AtomicHandler {
         }
         #[cfg(test)]
         self.hit_fault(FaultPoint::AfterReserve);
+        #[cfg(unix)]
+        self.local_fault_exit(
+            ATOMIC_METHOD_APPEND_JOURNAL,
+            LocalTestFault::ExitAfterReserve,
+        );
 
         let updated_task = tx.execute(
             "UPDATE atomic_tasks
@@ -1867,6 +2598,11 @@ impl AtomicHandler {
         }
         #[cfg(test)]
         self.hit_fault(FaultPoint::AfterTaskState);
+        #[cfg(unix)]
+        self.local_fault_exit(
+            ATOMIC_METHOD_APPEND_JOURNAL,
+            LocalTestFault::ExitAfterTaskState,
+        );
 
         let inserted_journal = tx
             .execute(
@@ -1887,6 +2623,11 @@ impl AtomicHandler {
         }
         #[cfg(test)]
         self.hit_fault(FaultPoint::AfterJournal);
+        #[cfg(unix)]
+        self.local_fault_exit(
+            ATOMIC_METHOD_APPEND_JOURNAL,
+            LocalTestFault::ExitAfterJournal,
+        );
 
         write_command_receipt(
             tx,
@@ -1896,6 +2637,11 @@ impl AtomicHandler {
         )?;
         #[cfg(test)]
         self.hit_fault(FaultPoint::AfterReceipt);
+        #[cfg(unix)]
+        self.local_fault_exit(
+            ATOMIC_METHOD_APPEND_JOURNAL,
+            LocalTestFault::ExitAfterReceipt,
+        );
 
         if let Some(event) = &event_plan {
             write_outbox_event(tx, &ctx, event)?;
@@ -1906,6 +2652,22 @@ impl AtomicHandler {
         commit_command_usage(tx, &meta, &usage, event_plan.as_ref())?;
         #[cfg(test)]
         self.hit_fault(FaultPoint::AfterMeta);
+        #[cfg(unix)]
+        self.local_fault_exit(ATOMIC_METHOD_APPEND_JOURNAL, LocalTestFault::ExitAfterMeta);
+
+        require_file_profile(tx, ctx.profile_id())?;
+        require_authority(tx, &ctx, ATOMIC_METHOD_APPEND_JOURNAL)?;
+        #[cfg(unix)]
+        if self.should_inject_local_fault(
+            ATOMIC_METHOD_APPEND_JOURNAL,
+            LocalTestFault::DiskFullBeforeCommit,
+        ) {
+            return Err(StorageError::Database {
+                code: 13,
+                extended_code: 13,
+                message: "disk full",
+            });
+        }
         Ok(AtomicOutput::Append {
             ack,
             replayed: false,
@@ -1926,7 +2688,8 @@ impl AtomicHandler {
         request
             .validate()
             .map_err(|_| refuse(AtomicError::InvalidParams("invalid receipt request")))?;
-        if request.method != ATOMIC_METHOD_APPEND_JOURNAL {
+        if request.method != ATOMIC_METHOD_APPEND_JOURNAL && request.method != ATOMIC_METHOD_CREATE
+        {
             return Err(refuse(AtomicError::InvalidParams("unsupported method")));
         }
         let _meta = verify_command_access(tx, &ctx, &request.method)?;
@@ -2470,6 +3233,68 @@ fn row_delivery_state(row: &SqlRow, index: usize) -> Result<Option<DeliveryState
             detail: "invalid delivery_state".to_owned(),
         }),
     }
+}
+
+fn ensure_distinct_task_operation_key(
+    tx: &StorageTx<'_>,
+    ctx: &TrustedContext,
+    method: &str,
+    operation_key: &str,
+) -> Result<(), StorageError> {
+    let count = count_rows(
+        tx,
+        "SELECT COUNT(*) FROM atomic_receipts
+         WHERE owner_id = ?1 AND profile_id = ?2 AND operation_key = ?3
+           AND method IN ('task.create', 'task.append_journal')
+           AND method != ?4;",
+        &[
+            SqlValue::Text(ctx.owner_id().to_owned()),
+            SqlValue::Text(ctx.profile_id().as_str().to_owned()),
+            SqlValue::Text(operation_key.to_owned()),
+            SqlValue::Text(method.to_owned()),
+        ],
+    )?;
+    if count != 0 {
+        return Err(refuse(AtomicError::IdempotencyConflict));
+    }
+    Ok(())
+}
+
+fn reject_key_matching_request_id(
+    id: &RpcRequestId,
+    operation_key: &OperationKey,
+) -> Result<(), AtomicError> {
+    let matches = match id {
+        RpcRequestId::Value(RpcId::String(text)) => text == operation_key.as_str(),
+        RpcRequestId::Value(RpcId::Number(num)) => num.to_string() == operation_key.as_str(),
+        RpcRequestId::Missing | RpcRequestId::Null => false,
+    };
+    if matches {
+        return Err(AtomicError::InvalidParams(
+            "operation_key must be distinct from request id",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_task_spec(spec: &TaskSpec) -> Result<(), AtomicError> {
+    if !is_clean_identifier(spec.task_id.as_str(), 256) {
+        return Err(AtomicError::InvalidParams("invalid task_id"));
+    }
+    if spec
+        .parent_task_id
+        .as_ref()
+        .is_some_and(|parent| !is_clean_identifier(parent.as_str(), 256))
+    {
+        return Err(AtomicError::InvalidParams("invalid parent_task_id"));
+    }
+    if spec.goal.trim().is_empty() {
+        return Err(AtomicError::InvalidParams("goal must not be empty"));
+    }
+    if !spec.budget.is_js_safe() {
+        return Err(AtomicError::InvalidParams("budget exceeds MAX_SAFE_JS_INT"));
+    }
+    Ok(())
 }
 
 fn validate_context(ctx: &TrustedContext) -> Result<(), AtomicError> {
