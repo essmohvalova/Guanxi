@@ -1,5 +1,7 @@
 # Оркестрация Gen-1, KV-Cache, Память Dendrem и Control UI
 
+> Границы профиля и проекта определяет [ADR-0008](../adrs/ADR-0008-sessions-and-delegated-context.md), независимый вход — [ADR-0009](../adrs/ADR-0009-authority-and-profile-recovery.md). Граница тёплого поиска и условия измерения закреплены в [ADR-0010](../adrs/ADR-0010-runtime-measurement-and-c7.md).
+
 > **Статус:** `Запланировано (v3.1 Freeze-Ready + ADR-0004)` · Владельцы: **Екатерина (`area:orchestration`)** + **Матвей (`crates/guanxi-dendrem`)**.
 
 ## 1. Unified Gen-1 Цикл и KV-Cache (`BP1=1h + BP2=5m`)

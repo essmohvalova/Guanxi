@@ -1,5 +1,7 @@
 # Спецификация `crates/guanxi-contract` v1
 
+> Минимальный повтор RPC и правила совместимости для #35 закреплены в [ADR-0007](../adrs/ADR-0007-core-persistence-and-delivery.md) и [ADR-0008](../adrs/ADR-0008-sessions-and-delegated-context.md). Прикладные операции будущих этапов не входят автоматически в действующий интерфейс v0.9.
+
 > **Статус:** `v0.9.0 — Реализовано (Gate 1: 9 модулей, JSON Schema/TS, 11 новых v0.9 + 1 историческая v0.1 golden-фикстур (12 всего), 0 drift, guanxid --mock, GuanxidRpcClient smoke); v1.0 — Запланировано к 21.01.2027 (КТ1, #35)` · Владелец: **Совместно (`area:contract`, `needs:joint-review`)** · Связанные решения: [ADR-0003](../adrs/ADR-0003-guanxi-v3.1-frozen-contract-and-scope.md), [ADR-0004](../adrs/ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md), [ADR-0005](../adrs/ADR-0005-evals-budget-and-gate1-freeze.md), [RFC-0002](../rfcs/RFC-0002-tier0-dlp-tofu-panel-bounds-and-ui-path.md).
 > **Единый источник истины:** Rust-крейт `crates/guanxi-contract` (`serde` + `schemars` → автогенерация JSON Schema и `packages/contract-ts`, CI-проверка `0 drift`, совместимость `N-1`).
 

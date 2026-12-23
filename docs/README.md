@@ -27,6 +27,7 @@
 ### 3. RFC, ADR и реестр внешней документации
 - [RFC (исследования и предложения)](rfcs/README.md) — [RFC-0001: Архитектура Guanxi v3.1](rfcs/RFC-0001-guanxi-v3.1-architecture.md), [RFC-0002: Tier-0 DLP/TOFU, усиленный StructuredPanel и путь миграции UI](rfcs/RFC-0002-tier0-dlp-tofu-panel-bounds-and-ui-path.md).
 - [ADR (архитектурные решения и отклонённые гипотезы)](adrs/README.md) — [ADR-0001](adrs/ADR-0001-monorepo-stack-and-agent-harness.md), [ADR-0002](adrs/ADR-0002-tier0-tcb-cedar-and-drop-ebpf-ml.md), [ADR-0003](adrs/ADR-0003-guanxi-v3.1-frozen-contract-and-scope.md), [ADR-0004](adrs/ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md), [ADR-0005](adrs/ADR-0005-evals-budget-and-gate1-freeze.md), [ADR-0006](adrs/ADR-0006-gate1-rpc-and-contract-hardening.md).
+- Для [#32](https://github.com/essmohvalova/Guanxi/issues/32) приняты решения о хранении и повторах [ADR-0007](adrs/ADR-0007-core-persistence-and-delivery.md), сессиях и обмене [ADR-0008](adrs/ADR-0008-sessions-and-delegated-context.md), правах и восстановлении [ADR-0009](adrs/ADR-0009-authority-and-profile-recovery.md), измерениях и C7 [ADR-0010](adrs/ADR-0010-runtime-measurement-and-c7.md). Реализация принимается отдельно по задачам.
 - [Реестр внешней документации](external/README.md) — официальные ссылки, версии и грабли всех используемых технологий.
 
 ### 4. Эксперименты и предпроектные исследования
