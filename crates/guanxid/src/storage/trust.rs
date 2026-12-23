@@ -291,7 +291,7 @@ impl L4GrantConsent {
     }
 
     #[cfg(test)]
-    fn synthetic_for_test(
+    pub(crate) fn synthetic_for_test(
         owner_id: &str,
         profile_id: &str,
         version: u64,
@@ -311,7 +311,7 @@ impl L4GrantConsent {
     }
 
     #[cfg(test)]
-    fn synthetic_recovery_for_test(
+    pub(crate) fn synthetic_recovery_for_test(
         owner_id: &str,
         profile_id: &str,
         version: u64,
