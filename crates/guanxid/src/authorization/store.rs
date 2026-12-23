@@ -786,6 +786,49 @@ impl PolicyStore {
         Ok(snap)
     }
 
+    /// Runs a pure in-memory check under the store lock so active generation, freshness, and
+    /// revocation state are verified atomically against concurrent `publish`/`revoke` calls.
+    ///
+    /// Callers MUST NOT perform I/O, block on other locks, or re-enter `PolicyStore` inside `f`.
+    pub(crate) fn with_active_snapshot_locked<R>(
+        &self,
+        scope: &str,
+        now_ms: u64,
+        f: impl FnOnce(&PolicySnapshot) -> R,
+    ) -> Result<R, SnapshotError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| SnapshotError::InternalLockError)?;
+        if !guard.freshness_confirmed {
+            return Err(SnapshotError::FreshnessUnconfirmed);
+        }
+        let Some(gen) = guard.active.as_ref() else {
+            return Err(SnapshotError::NoActivePolicy);
+        };
+        if !gen.is_fresh(now_ms) {
+            return Err(SnapshotError::PolicyExpired);
+        }
+        if guard
+            .revocations
+            .revoked_bundles
+            .contains(&gen.bundle_version)
+        {
+            return Err(SnapshotError::BundleRevoked);
+        }
+        if is_id_revoked(&guard.revocations.revoked_scopes, scope) {
+            return Err(SnapshotError::ScopeRevoked);
+        }
+        if !gen.scopes.contains(scope) {
+            return Err(SnapshotError::ScopeNotCovered);
+        }
+        let snap = PolicySnapshot {
+            generation: Arc::clone(gen),
+            revocations: Arc::clone(&guard.revocations),
+        };
+        Ok(f(&snap))
+    }
+
     /// Returns a copy of the current [`RevocationState`].
     pub fn revocation_state(&self) -> Result<RevocationState, StoreError> {
         let guard = self
