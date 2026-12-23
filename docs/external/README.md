@@ -18,3 +18,4 @@
 | Apple LocalAuthentication | MVP (`P1`) | macOS `LAContext` + `NSPanel` | [apple-local-authentication.md](apple-local-authentication.md) | https://developer.apple.com/documentation/localauthentication |
 | Wasmtime / Loro / Kopia | Отложено (`v1.1/v2+`) | `Loro 1.21` / `Kopia` / `WIT` | [wasmtime-loro-kopia-deferred.md](wasmtime-loro-kopia-deferred.md) | https://loro.dev · https://kopia.io · https://wasmtime.dev |
 | `Swatinem/rust-cache` | MVP (`P0`, CI) | `v2.9.3` (SHA pinned) | [swatinem-rust-cache.md](swatinem-rust-cache.md) | https://github.com/Swatinem/rust-cache |
+| IDNA / Unicode / PSL | `MVP` (подмножество) + кандидаты `S1` | Unicode `16.0.0` (pure-`std`); `idna`/`psl`/`unicode-security` отсутствуют в `Cargo.lock` | [idna.md](idna.md) | https://www.unicode.org/reports/tr46/ · https://publicsuffix.org/learn/ |
