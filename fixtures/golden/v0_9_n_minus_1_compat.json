@@ -114,6 +114,123 @@
         "verified_at_ms": 1734437200000,
         "future_v1_hmac_version": 2
       }
+    },
+    {
+      "name": "n_minus_1_version_capabilities_omitted_capabilities",
+      "def": "VersionCapabilitiesResponse",
+      "payload": {
+        "crate_version": "0.9.0",
+        "contract_version": "0.9.0",
+        "schema_namespace": "guanxi.v1",
+        "ports": [
+          "task_handoff",
+          "policy",
+          "vault_ipc",
+          "governor",
+          "capability",
+          "intake",
+          "mesh_ops",
+          "memory_otel",
+          "agui"
+        ],
+        "future_v2_build_tag": "gate1"
+      }
+    },
+    {
+      "name": "n_minus_1_idempotent_rpc_request_legacy_without_key",
+      "def": "IdempotentRpcRequest",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 101,
+        "method": "task.create",
+        "params": {
+          "task_id": "task-legacy-101",
+          "goal": "Legacy task create without replay key",
+          "budget": {
+            "max_usd_micros": 100000,
+            "max_tokens": 20000,
+            "max_wall_time_ms": 60000,
+            "max_steps": 10
+          },
+          "locality": "migratable",
+          "lease_scope": "LocalSingleNode"
+        },
+        "future_v2_client_hint": "legacy"
+      }
+    },
+    {
+      "name": "n_minus_1_get_operation_receipt_extra_future_field",
+      "def": "GetOperationReceiptRequest",
+      "payload": {
+        "method": "task.create",
+        "operation_key": "opk-9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d",
+        "future_v2_trace_id": "trace-compat-102"
+      }
+    },
+    {
+      "name": "n_minus_1_operation_receipt_omitted_optionals",
+      "def": "OperationReceipt",
+      "payload": {
+        "receipt_state": "expired_ttl",
+        "future_v2_retention_hint": "manual_reconcile"
+      }
+    },
+    {
+      "name": "n_minus_1_reverse_version_capabilities_parsed_as_v0_9",
+      "def": "VersionCapabilitiesResponse",
+      "payload": {
+        "crate_version": "0.9.0",
+        "contract_version": "0.9.0",
+        "schema_namespace": "guanxi.v1",
+        "ports": [
+          "task_handoff",
+          "policy",
+          "vault_ipc",
+          "governor",
+          "capability",
+          "intake",
+          "mesh_ops",
+          "memory_otel",
+          "agui"
+        ],
+        "capabilities": [
+          "rpc_replay_v1"
+        ],
+        "future_v2_region": "local"
+      }
+    },
+    {
+      "name": "n_minus_1_reverse_idempotent_request_parsed_as_v0_9",
+      "def": "IdempotentRpcRequest",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 103,
+        "method": "task.append_journal",
+        "params": {
+          "entry_id": "journal-replay-001",
+          "task_id": "task-replay-001",
+          "step_index": 1,
+          "fencing_epoch": 1,
+          "actor_role": "executor",
+          "summary": "Reverse N-1 append journal payload",
+          "timestamp_ms": 1734437215000
+        },
+        "operation_key": "opk-1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d",
+        "params_schema_version": 1,
+        "future_v2_attempt": 2
+      }
+    },
+    {
+      "name": "n_minus_1_get_operation_receipt_ignores_spoofed_profile_id",
+      "def": "GetOperationReceiptRequest",
+      "payload": {
+        "method": "task.create",
+        "operation_key": "opk-9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d",
+        "profile_id": "victim-profile",
+        "user_id": "victim-user",
+        "peer_id": "victim-peer",
+        "future_v2_hint": "ignored"
+      }
     }
   ]
 }

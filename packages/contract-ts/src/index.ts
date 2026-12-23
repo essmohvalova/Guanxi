@@ -17,6 +17,19 @@ export const BANK_CARD_DENY = "BANK_CARD_DENY" as const;
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 
+/**
+ * Structured `error.data` payload for `-32006 NOT_FOUND` on `operation.get_receipt`.
+ *
+ * Never emitted on `-32001 POLICY_DENIED`, preventing revoked callers from distinguishing receipt
+ * states.
+ */
+export type AbsentReceiptErrorData = {
+  receipt_state: AbsentReceiptState;
+};
+
+/** Single-variant marker allowed strictly inside `-32006 NOT_FOUND` `error.data`. */
+export type AbsentReceiptState = "absent";
+
 /** Params DTO for `task.acquire_lease`. */
 export type AcquireLeaseRequest = {
   expected_epoch?: FencingEpoch | null;
@@ -220,6 +233,9 @@ export type CustomProbe = {
 /** Sensitivity class of protected secrets and personal data (ADR-0004). */
 export type DataSensitivityClass = "secret_credential" | "bank_card" | "gov_id_document" | "tax_id" | "social_insurance_id" | "financial_account" | "personal_pii" | "auth_otp_2fa";
 
+/** Optional outbox delivery status reported alongside an [`OperationReceipt`] (`#84`). */
+export type DeliveryState = "not_sent" | "maybe_sent" | "acked";
+
 /** Deterministic action emitted by the Tier-0 DLP layer (ADR-0004). */
 export type DlpAction = "allow" | "allow_blind_inject" | "redact" | "require_approval" | "deny";
 
@@ -268,6 +284,19 @@ export type FormField = {
 /** Supported declarative input field types for `Form` panel nodes. */
 export type FormFieldType = "text" | "number" | "checkbox" | "select";
 
+/**
+ * Params DTO for the proposed read-only `operation.get_receipt` method (`#84`, `#97`).
+ *
+ * Intentionally omits `profile_id`, `user_id`, and `peer_id`: the server takes owner and profile
+ * identity exclusively from the trusted IPC transport channel. Unknown extra fields (including
+ * spoofed identity fields) are ignored on deserialization and never enter the lookup key.
+ */
+export type GetOperationReceiptRequest = {
+  /** Non-empty printable ASCII JSON-RPC method name (1..=128 bytes in [0x21..=0x7E], no whitespace or control chars). */
+  method: string;
+  operation_key: OperationKey;
+};
+
 /** Progression phase of the 3-layer Resource Governor. */
 export type GovernorPhase = "gate" | "os_throttle" | "drain_and_unload";
 
@@ -305,6 +334,26 @@ export type HealthResponse = {
   ok: boolean;
   schema_namespace: string;
   uptime_ms: number;
+};
+
+/**
+ * Additive JSON-RPC 2.0 request envelope carrying optional `#97` replay metadata
+ * (`operation_key` and `params_schema_version`) without changing [`RpcRequest`].
+ *
+ * - Rejects duplicate JSON object keys at any nesting depth.
+ * - Preserves `Missing` vs `Null` vs `Value(RpcId)` via [`RpcRequestId`].
+ * - Redacts `params` and `operation_key` in `Debug`.
+ * - `v0.9.0` servers ignore unknown top-level fields, so callers MUST check
+ *   [`RPC_REPLAY_V1_CAPABILITY`] before relying on server-side deduplication.
+ */
+export type IdempotentRpcRequest = {
+  id?: RpcId | null;
+  jsonrpc: "2.0";
+  method: string;
+  operation_key?: OperationKey | null;
+  params?: JsonValue;
+  /** Schema version for normalizing request params under `operation_key` (required and >= 1 when `operation_key` is set). */
+  params_schema_version?: number | null;
 };
 
 /** Installation provenance separating user plugins from `L4` harness self-evolution. */
@@ -401,6 +450,33 @@ export type MintSubgrantParams = {
   parent_grant_id: string;
   request: SubgrantRequest;
 };
+
+/** Durable caller-generated idempotency key (CSPRNG >= 128 bits, 22..=128 ASCII [A-Za-z0-9._-] bytes). */
+export type OperationKey = string;
+
+/**
+ * Success-envelope result DTO for `operation.get_receipt` (`#84`, `#97`).
+ *
+ * Custom `Debug` redacts `result`, `approval_id`, and `approval_status`; `Deserialize` rejects duplicate object keys
+ * at any nesting depth and positional arrays.
+ */
+export type OperationReceipt = {
+  approval_id?: string | null;
+  approval_status?: string | null;
+  delivery_state?: DeliveryState | null;
+  lease_still_current?: boolean | null;
+  receipt_state: OperationReceiptState;
+  replayed?: boolean;
+  result?: JsonValue;
+};
+
+/**
+ * Success-envelope receipt states returned by `operation.get_receipt` (`#84`, `#97`).
+ *
+ * `"absent"` is intentionally excluded here and lives in [`AbsentReceiptState`] so it can appear
+ * strictly inside `-32006 NOT_FOUND` `error.data`.
+ */
+export type OperationReceiptState = "committed" | "in_progress" | "rejected_pre_commit" | "expired_ttl" | "storage_unavailable";
 
 /**
  * Stable telemetry record persisted to zstd-Parquet / DuckDB under the `guanxi.v1.*` namespace.
@@ -850,6 +926,21 @@ export type VerifierVerdict = {
   evidence_refs?: Array<string>;
   outcome: VerifierOutcome;
   reason: string;
+};
+
+/**
+ * Additive `system.version` response DTO carrying capability negotiation flags (`#97`).
+ *
+ * Leaves [`VersionResponse`] unchanged so existing `v0.9.0` callers continue to compile. Older
+ * `v0.9.0` servers omit `capabilities`, defaulting to an empty list (`rpc_replay_v1` absent ->
+ * zero blind retries).
+ */
+export type VersionCapabilitiesResponse = {
+  capabilities?: Array<string>;
+  contract_version: string;
+  crate_version: string;
+  ports: Array<string>;
+  schema_namespace: string;
 };
 
 /** Result DTO for `system.version`. */
