@@ -2,6 +2,8 @@
 
 #[path = "budgets/accounting_tests.rs"]
 mod accounting_tests;
+#[path = "budgets/admitted_tests.rs"]
+mod admitted_tests;
 #[path = "budgets/coverage_tests.rs"]
 mod coverage_tests;
 #[path = "budgets/crash_tests.rs"]
