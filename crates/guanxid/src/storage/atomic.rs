@@ -1939,9 +1939,17 @@ impl AtomicHandler {
                 detail: "invalid stored receipt result".to_owned(),
             }
         })?;
+        let delivery_state = crate::storage::dispatch::project_receipt_delivery_state_tx(
+            tx,
+            &ctx,
+            &request.method,
+            request.operation_key.as_str(),
+            row.outbox_event_id.as_deref(),
+            row.delivery_state,
+        )?;
         let receipt = OperationReceipt {
             receipt_state: OperationReceiptState::Committed,
-            delivery_state: row.delivery_state,
+            delivery_state,
             replayed: true,
             result: Some(result),
             approval_id: None,
@@ -1973,6 +1981,7 @@ struct StoredReceiptRow {
     canonical_payload: Vec<u8>,
     result_json: String,
     delivery_state: Option<DeliveryState>,
+    outbox_event_id: Option<String>,
 }
 
 fn load_receipt(
@@ -2033,6 +2042,7 @@ fn load_receipt(
         canonical_payload,
         result_json,
         delivery_state,
+        outbox_event_id,
     }))
 }
 

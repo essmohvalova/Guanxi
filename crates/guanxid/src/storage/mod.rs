@@ -26,6 +26,10 @@
 
 mod allocator;
 pub mod atomic;
+pub mod budgets;
+pub mod dispatch;
+pub(crate) mod finalgate;
+pub mod grants;
 mod guard;
 mod key;
 pub mod restore;

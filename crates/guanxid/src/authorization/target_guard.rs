@@ -157,6 +157,10 @@ enum SealedHandle {
 pub struct VerifiedTarget {
     #[cfg(unix)]
     handle: SealedHandle,
+    #[cfg(unix)]
+    canonical_target: String,
+    #[cfg(unix)]
+    canonical_root_str: String,
     generation: u64,
     revocation_epoch: u64,
     create_new: bool,
@@ -189,6 +193,26 @@ impl VerifiedTarget {
     /// [`TargetError::CreateNewUnsupported`] pending OS-level atomic parent containment (`#33`).
     pub const fn is_create_new(&self) -> bool {
         self.create_new
+    }
+
+    /// Checks the closed canonical target captured before Cedar `Allow` against both the original
+    /// allowed root and the caller's fixed allowed roots using segment-aware containment.
+    ///
+    /// Does not resolve any path by name again and never exposes the path in errors or `Debug`.
+    /// Fails closed on unsupported platforms.
+    pub(crate) fn is_within_allowed_roots(&self, allowed_roots: &[String]) -> bool {
+        #[cfg(unix)]
+        {
+            is_path_within_allowed(&self.canonical_target, &self.canonical_root_str)
+                && allowed_roots
+                    .iter()
+                    .any(|root| is_path_within_allowed(&self.canonical_target, root))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = allowed_roots;
+            false
+        }
     }
 
     /// Consumes the handle and reads the verified regular file (single-use).
@@ -443,6 +467,8 @@ pub(crate) fn finalize_after_allow(
             verify_regular_file_id(&file, expected_id)?;
             Ok(VerifiedTarget {
                 handle: SealedHandle::ReadOnly { file, expected_id },
+                canonical_target: prepared.canonical_target,
+                canonical_root_str: prepared.canonical_root_str,
                 generation,
                 revocation_epoch,
                 create_new: false,
@@ -458,6 +484,8 @@ pub(crate) fn finalize_after_allow(
             verify_regular_file_id(&file, expected_id)?;
             Ok(VerifiedTarget {
                 handle: SealedHandle::WriteExisting { file, expected_id },
+                canonical_target: prepared.canonical_target,
+                canonical_root_str: prepared.canonical_root_str,
                 generation,
                 revocation_epoch,
                 create_new: false,
@@ -598,4 +626,65 @@ fn verify_regular_file_id(file: &File, expected: (u64, u64)) -> Result<(), Targe
         return Err(TargetError::TargetChanged);
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn sealed_target_predicate_uses_captured_canonical_path_not_name_resolution() {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp =
+            std::env::temp_dir().join(format!("gx-target-guard-{}-{seq}", std::process::id()));
+        let root_a = tmp.join("root-a");
+        let root_b = tmp.join("root-b");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+        fs::write(root_a.join("target.txt"), b"synthetic-a").unwrap();
+        fs::write(root_b.join("target.txt"), b"synthetic-b-foreign").unwrap();
+        let root_a = fs::canonicalize(&root_a).unwrap();
+        let root_b = fs::canonicalize(&root_b).unwrap();
+        let root_a_str = root_a.to_str().unwrap().to_owned();
+        let root_b_str = root_b.to_str().unwrap().to_owned();
+        let raw_target = root_a.join("target.txt");
+
+        let prepared = prepare_target(
+            &raw_target,
+            std::slice::from_ref(&root_a_str),
+            None,
+            Some(FileAccessIntent::ReadOnly),
+        )
+        .unwrap();
+        let sealed = finalize_after_allow(prepared, 7, 3).unwrap();
+
+        // Swap the root path name to point at a foreign directory after sealing.
+        let moved_a = tmp.join("root-a-moved");
+        fs::rename(&root_a, &moved_a).unwrap();
+        std::os::unix::fs::symlink(&root_b, &root_a).unwrap();
+
+        // Predicate checks the captured canonical path and its original allowed root; it must not
+        // re-resolve the root/target by name after the check (a fresh prepare now sees root-b).
+        assert!(sealed.is_within_allowed_roots(std::slice::from_ref(&root_a_str)));
+        assert!(!sealed.is_within_allowed_roots(std::slice::from_ref(&root_b_str)));
+        let fresh = prepare_target(
+            &raw_target,
+            std::slice::from_ref(&root_a_str),
+            None,
+            Some(FileAccessIntent::ReadOnly),
+        )
+        .unwrap();
+        assert!(fresh.canonical_target_str().starts_with(&root_b_str));
+        assert_ne!(
+            fresh.canonical_target_str(),
+            sealed.canonical_target.as_str()
+        );
+
+        // The sealed descriptor still reads the original inode, not the foreign path target.
+        assert_eq!(sealed.read_all().unwrap(), b"synthetic-a");
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
