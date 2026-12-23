@@ -4,6 +4,7 @@
 mod dtos;
 mod envelopes;
 mod methods;
+mod replay;
 mod wire_shape;
 
 pub use dtos::{
@@ -17,6 +18,16 @@ pub use envelopes::{
     RpcValidationError,
 };
 pub use methods::{RpcMethod, UnknownRpcMethodError};
+pub use replay::{
+    canonicalize_replay_params_json, canonicalize_replay_request_payload, is_clean_rpc_method_name,
+    validate_operation_get_receipt_params_shape, validate_operation_get_receipt_result_shape,
+    validate_receipt_error_object, AbsentReceiptErrorData, AbsentReceiptState, DeliveryState,
+    GetOperationReceiptRequest, IdempotentRpcRequest, OperationKey, OperationKeyError,
+    OperationReceipt, OperationReceiptPort, OperationReceiptState, ReplayValidationError,
+    VersionCapabilitiesResponse, MAX_OPERATION_KEY_LEN, MAX_REPLAY_CANONICAL_DEPTH,
+    MAX_RPC_METHOD_LEN, MIN_OPERATION_KEY_LEN, OPERATION_GET_RECEIPT_METHOD,
+    REPLAY_MINIMAL_MUTATING_METHODS, RPC_REPLAY_V1_CAPABILITY,
+};
 pub use wire_shape::{validate_method_params_shape, validate_method_result_shape};
 
 use std::borrow::Cow;
@@ -158,6 +169,9 @@ impl RpcErrorCode {
     pub const NOT_FOUND: Self = Self(-32006);
     /// Guanxi domain: configured capacity cap (e.g. `Dendrem <= 50K`) exceeded (`-32007`).
     pub const CAPACITY_LIMIT_EXCEEDED: Self = Self(-32007);
+    /// Guanxi domain (proposed `#97`/`#35`): same `operation_key` reused with different normalized
+    /// params or `params_schema_version` (`-32008`).
+    pub const IDEMPOTENCY_CONFLICT: Self = Self(-32008);
 
     /// Returns the raw `i32` error code value.
     pub const fn code(self) -> i32 {

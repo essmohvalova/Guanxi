@@ -393,6 +393,10 @@ fn verify_canonical_case(case: &GoldenCase) {
             let req = round_trip_typed::<rpc::RpcRequest>(case);
             req.validate()
                 .unwrap_or_else(|e| panic!("RpcRequest `{}` failed validate: {e}", case.name));
+            if case.name.starts_with("rpc_request_operation_get_receipt") {
+                rpc::validate_operation_get_receipt_params_shape(req.params.as_ref())
+                    .unwrap_or_else(|e| panic!("invalid operation.get_receipt params: {e}"));
+            }
         }
         "RpcSuccessResponse" => {
             let response = round_trip_typed::<rpc::RpcSuccessResponse>(case);
@@ -405,7 +409,15 @@ fn verify_canonical_case(case: &GoldenCase) {
             }
         }
         "RpcErrorResponse" => {
-            let _ = round_trip_typed::<rpc::RpcErrorResponse>(case);
+            let resp = round_trip_typed::<rpc::RpcErrorResponse>(case);
+            if case.name.starts_with("rpc_error_response_receipt_") {
+                rpc::validate_receipt_error_object(&resp.error).unwrap_or_else(|e| {
+                    panic!(
+                        "receipt error case `{}` failed validate_receipt_error_object: {e}",
+                        case.name
+                    )
+                });
+            }
         }
         "RpcResponse" => {
             let _ = round_trip_typed::<rpc::RpcResponse>(case);
@@ -474,6 +486,105 @@ fn verify_canonical_case(case: &GoldenCase) {
             validate_poll_events_response(&resp).unwrap_or_else(|e| {
                 panic!("PollEventsResponse `{}` failed validation: {e}", case.name)
             });
+        }
+
+        // 10b. rpc replay minimal additive slice (#97)
+        "OperationKey" => {
+            let _ = round_trip_typed::<rpc::OperationKey>(case);
+        }
+        "VersionCapabilitiesResponse" => {
+            let v = round_trip_typed::<rpc::VersionCapabilitiesResponse>(case);
+            if case.name == "version_capabilities_response_replay_v1" {
+                assert!(v.supports_rpc_replay_v1());
+            }
+        }
+        "IdempotentRpcRequest" => {
+            let req = round_trip_typed::<rpc::IdempotentRpcRequest>(case);
+            req.validate().unwrap_or_else(|e| {
+                panic!("IdempotentRpcRequest `{}` failed validate: {e}", case.name)
+            });
+            match req.method.as_str() {
+                "task.create" => {
+                    rpc::validate_method_params_shape(
+                        rpc::RpcMethod::TaskCreate,
+                        req.params.as_ref(),
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!("invalid task.create params in `{}`: {e}", case.name)
+                    });
+                    let _: task_handoff::TaskSpec =
+                        serde_json::from_value(req.params.clone().expect("task.create params"))
+                            .unwrap_or_else(|e| panic!("invalid TaskSpec in `{}`: {e}", case.name));
+                }
+                "task.append_journal" => {
+                    rpc::validate_method_params_shape(
+                        rpc::RpcMethod::TaskAppendJournal,
+                        req.params.as_ref(),
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!("invalid task.append_journal params in `{}`: {e}", case.name)
+                    });
+                    let _: task_handoff::TaskJournalEntry = serde_json::from_value(
+                        req.params.clone().expect("task.append_journal params"),
+                    )
+                    .unwrap_or_else(|e| panic!("invalid TaskJournalEntry in `{}`: {e}", case.name));
+                }
+                _ => {}
+            }
+        }
+        "GetOperationReceiptRequest" => {
+            let req = round_trip_typed::<rpc::GetOperationReceiptRequest>(case);
+            req.validate().unwrap_or_else(|e| {
+                panic!(
+                    "GetOperationReceiptRequest `{}` failed validate: {e}",
+                    case.name
+                )
+            });
+        }
+        "OperationReceiptState" => {
+            let _ = round_trip_typed::<rpc::OperationReceiptState>(case);
+        }
+        "AbsentReceiptState" => {
+            let _ = round_trip_typed::<rpc::AbsentReceiptState>(case);
+        }
+        "AbsentReceiptErrorData" => {
+            let _ = round_trip_typed::<rpc::AbsentReceiptErrorData>(case);
+        }
+        "DeliveryState" => {
+            let _ = round_trip_typed::<rpc::DeliveryState>(case);
+        }
+        "OperationReceipt" => {
+            let receipt = round_trip_typed::<rpc::OperationReceipt>(case);
+            receipt.validate().unwrap_or_else(|e| {
+                panic!("OperationReceipt `{}` failed validate: {e}", case.name)
+            });
+            assert!(receipt.fits_frame_budget(Some(&rpc::RpcId::Number(1))));
+            rpc::validate_operation_get_receipt_result_shape(&case.payload).unwrap_or_else(|e| {
+                panic!("OperationReceipt `{}` failed shape check: {e}", case.name)
+            });
+            match case.name.as_str() {
+                "operation_receipt_committed_replayed" => {
+                    assert!(
+                        receipt.delivery_state.is_none()
+                            && case.payload.get("delivery_state").is_none(),
+                        "local task.append_journal receipt must omit delivery_state"
+                    );
+                    let _: rpc::AppendJournalAck =
+                        serde_json::from_value(receipt.result.expect("AppendJournalAck result"))
+                            .expect("operation_receipt_committed_replayed result shape");
+                }
+                "operation_receipt_committed_task_create" => {
+                    assert!(
+                        receipt.delivery_state.is_none()
+                            && case.payload.get("delivery_state").is_none(),
+                        "local task.create receipt must omit delivery_state"
+                    );
+                    let _: rpc::TaskRecord =
+                        serde_json::from_value(receipt.result.expect("TaskRecord result"))
+                            .expect("operation_receipt_committed_task_create result shape");
+                }
+                _ => {}
+            }
         }
 
         other => panic!("unhandled def `{other}` in golden case `{}`", case.name),
@@ -624,6 +735,106 @@ fn canonical_v0_9_golden_fixtures_round_trip_and_cover_all_defs() {
                 }),
                 "v0_9_rpc.json missing required system.health response example"
             );
+            let canonical_by_name = |target: &str| -> (String, String) {
+                let req: rpc::IdempotentRpcRequest = serde_json::from_value(
+                    env.cases
+                        .iter()
+                        .find(|case| case.name == target)
+                        .unwrap_or_else(|| panic!("missing golden case `{target}`"))
+                        .payload
+                        .clone(),
+                )
+                .expect("valid IdempotentRpcRequest");
+                let key = req
+                    .operation_key
+                    .as_ref()
+                    .expect("operation_key")
+                    .as_str()
+                    .to_owned();
+                let canon = rpc::canonicalize_replay_request_payload(
+                    &req.method,
+                    req.params_schema_version.expect("params_schema_version"),
+                    req.params.as_ref().expect("params"),
+                )
+                .expect("canonical replay payload");
+                (key, canon)
+            };
+            let (k_base, c_base) = canonical_by_name("idempotent_rpc_request_task_append_journal");
+            let (k_restart, c_restart) =
+                canonical_by_name("idempotent_rpc_request_task_append_journal_restart_new_id");
+            let (k_diff_p, c_diff_p) =
+                canonical_by_name("idempotent_rpc_request_task_append_journal_conflict_params");
+            let (k_diff_v, c_diff_v) = canonical_by_name(
+                "idempotent_rpc_request_task_append_journal_conflict_schema_version",
+            );
+            assert_eq!(k_base, k_restart);
+            assert_eq!(k_base, k_diff_p);
+            assert_eq!(k_base, k_diff_v);
+            assert_eq!(c_base, c_restart);
+            assert_ne!(c_base, c_diff_p);
+            assert_ne!(c_base, c_diff_v);
+
+            // DTO default equivalence on golden task.create and task.append_journal fixtures.
+            let create_req: rpc::IdempotentRpcRequest = serde_json::from_value(
+                env.cases
+                    .iter()
+                    .find(|case| case.name == "idempotent_rpc_request_task_create")
+                    .expect("missing idempotent_rpc_request_task_create")
+                    .payload
+                    .clone(),
+            )
+            .expect("valid task.create IdempotentRpcRequest");
+            let create_params = create_req.params.as_ref().expect("task.create params");
+            let create_typed: task_handoff::TaskSpec =
+                serde_json::from_value(create_params.clone()).expect("valid TaskSpec");
+            let create_rt = serde_json::to_value(&create_typed).expect("serialize TaskSpec");
+            let create_receipt: rpc::OperationReceipt = serde_json::from_value(
+                env.cases
+                    .iter()
+                    .find(|case| case.name == "operation_receipt_committed_task_create")
+                    .expect("missing operation_receipt_committed_task_create")
+                    .payload
+                    .clone(),
+            )
+            .expect("valid task.create OperationReceipt");
+            let create_receipt_result = create_receipt.result.expect("TaskRecord result");
+            let create_receipt_spec = &create_receipt_result["spec"];
+            let c_create_wire =
+                rpc::canonicalize_replay_request_payload("task.create", 1, create_params)
+                    .expect("canonical wire task.create");
+            assert_eq!(
+                c_create_wire,
+                rpc::canonicalize_replay_request_payload("task.create", 1, &create_rt)
+                    .expect("canonical round-tripped task.create")
+            );
+            assert_eq!(
+                c_create_wire,
+                rpc::canonicalize_replay_request_payload("task.create", 1, create_receipt_spec)
+                    .expect("canonical receipt spec task.create")
+            );
+
+            let journal_req: rpc::IdempotentRpcRequest = serde_json::from_value(
+                env.cases
+                    .iter()
+                    .find(|case| case.name == "idempotent_rpc_request_task_append_journal")
+                    .expect("missing idempotent_rpc_request_task_append_journal")
+                    .payload
+                    .clone(),
+            )
+            .expect("valid task.append_journal IdempotentRpcRequest");
+            let journal_params = journal_req
+                .params
+                .as_ref()
+                .expect("task.append_journal params");
+            let journal_typed: task_handoff::TaskJournalEntry =
+                serde_json::from_value(journal_params.clone()).expect("valid TaskJournalEntry");
+            let journal_rt =
+                serde_json::to_value(&journal_typed).expect("serialize TaskJournalEntry");
+            assert_eq!(
+                c_base,
+                rpc::canonicalize_replay_request_payload("task.append_journal", 1, &journal_rt)
+                    .expect("canonical round-tripped task.append_journal")
+            );
         }
 
         let mut seen_names = BTreeSet::new();
@@ -710,7 +921,7 @@ fn n_minus_1_compat_fixture_ignores_unknown_fields_and_fills_defaults() {
     let env: GoldenEnvelope = serde_json::from_str(&raw).expect("parse compat envelope");
     assert_eq!(env.contract_version, CONTRACT_VERSION);
 
-    // Minimum floor of 8 N-1 scenarios: each must exercise its omitted optional fields AND an
+    // Minimum floor of 12 N-1 scenarios: each must exercise its omitted optional fields AND an
     // unknown `future_*` extension (additional future compat cases remain allowed).
     let required_scenarios: &[(&str, Option<&str>, &[&str])] = &[
         (
@@ -736,6 +947,25 @@ fn n_minus_1_compat_fixture_ignores_unknown_fields_and_fills_defaults() {
             "DomainTrustBinding",
             None,
             &["peer_scope", "revoked", "allowed_methods", "path_prefixes"],
+        ),
+        ("VersionCapabilitiesResponse", None, &["capabilities"]),
+        (
+            "IdempotentRpcRequest",
+            None,
+            &["operation_key", "params_schema_version"],
+        ),
+        ("GetOperationReceiptRequest", None, &[]),
+        (
+            "OperationReceipt",
+            None,
+            &[
+                "delivery_state",
+                "replayed",
+                "result",
+                "approval_id",
+                "approval_status",
+                "lease_still_current",
+            ],
         ),
     ];
     for &(def, node_type, omitted_fields) in required_scenarios {
@@ -836,6 +1066,79 @@ fn n_minus_1_compat_fixture_ignores_unknown_fields_and_fills_defaults() {
                 assert!(parsed.allowed_methods.is_empty());
                 assert!(parsed.path_prefixes.is_empty());
                 assert!(!parsed.revoked);
+                assert!(parsed.validate().is_ok());
+            }
+            "n_minus_1_version_capabilities_omitted_capabilities" => {
+                let parsed: rpc::VersionCapabilitiesResponse = read_compat(case);
+                assert!(parsed.capabilities.is_empty());
+                assert!(!parsed.supports_rpc_replay_v1());
+                assert!(!parsed.allows_idempotent_replay_send());
+            }
+            "n_minus_1_idempotent_rpc_request_legacy_without_key" => {
+                let parsed: rpc::IdempotentRpcRequest = read_compat(case);
+                assert_eq!(parsed.id, rpc::RpcRequestId::Value(rpc::RpcId::Number(101)));
+                assert!(parsed.operation_key.is_none());
+                assert!(parsed.params_schema_version.is_none());
+                assert!(parsed.validate().is_ok());
+                rpc::validate_method_params_shape(
+                    rpc::RpcMethod::TaskCreate,
+                    parsed.params.as_ref(),
+                )
+                .expect("legacy task.create params shape");
+                let _: task_handoff::TaskSpec =
+                    serde_json::from_value(parsed.params.expect("params"))
+                        .expect("legacy TaskSpec");
+            }
+            "n_minus_1_get_operation_receipt_extra_future_field" => {
+                let parsed: rpc::GetOperationReceiptRequest = read_compat(case);
+                assert_eq!(parsed.method, "task.create");
+                assert!(parsed.validate().is_ok());
+            }
+            "n_minus_1_operation_receipt_omitted_optionals" => {
+                let parsed: rpc::OperationReceipt = read_compat(case);
+                assert_eq!(parsed.receipt_state, rpc::OperationReceiptState::ExpiredTtl);
+                assert!(!parsed.replayed);
+                assert!(parsed.delivery_state.is_none());
+                assert!(parsed.result.is_none());
+                assert!(parsed.receipt_state.is_outcome_unknown());
+                assert!(!parsed.allows_safe_retry());
+                assert!(parsed.validate().is_ok());
+            }
+            "n_minus_1_reverse_version_capabilities_parsed_as_v0_9" => {
+                let legacy: rpc::VersionResponse =
+                    serde_json::from_value(case.payload.clone()).expect("reverse VersionResponse");
+                let reencoded = serde_json::to_value(&legacy).unwrap();
+                assert!(reencoded.get("capabilities").is_none());
+                assert!(reencoded.get("future_v2_region").is_none());
+                assert_eq!(legacy.contract_version, CONTRACT_VERSION);
+            }
+            "n_minus_1_reverse_idempotent_request_parsed_as_v0_9" => {
+                let legacy: rpc::RpcRequest =
+                    serde_json::from_value(case.payload.clone()).expect("reverse RpcRequest");
+                let reencoded = serde_json::to_value(&legacy).unwrap();
+                assert!(reencoded.get("operation_key").is_none());
+                assert!(reencoded.get("params_schema_version").is_none());
+                assert!(reencoded.get("future_v2_attempt").is_none());
+                assert!(legacy.validate().is_ok());
+                rpc::validate_method_params_shape(
+                    rpc::RpcMethod::TaskAppendJournal,
+                    legacy.params.as_ref(),
+                )
+                .expect("reverse task.append_journal params shape");
+                let _: task_handoff::TaskJournalEntry =
+                    serde_json::from_value(legacy.params.expect("params"))
+                        .expect("reverse TaskJournalEntry");
+            }
+            "n_minus_1_get_operation_receipt_ignores_spoofed_profile_id" => {
+                let parsed: rpc::GetOperationReceiptRequest =
+                    serde_json::from_value(case.payload.clone()).expect("strip spoofed identity");
+                let reencoded = serde_json::to_value(&parsed).unwrap();
+                for forbidden in ["profile_id", "user_id", "peer_id", "future_v2_hint"] {
+                    assert!(
+                        reencoded.get(forbidden).is_none(),
+                        "field `{forbidden}` must be ignored and stripped"
+                    );
+                }
                 assert!(parsed.validate().is_ok());
             }
             other => panic!("unexpected compat case `{other}` (def=`{}`)", case.def),

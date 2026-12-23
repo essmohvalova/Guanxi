@@ -590,6 +590,16 @@ fn committed_schema_and_ts_export_all_required_spec_and_rpc_types() {
         "CapabilityListResponse",
         "PollEventsRequest",
         "PollEventsResponse",
+        // 10b. rpc replay minimal additive slice (#97)
+        "OperationKey",
+        "VersionCapabilitiesResponse",
+        "IdempotentRpcRequest",
+        "GetOperationReceiptRequest",
+        "OperationReceiptState",
+        "AbsentReceiptState",
+        "AbsentReceiptErrorData",
+        "DeliveryState",
+        "OperationReceipt",
     ];
 
     assert_eq!(

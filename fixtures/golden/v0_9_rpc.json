@@ -438,6 +438,389 @@
         ],
         "next_seq": 2
       }
+    },
+    {
+      "name": "rpc_error_code_idempotency_conflict",
+      "def": "RpcErrorCode",
+      "payload": -32008
+    },
+    {
+      "name": "rpc_request_operation_get_receipt",
+      "def": "RpcRequest",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 17,
+        "method": "operation.get_receipt",
+        "params": {
+          "method": "task.create",
+          "operation_key": "opk-9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d"
+        }
+      }
+    },
+    {
+      "name": "rpc_request_operation_get_receipt_append_journal",
+      "def": "RpcRequest",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 22,
+        "method": "operation.get_receipt",
+        "params": {
+          "method": "task.append_journal",
+          "operation_key": "opk-1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d"
+        }
+      }
+    },
+    {
+      "name": "rpc_error_response_receipt_absent",
+      "def": "RpcErrorResponse",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 18,
+        "error": {
+          "code": -32006,
+          "message": "receipt not found",
+          "data": {
+            "receipt_state": "absent"
+          }
+        }
+      }
+    },
+    {
+      "name": "rpc_error_response_receipt_policy_denied",
+      "def": "RpcErrorResponse",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 19,
+        "error": {
+          "code": -32001,
+          "message": "policy denied"
+        }
+      }
+    },
+    {
+      "name": "rpc_error_response_receipt_idempotency_conflict",
+      "def": "RpcErrorResponse",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 20,
+        "error": {
+          "code": -32008,
+          "message": "idempotency conflict"
+        }
+      }
+    },
+    {
+      "name": "rpc_error_response_receipt_method_not_found",
+      "def": "RpcErrorResponse",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 21,
+        "error": {
+          "code": -32601,
+          "message": "method not found"
+        }
+      }
+    },
+    {
+      "name": "rpc_error_response_receipt_foreign_owner",
+      "def": "RpcErrorResponse",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 23,
+        "error": {
+          "code": -32006,
+          "message": "receipt not found",
+          "data": {
+            "receipt_state": "absent"
+          }
+        }
+      }
+    },
+    {
+      "name": "rpc_error_response_receipt_revoked_access",
+      "def": "RpcErrorResponse",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 24,
+        "error": {
+          "code": -32001,
+          "message": "policy denied"
+        }
+      }
+    },
+    {
+      "name": "operation_key_valid",
+      "def": "OperationKey",
+      "payload": "opk-9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d"
+    },
+    {
+      "name": "version_capabilities_response_replay_v1",
+      "def": "VersionCapabilitiesResponse",
+      "payload": {
+        "crate_version": "0.9.0",
+        "contract_version": "0.9.0",
+        "schema_namespace": "guanxi.v1",
+        "ports": [
+          "task_handoff",
+          "policy",
+          "vault_ipc",
+          "governor",
+          "capability",
+          "intake",
+          "mesh_ops",
+          "memory_otel",
+          "agui"
+        ],
+        "capabilities": [
+          "rpc_replay_v1"
+        ]
+      }
+    },
+    {
+      "name": "idempotent_rpc_request_task_create",
+      "def": "IdempotentRpcRequest",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 30,
+        "method": "task.create",
+        "params": {
+          "task_id": "task-replay-001",
+          "goal": "Create task with durable replay key",
+          "budget": {
+            "max_usd_micros": 100000,
+            "max_tokens": 20000,
+            "max_wall_time_ms": 60000,
+            "max_steps": 10
+          },
+          "locality": "migratable",
+          "lease_scope": "LocalSingleNode"
+        },
+        "operation_key": "opk-9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d",
+        "params_schema_version": 1
+      }
+    },
+    {
+      "name": "idempotent_rpc_request_task_append_journal",
+      "def": "IdempotentRpcRequest",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 31,
+        "method": "task.append_journal",
+        "params": {
+          "entry_id": "journal-replay-001",
+          "task_id": "task-replay-001",
+          "step_index": 1,
+          "fencing_epoch": 1,
+          "actor_role": "executor",
+          "summary": "Initial attempt before reply loss",
+          "timestamp_ms": 1734437215000
+        },
+        "operation_key": "opk-1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d",
+        "params_schema_version": 1
+      }
+    },
+    {
+      "name": "idempotent_rpc_request_task_append_journal_restart_new_id",
+      "def": "IdempotentRpcRequest",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": "restart-req-002",
+        "method": "task.append_journal",
+        "params": {
+          "entry_id": "journal-replay-001",
+          "task_id": "task-replay-001",
+          "step_index": 1,
+          "fencing_epoch": 1,
+          "actor_role": "executor",
+          "summary": "Initial attempt before reply loss",
+          "timestamp_ms": 1734437215000
+        },
+        "operation_key": "opk-1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d",
+        "params_schema_version": 1
+      }
+    },
+    {
+      "name": "idempotent_rpc_request_task_append_journal_conflict_params",
+      "def": "IdempotentRpcRequest",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 32,
+        "method": "task.append_journal",
+        "params": {
+          "entry_id": "journal-replay-001",
+          "task_id": "task-replay-001",
+          "step_index": 1,
+          "fencing_epoch": 1,
+          "actor_role": "executor",
+          "summary": "Modified payload under reused operation_key",
+          "timestamp_ms": 1734437215000
+        },
+        "operation_key": "opk-1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d",
+        "params_schema_version": 1
+      }
+    },
+    {
+      "name": "idempotent_rpc_request_task_append_journal_conflict_schema_version",
+      "def": "IdempotentRpcRequest",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": 33,
+        "method": "task.append_journal",
+        "params": {
+          "entry_id": "journal-replay-001",
+          "task_id": "task-replay-001",
+          "step_index": 1,
+          "fencing_epoch": 1,
+          "actor_role": "executor",
+          "summary": "Initial attempt before reply loss",
+          "timestamp_ms": 1734437215000
+        },
+        "operation_key": "opk-1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d",
+        "params_schema_version": 2
+      }
+    },
+    {
+      "name": "idempotent_rpc_request_null_id_no_key",
+      "def": "IdempotentRpcRequest",
+      "payload": {
+        "jsonrpc": "2.0",
+        "id": null,
+        "method": "task.create",
+        "params": {
+          "task_id": "task-null-id-001",
+          "goal": "Create task with explicit null id and no replay key",
+          "budget": {
+            "max_usd_micros": 100000,
+            "max_tokens": 20000,
+            "max_wall_time_ms": 60000,
+            "max_steps": 10
+          },
+          "locality": "migratable",
+          "lease_scope": "LocalSingleNode"
+        }
+      }
+    },
+    {
+      "name": "idempotent_rpc_request_notification_without_id",
+      "def": "IdempotentRpcRequest",
+      "payload": {
+        "jsonrpc": "2.0",
+        "method": "system.health"
+      }
+    },
+    {
+      "name": "get_operation_receipt_request_task_create",
+      "def": "GetOperationReceiptRequest",
+      "payload": {
+        "method": "task.create",
+        "operation_key": "opk-9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d"
+      }
+    },
+    {
+      "name": "get_operation_receipt_request_task_append_journal",
+      "def": "GetOperationReceiptRequest",
+      "payload": {
+        "method": "task.append_journal",
+        "operation_key": "opk-1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d"
+      }
+    },
+    {
+      "name": "operation_receipt_state_committed",
+      "def": "OperationReceiptState",
+      "payload": "committed"
+    },
+    {
+      "name": "absent_receipt_state_marker",
+      "def": "AbsentReceiptState",
+      "payload": "absent"
+    },
+    {
+      "name": "absent_receipt_error_data_not_found",
+      "def": "AbsentReceiptErrorData",
+      "payload": {
+        "receipt_state": "absent"
+      }
+    },
+    {
+      "name": "delivery_state_maybe_sent",
+      "def": "DeliveryState",
+      "payload": "maybe_sent"
+    },
+    {
+      "name": "operation_receipt_committed_replayed",
+      "def": "OperationReceipt",
+      "payload": {
+        "receipt_state": "committed",
+        "replayed": true,
+        "result": {
+          "task_id": "task-replay-001",
+          "step_index": 1,
+          "fencing_epoch": 1
+        }
+      }
+    },
+    {
+      "name": "operation_receipt_committed_task_create",
+      "def": "OperationReceipt",
+      "payload": {
+        "receipt_state": "committed",
+        "replayed": true,
+        "result": {
+          "spec": {
+            "task_id": "task-replay-001",
+            "parent_task_id": null,
+            "goal": "Create task with durable replay key",
+            "acceptance_criteria": [],
+            "budget": {
+              "max_usd_micros": 100000,
+              "max_tokens": 20000,
+              "max_wall_time_ms": 60000,
+              "max_steps": 10
+            },
+            "locality": "migratable",
+            "lease_scope": "LocalSingleNode",
+            "constraints": []
+          },
+          "state": "pending",
+          "fencing_epoch": 1,
+          "created_at_ms": 1734437201000
+        }
+      }
+    },
+    {
+      "name": "operation_receipt_in_progress",
+      "def": "OperationReceipt",
+      "payload": {
+        "receipt_state": "in_progress",
+        "replayed": false,
+        "approval_id": "appr-demo-001",
+        "approval_status": "pending"
+      }
+    },
+    {
+      "name": "operation_receipt_rejected_pre_commit",
+      "def": "OperationReceipt",
+      "payload": {
+        "receipt_state": "rejected_pre_commit",
+        "delivery_state": "not_sent",
+        "replayed": false
+      }
+    },
+    {
+      "name": "operation_receipt_expired_ttl",
+      "def": "OperationReceipt",
+      "payload": {
+        "receipt_state": "expired_ttl",
+        "replayed": false
+      }
+    },
+    {
+      "name": "operation_receipt_storage_unavailable",
+      "def": "OperationReceipt",
+      "payload": {
+        "receipt_state": "storage_unavailable",
+        "replayed": false
+      }
     }
   ]
 }
