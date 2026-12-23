@@ -70,8 +70,8 @@ use super::imp::{
     POLICY_KEY_ID, PROFILE_ID_PREFIX,
 };
 use super::protected_dispatch::{
-    parse_get_receipt, protected_method_is_supported, ProtectedDispatchService, ReceiverDelivery,
-    SettleOutcomeKind, SubmitInput, SubmitOutcomeKind,
+    parse_get_receipt, protected_method_is_supported, BindingAnchor, ProtectedDispatchService,
+    ProtectedReceiptAccess, ReceiverDelivery, SettleOutcomeKind, SubmitInput, SubmitOutcomeKind,
 };
 
 /// Internal test-only RPC methods accepted strictly under `bootstrap v3`.
@@ -1962,11 +1962,21 @@ fn handle_submit(
         .active_snapshot(PolicyClock::now_ms(&SystemPolicyClock))
         .map_or(0, |s| s.revocations.revocation_epoch);
     let binding_version = session.anchor_binding_version;
+    let binding_anchor = BindingAnchor {
+        owner_id: channel.owner.user_id.clone(),
+        profile_id: channel.profile_id.as_str().to_owned(),
+        binding_id: PROTECTED_BINDING_ID.to_owned(),
+        version: session.anchor_binding_version,
+        row_sequence: session.anchor_row_seq,
+        revoked: false,
+        revoked_at_ms: None,
+    };
     let input = SubmitInput {
         ctx: trust_ctx,
         canonical_payload: canonical_payload.into_bytes(),
         request,
         freshness,
+        binding_anchor,
         expected_generation_id: PROTECTED_GENERATION_ID.to_owned(),
         expected_generation_epoch: session.restore_generation_epoch,
     };
@@ -2271,7 +2281,26 @@ fn handle_task_method(
                 Ok(r) => r,
                 Err(err) => return Some(task_error_frame(method, resp_id, err)),
             };
-            match service.get_receipt(ctx, req, result_budget) {
+            let protected_access =
+                (req.method == TRUST_METHOD_USE).then(|| ProtectedReceiptAccess {
+                    owner: channel.owner.clone(),
+                    grant_id: PROTECTED_ROOT_GRANT_ID.to_owned(),
+                    grant_version: 1,
+                    binding_id: PROTECTED_BINDING_ID.to_owned(),
+                    expected_binding_version: session.anchor_binding_version,
+                    expected_policy: session.policy_binding.clone(),
+                    action_id: PROTECTED_ACTION_ID.to_owned(),
+                    anchor: BindingAnchor {
+                        owner_id: channel.owner.user_id.clone(),
+                        profile_id: channel.profile_id.as_str().to_owned(),
+                        binding_id: PROTECTED_BINDING_ID.to_owned(),
+                        version: session.anchor_binding_version,
+                        row_sequence: session.anchor_row_seq,
+                        revoked: false,
+                        revoked_at_ms: None,
+                    },
+                });
+            match service.get_receipt(ctx, req, result_budget, protected_access) {
                 Ok(receipt) => Some(encode_ok_value(resp_id, &receipt)),
                 Err(err) => Some(task_error_frame(method, resp_id, err)),
             }

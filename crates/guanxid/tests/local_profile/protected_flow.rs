@@ -1825,3 +1825,253 @@ fn stage3_duplicate_settle_ack_conflict_disputes_and_locks_budget() {
         )
     );
 }
+
+#[test]
+fn stage3_revoked_grant_binding_and_anchor_hide_replay_and_receipt() {
+    let assert_hidden = |resp: &Value, id: u64, conf_id: &str| {
+        assert_error(resp, id, RpcErrorCode::POLICY_DENIED);
+        assert!(resp.get("result").is_none(), "result leaked: {resp}");
+        assert!(
+            resp["error"].get("data").is_none(),
+            "error data leaked: {resp}"
+        );
+        assert!(
+            !resp.to_string().contains(conf_id),
+            "confirmation_id leaked: {resp}"
+        );
+    };
+
+    // 1. Grant revoked after settlement hides both submit replay and receipt (in-proc & restart).
+    let grant_profile = TestProfile::new("s3rvpg");
+    let grant_hmac = hmac_key_for(&grant_profile, "hmac-s3rvpg");
+    let (mut d1, _ready) = spawn_v3_ready(
+        &grant_profile,
+        &grant_hmac,
+        V3Opts::create_new(Some(SUBJECT)),
+    );
+    let delivered = send_rpc_value(
+        &mut d1,
+        &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+    );
+    assert_eq!(delivered["result"]["status"], "delivered");
+    let grant_conf = delivered["result"]["confirmation_id"]
+        .as_str()
+        .expect("confirmation_id")
+        .to_owned();
+    shutdown_authorized(d1.client(), 2);
+    assert!(d1.wait_exit(EXIT_TIMEOUT).success());
+
+    let mut rev_grant_opts = V3Opts::open_existing(Some(SUBJECT));
+    rev_grant_opts.flags |= FLAG_REVOKE_GRANT;
+    let (mut d2, _ready) = spawn_v3_ready(&grant_profile, &grant_hmac, rev_grant_opts);
+    assert_hidden(
+        &send_rpc_value(
+            &mut d2,
+            &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+        ),
+        1,
+        &grant_conf,
+    );
+    assert_hidden(
+        &send_rpc_value(
+            &mut d2,
+            &receipt_req(json!(2), "vault.use_domain_binding", OP_PROTECTED_1),
+        ),
+        2,
+        &grant_conf,
+    );
+    shutdown_authorized(d2.client(), 3);
+    assert!(d2.wait_exit(EXIT_TIMEOUT).success());
+
+    let (mut d3, _ready) = spawn_v3_ready(
+        &grant_profile,
+        &grant_hmac,
+        V3Opts::open_existing(Some(SUBJECT)),
+    );
+    assert_hidden(
+        &send_rpc_value(
+            &mut d3,
+            &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+        ),
+        1,
+        &grant_conf,
+    );
+    assert_hidden(
+        &send_rpc_value(
+            &mut d3,
+            &receipt_req(json!(2), "vault.use_domain_binding", OP_PROTECTED_1),
+        ),
+        2,
+        &grant_conf,
+    );
+    shutdown_authorized(d3.client(), 3);
+    assert!(d3.wait_exit(EXIT_TIMEOUT).success());
+    assert!(has_denied_reason(&d3.stderr_text(), "revoked"));
+    assert_eq!(read_receiver_records(&grant_profile).len(), 1);
+    assert_eq!(
+        inspect_protected_counts(&grant_profile).dispatch_settlements,
+        1
+    );
+    assert_eq!(
+        inspect_binding_spend(&grant_profile),
+        (
+            REQ_USD_MICROS as i64,
+            REQ_TOKENS as i64,
+            REQ_STEPS as i64,
+            0
+        )
+    );
+
+    // 2. Binding revoked after settlement hides both paths (in-proc, old anchor & v2 anchor).
+    let bind_profile = TestProfile::new("s3rvpb");
+    let bind_hmac = hmac_key_for(&bind_profile, "hmac-s3rvpb");
+    let (mut b1, _ready) =
+        spawn_v3_ready(&bind_profile, &bind_hmac, V3Opts::create_new(Some(SUBJECT)));
+    let b_del = send_rpc_value(
+        &mut b1,
+        &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+    );
+    assert_eq!(b_del["result"]["status"], "delivered");
+    let bind_conf = b_del["result"]["confirmation_id"]
+        .as_str()
+        .expect("confirmation_id")
+        .to_owned();
+    shutdown_authorized(b1.client(), 2);
+    assert!(b1.wait_exit(EXIT_TIMEOUT).success());
+
+    let mut rev_bind_opts = V3Opts::open_existing(Some(SUBJECT));
+    rev_bind_opts.flags |= FLAG_REVOKE_BINDING;
+    let (mut b2, _ready) = spawn_v3_ready(&bind_profile, &bind_hmac, rev_bind_opts);
+    assert_hidden(
+        &send_rpc_value(
+            &mut b2,
+            &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+        ),
+        1,
+        &bind_conf,
+    );
+    assert_hidden(
+        &send_rpc_value(
+            &mut b2,
+            &receipt_req(json!(2), "vault.use_domain_binding", OP_PROTECTED_1),
+        ),
+        2,
+        &bind_conf,
+    );
+    shutdown_authorized(b2.client(), 3);
+    assert!(b2.wait_exit(EXIT_TIMEOUT).success());
+
+    for (anchor_version, anchor_seq) in [(1u8, 1u8), (2u8, 2u8)] {
+        let mut opts = V3Opts::open_existing(Some(SUBJECT));
+        opts.anchor_binding_version = anchor_version;
+        opts.anchor_row_seq = anchor_seq;
+        let (mut b_rst, _ready) = spawn_v3_ready(&bind_profile, &bind_hmac, opts);
+        assert_hidden(
+            &send_rpc_value(
+                &mut b_rst,
+                &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+            ),
+            1,
+            &bind_conf,
+        );
+        assert_hidden(
+            &send_rpc_value(
+                &mut b_rst,
+                &receipt_req(json!(2), "vault.use_domain_binding", OP_PROTECTED_1),
+            ),
+            2,
+            &bind_conf,
+        );
+        shutdown_authorized(b_rst.client(), 3);
+        assert!(b_rst.wait_exit(EXIT_TIMEOUT).success());
+        assert!(has_denied_reason(&b_rst.stderr_text(), "revoked"));
+    }
+    assert_eq!(read_receiver_records(&bind_profile).len(), 1);
+    assert_eq!(
+        inspect_protected_counts(&bind_profile).dispatch_settlements,
+        1
+    );
+    assert_eq!(
+        inspect_binding_spend(&bind_profile),
+        (
+            REQ_USD_MICROS as i64,
+            REQ_TOKENS as i64,
+            REQ_STEPS as i64,
+            0
+        )
+    );
+
+    // 3. Stale freshness anchor and Cedar revocation hide both paths on a settled operation.
+    let fresh_profile = TestProfile::new("s3rvpf");
+    let fresh_hmac = hmac_key_for(&fresh_profile, "hmac-s3rvpf");
+    let (mut f1, _ready) = spawn_v3_ready(
+        &fresh_profile,
+        &fresh_hmac,
+        V3Opts::create_new(Some(SUBJECT)),
+    );
+    let f_del = send_rpc_value(
+        &mut f1,
+        &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+    );
+    assert_eq!(f_del["result"]["status"], "delivered");
+    let fresh_conf = f_del["result"]["confirmation_id"]
+        .as_str()
+        .expect("confirmation_id")
+        .to_owned();
+    shutdown_authorized(f1.client(), 2);
+    assert!(f1.wait_exit(EXIT_TIMEOUT).success());
+
+    let mut stale_opts = V3Opts::open_existing(Some(SUBJECT));
+    stale_opts.flags |= FLAG_STALE_BINDING_ANCHOR;
+    let (mut f2, _ready) = spawn_v3_ready(&fresh_profile, &fresh_hmac, stale_opts);
+    assert_hidden(
+        &send_rpc_value(
+            &mut f2,
+            &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+        ),
+        1,
+        &fresh_conf,
+    );
+    assert_hidden(
+        &send_rpc_value(
+            &mut f2,
+            &receipt_req(json!(2), "vault.use_domain_binding", OP_PROTECTED_1),
+        ),
+        2,
+        &fresh_conf,
+    );
+    shutdown_authorized(f2.client(), 3);
+    assert!(f2.wait_exit(EXIT_TIMEOUT).success());
+    assert!(has_denied_reason(
+        &f2.stderr_text(),
+        "hmac_or_binding_invalid"
+    ));
+
+    let mut cedar_opts = V3Opts::open_existing(Some(SUBJECT));
+    cedar_opts.flags |= FLAG_CEDAR_FAULT;
+    let (mut f3, _ready) = spawn_v3_ready(&fresh_profile, &fresh_hmac, cedar_opts);
+    assert_hidden(
+        &send_rpc_value(
+            &mut f3,
+            &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+        ),
+        1,
+        &fresh_conf,
+    );
+    assert_hidden(
+        &send_rpc_value(
+            &mut f3,
+            &receipt_req(json!(2), "vault.use_domain_binding", OP_PROTECTED_1),
+        ),
+        2,
+        &fresh_conf,
+    );
+    shutdown_authorized(f3.client(), 3);
+    assert!(f3.wait_exit(EXIT_TIMEOUT).success());
+    assert!(has_denied_reason(&f3.stderr_text(), "revoked"));
+    assert_eq!(read_receiver_records(&fresh_profile).len(), 1);
+    assert_eq!(
+        inspect_protected_counts(&fresh_profile).dispatch_settlements,
+        1
+    );
+}

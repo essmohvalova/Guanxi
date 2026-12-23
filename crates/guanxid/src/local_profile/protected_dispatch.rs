@@ -10,7 +10,7 @@
 //! `docs/research/local-profile.md` for details.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -725,11 +725,213 @@ impl DispatchGuard for ProtectedDispatchGuard<'_> {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct BindingAnchor {
+    pub owner_id: String,
+    pub profile_id: String,
+    pub binding_id: String,
+    pub version: u64,
+    pub row_sequence: u64,
+    pub revoked: bool,
+    pub revoked_at_ms: Option<u64>,
+}
+
+pub(super) struct ProtectedReceiptAccess {
+    pub owner: OwnerContext,
+    pub grant_id: String,
+    pub grant_version: u64,
+    pub binding_id: String,
+    pub expected_binding_version: u64,
+    pub expected_policy: PolicyBinding,
+    pub action_id: String,
+    pub anchor: BindingAnchor,
+}
+
+struct ResolvedProtectedAccess {
+    owner: OwnerContext,
+    grant_id: String,
+    grant_version: u64,
+    binding_id: String,
+    expected_binding_version: u64,
+    expected_policy: PolicyBinding,
+    action_id: String,
+    hmac_key: DestinationTrustHmacKey,
+    anchor: BindingAnchor,
+    now_ms: u64,
+}
+
+struct ProtectedAccessRef<'a> {
+    owner: &'a OwnerContext,
+    grant_id: &'a str,
+    grant_version: u64,
+    binding_id: &'a str,
+    expected_binding_version: u64,
+    expected_policy: &'a PolicyBinding,
+    action_id: &'a str,
+    hmac_key: &'a DestinationTrustHmacKey,
+    anchor: &'a BindingAnchor,
+    now_ms: u64,
+}
+
+enum AccessCheckOutcome {
+    Allowed,
+    Denied(FinalDenyCode),
+}
+
+struct ReceiptAccessMeta<'a> {
+    binding_id: &'a str,
+    binding_version: u64,
+    grant_id: &'a str,
+    grant_version: u64,
+    policy_generation: u64,
+}
+
+fn parse_receipt_access_meta(value: &Value) -> Result<ReceiptAccessMeta<'_>, StorageError> {
+    let binding_id = value
+        .get("binding_id")
+        .and_then(Value::as_str)
+        .filter(|s| is_clean_identifier(s, 256))
+        .ok_or_else(|| StorageError::IntegrityCheckFailed {
+            detail: "invalid stored receipt binding_id".to_owned(),
+        })?;
+    let binding_version = value
+        .get("binding_version")
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+        .ok_or_else(|| StorageError::IntegrityCheckFailed {
+            detail: "invalid stored receipt binding_version".to_owned(),
+        })?;
+    let grant_id = value
+        .get("grant_id")
+        .and_then(Value::as_str)
+        .filter(|s| is_clean_identifier(s, 256))
+        .ok_or_else(|| StorageError::IntegrityCheckFailed {
+            detail: "invalid stored receipt grant_id".to_owned(),
+        })?;
+    let grant_version = value
+        .get("grant_version")
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+        .ok_or_else(|| StorageError::IntegrityCheckFailed {
+            detail: "invalid stored receipt grant_version".to_owned(),
+        })?;
+    let policy_generation = value
+        .get("policy_generation")
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+        .ok_or_else(|| StorageError::IntegrityCheckFailed {
+            detail: "invalid stored receipt policy_generation".to_owned(),
+        })?;
+    Ok(ReceiptAccessMeta {
+        binding_id,
+        binding_version,
+        grant_id,
+        grant_version,
+        policy_generation,
+    })
+}
+
+fn check_grant_chain_unrevoked_tx(
+    tx: &StorageTx<'_>,
+    profile_id: &str,
+    grant_id: &str,
+    grant_version: u64,
+    now_ms: u64,
+) -> Result<Result<Vec<String>, FinalDenyCode>, StorageError> {
+    if !is_clean_identifier(grant_id, 256) || grant_version == 0 {
+        return Ok(Err(FinalDenyCode::PolicyMismatchOrFault));
+    }
+    let mut visited = BTreeSet::new();
+    let mut chain_ids = Vec::new();
+    let mut cur_id = grant_id.to_owned();
+    let mut cur_version = grant_version;
+    for _ in 0..grants::MAX_CHAIN_DEPTH {
+        if !visited.insert((cur_id.clone(), cur_version)) {
+            return Ok(Err(FinalDenyCode::GrantDenied));
+        }
+        let Ok(ver_i64) = i64::try_from(cur_version) else {
+            return Ok(Err(FinalDenyCode::PolicyMismatchOrFault));
+        };
+        let scope = [
+            SqlValue::Text(profile_id.to_owned()),
+            SqlValue::Text(cur_id.clone()),
+            SqlValue::Integer(ver_i64),
+        ];
+        let rev_count = tx
+            .query_row(
+                "SELECT COUNT(*) FROM guanxi_grant_revocations
+                 WHERE profile_id = ?1 AND grant_id = ?2 AND version = ?3;",
+                &scope,
+            )?
+            .get_i64(0)?;
+        if rev_count != 0 {
+            return Ok(Err(FinalDenyCode::Revoked));
+        }
+        let present = tx
+            .query_row(
+                "SELECT COUNT(*) FROM guanxi_grants
+                 WHERE profile_id = ?1 AND grant_id = ?2 AND version = ?3;",
+                &scope,
+            )?
+            .get_i64(0)?;
+        if present != 1 {
+            return Ok(Err(FinalDenyCode::GrantDenied));
+        }
+        let row = tx.query_row(
+            "SELECT parent_grant_id, parent_version, issued_at_ms, expires_at_ms
+             FROM guanxi_grants
+             WHERE profile_id = ?1 AND grant_id = ?2 AND version = ?3;",
+            &scope,
+        )?;
+        let parent_id = match row.get(0) {
+            None | Some(SqlValue::Null) => None,
+            Some(SqlValue::Text(s)) => Some(s.clone()),
+            Some(_) => return Ok(Err(FinalDenyCode::GrantDenied)),
+        };
+        let parent_version = match row.get(1) {
+            None | Some(SqlValue::Null) => None,
+            Some(SqlValue::Integer(v)) => match u64::try_from(*v) {
+                Ok(ver) => Some(ver),
+                Err(_) => return Ok(Err(FinalDenyCode::GrantDenied)),
+            },
+            Some(_) => return Ok(Err(FinalDenyCode::GrantDenied)),
+        };
+        let Ok(issued_at_ms) = u64::try_from(row.get_i64(2)?) else {
+            return Ok(Err(FinalDenyCode::GrantDenied));
+        };
+        if now_ms < issued_at_ms {
+            return Ok(Err(FinalDenyCode::GrantDenied));
+        }
+        let expires_at_ms = match row.get(3) {
+            None | Some(SqlValue::Null) => None,
+            Some(SqlValue::Integer(v)) => match u64::try_from(*v) {
+                Ok(exp) => Some(exp),
+                Err(_) => return Ok(Err(FinalDenyCode::GrantDenied)),
+            },
+            Some(_) => return Ok(Err(FinalDenyCode::GrantDenied)),
+        };
+        if expires_at_ms.is_some_and(|exp| now_ms >= exp) {
+            return Ok(Err(FinalDenyCode::DeadlineExpired));
+        }
+        chain_ids.push(cur_id);
+        match (parent_id, parent_version) {
+            (None, None) => return Ok(Ok(chain_ids)),
+            (Some(pid), Some(pver)) if is_clean_identifier(&pid, 256) && pver > 0 => {
+                cur_id = pid;
+                cur_version = pver;
+            }
+            _ => return Ok(Err(FinalDenyCode::GrantDenied)),
+        }
+    }
+    Ok(Err(FinalDenyCode::GrantDenied))
+}
+
 pub(super) struct SubmitInput {
     pub ctx: TrustedContext,
     pub canonical_payload: Vec<u8>,
     pub request: FinalAdmissionRequest,
     pub freshness: TrustFreshness,
+    pub binding_anchor: BindingAnchor,
     pub expected_generation_id: String,
     pub expected_generation_epoch: u64,
 }
@@ -834,6 +1036,7 @@ enum ProtectedCommand {
         ctx: TrustedContext,
         request: GetOperationReceiptRequest,
         result_budget: Option<usize>,
+        protected_access: Option<Box<ResolvedProtectedAccess>>,
     },
 }
 
@@ -888,6 +1091,117 @@ impl ProtectedHandler {
         RestoreChannel::new(ctx.profile_id().clone(), ctx.owner_id())
     }
 
+    fn verify_protected_read_access(
+        &self,
+        tx: &mut StorageTx<'_>,
+        ctx: &TrustedContext,
+        access: &ProtectedAccessRef<'_>,
+    ) -> Result<AccessCheckOutcome, StorageError> {
+        if ctx.profile_id() != &self.profile_id
+            || access.owner.profile_id != self.profile_id.as_str()
+            || ctx.owner_id() != access.owner.user_id.as_str()
+        {
+            return Ok(AccessCheckOutcome::Denied(
+                FinalDenyCode::OwnerOrChannelMismatch,
+            ));
+        }
+        if let Err(err) = verify_command_access(tx, ctx, TRUST_METHOD_USE) {
+            if err_is_atomic(&err, "policy_denied") {
+                return Ok(AccessCheckOutcome::Denied(FinalDenyCode::Revoked));
+            }
+            if err_is_atomic(&err, "profile_mismatch") {
+                return Ok(AccessCheckOutcome::Denied(
+                    FinalDenyCode::OwnerOrChannelMismatch,
+                ));
+            }
+            return Err(err);
+        }
+        let chain_ids = match check_grant_chain_unrevoked_tx(
+            tx,
+            ctx.profile_id().as_str(),
+            access.grant_id,
+            access.grant_version,
+            access.now_ms,
+        )? {
+            Ok(ids) => ids,
+            Err(code) => return Ok(AccessCheckOutcome::Denied(code)),
+        };
+        if let Err(code) =
+            self.control_revocations
+                .check(&chain_ids, &access.owner.user_id, access.binding_id)
+        {
+            return Ok(AccessCheckOutcome::Denied(code));
+        }
+        if let Err(code) = verify_policy_locked(
+            &self.policy_store,
+            access.expected_policy,
+            None,
+            None,
+            &chain_ids,
+            access.action_id,
+            access.owner.peer_id.as_deref(),
+            access.now_ms,
+        ) {
+            return Ok(AccessCheckOutcome::Denied(code));
+        }
+        let trust_access = trust::TrustAccessContext {
+            ctx,
+            owner: access.owner,
+            profile_id: ctx.profile_id(),
+        };
+        let stored = match trust::get_domain_binding(
+            tx,
+            &trust_access,
+            access.hmac_key,
+            access.binding_id,
+        ) {
+            Ok(record) => record,
+            Err(err) => {
+                let code = decode_storage_error(err.clone());
+                if code == FinalDenyCode::StorageError {
+                    return Err(err);
+                }
+                return Ok(AccessCheckOutcome::Denied(code));
+            }
+        };
+        if stored.binding.revoked {
+            return Ok(AccessCheckOutcome::Denied(FinalDenyCode::Revoked));
+        }
+        if stored.version != access.expected_binding_version {
+            return Ok(AccessCheckOutcome::Denied(
+                FinalDenyCode::HmacOrBindingInvalid,
+            ));
+        }
+        if stored.binding.policy_sha256.as_deref()
+            != Some(access.expected_policy.bundle_sha256.as_str())
+        {
+            return Ok(AccessCheckOutcome::Denied(
+                FinalDenyCode::PolicyMismatchOrFault,
+            ));
+        }
+        if access.now_ms < stored.binding.verified_at_ms
+            || stored
+                .binding
+                .expires_at_ms
+                .is_some_and(|exp| access.now_ms >= exp)
+        {
+            return Ok(AccessCheckOutcome::Denied(FinalDenyCode::DeadlineExpired));
+        }
+        if access.anchor.revoked
+            || access.anchor.owner_id != stored.owner_id
+            || access.anchor.profile_id != stored.profile_id
+            || access.anchor.binding_id != stored.binding.binding_id
+            || access.anchor.version != stored.version
+            || access.anchor.row_sequence != stored.row_sequence
+            || access.anchor.revoked_at_ms != stored.revoked_at_ms
+        {
+            return Ok(AccessCheckOutcome::Denied(
+                FinalDenyCode::HmacOrBindingInvalid,
+            ));
+        }
+        Ok(AccessCheckOutcome::Allowed)
+    }
+
     fn exec_submit_and_mark(
         &mut self,
         tx: &mut StorageTx<'_>,
@@ -909,7 +1223,7 @@ impl ProtectedHandler {
             };
             match begin_command(tx, &cmd_req)? {
                 CommandStart::Replay(stored) => {
-                    return self.exec_replay(tx, &input, &stored.result_json, now_ms);
+                    return self.exec_replay(tx, &input, &hmac_key, &stored.result_json, now_ms);
                 }
                 CommandStart::Fresh(meta) => meta,
             }
@@ -1084,10 +1398,34 @@ impl ProtectedHandler {
         &mut self,
         tx: &mut StorageTx<'_>,
         input: &SubmitInput,
+        hmac_key: &DestinationTrustHmacKey,
         stored_result_json: &str,
         now_ms: u64,
     ) -> Result<ProtectedOutput, StorageError> {
         let op_key_str = input.request.operation_key.as_str();
+        let access = ProtectedAccessRef {
+            owner: &input.request.channel.owner,
+            grant_id: &input.request.grant_id,
+            grant_version: input.request.expected_grant_version,
+            binding_id: &input.request.binding_id,
+            expected_binding_version: input.request.expected_binding_version,
+            expected_policy: &input.request.expected_policy,
+            action_id: &input.request.action_id,
+            hmac_key,
+            anchor: &input.binding_anchor,
+            now_ms,
+        };
+        if let AccessCheckOutcome::Denied(code) =
+            self.verify_protected_read_access(tx, &input.ctx, &access)?
+        {
+            let post_commit_held =
+                load_dispatch_event_ref(tx, &input.ctx, TRUST_METHOD_USE, op_key_str)?
+                    .is_some_and(|e| e.reservation_state == "held");
+            return Ok(ProtectedOutput::ReplayDenied {
+                code,
+                post_commit_held,
+            });
+        }
         let lookup = OperationLookup {
             owner_id: input.ctx.owner_id().to_owned(),
             profile_id: input.ctx.profile_id().as_str().to_owned(),
@@ -1102,6 +1440,23 @@ impl ProtectedHandler {
             });
         };
         if event.state == "acknowledged" && event.reservation_state == "settled" {
+            let meta_val: Value = serde_json::from_str(stored_result_json).map_err(|_| {
+                StorageError::IntegrityCheckFailed {
+                    detail: "invalid stored receipt result".to_owned(),
+                }
+            })?;
+            let meta = parse_receipt_access_meta(&meta_val)?;
+            if meta.binding_id != input.request.binding_id.as_str()
+                || meta.binding_version != input.request.expected_binding_version
+                || meta.grant_id != input.request.grant_id.as_str()
+                || meta.grant_version != input.request.expected_grant_version
+                || meta.policy_generation != input.request.expected_policy.generation
+            {
+                return Ok(ProtectedOutput::ReplayDenied {
+                    code: FinalDenyCode::PolicyMismatchOrFault,
+                    post_commit_held: false,
+                });
+            }
             let status = budgets::reservation_status(tx, &lookup)?.ok_or_else(|| {
                 StorageError::IntegrityCheckFailed {
                     detail: "settled dispatch missing budget reservation".to_owned(),
@@ -1147,8 +1502,6 @@ impl ProtectedHandler {
                 )?
                 .get_text(0)?
                 .to_owned();
-            let meta_val: Value =
-                serde_json::from_str(stored_result_json).unwrap_or_else(|_| serde_json::json!({}));
             let actual = status.actual.unwrap_or_default();
             let result = serde_json::json!({
                 "status": "delivered",
@@ -1390,6 +1743,7 @@ impl ProtectedHandler {
         ctx: TrustedContext,
         request: GetOperationReceiptRequest,
         result_budget: Option<usize>,
+        protected_access: Option<ResolvedProtectedAccess>,
     ) -> Result<ProtectedOutput, StorageError> {
         if !matches!(
             request.method.as_str(),
@@ -1399,7 +1753,35 @@ impl ProtectedHandler {
                 "atomic-refusal:invalid_params".to_owned(),
             ));
         }
-        let _ = verify_command_access(tx, &ctx, &request.method)?;
+        if request.method == TRUST_METHOD_USE {
+            let Some(access) = protected_access.as_ref() else {
+                return Err(StorageError::TransactionFailed(
+                    "atomic-refusal:policy_denied".to_owned(),
+                ));
+            };
+            let check = ProtectedAccessRef {
+                owner: &access.owner,
+                grant_id: &access.grant_id,
+                grant_version: access.grant_version,
+                binding_id: &access.binding_id,
+                expected_binding_version: access.expected_binding_version,
+                expected_policy: &access.expected_policy,
+                action_id: &access.action_id,
+                hmac_key: &access.hmac_key,
+                anchor: &access.anchor,
+                now_ms: access.now_ms,
+            };
+            if matches!(
+                self.verify_protected_read_access(tx, &ctx, &check)?,
+                AccessCheckOutcome::Denied(_)
+            ) {
+                return Err(StorageError::TransactionFailed(
+                    "atomic-refusal:policy_denied".to_owned(),
+                ));
+            }
+        } else {
+            let _ = verify_command_access(tx, &ctx, &request.method)?;
+        }
         let Some((result_json, base_delivery, outbox_event_id)) =
             load_atomic_receipt_row(tx, &ctx, &request.method, request.operation_key.as_str())?
         else {
@@ -1411,6 +1793,22 @@ impl ProtectedHandler {
             serde_json::from_str(&result_json).map_err(|_| StorageError::IntegrityCheckFailed {
                 detail: "invalid stored receipt result".to_owned(),
             })?;
+        if let Some(access) = protected_access
+            .as_ref()
+            .filter(|_| request.method == TRUST_METHOD_USE)
+        {
+            let meta = parse_receipt_access_meta(&result)?;
+            if meta.binding_id != access.binding_id.as_str()
+                || meta.binding_version != access.expected_binding_version
+                || meta.grant_id != access.grant_id.as_str()
+                || meta.grant_version != access.grant_version
+                || meta.policy_generation != access.expected_policy.generation
+            {
+                return Err(StorageError::TransactionFailed(
+                    "atomic-refusal:policy_denied".to_owned(),
+                ));
+            }
+        }
         let delivery_state = project_receipt_delivery_state_tx(
             tx,
             &ctx,
@@ -1633,7 +2031,14 @@ impl ProfileTxHandler for ProtectedHandler {
                 ctx,
                 request,
                 result_budget,
-            } => self.exec_get_receipt(tx, ctx, request, result_budget),
+                protected_access,
+            } => self.exec_get_receipt(
+                tx,
+                ctx,
+                request,
+                result_budget,
+                protected_access.map(|access| *access),
+            ),
         }
     }
 }
@@ -2242,7 +2647,40 @@ impl ProtectedDispatchService {
         ctx: TrustedContext,
         request: GetOperationReceiptRequest,
         result_budget: Option<usize>,
+        protected_access: Option<ProtectedReceiptAccess>,
     ) -> Result<OperationReceipt, AtomicError> {
+        let resolved_access = if request.method == TRUST_METHOD_USE {
+            let Some(access) = protected_access else {
+                return Err(AtomicError::PolicyDenied);
+            };
+            if ctx.profile_id() != &self.profile_id
+                || access.owner.profile_id != self.profile_id.as_str()
+            {
+                return Err(AtomicError::ProfileMismatch);
+            }
+            if ctx.owner_id() != access.owner.user_id.as_str() {
+                return Err(AtomicError::PolicyDenied);
+            }
+            let hmac_key = self
+                .hmac_resolver
+                .resolve_hmac_key(&self.profile_id)
+                .map_err(|_| AtomicError::PolicyDenied)?;
+            let now_ms = self.clock.now_ms();
+            Some(Box::new(ResolvedProtectedAccess {
+                owner: access.owner,
+                grant_id: access.grant_id,
+                grant_version: access.grant_version,
+                binding_id: access.binding_id,
+                expected_binding_version: access.expected_binding_version,
+                expected_policy: access.expected_policy,
+                action_id: access.action_id,
+                hmac_key,
+                anchor: access.anchor,
+                now_ms,
+            }))
+        } else {
+            None
+        };
         match self.submit_tx(
             WorkClass::NewCommand,
             "get-receipt",
@@ -2250,6 +2688,7 @@ impl ProtectedDispatchService {
                 ctx,
                 request,
                 result_budget,
+                protected_access: resolved_access,
             },
         ) {
             Ok(ProtectedOutput::Receipt(r)) => Ok(r),
