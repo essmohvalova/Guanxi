@@ -25,6 +25,7 @@
 //!   and `lstat` before/after open plus `(dev, ino)` verification mitigates swaps inside it.
 
 mod allocator;
+pub mod atomic;
 mod guard;
 mod key;
 pub mod trust;
