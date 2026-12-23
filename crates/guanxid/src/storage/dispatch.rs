@@ -1709,7 +1709,7 @@ pub fn mark_attempt_tx<G: DispatchGuard>(
             let Some(prev) = load_attempt(tx, ctx, &event.event_id, event.current_attempt)? else {
                 return Err(integrity("held reservation missing prior attempt"));
             };
-            if prev.state != ATT_REJECTED
+            if (prev.state != ATT_REJECTED && prev.state != ATT_CANCELLED)
                 || prev.reservation_id != old_reservation
                 || prev.reservation_units != event.reserve_units
                 || prev.recipient != event.recipient
@@ -1848,7 +1848,9 @@ pub fn mark_attempt_tx<G: DispatchGuard>(
          WHERE owner_id = ?8 AND profile_id = ?9 AND method = ?10 AND operation_key = ?11
            AND event_id = ?12 AND state = ?13 AND current_attempt = ?14
            AND fencing_epoch = ?15 AND authority_revision = ?16 AND policy_revision = ?17
-           AND generation = ?18 AND reservation_id IS ?19;",
+           AND generation = ?18 AND reservation_id IS ?19
+           AND deadline_ms = ?20 AND reservation_state = ?21
+           AND lease_owner IS ?22 AND lease_epoch IS ?23 AND lease_expires_ms IS ?24;",
         &[
             SqlValue::Integer(safe_i64(planned_attempt, "attempt_no")?),
             text(req.executor_id),
@@ -1870,6 +1872,20 @@ pub fn mark_attempt_tx<G: DispatchGuard>(
             SqlValue::Integer(safe_i64(event.generation, "generation")?),
             match &event.reservation_id {
                 Some(value) => text(value),
+                None => SqlValue::Null,
+            },
+            SqlValue::Integer(safe_i64(event.deadline_ms, "deadline_ms")?),
+            text(&event.reservation_state),
+            match &event.lease_owner {
+                Some(value) => text(value),
+                None => SqlValue::Null,
+            },
+            match event.lease_epoch {
+                Some(value) => SqlValue::Integer(safe_i64(value, "lease_epoch")?),
+                None => SqlValue::Null,
+            },
+            match event.lease_expires_ms {
+                Some(value) => SqlValue::Integer(safe_i64(value, "lease_expires_ms")?),
                 None => SqlValue::Null,
             },
         ],
@@ -2162,31 +2178,59 @@ pub fn record_outcome_tx<G: DispatchGuard>(
             if code.is_empty() || !is_js_safe_u64(retry_after_ms) {
                 return Ok(OutcomeDecision::Denied("invalid_observation"));
             }
-            let next_attempt_ms =
-                backoff_next_ms(&event, attempt.attempt_no, retry_after_ms, now_ms);
-            let prior_ambiguous =
-                count_prior_ambiguous_attempts(tx, ctx, &event.event_id, attempt.attempt_no)?;
-            let new_reservation_state = if prior_ambiguous == 0 {
-                if event.reservation_state != "held"
-                    || event.reservation_id.as_deref() != Some(attempt.reservation_id.as_str())
-                {
-                    return Err(integrity("event reservation mismatch"));
-                }
-                guard.cancel_reservation(
-                    tx,
-                    &CancelReservation {
-                        owner_id: ctx.owner_id(),
-                        profile_id: ctx.profile_id().as_str(),
-                        method: report.method,
-                        operation_key: report.operation_key,
-                        reservation_id: &attempt.reservation_id,
-                        now_ms,
-                    },
-                )?;
-                "released"
+            let attempts_left = attempt.attempt_no < event.max_attempts;
+            let before_deadline = now_ms < event.deadline_ms;
+            let planned_next = if attempts_left && before_deadline {
+                let next = backoff_next_ms(&event, attempt.attempt_no, retry_after_ms, now_ms);
+                (next < event.deadline_ms).then_some(next)
             } else {
-                event.reservation_state.as_str()
+                None
             };
+            let error_code = if !attempts_left {
+                "attempts_exhausted"
+            } else if !before_deadline || planned_next.is_none() {
+                "deadline_expired"
+            } else {
+                code
+            };
+            let (event_state, next_attempt_ms, stored_retry_after, new_reservation_state) =
+                if let Some(next) = planned_next {
+                    (
+                        EV_RETRY_WAIT,
+                        next,
+                        retry_after_ms,
+                        event.reservation_state.as_str(),
+                    )
+                } else {
+                    let prior_ambiguous = count_prior_ambiguous_attempts(
+                        tx,
+                        ctx,
+                        &event.event_id,
+                        attempt.attempt_no,
+                    )?;
+                    if prior_ambiguous == 0 {
+                        if event.reservation_state != "held"
+                            || event.reservation_id.as_deref()
+                                != Some(attempt.reservation_id.as_str())
+                        {
+                            return Err(integrity("event reservation mismatch"));
+                        }
+                        guard.cancel_reservation(
+                            tx,
+                            &CancelReservation {
+                                owner_id: ctx.owner_id(),
+                                profile_id: ctx.profile_id().as_str(),
+                                method: report.method,
+                                operation_key: report.operation_key,
+                                reservation_id: &attempt.reservation_id,
+                                now_ms,
+                            },
+                        )?;
+                        (EV_BLOCKED, 0, 0, "released")
+                    } else {
+                        (EV_MANUAL, 0, 0, event.reservation_state.as_str())
+                    }
+                };
             finish_attempt_state(
                 tx,
                 &attempt,
@@ -2199,17 +2243,18 @@ pub fn record_outcome_tx<G: DispatchGuard>(
             )?;
             let updated = tx.execute(
                 "UPDATE dispatch_events
-                 SET state = 'retry_wait', reservation_state = ?1, last_error_code = ?2,
-                     retry_after_ms = ?3, next_attempt_ms = ?4, lease_owner = NULL,
-                     lease_epoch = NULL, lease_expires_ms = NULL, updated_ms = ?5
-                 WHERE owner_id = ?6 AND profile_id = ?7 AND method = ?8 AND operation_key = ?9
-                   AND event_id = ?10 AND state = 'in_flight' AND current_attempt = ?11
-                   AND lease_owner = ?12 AND lease_epoch = ?13
-                   AND lease_expires_ms = ?14 AND lease_expires_ms > ?5;",
+                 SET state = ?1, reservation_state = ?2, last_error_code = ?3,
+                     retry_after_ms = ?4, next_attempt_ms = ?5, lease_owner = NULL,
+                     lease_epoch = NULL, lease_expires_ms = NULL, updated_ms = ?6
+                 WHERE owner_id = ?7 AND profile_id = ?8 AND method = ?9 AND operation_key = ?10
+                   AND event_id = ?11 AND state = 'in_flight' AND current_attempt = ?12
+                   AND lease_owner = ?13 AND lease_epoch = ?14
+                   AND lease_expires_ms = ?15 AND lease_expires_ms > ?6;",
                 &[
+                    text(event_state),
                     text(new_reservation_state),
-                    text(code),
-                    SqlValue::Integer(safe_i64(retry_after_ms, "retry_after_ms")?),
+                    text(error_code),
+                    SqlValue::Integer(safe_i64(stored_retry_after, "retry_after_ms")?),
                     SqlValue::Integer(safe_i64(next_attempt_ms, "next_attempt_ms")?),
                     SqlValue::Integer(now_i64),
                     text(ctx.owner_id()),
@@ -2415,6 +2460,34 @@ fn note_ack_dispute(
     Ok(())
 }
 
+fn note_settlement_dispute(
+    tx: &mut StorageTx<'_>,
+    ctx: &TrustedContext,
+    event: &EventRow,
+    code: &str,
+    now_ms: u64,
+) -> Result<(), StorageError> {
+    let updated = tx.execute(
+        "UPDATE dispatch_events SET last_error_code = ?1, updated_ms = ?2
+         WHERE owner_id = ?3 AND profile_id = ?4 AND method = ?5 AND operation_key = ?6
+           AND event_id = ?7 AND state = ?8;",
+        &[
+            text(code),
+            SqlValue::Integer(safe_i64(now_ms, "now_ms")?),
+            text(ctx.owner_id()),
+            text(ctx.profile_id().as_str()),
+            text(&event.method),
+            text(&event.operation_key),
+            text(&event.event_id),
+            text(&event.state),
+        ],
+    )?;
+    if updated != 1 {
+        return Err(refuse("cas_conflict"));
+    }
+    Ok(())
+}
+
 /// Trusted full-scope ACK settlement, idempotent and callable from `WorkClass::Settlement`
 /// even after authority revocation. It does not disclose results or restore access.
 pub fn settle_ack_tx<G: DispatchGuard>(
@@ -2423,6 +2496,33 @@ pub fn settle_ack_tx<G: DispatchGuard>(
     guard: &mut G,
     ack: &ConfirmedAck<'_>,
     now_ms: u64,
+) -> Result<AckDecision, StorageError> {
+    settle_ack_inner(tx, ctx, guard, ack, now_ms, |_| None)
+}
+
+/// Same as [`settle_ack_tx`], except that when `guard.confirm_usage` commits a persistent budget
+/// dispute/account lock and returns `Ok(())`, `dispute_tag` returns `Some(tag)` so this function
+/// atomically marks `dispatch_attempts.state = 'disputed'` and `dispatch_events.state =
+/// 'manual_reconcile'` (clearing lease, keeping reservation held, and leaving settlements/outbox/
+/// receipts unsettled) inside the same SQLCipher transaction.
+pub(crate) fn settle_ack_checked_tx<G: DispatchGuard>(
+    tx: &mut StorageTx<'_>,
+    ctx: &TrustedContext,
+    guard: &mut G,
+    ack: &ConfirmedAck<'_>,
+    now_ms: u64,
+    dispute_tag: impl FnOnce(&mut G) -> Option<&'static str>,
+) -> Result<AckDecision, StorageError> {
+    settle_ack_inner(tx, ctx, guard, ack, now_ms, dispute_tag)
+}
+
+fn settle_ack_inner<G: DispatchGuard>(
+    tx: &mut StorageTx<'_>,
+    ctx: &TrustedContext,
+    guard: &mut G,
+    ack: &ConfirmedAck<'_>,
+    now_ms: u64,
+    dispute_tag: impl FnOnce(&mut G) -> Option<&'static str>,
 ) -> Result<AckDecision, StorageError> {
     verify_profile_schema(tx, ctx)?;
     if !is_clean_identifier(ack.method, 128)
@@ -2453,16 +2553,32 @@ pub fn settle_ack_tx<G: DispatchGuard>(
         let Some(attempt) = load_attempt(tx, ctx, &event.event_id, ack.attempt_no)? else {
             return Ok(AckDecision::Disputed("conflicting_settlement"));
         };
-        if settlement.event_id == ack.event_id
-            && ack_matches_attempt(ack, &attempt)
-            && settlement.attempt_id == attempt.attempt_id
+        if settlement.event_id != ack.event_id || !ack_matches_attempt(ack, &attempt) {
+            return Ok(AckDecision::Disputed("conflicting_settlement"));
+        }
+        guard.confirm_usage(
+            tx,
+            &UsageConfirmation {
+                owner_id: ctx.owner_id(),
+                profile_id: ctx.profile_id().as_str(),
+                method: ack.method,
+                operation_key: ack.operation_key,
+                confirmation_id: ack.confirmation_id,
+                actual_units: ack.actual_units,
+                now_ms,
+            },
+        )?;
+        let dispute = dispute_tag(guard);
+        let settlement_matches = settlement.attempt_id == attempt.attempt_id
             && settlement.confirmation_id == ack.confirmation_id
             && settlement.result_sha256 == ack.result_sha256
-            && settlement.actual_units == ack.actual_units
-        {
+            && settlement.actual_units == ack.actual_units;
+        if settlement_matches && dispute.is_none() {
             return Ok(AckDecision::DuplicateSettled);
         }
-        return Ok(AckDecision::Disputed("conflicting_settlement"));
+        let code = dispute.unwrap_or("conflicting_settlement");
+        note_settlement_dispute(tx, ctx, &event, code, now_ms)?;
+        return Ok(AckDecision::Disputed(code));
     }
     let Some(attempt) = load_attempt(tx, ctx, &event.event_id, ack.attempt_no)? else {
         note_ack_dispute(tx, ctx, &event, now_ms)?;
@@ -2480,6 +2596,19 @@ pub fn settle_ack_tx<G: DispatchGuard>(
         return Ok(AckDecision::Disputed("ack_after_no_effect"));
     }
     if attempt.state == ATT_DISPUTED {
+        guard.confirm_usage(
+            tx,
+            &UsageConfirmation {
+                owner_id: ctx.owner_id(),
+                profile_id: ctx.profile_id().as_str(),
+                method: ack.method,
+                operation_key: ack.operation_key,
+                confirmation_id: ack.confirmation_id,
+                actual_units: ack.actual_units,
+                now_ms,
+            },
+        )?;
+        let _ = dispute_tag(guard);
         return Ok(AckDecision::Disputed("attempt_disputed"));
     }
     if ack.attempt_no != event.current_attempt {
@@ -2549,12 +2678,100 @@ pub fn settle_ack_tx<G: DispatchGuard>(
     {
         return Ok(AckDecision::Disputed("attempt_state_conflict"));
     }
+    if event.state == EV_IN_FLIGHT
+        && (event.lease_owner.as_deref() != Some(ack.executor_id)
+            || event.lease_epoch != Some(ack.fencing_epoch))
+    {
+        note_ack_dispute(tx, ctx, &event, now_ms)?;
+        return Ok(AckDecision::Disputed("ack_scope_mismatch"));
+    }
+    if event.reservation_state != "held"
+        || event.reservation_id.as_deref() != Some(ack.reservation_id)
+    {
+        note_ack_dispute(tx, ctx, &event, now_ms)?;
+        return Ok(AckDecision::Disputed("reservation_mismatch"));
+    }
     let (receipt_delivery, outbox_state) =
         atomic_binding_state(tx, ctx, ack.method, ack.operation_key, ack.event_id)?;
     if outbox_state != "not_sent" || receipt_delivery != "not_sent" {
         return Ok(AckDecision::Disputed("atomic_already_acked"));
     }
     let now_i64 = safe_i64(now_ms, "now_ms")?;
+    guard.confirm_usage(
+        tx,
+        &UsageConfirmation {
+            owner_id: ctx.owner_id(),
+            profile_id: ctx.profile_id().as_str(),
+            method: ack.method,
+            operation_key: ack.operation_key,
+            confirmation_id: ack.confirmation_id,
+            actual_units: ack.actual_units,
+            now_ms,
+        },
+    )?;
+    if let Some(tag) = dispute_tag(guard) {
+        let attempt_updated = tx.execute(
+            "UPDATE dispatch_attempts
+             SET state = 'disputed', confirmation_id = ?1, result_sha256 = ?2,
+                 finished_ms = ?3, last_error_code = ?4
+             WHERE attempt_id = ?5 AND event_id = ?6 AND attempt_no = ?7 AND state = ?8;",
+            &[
+                text(ack.confirmation_id),
+                SqlValue::Blob(ack.result_sha256.to_vec()),
+                SqlValue::Integer(now_i64),
+                text(tag),
+                text(&attempt.attempt_id),
+                text(&event.event_id),
+                SqlValue::Integer(safe_i64(ack.attempt_no, "attempt_no")?),
+                text(&attempt.state),
+            ],
+        )?;
+        if attempt_updated != 1 {
+            return Err(refuse("cas_conflict"));
+        }
+        let event_updated = tx.execute(
+            "UPDATE dispatch_events
+             SET state = 'manual_reconcile', last_error_code = ?1,
+                 retry_after_ms = 0, next_attempt_ms = 0,
+                 lease_owner = NULL, lease_epoch = NULL, lease_expires_ms = NULL,
+                 updated_ms = ?2
+             WHERE owner_id = ?3 AND profile_id = ?4 AND method = ?5 AND operation_key = ?6
+               AND event_id = ?7 AND state = ?8 AND current_attempt = ?9
+               AND fencing_epoch = ?10 AND deadline_ms = ?11 AND reservation_id = ?12
+               AND reservation_state = 'held' AND lease_owner IS ?13
+               AND lease_epoch IS ?14 AND lease_expires_ms IS ?15;",
+            &[
+                text(tag),
+                SqlValue::Integer(now_i64),
+                text(ctx.owner_id()),
+                text(ctx.profile_id().as_str()),
+                text(ack.method),
+                text(ack.operation_key),
+                text(&event.event_id),
+                text(&event.state),
+                SqlValue::Integer(safe_i64(ack.attempt_no, "attempt_no")?),
+                SqlValue::Integer(safe_i64(ack.fencing_epoch, "fencing_epoch")?),
+                SqlValue::Integer(safe_i64(event.deadline_ms, "deadline_ms")?),
+                text(ack.reservation_id),
+                match &event.lease_owner {
+                    Some(value) => text(value),
+                    None => SqlValue::Null,
+                },
+                match event.lease_epoch {
+                    Some(value) => SqlValue::Integer(safe_i64(value, "lease_epoch")?),
+                    None => SqlValue::Null,
+                },
+                match event.lease_expires_ms {
+                    Some(value) => SqlValue::Integer(safe_i64(value, "lease_expires_ms")?),
+                    None => SqlValue::Null,
+                },
+            ],
+        )?;
+        if event_updated != 1 {
+            return Err(refuse("cas_conflict"));
+        }
+        return Ok(AckDecision::Disputed(tag));
+    }
     let attempt_updated = tx.execute(
         "UPDATE dispatch_attempts
          SET state = 'acknowledged', confirmation_id = ?1, result_sha256 = ?2,
@@ -2579,7 +2796,10 @@ pub fn settle_ack_tx<G: DispatchGuard>(
              retry_after_ms = 0, next_attempt_ms = 0, lease_owner = NULL, lease_epoch = NULL,
              lease_expires_ms = NULL, updated_ms = ?1
          WHERE owner_id = ?2 AND profile_id = ?3 AND method = ?4 AND operation_key = ?5
-           AND event_id = ?6 AND state = ?7 AND current_attempt = ?8;",
+           AND event_id = ?6 AND state = ?7 AND current_attempt = ?8
+           AND fencing_epoch = ?9 AND deadline_ms = ?10 AND reservation_id = ?11
+           AND reservation_state = 'held' AND lease_owner IS ?12
+           AND lease_epoch IS ?13 AND lease_expires_ms IS ?14;",
         &[
             SqlValue::Integer(now_i64),
             text(ctx.owner_id()),
@@ -2589,6 +2809,21 @@ pub fn settle_ack_tx<G: DispatchGuard>(
             text(&event.event_id),
             text(&event.state),
             SqlValue::Integer(safe_i64(ack.attempt_no, "attempt_no")?),
+            SqlValue::Integer(safe_i64(ack.fencing_epoch, "fencing_epoch")?),
+            SqlValue::Integer(safe_i64(event.deadline_ms, "deadline_ms")?),
+            text(ack.reservation_id),
+            match &event.lease_owner {
+                Some(value) => text(value),
+                None => SqlValue::Null,
+            },
+            match event.lease_epoch {
+                Some(value) => SqlValue::Integer(safe_i64(value, "lease_epoch")?),
+                None => SqlValue::Null,
+            },
+            match event.lease_expires_ms {
+                Some(value) => SqlValue::Integer(safe_i64(value, "lease_expires_ms")?),
+                None => SqlValue::Null,
+            },
         ],
     )?;
     if event_updated != 1 {
@@ -2643,18 +2878,6 @@ pub fn settle_ack_tx<G: DispatchGuard>(
     if receipt_updated != 1 {
         return Err(refuse("atomic_receipt_ack_conflict"));
     }
-    guard.confirm_usage(
-        tx,
-        &UsageConfirmation {
-            owner_id: ctx.owner_id(),
-            profile_id: ctx.profile_id().as_str(),
-            method: ack.method,
-            operation_key: ack.operation_key,
-            confirmation_id: ack.confirmation_id,
-            actual_units: ack.actual_units,
-            now_ms,
-        },
-    )?;
     Ok(AckDecision::Settled)
 }
 
@@ -2721,7 +2944,10 @@ pub fn reconcile_no_effect_tx<G: DispatchGuard>(
     if attempt.state == ATT_LATE_EVIDENCE || attempt.state == ATT_ACKED {
         return Ok(ReconcileDecision::Disputed("ack_evidence_conflict"));
     }
-    if attempt.state == ATT_CANCELLED || attempt.state == ATT_DISPUTED {
+    if attempt.state == ATT_DISPUTED {
+        return Ok(ReconcileDecision::Disputed("attempt_state_conflict"));
+    }
+    if attempt.state == ATT_CANCELLED && event.reservation_state != "held" {
         return Ok(ReconcileDecision::Disputed("attempt_state_conflict"));
     }
     if rec.attempt_no != event.current_attempt {
@@ -2732,7 +2958,7 @@ pub fn reconcile_no_effect_tx<G: DispatchGuard>(
     }
     if !matches!(
         attempt.state.as_str(),
-        ATT_MARKED | ATT_MAYBE_SENT | ATT_UNKNOWN | ATT_REJECTED
+        ATT_MARKED | ATT_MAYBE_SENT | ATT_UNKNOWN | ATT_REJECTED | ATT_CANCELLED
     ) {
         return Ok(ReconcileDecision::Disputed("attempt_state_conflict"));
     }
@@ -3201,6 +3427,11 @@ pub(crate) fn project_receipt_delivery_state_tx(
     }
     Ok(base)
 }
+
+pub(crate) mod integration;
+
+#[cfg(test)]
+mod integration_tests;
 
 #[cfg(test)]
 mod tests;
