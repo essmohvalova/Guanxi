@@ -27,6 +27,7 @@
 mod allocator;
 mod guard;
 mod key;
+pub mod trust;
 mod writer;
 
 use std::ffi::{c_char, c_int, CStr};
