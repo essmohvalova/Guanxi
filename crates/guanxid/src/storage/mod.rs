@@ -29,6 +29,7 @@ pub mod atomic;
 pub mod grants;
 mod guard;
 mod key;
+pub mod restore;
 pub mod trust;
 mod writer;
 
