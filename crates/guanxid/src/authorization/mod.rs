@@ -16,7 +16,12 @@ pub mod audit;
 pub mod authorizer;
 pub mod bundle;
 pub mod crypto;
+pub mod decision;
+pub mod domain;
+pub mod policy_bundle_v1;
+pub mod providers;
 pub mod store;
+pub mod target_guard;
 
 pub use audit::{
     format_client_message, AuditSink, FaultRecordInput, InMemoryAuditSink, PolicyAuditEvent,
@@ -35,8 +40,23 @@ pub use bundle::{
 pub use crypto::{
     constant_time_eq, hmac_sha256, sha256_bytes, to_lower_hex, verify_hmac_sha256, SecretKey,
 };
+pub use decision::{DecisionEvaluation, DecisionPolicyEvaluator, DecisionTiming};
+pub use domain::{is_canonical_rfc3986_path, verify_domain_dispatch, DomainDenyCode};
+pub use policy_bundle_v1::{
+    standard_policy_bundle_candidate, standard_policy_documents_v1, standard_trusted_policy_config,
+    STANDARD_CEDAR_SCHEMA_V1, STANDARD_MANDATORY_FORBIDS_V1, STANDARD_REQUIRED_CONTEXT_FIELDS_V1,
+    STANDARD_SCHEMA_VERSION_V1, STANDARD_SCOPES_V1,
+};
+pub use providers::{
+    compute_input_binding_sha256, compute_secui_binding_sha256, egress_rank,
+    min_trust_for_action_class, strictest_egress, strictest_taint, taint_rank, ActionFactsProvider,
+    DomainBindingRecord, DomainDispatchFacts, DomainTrustProvider, FileAccessIntent, GrantProvider,
+    GrantRecord, IdentityProvider, OwnerContext, PolicyClock, SecUiApprovalProvider,
+    SecUiApprovalRecord, SecUiBindingParams, SystemPolicyClock, TrustedActionFacts,
+};
 pub use store::{
     FileRevocationPersistence, InMemoryRevocationPersistence, PersistenceError, PolicyGeneration,
     PolicySnapshot, PolicyStore, RevocationPersistence, RevocationState, RevocationTarget,
     SnapshotError, StoreError,
 };
+pub use target_guard::{TargetError, VerifiedTarget};
