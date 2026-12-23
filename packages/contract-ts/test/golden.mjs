@@ -443,6 +443,21 @@ test("all canonical v0_9_*.json fixtures cover 100% of $defs and N-1 compat scen
         ["StructuredPanelNode", "action_button", ["style"]],
         ["RpcResponse", null, []],
         ["DomainTrustBinding", null, ["peer_scope", "revoked", "allowed_methods", "path_prefixes"]],
+        ["VersionCapabilitiesResponse", null, ["capabilities"]],
+        ["IdempotentRpcRequest", null, ["operation_key", "params_schema_version"]],
+        ["GetOperationReceiptRequest", null, []],
+        [
+          "OperationReceipt",
+          null,
+          [
+            "delivery_state",
+            "replayed",
+            "result",
+            "approval_id",
+            "approval_status",
+            "lease_still_current",
+          ],
+        ],
       ];
       for (const [def, nodeType, omittedFields] of requiredCompat) {
         assert.ok(

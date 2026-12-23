@@ -13,7 +13,7 @@ use crate::{UniqueJsonValue, REDACTED_DEBUG};
 
 /// Deserializes a JSON object strictly via `deserialize_map` (rejecting positional arrays) while
 /// rejecting duplicate keys at any nesting depth.
-fn deserialize_strict_unique_map<'de, D>(
+pub(super) fn deserialize_strict_unique_map<'de, D>(
     deserializer: D,
 ) -> Result<serde_json::Map<String, serde_json::Value>, D::Error>
 where
@@ -153,14 +153,14 @@ impl fmt::Display for RpcValidationError {
 
 impl std::error::Error for RpcValidationError {}
 
-fn jsonrpc_v2_const_schema(_generator: &mut SchemaGenerator) -> Schema {
+pub(super) fn jsonrpc_v2_const_schema(_generator: &mut SchemaGenerator) -> Schema {
     schemars::json_schema!({
         "type": "string",
         "const": JSONRPC_VERSION
     })
 }
 
-fn nullable_rpc_id_schema(generator: &mut SchemaGenerator) -> Schema {
+pub(super) fn nullable_rpc_id_schema(generator: &mut SchemaGenerator) -> Schema {
     Option::<RpcId>::json_schema(generator)
 }
 

@@ -319,6 +319,17 @@ pub struct ContractSchemaRoot {
     pub capability_list_response: rpc::CapabilityListResponse,
     pub poll_events_request: rpc::PollEventsRequest,
     pub poll_events_response: rpc::PollEventsResponse,
+
+    // 10b. rpc replay minimal additive slice (#97, proposed until #35 joint review)
+    pub operation_key: rpc::OperationKey,
+    pub version_capabilities_response: rpc::VersionCapabilitiesResponse,
+    pub idempotent_rpc_request: rpc::IdempotentRpcRequest,
+    pub get_operation_receipt_request: rpc::GetOperationReceiptRequest,
+    pub operation_receipt_state: rpc::OperationReceiptState,
+    pub absent_receipt_state: rpc::AbsentReceiptState,
+    pub absent_receipt_error_data: rpc::AbsentReceiptErrorData,
+    pub delivery_state: rpc::DeliveryState,
+    pub operation_receipt: rpc::OperationReceipt,
 }
 
 #[cfg(test)]
@@ -664,6 +675,15 @@ mod tests {
             "StructuredPanelNode",
             "AgUiEvent",
             "OtelRecordV1",
+            "OperationKey",
+            "VersionCapabilitiesResponse",
+            "IdempotentRpcRequest",
+            "GetOperationReceiptRequest",
+            "OperationReceiptState",
+            "AbsentReceiptState",
+            "AbsentReceiptErrorData",
+            "DeliveryState",
+            "OperationReceipt",
         ] {
             assert!(defs.contains_key(name), "missing required $defs/{name}");
         }
@@ -673,6 +693,16 @@ mod tests {
         assert_eq!(defs["VaultRef"]["type"], "string");
         assert_eq!(defs["FencingEpoch"]["type"], "integer");
         assert_eq!(defs["RpcErrorCode"]["type"], "integer");
+        assert_eq!(defs["OperationKey"]["type"], "string");
+        assert_eq!(
+            defs["OperationKey"]["minLength"],
+            rpc::MIN_OPERATION_KEY_LEN
+        );
+        assert_eq!(
+            defs["OperationKey"]["maxLength"],
+            rpc::MAX_OPERATION_KEY_LEN
+        );
+        assert_eq!(defs["OperationKey"]["pattern"], "^[A-Za-z0-9._-]+$");
 
         // RpcRequest must allow missing "id" (Notification), "id": null, or RpcId, without default: null
         let rpc_req = &defs["RpcRequest"];
@@ -890,6 +920,77 @@ mod tests {
             assert_eq!(
                 schema_ok, *expected,
                 "Schema RpcRequest mismatch on `{label}`"
+            );
+        }
+
+        // Verify IdempotentRpcRequest preserves Missing vs Null vs Value(id) without default: null
+        let idem_req = &defs["IdempotentRpcRequest"];
+        assert!(
+            idem_req["properties"]["id"].get("default").is_none(),
+            "IdempotentRpcRequest.id must not emit default: null (Missing != Null)"
+        );
+        assert_eq!(idem_req["properties"]["jsonrpc"]["const"], "2.0");
+        assert_eq!(
+            defs["GetOperationReceiptRequest"]["properties"].get("profile_id"),
+            None,
+            "GetOperationReceiptRequest must not accept profile_id from DTO"
+        );
+        assert_eq!(
+            defs["AbsentReceiptState"]["enum"],
+            serde_json::json!(["absent"])
+        );
+        assert!(
+            !defs["OperationReceiptState"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "absent"),
+            "OperationReceiptState must exclude `absent` (belongs only in -32006 error.data)"
+        );
+
+        let idem_cases: &[(&str, serde_json::Value, bool)] = &[
+            (
+                "notification without id",
+                serde_json::json!({"jsonrpc": "2.0", "method": "task.create"}),
+                true,
+            ),
+            (
+                "explicit null id",
+                serde_json::json!({"jsonrpc": "2.0", "id": null, "method": "task.create"}),
+                true,
+            ),
+            (
+                "numeric id with params_schema_version",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "task.create",
+                    "params_schema_version": 1
+                }),
+                true,
+            ),
+            (
+                "params_schema_version 0 MUST fail",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "task.create",
+                    "params_schema_version": 0
+                }),
+                false,
+            ),
+        ];
+        for (label, payload, expected) in idem_cases {
+            let rust_ok =
+                serde_json::from_value::<rpc::IdempotentRpcRequest>(payload.clone()).is_ok();
+            let schema_ok = validates_against_schema(&root, idem_req, payload);
+            assert_eq!(
+                rust_ok, *expected,
+                "Rust IdempotentRpcRequest mismatch on `{label}`"
+            );
+            assert_eq!(
+                schema_ok, *expected,
+                "Schema IdempotentRpcRequest mismatch on `{label}`"
             );
         }
 

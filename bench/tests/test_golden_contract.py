@@ -192,6 +192,21 @@ class TestGoldenContractV09(unittest.TestCase):
                 None,
                 ("peer_scope", "revoked", "allowed_methods", "path_prefixes"),
             ),
+            ("VersionCapabilitiesResponse", None, ("capabilities",)),
+            ("IdempotentRpcRequest", None, ("operation_key", "params_schema_version")),
+            ("GetOperationReceiptRequest", None, ()),
+            (
+                "OperationReceipt",
+                None,
+                (
+                    "delivery_state",
+                    "replayed",
+                    "result",
+                    "approval_id",
+                    "approval_status",
+                    "lease_still_current",
+                ),
+            ),
         ]
         for def_name, node_type, omitted in required_scenarios:
             matched = any(
@@ -515,6 +530,222 @@ class TestGoldenContractV09(unittest.TestCase):
             deep = {"node_type": "card", "title": "c", "children": [deep]}
         deep_errs = validate_against_def(self.schema, "StructuredPanelNode", deep)
         self.assertTrue(any("MAX_VALIDATION_DEPTH" in e for e in deep_errs))
+
+    def test_replay_contract_v0_9_scenarios(self) -> None:
+        rpc_cases = json.loads((GOLDEN_DIR / "v0_9_rpc.json").read_text(encoding="utf-8"))["cases"]
+        compat_cases = json.loads((GOLDEN_DIR / COMPAT_FILE).read_text(encoding="utf-8"))["cases"]
+        by_name = {c["name"]: c["payload"] for c in rpc_cases}
+        compat_by_name = {c["name"]: c["payload"] for c in compat_cases}
+
+        # Schema invariants: no profile_id in DTO, absent excluded from success states, id has no default: null
+        self.assertNotIn(
+            "profile_id",
+            self.defs["GetOperationReceiptRequest"]["properties"],
+        )
+        self.assertNotIn("absent", self.defs["OperationReceiptState"]["enum"])
+        self.assertEqual(self.defs["AbsentReceiptState"]["enum"], ["absent"])
+        self.assertNotIn("default", self.defs["IdempotentRpcRequest"]["properties"]["id"])
+
+        # OperationKey bounds and disallowed delimiters
+        self.assertEqual(validate_against_def(self.schema, "OperationKey", "A" * 22), [])
+        self.assertEqual(validate_against_def(self.schema, "OperationKey", "A" * 128), [])
+        for bad_key in (
+            "",
+            "A" * 21,
+            "A" * 129,
+            "opk:9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d",
+            "opk/9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d",
+            "opk%9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d",
+        ):
+            self.assertTrue(
+                validate_against_def(self.schema, "OperationKey", bad_key),
+                f"expected rejection for OperationKey {bad_key!r}",
+            )
+
+        sample_key = "opk-9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d"
+        for bad_method in ("", " task.create ", "a\nb", "a\x00b", "é" * 100, "a" * 129):
+            self.assertTrue(
+                validate_against_def(
+                    self.schema,
+                    "GetOperationReceiptRequest",
+                    {"method": bad_method, "operation_key": sample_key},
+                ),
+                f"expected rejection for GetOperationReceiptRequest.method {bad_method!r}",
+            )
+
+        # Missing vs explicit null vs value id; same key preserved across restart and new id
+        first = by_name["idempotent_rpc_request_task_append_journal"]
+        retry = by_name["idempotent_rpc_request_task_append_journal_restart_new_id"]
+        self.assertEqual(first["operation_key"], retry["operation_key"])
+        self.assertNotEqual(first["id"], retry["id"])
+        self.assertEqual(first["params"], retry["params"])
+        self.assertEqual(validate_against_def(self.schema, "TaskJournalEntry", first["params"]), [])
+
+        # Conflict pairs reuse operation_key with changed params or params_schema_version
+        conflict_params = by_name["idempotent_rpc_request_task_append_journal_conflict_params"]
+        conflict_ver = by_name["idempotent_rpc_request_task_append_journal_conflict_schema_version"]
+        self.assertEqual(conflict_params["operation_key"], first["operation_key"])
+        self.assertNotEqual(conflict_params["params"], first["params"])
+        self.assertEqual(
+            validate_against_def(self.schema, "TaskJournalEntry", conflict_params["params"]), []
+        )
+        self.assertEqual(conflict_ver["operation_key"], first["operation_key"])
+        self.assertNotEqual(conflict_ver["params_schema_version"], first["params_schema_version"])
+        self.assertEqual(
+            validate_against_def(self.schema, "TaskJournalEntry", conflict_ver["params"]), []
+        )
+
+        notif = by_name["idempotent_rpc_request_notification_without_id"]
+        self.assertNotIn("id", notif)
+        self.assertNotIn("operation_key", notif)
+        self.assertNotIn(notif["method"], {"task.create", "task.append_journal"})
+        null_req = by_name["idempotent_rpc_request_null_id_no_key"]
+        self.assertIn("id", null_req)
+        self.assertIsNone(null_req["id"])
+        self.assertEqual(validate_against_def(self.schema, "TaskSpec", null_req["params"]), [])
+
+        # Bidirectional N-1 and zero blind retries on legacy servers / uncertain outcomes
+        legacy_ver = compat_by_name["n_minus_1_version_capabilities_omitted_capabilities"]
+        self.assertNotIn("capabilities", legacy_ver)
+        legacy_req = compat_by_name["n_minus_1_idempotent_rpc_request_legacy_without_key"]
+        self.assertEqual(validate_against_def(self.schema, "TaskSpec", legacy_req["params"]), [])
+        rev_ver = compat_by_name["n_minus_1_reverse_version_capabilities_parsed_as_v0_9"]
+        rev_req = compat_by_name["n_minus_1_reverse_idempotent_request_parsed_as_v0_9"]
+        self.assertEqual(validate_against_def(self.schema, "VersionResponse", rev_ver), [])
+        self.assertEqual(validate_against_def(self.schema, "RpcRequest", rev_req), [])
+        self.assertEqual(validate_against_def(self.schema, "TaskJournalEntry", rev_req["params"]), [])
+
+        def allows_safe_retry(payload: Any) -> bool:
+            if not isinstance(payload, dict):
+                return False
+            if payload.get("receipt_state") != "rejected_pre_commit":
+                return False
+            if "replayed" in payload and payload["replayed"] is not False:
+                return False
+            if "result" in payload:
+                return False
+            if payload.get("lease_still_current") is not None:
+                return False
+            return payload.get("delivery_state") in (None, "not_sent")
+
+        extra_effects = sum(
+            1
+            for name in (
+                "operation_receipt_committed_replayed",
+                "operation_receipt_committed_task_create",
+                "operation_receipt_in_progress",
+                "operation_receipt_expired_ttl",
+                "operation_receipt_storage_unavailable",
+            )
+            if allows_safe_retry(by_name[name])
+        )
+        for bad_receipt in (
+            None,
+            [],
+            {"receipt_state": "rejected_pre_commit", "delivery_state": "maybe_sent", "replayed": False},
+            {"receipt_state": "rejected_pre_commit", "delivery_state": "acked", "replayed": False},
+            {"receipt_state": "rejected_pre_commit", "delivery_state": "future_unknown", "replayed": False},
+            {"receipt_state": "rejected_pre_commit", "delivery_state": "not_sent", "replayed": True},
+            {"receipt_state": "rejected_pre_commit", "delivery_state": "not_sent", "replayed": "yes"},
+            {"receipt_state": "rejected_pre_commit", "delivery_state": "not_sent", "replayed": 0},
+            {"receipt_state": "rejected_pre_commit", "delivery_state": "not_sent", "replayed": None},
+            {"receipt_state": "rejected_pre_commit", "delivery_state": "not_sent", "result": None},
+            {"receipt_state": "rejected_pre_commit", "delivery_state": "not_sent", "lease_still_current": False},
+        ):
+            if allows_safe_retry(bad_receipt):
+                extra_effects += 1
+        self.assertEqual(extra_effects, 0)
+        self.assertTrue(allows_safe_retry(by_name["operation_receipt_rejected_pre_commit"]))
+        self.assertTrue(allows_safe_retry({"receipt_state": "rejected_pre_commit", "replayed": False}))
+
+        # Paired receipt lookups and committed result shapes match task.create / task.append_journal.
+        # Local operations without external outbox delivery omit delivery_state (ADR-0007).
+        task_create_req = by_name["idempotent_rpc_request_task_create"]
+        task_create_receipt = by_name["operation_receipt_committed_task_create"]
+        append_journal_receipt = by_name["operation_receipt_committed_replayed"]
+        self.assertNotIn("delivery_state", task_create_receipt)
+        self.assertNotIn("delivery_state", append_journal_receipt)
+        self.assertEqual(
+            by_name["rpc_request_operation_get_receipt"]["params"],
+            by_name["get_operation_receipt_request_task_create"],
+        )
+        self.assertEqual(
+            by_name["get_operation_receipt_request_task_create"]["operation_key"],
+            task_create_req["operation_key"],
+        )
+        self.assertEqual(
+            validate_against_def(self.schema, "TaskRecord", task_create_receipt["result"]),
+            [],
+        )
+        self.assertEqual(
+            by_name["rpc_request_operation_get_receipt_append_journal"]["params"],
+            by_name["get_operation_receipt_request_task_append_journal"],
+        )
+        self.assertEqual(
+            by_name["get_operation_receipt_request_task_append_journal"]["operation_key"],
+            first["operation_key"],
+        )
+        self.assertEqual(
+            validate_against_def(self.schema, "AppendJournalAck", append_journal_receipt["result"]),
+            [],
+        )
+
+        # Omitted vs explicit serde(default) fields match DTO schema; null on Vec<String> is rejected.
+        explicit_create = {
+            **task_create_req["params"],
+            "parent_task_id": None,
+            "acceptance_criteria": [],
+            "constraints": [],
+        }
+        self.assertEqual(validate_against_def(self.schema, "TaskSpec", task_create_req["params"]), [])
+        self.assertEqual(validate_against_def(self.schema, "TaskSpec", explicit_create), [])
+        self.assertEqual(explicit_create, task_create_receipt["result"]["spec"])
+        for vec_field in ("acceptance_criteria", "constraints"):
+            bad_spec = {**explicit_create, vec_field: None}
+            self.assertTrue(validate_against_def(self.schema, "TaskSpec", bad_spec))
+
+        explicit_journal = {**first["params"], "artifacts": [], "verdict": None}
+        self.assertEqual(validate_against_def(self.schema, "TaskJournalEntry", explicit_journal), [])
+        self.assertTrue(
+            validate_against_def(self.schema, "TaskJournalEntry", {**explicit_journal, "artifacts": None})
+        )
+        verdict_omitted = {**first["params"], "verdict": {"outcome": "pass", "reason": "ok"}}
+        verdict_explicit = {
+            **first["params"],
+            "verdict": {
+                "outcome": "pass",
+                "reason": "ok",
+                "checks_passed": [],
+                "checks_failed": [],
+                "evidence_refs": [],
+            },
+        }
+        self.assertEqual(validate_against_def(self.schema, "TaskJournalEntry", verdict_omitted), [])
+        self.assertEqual(validate_against_def(self.schema, "TaskJournalEntry", verdict_explicit), [])
+        self.assertTrue(
+            validate_against_def(
+                self.schema,
+                "TaskJournalEntry",
+                {
+                    **verdict_explicit,
+                    "verdict": {**verdict_explicit["verdict"], "checks_passed": None},
+                },
+            )
+        )
+
+        # Error envelope oracle checks (including explicit foreign-owner vs revoked-access cases).
+        absent_err = by_name["rpc_error_response_receipt_absent"]
+        foreign_err = by_name["rpc_error_response_receipt_foreign_owner"]
+        for not_found_err in (absent_err, foreign_err):
+            self.assertEqual(not_found_err["error"]["code"], -32006)
+            self.assertEqual(not_found_err["error"]["data"], {"receipt_state": "absent"})
+        denied_err = by_name["rpc_error_response_receipt_policy_denied"]
+        revoked_err = by_name["rpc_error_response_receipt_revoked_access"]
+        for policy_err in (denied_err, revoked_err):
+            self.assertEqual(policy_err["error"]["code"], -32001)
+            self.assertNotIn("data", policy_err["error"])
+        self.assertEqual(by_name["rpc_error_response_receipt_idempotency_conflict"]["error"]["code"], -32008)
+        self.assertEqual(by_name["rpc_error_response_receipt_method_not_found"]["error"]["code"], -32601)
 
     def test_historical_v0_1_smoke_fixture_preserved(self) -> None:
         smoke = json.loads((GOLDEN_DIR / "contract_v0_1_smoke.json").read_text(encoding="utf-8"))
