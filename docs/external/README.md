@@ -6,7 +6,8 @@
 
 | Инструмент | Статус | Версия / Ориентир | Карточка | Официальная документация |
 |---|---|---|---|---|
-| AWS Cedar | MVP (`P0`) | `cedar-policy` (Rust) | [aws-cedar.md](aws-cedar.md) | https://www.cedarpolicy.com |
+| AWS Cedar | MVP (`P0`) | `cedar-policy =4.16.0` (Rust) | [aws-cedar.md](aws-cedar.md) | https://www.cedarpolicy.com |
+| `sha2` + `hmac` + `subtle` + `zeroize` | MVP (`P0`) | `sha2 0.10.9` · `hmac 0.12.1` · `subtle 2.6.1` · `zeroize 1.9.2` | [rustcrypto-security.md](rustcrypto-security.md) | https://docs.rs/sha2 · https://docs.rs/hmac · https://docs.rs/subtle · https://docs.rs/zeroize |
 | `serde` + `serde_json` + `schemars` | MVP (`P0`) | `serde 1.0.x` + `schemars 1.2.x` (Draft 2020-12) | [serde-schemars.md](serde-schemars.md) | https://serde.rs · https://graham.cool/schemars |
 | `tokio` + `libc` (IPC runtime) | MVP (`P0`) | `tokio 1.x` (без `io-std`) + `libc 0.2.x` (Unix) | [tokio-libc.md](tokio-libc.md) | https://docs.rs/tokio · https://docs.rs/libc |
 | `iroh` P2P Mesh | MVP (`P0`) | `v1.7.x` (Rust) | [iroh.md](iroh.md) | https://www.iroh.computer |

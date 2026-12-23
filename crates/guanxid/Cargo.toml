@@ -8,9 +8,13 @@ description = "Guanxi Tier-0 TCB microkernel daemon (Cedar, Vault, Governor, Mes
 libc = "0.2"
 
 [dependencies]
+cedar-policy = "=4.16.0"
 guanxi-contract = { path = "../guanxi-contract" }
+hmac = "0.12"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled-sqlcipher-vendored-openssl"] }
 serde = "1.0"
 serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "signal", "sync", "time", "macros"] }
 zeroize = "1.8"
