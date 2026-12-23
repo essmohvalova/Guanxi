@@ -1,0 +1,895 @@
+{
+  "fixture_version": "epic32-ownership-draft-1",
+  "issue": 78,
+  "parent_epic": 32,
+  "status": "proposal_pending_joint_review_issue_35",
+  "contract_baseline": "0.9.0",
+  "baseline_commit": "9eabbbe2aa2dafc3f0244eabc3eac21b22c7cab5",
+  "reference_now_ms": 1797992500000,
+  "permission_revision_scope": "per_session_acl_with_independent_share_revision",
+  "notice": "All identifiers, paths, payloads, and hashes are strictly synthetic. Proposed fields are NOT frozen wire fields until joint review in #35.",
+  "sql_access_policy": {
+    "llm_agent_sql_access": false,
+    "plugin_sql_access": false,
+    "direct_dendrem_sql_to_executor": false,
+    "direct_duckdb_sql_to_executor": false,
+    "access_via": "guanxid_typed_rpc_only"
+  },
+  "entities": {
+    "users": [
+      {
+        "user_id": "usr-alice-001",
+        "display_name": "Alice (Synthetic Owner)",
+        "identity_binding": "local_os_owner"
+      },
+      {
+        "user_id": "usr-bob-002",
+        "display_name": "Bob (Synthetic Member Alpha)",
+        "identity_binding": "mesh_endpoint_bob_01"
+      },
+      {
+        "user_id": "usr-carol-003",
+        "display_name": "Carol (Synthetic Member Beta)",
+        "identity_binding": "mesh_endpoint_carol_01"
+      },
+      {
+        "user_id": "usr-dave-004",
+        "display_name": "Dave (Synthetic External Recipient)",
+        "identity_binding": "mesh_endpoint_dave_01"
+      }
+    ],
+    "profiles": [
+      {
+        "profile_id": "prof-alice-personal",
+        "owner_user_id": "usr-alice-001",
+        "label": "Personal",
+        "storage_isolation": "separate_sqlcipher_file",
+        "default_session_visibility": "personal",
+        "default_project_id": null,
+        "active_generation_id": "build-A",
+        "generation_epoch": 1
+      },
+      {
+        "profile_id": "prof-alice-work",
+        "owner_user_id": "usr-alice-001",
+        "label": "Work",
+        "storage_isolation": "separate_sqlcipher_file",
+        "default_session_visibility": "personal",
+        "default_project_id": null,
+        "active_generation_id": "build-A",
+        "generation_epoch": 1
+      }
+    ],
+    "devices": [
+      {
+        "device_id": "dev-alice-mac-01",
+        "owner_user_id": "usr-alice-001",
+        "profile_ids": ["prof-alice-personal", "prof-alice-work"],
+        "verification_state": "confirmed_separately",
+        "peer_endpoint_id": "peer-alice-mac-synth-01"
+      },
+      {
+        "device_id": "dev-alice-linux-02",
+        "owner_user_id": "usr-alice-001",
+        "profile_ids": ["prof-alice-work"],
+        "verification_state": "confirmed_separately",
+        "peer_endpoint_id": "peer-alice-linux-synth-02"
+      }
+    ],
+    "projects": [
+      {
+        "project_id": "proj-alpha-team",
+        "owner_user_id": "usr-alice-001",
+        "owner_profile_id": "prof-alice-work",
+        "name": "Alpha Team Review (Synthetic)",
+        "membership_revision": 2,
+        "allowed_roots": ["/synthetic/alice/projects/alpha"],
+        "rules": {
+          "rules_version": "rules-alpha-v3",
+          "rules_sha256": "1111111122222222333333334444444455555555666666667777777788888888",
+          "source_files": ["/synthetic/alice/projects/alpha/AGENTS.md"],
+          "can_expand_permissions": false
+        },
+        "memory_scope_id": "memscope-proj-alpha-team",
+        "artifact_scope_id": "artscope-proj-alpha-team",
+        "device_bindings": ["dev-alice-mac-01"],
+        "vault_scope": "owner_local_only",
+        "auto_grant_on_join": {
+          "local_folder": false,
+          "personal_notes": false,
+          "vault": false,
+          "compute_node": false
+        },
+        "context_loading": {
+          "on_task_start": [
+            "project_id",
+            "rules_version",
+            "rules_sha256",
+            "allowed_roots_refs",
+            "task_explicit_refs"
+          ],
+          "on_demand_with_provenance_check": [
+            "project_memory_confirmed",
+            "project_files_within_allowed_roots",
+            "project_artifacts_allowed_for_subject",
+            "project_agents_md_constraints"
+          ],
+          "requires_separate_grant": [
+            "local_folder_read_or_write",
+            "personal_notes_and_personal_memory",
+            "vault_secret_resolve",
+            "compute_node_execution",
+            "external_write_or_publish"
+          ]
+        }
+      },
+      {
+        "project_id": "proj-beta-client",
+        "owner_user_id": "usr-alice-001",
+        "owner_profile_id": "prof-alice-work",
+        "name": "Beta Client Brief (Synthetic)",
+        "membership_revision": 1,
+        "allowed_roots": ["/synthetic/alice/projects/beta"],
+        "rules": {
+          "rules_version": "rules-beta-v1",
+          "rules_sha256": "aaaaaaaa11111111bbbbbbbb22222222cccccccc33333333dddddddd44444444",
+          "source_files": ["/synthetic/alice/projects/beta/AGENTS.md"],
+          "can_expand_permissions": false
+        },
+        "memory_scope_id": "memscope-proj-beta-client",
+        "artifact_scope_id": "artscope-proj-beta-client",
+        "device_bindings": ["dev-alice-mac-01"],
+        "vault_scope": "owner_local_only",
+        "auto_grant_on_join": {
+          "local_folder": false,
+          "personal_notes": false,
+          "vault": false,
+          "compute_node": false
+        },
+        "context_loading": {
+          "on_task_start": [
+            "project_id",
+            "rules_version",
+            "rules_sha256",
+            "allowed_roots_refs",
+            "task_explicit_refs"
+          ],
+          "on_demand_with_provenance_check": [
+            "project_memory_confirmed",
+            "project_files_within_allowed_roots",
+            "project_artifacts_allowed_for_subject",
+            "project_agents_md_constraints"
+          ],
+          "requires_separate_grant": [
+            "local_folder_read_or_write",
+            "personal_notes_and_personal_memory",
+            "vault_secret_resolve",
+            "compute_node_execution",
+            "external_write_or_publish"
+          ]
+        }
+      }
+    ],
+    "memberships": [
+      {
+        "project_id": "proj-alpha-team",
+        "subject_id": "usr-alice-001",
+        "revision": 1,
+        "project_role": "owner",
+        "device_confirmed": true
+      },
+      {
+        "project_id": "proj-alpha-team",
+        "subject_id": "usr-bob-002",
+        "revision": 2,
+        "project_role": "member",
+        "device_confirmed": false
+      },
+      {
+        "project_id": "proj-beta-client",
+        "subject_id": "usr-alice-001",
+        "revision": 1,
+        "project_role": "owner",
+        "device_confirmed": true
+      },
+      {
+        "project_id": "proj-beta-client",
+        "subject_id": "usr-carol-003",
+        "revision": 1,
+        "project_role": "member",
+        "device_confirmed": false
+      }
+    ],
+    "sessions": [
+      {
+        "session_id": "sess-personal-S",
+        "owner_user_id": "usr-alice-001",
+        "profile_id": "prof-alice-personal",
+        "project_id": null,
+        "title": "Personal Draft Session S",
+        "initial_visibility": "personal",
+        "current_visibility": "personal",
+        "permission_revision": 1,
+        "created_at_ms": 1797990000000
+      },
+      {
+        "session_id": "sess-shared-alpha",
+        "owner_user_id": "usr-alice-001",
+        "profile_id": "prof-alice-work",
+        "project_id": "proj-alpha-team",
+        "title": "Alpha Release Verification",
+        "initial_visibility": "personal",
+        "current_visibility": "project_restricted",
+        "permission_revision": 2,
+        "created_at_ms": 1797991000000
+      }
+    ],
+    "messages": [
+      {
+        "message_id": "msg-01",
+        "session_id": "sess-personal-S",
+        "task_id": "task-A",
+        "author_subject_id": "usr-alice-001",
+        "author_agent_id": null,
+        "actor_role": "human",
+        "visibility": "personal",
+        "preview": "Compare synthetic notes A1 and A2",
+        "created_at_ms": 1797990010000
+      },
+      {
+        "message_id": "msg-02",
+        "session_id": "sess-personal-S",
+        "task_id": "task-A",
+        "author_subject_id": "usr-alice-001",
+        "author_agent_id": "agent-exec-02",
+        "actor_role": "executor",
+        "visibility": "personal",
+        "preview": "Comparison summary prepared",
+        "created_at_ms": 1797990050000
+      },
+      {
+        "message_id": "msg-03",
+        "session_id": "sess-personal-S",
+        "task_id": "task-B",
+        "author_subject_id": "usr-alice-001",
+        "author_agent_id": null,
+        "actor_role": "human",
+        "visibility": "personal",
+        "preview": "Draft synthetic letter independently of task A",
+        "created_at_ms": 1797990100000
+      },
+      {
+        "message_id": "msg-01",
+        "session_id": "sess-shared-alpha",
+        "task_id": "task-alpha-check",
+        "author_subject_id": "usr-alice-001",
+        "author_agent_id": null,
+        "actor_role": "human",
+        "visibility": "personal",
+        "preview": "Private owner note with local context reference",
+        "created_at_ms": 1797991010000
+      },
+      {
+        "message_id": "msg-02",
+        "session_id": "sess-shared-alpha",
+        "task_id": "task-alpha-check",
+        "author_subject_id": "usr-alice-001",
+        "author_agent_id": "agent-verifier-01",
+        "actor_role": "verifier",
+        "visibility": "personal",
+        "preview": "Verification check completed; summary stored in res-03",
+        "created_at_ms": 1797991090000
+      }
+    ],
+    "agents": [
+      {
+        "agent_id": "agent-planner-01",
+        "profile_id": "prof-alice-personal",
+        "actor_role": "planner",
+        "label": "Personal Planner #1"
+      },
+      {
+        "agent_id": "agent-exec-01",
+        "profile_id": "prof-alice-personal",
+        "actor_role": "executor",
+        "label": "Executor Instance #1"
+      },
+      {
+        "agent_id": "agent-exec-02",
+        "profile_id": "prof-alice-personal",
+        "actor_role": "executor",
+        "label": "Executor Instance #2 (Same Role, Distinct Identity)"
+      },
+      {
+        "agent_id": "agent-sub-01",
+        "profile_id": "prof-alice-personal",
+        "actor_role": "executor",
+        "parent_agent_id": "agent-exec-01",
+        "label": "Delegated Subagent #1"
+      },
+      {
+        "agent_id": "agent-verifier-01",
+        "profile_id": "prof-alice-work",
+        "actor_role": "verifier",
+        "label": "Alpha Release Verifier"
+      }
+    ],
+    "tasks": [
+      {
+        "task_id": "task-A",
+        "owner_user_id": "usr-alice-001",
+        "profile_id": "prof-alice-personal",
+        "project_id": null,
+        "session_id": "sess-personal-S",
+        "parent_task_id": null,
+        "goal": "Compare synthetic source materials",
+        "state": "completed",
+        "fencing_epoch": 2,
+        "project_attribution_status": "explicit_personal_no_project",
+        "budget": {
+          "max_usd_micros": 200000,
+          "max_tokens": 40000,
+          "max_wall_time_ms": 60000,
+          "max_steps": 12
+        },
+        "locality": "migratable",
+        "lease_scope": "LocalSingleNode",
+        "visibility": "personal"
+      },
+      {
+        "task_id": "task-A-sub",
+        "owner_user_id": "usr-alice-001",
+        "profile_id": "prof-alice-personal",
+        "project_id": null,
+        "session_id": "sess-personal-S",
+        "parent_task_id": "task-A",
+        "delegated_from_run_id": "run-01",
+        "assigned_agent_id": "agent-sub-01",
+        "goal": "Extract synthetic headings for task-A",
+        "state": "cancelled",
+        "fencing_epoch": 1,
+        "project_attribution_status": "explicit_personal_no_project",
+        "budget": {
+          "max_usd_micros": 50000,
+          "max_tokens": 10000,
+          "max_wall_time_ms": 15000,
+          "max_steps": 4
+        },
+        "locality": "local_bound",
+        "lease_scope": "LocalSingleNode",
+        "visibility": "delegated_to_child"
+      },
+      {
+        "task_id": "task-B",
+        "owner_user_id": "usr-alice-001",
+        "profile_id": "prof-alice-personal",
+        "project_id": null,
+        "session_id": "sess-personal-S",
+        "parent_task_id": null,
+        "goal": "Draft synthetic letter (independent from task-A)",
+        "state": "pending",
+        "fencing_epoch": 1,
+        "project_attribution_status": "explicit_personal_no_project",
+        "budget": {
+          "max_usd_micros": 100000,
+          "max_tokens": 20000,
+          "max_wall_time_ms": 30000,
+          "max_steps": 8
+        },
+        "locality": "migratable",
+        "lease_scope": "LocalSingleNode",
+        "visibility": "personal"
+      },
+      {
+        "task_id": "task-alpha-check",
+        "owner_user_id": "usr-alice-001",
+        "profile_id": "prof-alice-work",
+        "project_id": "proj-alpha-team",
+        "session_id": "sess-shared-alpha",
+        "parent_task_id": null,
+        "goal": "Run verification check for Alpha synthetic build",
+        "state": "completed",
+        "fencing_epoch": 1,
+        "project_attribution_status": "explicit_project",
+        "budget": {
+          "max_usd_micros": 150000,
+          "max_tokens": 30000,
+          "max_wall_time_ms": 45000,
+          "max_steps": 10
+        },
+        "locality": "local_bound",
+        "lease_scope": "LocalSingleNode",
+        "visibility": "personal"
+      },
+      {
+        "task_id": "task-legacy-unscoped",
+        "owner_user_id": "usr-alice-001",
+        "profile_id": "prof-alice-work",
+        "project_id": null,
+        "session_id": null,
+        "parent_task_id": null,
+        "goal": "Legacy v0.9 task imported without project attribution",
+        "state": "completed",
+        "fencing_epoch": 1,
+        "project_attribution_status": "unknown_legacy",
+        "budget": {
+          "max_usd_micros": 50000,
+          "max_tokens": 10000,
+          "max_wall_time_ms": 20000,
+          "max_steps": 5
+        },
+        "locality": "local_bound",
+        "lease_scope": "LocalSingleNode",
+        "visibility": "owner_quarantine"
+      }
+    ],
+    "runs": [
+      {
+        "run_id": "run-01",
+        "task_id": "task-A",
+        "profile_id": "prof-alice-personal",
+        "session_id": "sess-personal-S",
+        "agent_id": "agent-exec-01",
+        "actor_role": "executor",
+        "attempt": 1,
+        "fencing_epoch": 1,
+        "previous_run_id": null,
+        "device_id": "dev-alice-mac-01",
+        "status": "handed_off",
+        "started_at_ms": 1797990015000,
+        "ended_at_ms": 1797990030000
+      },
+      {
+        "run_id": "run-02",
+        "task_id": "task-A",
+        "profile_id": "prof-alice-personal",
+        "session_id": "sess-personal-S",
+        "agent_id": "agent-exec-02",
+        "actor_role": "executor",
+        "attempt": 2,
+        "fencing_epoch": 2,
+        "previous_run_id": "run-01",
+        "device_id": "dev-alice-mac-01",
+        "status": "completed",
+        "started_at_ms": 1797990031000,
+        "ended_at_ms": 1797990052000
+      },
+      {
+        "run_id": "run-03",
+        "task_id": "task-alpha-check",
+        "profile_id": "prof-alice-work",
+        "session_id": "sess-shared-alpha",
+        "agent_id": "agent-verifier-01",
+        "actor_role": "verifier",
+        "attempt": 1,
+        "fencing_epoch": 1,
+        "previous_run_id": null,
+        "device_id": "dev-alice-mac-01",
+        "status": "completed",
+        "started_at_ms": 1797991020000,
+        "ended_at_ms": 1797991085000
+      }
+    ],
+    "tool_calls": [
+      {
+        "call_id": "call-01",
+        "run_id": "run-01",
+        "operation_key": "op-alice-personal-call-01",
+        "capability_id": "synth.doc.read",
+        "args_visibility": "owner_only",
+        "args_summary": "synthetic_args_redacted_for_shared_views",
+        "args_payload_fields": ["path", "range"],
+        "taint_level": "clean_user_intent"
+      },
+      {
+        "call_id": "call-02",
+        "run_id": "run-02",
+        "operation_key": "op-alice-personal-call-02",
+        "capability_id": "synth.doc.compare",
+        "args_visibility": "owner_only",
+        "args_summary": "synthetic_compare_inputs_redacted",
+        "args_payload_fields": ["left_doc_ref", "right_doc_ref"],
+        "taint_level": "clean_user_intent"
+      },
+      {
+        "call_id": "call-03",
+        "run_id": "run-03",
+        "operation_key": "op-alice-work-call-03",
+        "capability_id": "synth.check.verify_bundle",
+        "args_visibility": "owner_only",
+        "args_summary": "contains private local path and env selector",
+        "args_payload_fields": ["local_folder", "profile_selector", "vault_ref"],
+        "taint_level": "clean_user_intent"
+      }
+    ],
+    "tool_results": [
+      {
+        "result_id": "res-01",
+        "call_id": "call-01",
+        "run_id": "run-01",
+        "data_version": 1,
+        "source_visibility": "personal",
+        "outcome": "pass",
+        "summary": "Read synthetic material A1",
+        "llm_inject_policy": "owner_grant_required"
+      },
+      {
+        "result_id": "res-02",
+        "call_id": "call-02",
+        "run_id": "run-02",
+        "data_version": 1,
+        "source_visibility": "personal",
+        "outcome": "pass",
+        "summary": "Comparison table produced (2 diffs)",
+        "llm_inject_policy": "owner_grant_required"
+      },
+      {
+        "result_id": "res-03",
+        "call_id": "call-03",
+        "run_id": "run-03",
+        "data_version": 1,
+        "source_visibility": "personal",
+        "result_ref": "result://usr-alice-001/prof-alice-work/task-alpha-check/run-03/call-03/res-03",
+        "result_ref_scope": "internal_never_in_share_card",
+        "outcome": "pass",
+        "summary": "All 12 synthetic checks passed",
+        "checks_passed": ["schema_ok", "lint_ok", "policy_ok"],
+        "checks_failed": [],
+        "stderr_raw": "synthetic stderr referencing /synthetic/alice/private-notes",
+        "llm_inject_policy": "separate_grant_required"
+      }
+    ],
+    "artifacts": [
+      {
+        "artifact_id": "art-alpha-report-v1",
+        "owner_user_id": "usr-alice-001",
+        "profile_id": "prof-alice-work",
+        "project_id": "proj-alpha-team",
+        "source_session_id": "sess-shared-alpha",
+        "source_task_id": "task-alpha-check",
+        "source_run_id": "run-03",
+        "source_call_id": "call-03",
+        "source_result_id": "res-03",
+        "data_version": 1,
+        "source_visibility": "personal",
+        "summary": "Sanitized Alpha verification report",
+        "sha256": "9999999900000000aaaabbbbccccddddeeeeffff1234567890abcdef12345678"
+      }
+    ],
+    "memory_entries": [
+      {
+        "memory_id": "mem-personal-01",
+        "owner_user_id": "usr-alice-001",
+        "profile_id": "prof-alice-personal",
+        "project_id": null,
+        "session_id": "sess-personal-S",
+        "tier": "T2_CONFIRMED",
+        "decay_class": "semantic",
+        "source_task_id": "task-A",
+        "source_run_id": "run-02",
+        "visibility": "personal",
+        "visible_in_prompt": true,
+        "auto_shared_with_projects": false
+      },
+      {
+        "memory_id": "mem-alpha-proposed-02",
+        "owner_user_id": "usr-alice-001",
+        "profile_id": "prof-alice-work",
+        "project_id": "proj-alpha-team",
+        "session_id": "sess-shared-alpha",
+        "tier": "T2_PROPOSED",
+        "decay_class": "episodic",
+        "source_task_id": "task-alpha-check",
+        "source_run_id": "run-03",
+        "visibility": "owner_quarantine",
+        "visible_in_prompt": false,
+        "auto_shared_with_projects": false
+      }
+    ],
+    "share_objects": [
+      {
+        "share_id": "share-bob-result-01",
+        "owner_user_id": "usr-alice-001",
+        "owner_profile_id": "prof-alice-work",
+        "source_visibility": "personal",
+        "source_ref": {
+          "kind": "tool_result",
+          "project_id": "proj-alpha-team",
+          "session_id": "sess-shared-alpha",
+          "task_id": "task-alpha-check",
+          "run_id": "run-03",
+          "call_id": "call-03",
+          "result_id": "res-03"
+        },
+        "recipient_subject_id": "usr-bob-002",
+        "mode": "static_sanitized_snapshot",
+        "allowed_fields": [
+          "result_id",
+          "outcome",
+          "summary",
+          "checks_passed",
+          "checks_failed",
+          "data_version"
+        ],
+        "denied_fields": [
+          "tool_args",
+          "other_messages",
+          "personal_files",
+          "hidden_counts",
+          "stderr_raw",
+          "result_ref",
+          "source_session_permission_revision",
+          "permission_revision",
+          "owner_user_id",
+          "owner_profile_id",
+          "source_visibility",
+          "source_ref"
+        ],
+        "allow_llm_inject": false,
+        "allow_forward": false,
+        "allow_export": false,
+        "data_version": 1,
+        "source_session_permission_revision": 2,
+        "permission_revision": 1,
+        "expires_at_ms": 1798000000000,
+        "revoked_at_ms": null,
+        "revocation_reason": null
+      },
+      {
+        "share_id": "share-dave-snapshot-02",
+        "owner_user_id": "usr-alice-001",
+        "owner_profile_id": "prof-alice-work",
+        "source_visibility": "personal",
+        "source_ref": {
+          "kind": "artifact",
+          "project_id": "proj-alpha-team",
+          "artifact_id": "art-alpha-report-v1",
+          "source_result_id": "res-03"
+        },
+        "recipient_subject_id": "usr-dave-004",
+        "mode": "static_sanitized_snapshot",
+        "allowed_fields": [
+          "artifact_id",
+          "summary",
+          "sha256",
+          "data_version"
+        ],
+        "denied_fields": [
+          "tool_args",
+          "other_messages",
+          "personal_files",
+          "hidden_counts",
+          "source_session_id",
+          "source_session_permission_revision",
+          "permission_revision",
+          "owner_user_id",
+          "owner_profile_id",
+          "source_visibility",
+          "source_ref"
+        ],
+        "allow_llm_inject": false,
+        "allow_forward": false,
+        "allow_export": false,
+        "data_version": 1,
+        "source_session_permission_revision": 2,
+        "permission_revision": 1,
+        "expires_at_ms": 1798000000000,
+        "revoked_at_ms": null,
+        "revocation_reason": null
+      },
+      {
+        "share_id": "share-bob-expired-03",
+        "owner_user_id": "usr-alice-001",
+        "owner_profile_id": "prof-alice-work",
+        "source_visibility": "personal",
+        "source_ref": {
+          "kind": "tool_result",
+          "project_id": "proj-alpha-team",
+          "session_id": "sess-shared-alpha",
+          "task_id": "task-alpha-check",
+          "run_id": "run-03",
+          "call_id": "call-03",
+          "result_id": "res-03"
+        },
+        "recipient_subject_id": "usr-bob-002",
+        "mode": "static_sanitized_snapshot",
+        "allowed_fields": [
+          "result_id",
+          "outcome",
+          "data_version"
+        ],
+        "denied_fields": [
+          "tool_args",
+          "other_messages",
+          "personal_files",
+          "hidden_counts",
+          "stderr_raw",
+          "result_ref",
+          "source_session_permission_revision",
+          "permission_revision",
+          "owner_user_id",
+          "owner_profile_id",
+          "source_visibility",
+          "source_ref"
+        ],
+        "allow_llm_inject": false,
+        "allow_forward": false,
+        "allow_export": false,
+        "data_version": 1,
+        "source_session_permission_revision": 1,
+        "permission_revision": 1,
+        "expires_at_ms": 1797991800000,
+        "revoked_at_ms": null,
+        "revocation_reason": null
+      },
+      {
+        "share_id": "share-bob-old-revoked-04",
+        "owner_user_id": "usr-alice-001",
+        "owner_profile_id": "prof-alice-work",
+        "source_visibility": "personal",
+        "source_ref": {
+          "kind": "artifact",
+          "project_id": "proj-alpha-team",
+          "artifact_id": "art-alpha-report-v1",
+          "source_result_id": "res-03"
+        },
+        "recipient_subject_id": "usr-bob-002",
+        "mode": "static_sanitized_snapshot",
+        "allowed_fields": [
+          "artifact_id",
+          "summary",
+          "data_version"
+        ],
+        "denied_fields": [
+          "tool_args",
+          "other_messages",
+          "personal_files",
+          "hidden_counts",
+          "source_session_id",
+          "source_session_permission_revision",
+          "permission_revision",
+          "owner_user_id",
+          "owner_profile_id",
+          "source_visibility",
+          "source_ref"
+        ],
+        "allow_llm_inject": false,
+        "allow_forward": false,
+        "allow_export": false,
+        "data_version": 1,
+        "source_session_permission_revision": 2,
+        "permission_revision": 3,
+        "expires_at_ms": 1798000000000,
+        "revoked_at_ms": 1797991500000,
+        "revocation_reason": "superseded_by_narrower_share"
+      }
+    ],
+    "quota_ledger_entries": [
+      {
+        "entry_id": "q-synth-01",
+        "owner_user_id": "usr-alice-001",
+        "profile_id": "prof-alice-work",
+        "project_id": "proj-alpha-team",
+        "peer_endpoint_id": "peer-alice-mac-synth-01",
+        "task_id": "task-alpha-check",
+        "state": "settled",
+        "tokens_reserved": 30000,
+        "tokens_settled": 12000,
+        "usd_micros": 45000,
+        "updated_at_ms": 1797991085000
+      }
+    ]
+  },
+  "cross_node_keys": [
+    {
+      "entity_kind": "task",
+      "owner_user_id": "usr-alice-001",
+      "profile_id": "prof-alice-personal",
+      "current_project_id": null,
+      "local_id": "task-A",
+      "segments": [
+        "gx1",
+        "usr-alice-001",
+        "prof-alice-personal",
+        "task",
+        "task-A"
+      ],
+      "key": "gx1:usr-alice-001:prof-alice-personal:task:task-A"
+    },
+    {
+      "entity_kind": "tool_result",
+      "owner_user_id": "usr-alice-001",
+      "profile_id": "prof-alice-work",
+      "current_project_id": "proj-alpha-team",
+      "task_id": "task-alpha-check",
+      "run_id": "run-03",
+      "call_id": "call-03",
+      "local_id": "res-03",
+      "segments": [
+        "gx1",
+        "usr-alice-001",
+        "prof-alice-work",
+        "result",
+        "task-alpha-check",
+        "run-03",
+        "call-03",
+        "res-03"
+      ],
+      "key": "gx1:usr-alice-001:prof-alice-work:result:task-alpha-check:run-03:call-03:res-03"
+    },
+    {
+      "entity_kind": "quota_ledger_entry",
+      "owner_user_id": "usr-alice-001",
+      "profile_id": "prof-alice-work",
+      "current_project_id": "proj-alpha-team",
+      "local_id": "q-synth-01",
+      "segments": [
+        "gx1",
+        "usr-alice-001",
+        "prof-alice-work",
+        "quota",
+        "q-synth-01"
+      ],
+      "key": "gx1:usr-alice-001:prof-alice-work:quota:q-synth-01"
+    }
+  ],
+  "first_launch_walkthrough": [
+    {
+      "step": 1,
+      "action": "create_empty_session",
+      "session_id": "sess-personal-S",
+      "project_id": null,
+      "visibility": "personal",
+      "permission_revision": 1,
+      "tasks_count": 0,
+      "messages_count": 0,
+      "notes": "No hidden default project is created."
+    },
+    {
+      "step": 2,
+      "action": "create_task_A",
+      "session_id": "sess-personal-S",
+      "task_id": "task-A",
+      "parent_task_id": null,
+      "runs_created": ["run-01", "run-02"],
+      "notes": "Executor handoff from agent-exec-01 to agent-exec-02 creates run-02 while keeping task-A."
+    },
+    {
+      "step": 3,
+      "action": "create_independent_task_B",
+      "session_id": "sess-personal-S",
+      "task_id": "task-B",
+      "parent_task_id": null,
+      "runs_created": [],
+      "notes": "Independent root task in S; NOT a child of task-A, and parent_task_id is NOT sess-personal-S."
+    },
+    {
+      "step": 4,
+      "action": "reopen_session_no_restart",
+      "session_id": "sess-personal-S",
+      "visible_tasks": ["task-A", "task-B"],
+      "new_runs_started": 0,
+      "effects_replayed": 0,
+      "notes": "Reopening S returns allowed history without restarting task-A or task-B."
+    },
+    {
+      "step": 5,
+      "action": "cross_profile_transfer_requires_copy_no_history_leak",
+      "session_id": "sess-personal-S",
+      "source_profile_id": "prof-alice-personal",
+      "from_project_id": null,
+      "to_project_id": "proj-alpha-team",
+      "target_profile_id": "prof-alice-work",
+      "cross_profile_in_place_move_allowed": false,
+      "profiles_merged": false,
+      "new_session_id_required": true,
+      "same_profile_in_place_rule": "allowed_only_when_session_profile_equals_project_owner_profile",
+      "source_permission_revision_unchanged": 1,
+      "target_permission_revision_on_copy": 1,
+      "old_history_source_visibility": "personal",
+      "old_history_visible_to_project_members": false,
+      "explicit_share_required_for_old_records": true,
+      "notes": "In-place move across prof-alice-personal and prof-alice-work is forbidden (separate SQLCipher files). Copying to proj-alpha-team requires a new session_id in prof-alice-work; personal history stays private unless explicitly shared."
+    }
+  ]
+}
