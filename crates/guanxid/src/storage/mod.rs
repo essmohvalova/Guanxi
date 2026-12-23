@@ -26,6 +26,7 @@
 
 mod allocator;
 pub mod atomic;
+pub mod dispatch;
 mod guard;
 mod key;
 mod writer;
