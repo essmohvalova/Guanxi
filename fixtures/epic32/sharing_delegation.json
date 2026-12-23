@@ -1,0 +1,201 @@
+{
+  "meta": {
+    "contract_version": "0.9.0",
+    "issue": 95,
+    "priority": "P1",
+    "status": "design_fixture_synthetic",
+    "proposal_target": "issue_35_additive_n_minus_1",
+    "notes": "Additional P1 scope; does not block P0 acceptance. Sequential permutation check is a logical counterexample, not a network failure probability."
+  },
+  "topologies": [
+    {"id": "orch_to_orch_same_node", "source": "orchestrator_a", "target": "orchestrator_b", "same_node": true, "bilateral_auth_required": true},
+    {"id": "orch_to_orch_cross_node", "source": "orchestrator_a", "target": "orchestrator_b", "same_node": false, "bilateral_auth_required": true},
+    {"id": "sub_to_neighbor_orch_same_node", "source": "subagent_a1", "target": "orchestrator_b", "same_node": true, "bilateral_auth_required": true},
+    {"id": "sub_to_neighbor_orch_cross_node", "source": "subagent_a1", "target": "orchestrator_b", "same_node": false, "bilateral_auth_required": true},
+    {"id": "sub_to_sub_same_node", "source": "subagent_a1", "target": "subagent_b1", "same_node": true, "bilateral_auth_required": true},
+    {"id": "sub_to_sub_cross_node", "source": "subagent_a1", "target": "subagent_b1", "same_node": false, "bilateral_auth_required": true}
+  ],
+  "message_kinds": [
+    {"kind": "notification", "expects_substantive_reply": false, "keeps_task_ownership": true},
+    {"kind": "question", "expects_substantive_reply": true, "keeps_task_ownership": true},
+    {"kind": "assignment", "expects_substantive_reply": true, "creates_independent_task": true},
+    {"kind": "clarification", "expects_substantive_reply": true, "keeps_task_ownership": true},
+    {"kind": "progress", "expects_substantive_reply": false, "keeps_task_ownership": true},
+    {"kind": "result", "expects_substantive_reply": false, "closes_assignment_atomically": true},
+    {"kind": "execution_handoff", "same_task_id": true, "new_fencing_epoch": true, "distinct_from_assignment": true}
+  ],
+  "audit_roles": {
+    "initiator": "orch-a",
+    "responsible": "orch-b",
+    "executor": "worker-c",
+    "verifier": "orch-b",
+    "forwarder": "orch-b",
+    "payer": "profile-a-budget",
+    "hidden_participants_visible_to_outsider": false
+  },
+  "permutation_model": {
+    "events": ["delegate_c", "reply_b", "reply_c", "retry_c", "timeout", "revoke"],
+    "total_permutations": 720,
+    "initial_responder": "B",
+    "initial_route_revision": 1,
+    "delegated_responder": "C",
+    "delegated_route_revision": 2,
+    "shared_c_message_id": "msg-c",
+    "key_check_order": "check_open_and_route_before_consuming_key",
+    "expected_counts_0_1_2": {
+      "dedup_only_msg_id": [464, 236, 20],
+      "atomic_close_on_reply": [464, 256, 0]
+    },
+    "pre_delegation_sequence": ["reply_c", "delegate_c", "retry_c"],
+    "pre_delegation_expected_results": {
+      "check_before_consume": 1,
+      "consume_before_check_bug": 0
+    },
+    "max_resume_events_atomic": 1
+  },
+  "direct_reply_grant": {
+    "grant_id": "drg-95-001",
+    "assignment_id": "asgn-95-001",
+    "purpose": "deliver_verified_table_report_to_orch_a",
+    "from_actor": "worker-c",
+    "from_agent_id": "agent-worker-c-01",
+    "from_run_id": "run-95-c-01",
+    "to_recipient": "orch-a",
+    "responsible_actor": "orch-b",
+    "route_revision": 2,
+    "result_kind": "verified_table_report",
+    "expires_at": "2026-12-22T18:00:00Z",
+    "old_copy_revoked_in_epoch": 4,
+    "current_revocation_epoch": 5,
+    "approved_by": ["orch-a", "orch-b"],
+    "revoked": false,
+    "deleted": false,
+    "one_shot": true,
+    "can_continue_dialogue": false,
+    "can_reroute": false,
+    "can_read_recipient_session": false
+  },
+  "mandatory_verification_case": {
+    "assignment_id": "asgn-95-002",
+    "requires_verifier_b": true,
+    "direct_reply_allowed": false,
+    "required_path": ["worker-c", "orch-b", "orch-a"]
+  },
+  "aba_route_case": {
+    "assignment_id": "asgn-95-003",
+    "transitions": [
+      {"route_revision": 1, "responder": "A"},
+      {"route_revision": 2, "responder": "B"},
+      {"route_revision": 3, "responder": "A"}
+    ],
+    "late_reply": {"responder": "A", "route_revision": 1, "message_id": "msg-a-old"},
+    "expected_accepted": false,
+    "expected_reason": "stale_route_revision"
+  },
+  "cycle_cases": [
+    {
+      "id": "cycle_a_b_c_a_fresh_ids",
+      "hops": ["A", "B", "C", "A"],
+      "fresh_message_ids": true,
+      "chain_root_id": "root-95-cycle",
+      "max_hops": 3,
+      "expected_stopped": true,
+      "expected_reason": "cycle_detected_or_hop_limit"
+    },
+    {
+      "id": "mutual_wait_a_b",
+      "wait_edges": [["A", "B"], ["B", "A"]],
+      "max_wait_ms": 30000,
+      "expected_stopped": true,
+      "expected_reason": "mutual_wait_deadlock_stop"
+    }
+  ],
+  "receipt_crash_case": {
+    "operation_key": "op-95-assign-1",
+    "params_schema_version": 1,
+    "mutated_params_schema_version": 2,
+    "receipt_ttl_seconds": 86400,
+    "max_receipt_ttl_seconds": 86400,
+    "missing_receipt_detection": "is_retry_or_trusted_key_binding_or_retention_floor",
+    "trusted_key_binding": "server_immutable_creation_time_and_payload_fingerprint_survive_receipt_eviction",
+    "client_timestamp_authoritative": false,
+    "initial_rpc_id": 10,
+    "retry_same_op_new_rpc_id": 11,
+    "distinct_op_key_same_rpc_id": "op-95-assign-2",
+    "normalized_payload": {"assignment_id": "asgn-95-001", "target": "orch-b", "budget_micros": 50000},
+    "mutated_payload": {"assignment_id": "asgn-95-001", "target": "orch-b", "budget_micros": 99000},
+    "rpc_id_is_idempotency_key": false,
+    "expected_after_crash_retry": {
+      "same_key_same_payload_same_rights": {"status": "accepted_cached", "executions": 1, "debits": 1},
+      "same_key_mutated_payload": {"status": "conflict", "executions": 1, "debits": 1},
+      "same_key_changed_params_schema_version": {"status": "conflict", "executions": 1, "debits": 1},
+      "different_key_same_rpc_id": {"status": "distinct_operation", "executions": 2, "debits": 2},
+      "same_key_revoked_caller": {"status": "denied_redacted", "leaks_secret": false},
+      "expired_or_missing_receipt": {
+        "status": "unknown_outcome",
+        "proves_no_effect": false,
+        "missing_now_fails_closed": true,
+        "consent_state_if_missing": "unknown",
+        "reserve_held": true,
+        "auto_retry": false,
+        "evicted_key_fresh_client_timestamp_and_is_retry_false": {
+          "status": "unknown_outcome",
+          "consent_state": "unknown",
+          "reserve_held": true,
+          "re_executes": false
+        },
+        "evicted_key_changed_payload": {
+          "status": "conflict",
+          "re_executes": false
+        },
+        "evicted_key_changed_params_schema_version": {
+          "status": "conflict",
+          "re_executes": false
+        },
+        "evicted_binding_stores_only_fingerprint": true,
+        "allowed_ui_actions": ["reconcile_status", "view_audit_record"]
+      },
+      "late_confirm_after_revoke": {
+        "status": "denied_redacted",
+        "settled": true,
+        "debits": 1,
+        "settlements": 1,
+        "reserve_held": false,
+        "authority_restored": false,
+        "returns_result": false,
+        "duplicate_confirm_extra_debits": 0,
+        "duplicate_confirm_extra_settlements": 0,
+        "unauthorized_projection_identical_known_missing": true,
+        "public_projection_forbidden_fields": ["settled", "reserve_held", "authority_restored"],
+        "unauthorized_request_confirms_effect": false,
+        "trusted_reconcile_settles_once": true,
+        "trusted_confirmation_requires_explicit_flag": true,
+        "caller_authorized_is_not_trusted_confirmation": true,
+        "unconfirmed_authorized_call_changes_state": false
+      },
+      "authorized_retry_after_late_confirm": {
+        "status": "settled",
+        "settled": true,
+        "reserve_held": false,
+        "not_accepted_cached_with_null": true
+      },
+      "uncertain_external_spend": {
+        "status": "unknown_outcome",
+        "reserve_held": true,
+        "auto_retry": false,
+        "allowed_ui_actions": ["reconcile_status", "view_audit_record"],
+        "required_contract_fields": [
+          "status",
+          "assignment_id",
+          "operation_key",
+          "delivery_state",
+          "consent_state",
+          "result_state",
+          "reserve_held",
+          "reconcile_hint",
+          "allowed_user_actions"
+        ]
+      }
+    }
+  }
+}
