@@ -1,5 +1,6 @@
 fixtures/schema/*.json text eol=lf
 fixtures/golden/*.json text eol=lf
+fixtures/epic32/*.json text eol=lf
 packages/contract-ts/src/index.ts text eol=lf
 crates/guanxi-contract/src/vault_ipc/idna_tables_data.rs text eol=lf
 *.sh text eol=lf
