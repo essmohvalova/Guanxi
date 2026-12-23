@@ -18,7 +18,9 @@ use super::audit::{
     AuditSink, FaultRecordInput, PolicyAuditEvent, PolicyErrorClass, PolicyOutcomeCode,
 };
 use super::bundle::{build_entity_uid, classify_context_json_error, merge_entity_json_arrays};
-use super::store::{is_id_revoked, PolicyStore, SnapshotError, MAX_REVOCATION_ID_LEN};
+use super::store::{
+    is_id_revoked, PolicySnapshot, PolicyStore, SnapshotError, MAX_REVOCATION_ID_LEN,
+};
 
 /// Keys reserved for canonical contract fields — untrusted `extra_context` may never override them.
 const PROTECTED_CONTEXT_KEYS: &[&str] = &[
@@ -223,6 +225,18 @@ pub struct CedarAuthorizer {
     authorizer: Authorizer,
 }
 
+/// Separated monotonic evaluation stage timings (nanoseconds) captured inside [`CedarAuthorizer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct EvalTimings {
+    pub(crate) prep_ns: u64,
+    pub(crate) cedar_ns: u64,
+    pub(crate) post_fence_ns: u64,
+}
+
+pub(crate) fn elapsed_ns(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
 impl CedarAuthorizer {
     pub fn new(store: Arc<PolicyStore>, audit_sink: Arc<dyn AuditSink>) -> Self {
         Self {
@@ -230,6 +244,52 @@ impl CedarAuthorizer {
             audit_sink,
             authorizer: Authorizer::new(),
         }
+    }
+
+    pub(crate) fn active_snapshot(&self, now_ms: u64) -> Result<PolicySnapshot, SnapshotError> {
+        self.store.active_snapshot(now_ms)
+    }
+
+    pub(crate) fn active_snapshot_for_scope(
+        &self,
+        scope: &str,
+        now_ms: u64,
+    ) -> Result<PolicySnapshot, SnapshotError> {
+        self.store.active_snapshot_for_scope(scope, now_ms)
+    }
+
+    pub(crate) fn current_revocation_epoch(&self) -> u64 {
+        self.store
+            .revocation_state()
+            .map(|r| r.revocation_epoch)
+            .unwrap_or(0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_external_fault(
+        &self,
+        started: Instant,
+        bundle_version: Option<&str>,
+        generation: Option<u64>,
+        revocation_epoch: u64,
+        error_class: PolicyErrorClass,
+        action_label: &str,
+        scope_label: &str,
+    ) -> AuthorizationOutcome {
+        self.emit_fault(
+            started,
+            bundle_version,
+            generation,
+            None,
+            revocation_epoch,
+            error_class,
+            action_label,
+            scope_label,
+            None,
+            None,
+            0,
+            false,
+        )
     }
 
     /// Evaluates `req` at `now_ms`, using the single unified Cedar response conversion path.
@@ -250,15 +310,39 @@ impl CedarAuthorizer {
         C: Fn() -> u64,
         H: FnOnce(),
     {
+        self.evaluate_with_hook_timed(req, now_fn, after_cedar_hook)
+            .0
+    }
+
+    pub(crate) fn evaluate_with_hook_timed<C, H>(
+        &self,
+        req: &PolicyEvalRequest,
+        now_fn: C,
+        after_cedar_hook: H,
+    ) -> (AuthorizationOutcome, EvalTimings)
+    where
+        C: Fn() -> u64,
+        H: FnOnce(),
+    {
         let started = Instant::now();
         let start_now_ms = now_fn();
         let fallback_action = action_class_str(req.envelope.action_class);
         let pre_snap_scope = "unknown_scope";
+        let pre_fault = |out: AuthorizationOutcome| {
+            (
+                out,
+                EvalTimings {
+                    prep_ns: elapsed_ns(started),
+                    cedar_ns: 0,
+                    post_fence_ns: 0,
+                },
+            )
+        };
 
         // 0. If an external effect may already have started, require reconciliation before any
         //    re-execution — regardless of FullAccess, model vote, or human approval.
         if req.effect_state == EffectState::PossiblySent {
-            return self.emit_fault(
+            return pre_fault(self.emit_fault(
                 started,
                 None,
                 None,
@@ -271,12 +355,12 @@ impl CedarAuthorizer {
                 None,
                 0,
                 true,
-            );
+            ));
         }
 
         // 1. Deadline check before starting authorization.
         if req.deadline_ms.is_some_and(|d| start_now_ms >= d) {
-            return self.emit_fault(
+            return pre_fault(self.emit_fault(
                 started,
                 None,
                 None,
@@ -289,7 +373,7 @@ impl CedarAuthorizer {
                 None,
                 0,
                 false,
-            );
+            ));
         }
 
         // 2. Acquire active immutable snapshot (lock released immediately).
@@ -302,7 +386,7 @@ impl CedarAuthorizer {
                     .revocation_state()
                     .map(|r| r.revocation_epoch)
                     .unwrap_or(0);
-                return self.emit_fault(
+                return pre_fault(self.emit_fault(
                     started,
                     None,
                     None,
@@ -315,7 +399,7 @@ impl CedarAuthorizer {
                     None,
                     0,
                     false,
-                );
+                ));
             }
         };
 
@@ -337,7 +421,7 @@ impl CedarAuthorizer {
         };
 
         if is_id_revoked(&snap.revocations.revoked_scopes, &req.scope) {
-            return self.emit_fault(
+            return pre_fault(self.emit_fault(
                 started,
                 Some(bundle_ver),
                 Some(gen_num),
@@ -350,10 +434,10 @@ impl CedarAuthorizer {
                 None,
                 0,
                 false,
-            );
+            ));
         }
         if !gen.scopes.contains(&req.scope) {
-            return self.emit_fault(
+            return pre_fault(self.emit_fault(
                 started,
                 Some(bundle_ver),
                 Some(gen_num),
@@ -366,12 +450,12 @@ impl CedarAuthorizer {
                 None,
                 0,
                 false,
-            );
+            ));
         }
 
         // Reject envelope/request action mismatch before revocation checks or Cedar evaluation.
         if req.envelope.action_id != req.action_id {
-            return self.emit_fault(
+            return pre_fault(self.emit_fault(
                 started,
                 Some(bundle_ver),
                 Some(gen_num),
@@ -384,7 +468,7 @@ impl CedarAuthorizer {
                 None,
                 0,
                 false,
-            );
+            ));
         }
 
         // 3. Expected generation pin check.
@@ -392,7 +476,7 @@ impl CedarAuthorizer {
             .expected_generation
             .is_some_and(|expected| expected != gen_num)
         {
-            return self.emit_fault(
+            return pre_fault(self.emit_fault(
                 started,
                 Some(bundle_ver),
                 Some(gen_num),
@@ -405,7 +489,7 @@ impl CedarAuthorizer {
                 None,
                 0,
                 false,
-            );
+            ));
         }
 
         // 4. Pre-evaluation revocation fence (bundle, scope, grant, peer, action).
@@ -416,7 +500,7 @@ impl CedarAuthorizer {
             req.envelope.context.peer_id.as_deref(),
             req.action_id.as_str(),
         ) {
-            return self.emit_fault(
+            return pre_fault(self.emit_fault(
                 started,
                 Some(bundle_ver),
                 Some(gen_num),
@@ -429,7 +513,7 @@ impl CedarAuthorizer {
                 None,
                 0,
                 false,
-            );
+            ));
         }
 
         // Reject unnormalized, control-containing, empty, or oversized grant/peer IDs after the
@@ -447,7 +531,7 @@ impl CedarAuthorizer {
                 .as_deref()
                 .is_some_and(|p| !is_clean_identifier(p, MAX_REVOCATION_ID_LEN))
         {
-            return self.emit_fault(
+            return pre_fault(self.emit_fault(
                 started,
                 Some(bundle_ver),
                 Some(gen_num),
@@ -460,12 +544,12 @@ impl CedarAuthorizer {
                 None,
                 0,
                 false,
-            );
+            ));
         }
 
         // 5. Mandatory facts check (effective_taint() + N-1 gap + required_context_fields).
         if !req.taint_fact_present {
-            return self.emit_fault(
+            return pre_fault(self.emit_fault(
                 started,
                 Some(bundle_ver),
                 Some(gen_num),
@@ -478,11 +562,11 @@ impl CedarAuthorizer {
                 None,
                 0,
                 false,
-            );
+            ));
         }
         for key in req.extra_context.keys() {
             if PROTECTED_CONTEXT_KEYS.contains(&key.as_str()) {
-                return self.emit_fault(
+                return pre_fault(self.emit_fault(
                     started,
                     Some(bundle_ver),
                     Some(gen_num),
@@ -495,12 +579,12 @@ impl CedarAuthorizer {
                     None,
                     0,
                     false,
-                );
+                ));
             }
         }
         for field in &gen.required_context_fields {
             if !has_required_context_fact(req, field) {
-                return self.emit_fault(
+                return pre_fault(self.emit_fault(
                     started,
                     Some(bundle_ver),
                     Some(gen_num),
@@ -513,7 +597,7 @@ impl CedarAuthorizer {
                     None,
                     0,
                     false,
-                );
+                ));
             }
         }
 
@@ -523,7 +607,7 @@ impl CedarAuthorizer {
             build_entity_uid(&req.action_type, &req.action_id),
             build_entity_uid(&req.resource_type, &req.resource_id),
         ) else {
-            return self.emit_fault(
+            return pre_fault(self.emit_fault(
                 started,
                 Some(bundle_ver),
                 Some(gen_num),
@@ -536,7 +620,7 @@ impl CedarAuthorizer {
                 None,
                 0,
                 false,
-            );
+            ));
         };
 
         let ctx_json = build_cedar_context_json(req);
@@ -550,7 +634,7 @@ impl CedarAuthorizer {
                     &req.action_id,
                     &ctx_json,
                 );
-                return self.emit_fault(
+                return pre_fault(self.emit_fault(
                     started,
                     Some(bundle_ver),
                     Some(gen_num),
@@ -563,7 +647,7 @@ impl CedarAuthorizer {
                     None,
                     0,
                     false,
-                );
+                ));
             }
         };
 
@@ -574,7 +658,7 @@ impl CedarAuthorizer {
                 match merged.and_then(|m| Entities::from_json_value(m, Some(&gen.schema)).ok()) {
                     Some(e) => e,
                     None => {
-                        return self.emit_fault(
+                        return pre_fault(self.emit_fault(
                             started,
                             Some(bundle_ver),
                             Some(gen_num),
@@ -587,7 +671,7 @@ impl CedarAuthorizer {
                             None,
                             0,
                             false,
-                        );
+                        ));
                     }
                 }
             }
@@ -604,7 +688,7 @@ impl CedarAuthorizer {
                         &req.action_id,
                         &ctx_json,
                     );
-                    return self.emit_fault(
+                    return pre_fault(self.emit_fault(
                         started,
                         Some(bundle_ver),
                         Some(gen_num),
@@ -617,22 +701,36 @@ impl CedarAuthorizer {
                         None,
                         0,
                         false,
-                    );
+                    ));
                 }
             };
 
         // 7. Execute real in-process Cedar authorization with NO locks held.
+        let prep_ns = elapsed_ns(started);
+        let cedar_started = Instant::now();
         let response = self
             .authorizer
             .is_authorized(&cedar_request, &gen.policy_set, &entities);
+        let cedar_ns = elapsed_ns(cedar_started);
 
         // Allow deterministic concurrency testing between evaluation and post-check fence.
         after_cedar_hook();
 
         // 8. Post-evaluation freshness, deadline, generation, and revocation epoch fence.
+        let post_started = Instant::now();
+        let post_fault = |out: AuthorizationOutcome| {
+            (
+                out,
+                EvalTimings {
+                    prep_ns,
+                    cedar_ns,
+                    post_fence_ns: elapsed_ns(post_started),
+                },
+            )
+        };
         let post_now_ms = now_fn();
         if req.deadline_ms.is_some_and(|d| post_now_ms >= d) {
-            return self.emit_fault(
+            return post_fault(self.emit_fault(
                 started,
                 Some(bundle_ver),
                 Some(gen_num),
@@ -645,7 +743,7 @@ impl CedarAuthorizer {
                 None,
                 0,
                 false,
-            );
+            ));
         }
         let post_snap = match self
             .store
@@ -659,7 +757,7 @@ impl CedarAuthorizer {
                     .revocation_state()
                     .map(|r| r.revocation_epoch)
                     .unwrap_or(rev_epoch);
-                return self.emit_fault(
+                return post_fault(self.emit_fault(
                     started,
                     Some(bundle_ver),
                     Some(gen_num),
@@ -672,11 +770,11 @@ impl CedarAuthorizer {
                     None,
                     0,
                     false,
-                );
+                ));
             }
         };
         if post_snap.generation.generation != gen_num {
-            return self.emit_fault(
+            return post_fault(self.emit_fault(
                 started,
                 Some(bundle_ver),
                 Some(gen_num),
@@ -689,10 +787,10 @@ impl CedarAuthorizer {
                 None,
                 0,
                 false,
-            );
+            ));
         }
         if post_snap.revocations.revocation_epoch != rev_epoch {
-            return self.emit_fault(
+            return post_fault(self.emit_fault(
                 started,
                 Some(bundle_ver),
                 Some(gen_num),
@@ -705,7 +803,7 @@ impl CedarAuthorizer {
                 None,
                 0,
                 false,
-            );
+            ));
         }
 
         // 9. Single unified response classification (same path used by isolated engine tests).
@@ -714,7 +812,7 @@ impl CedarAuthorizer {
             let err_class = classified
                 .error_class
                 .unwrap_or(PolicyErrorClass::EngineEvaluationError);
-            return self.emit_fault(
+            return post_fault(self.emit_fault(
                 started,
                 Some(bundle_ver),
                 Some(gen_num),
@@ -727,7 +825,7 @@ impl CedarAuthorizer {
                 Some(classified.raw_decision),
                 classified.error_count,
                 false,
-            );
+            ));
         }
 
         // 10. Non-fault outcomes (Allow, ImplicitDeny, ExplicitForbid).
@@ -744,7 +842,7 @@ impl CedarAuthorizer {
             .matched_policy_id
             .as_deref()
             .map(|p| sanitize_audit_label(p, "redacted_policy"));
-        AuthorizationOutcome {
+        let outcome = AuthorizationOutcome {
             code: classified.code,
             decision: PolicyDecision {
                 effect,
@@ -765,7 +863,15 @@ impl CedarAuthorizer {
             requires_reconciliation: false,
             allow_execution: classified.allow_execution,
             warning_queued_us: None,
-        }
+        };
+        (
+            outcome,
+            EvalTimings {
+                prep_ns,
+                cedar_ns,
+                post_fence_ns: elapsed_ns(post_started),
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -938,7 +1044,7 @@ fn has_required_context_fact(req: &PolicyEvalRequest, field: &str) -> bool {
     }
 }
 
-fn snapshot_error_class(err: SnapshotError) -> PolicyErrorClass {
+pub(crate) fn snapshot_error_class(err: SnapshotError) -> PolicyErrorClass {
     match err {
         SnapshotError::NoActivePolicy => PolicyErrorClass::NoActivePolicy,
         SnapshotError::PolicyExpired => PolicyErrorClass::PolicyExpired,
@@ -986,7 +1092,7 @@ const fn trust_str(trust: TrustLevel) -> &'static str {
     }
 }
 
-const fn action_class_str(cls: ActionClass) -> &'static str {
+pub(crate) const fn action_class_str(cls: ActionClass) -> &'static str {
     match cls {
         ActionClass::ReadOnly => "read_only",
         ActionClass::DraftLocal => "draft_local",
