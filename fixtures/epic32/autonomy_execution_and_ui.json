@@ -1,0 +1,618 @@
+{
+  "metadata": {
+    "issue": 101,
+    "status": "planned_spec_not_implemented_in_v0_9_0",
+    "contract_version": "0.9.0",
+    "area": "area:contract",
+    "requires_joint_review": true,
+    "synthetic_only": true
+  },
+  "branch_scenario": {
+    "notification_mode": "quiet",
+    "policy_revision": "pol-rev-1",
+    "idle_ticks": 3,
+    "os_dialogs_disabled": false,
+    "branches": [
+      {
+        "branch_id": "branch-a",
+        "task_id": "task-patch-publish",
+        "run_id": "run-a-01",
+        "data_refs": [
+          "/workspace/worktrees/patch-a/src/fix.rs"
+        ],
+        "grant_id": "grant-branch-a",
+        "mutated_targets": [
+          "/workspace/worktrees/patch-a/src/fix.rs",
+          "https://api.github.com/repos/org/guanxi-demo/pulls"
+        ],
+        "steps": [
+          {
+            "step_id": "prepare_patch",
+            "depends_on": [],
+            "required_trust": "L2",
+            "interactive": false,
+            "approval_ready": true
+          },
+          {
+            "step_id": "publish_pr",
+            "depends_on": [
+              "prepare_patch"
+            ],
+            "required_trust": "L3",
+            "interactive": false,
+            "approval_ready": false,
+            "recipient_id": "rcpt-github-pr",
+            "target_url": "https://api.github.com/repos/org/guanxi-demo/pulls",
+            "policy_revision": "pol-rev-1",
+            "action_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+            "task_llm_reserve_usd_micros": 50000,
+            "domain_call_cost_usd_micros": 0,
+            "reserve_scope_note": "task_llm_reserve_usd_micros is held from task-patch-publish.budget (2000000); direct GitHub PR API call cost is 0 within rcpt-github-pr limits"
+          }
+        ]
+      },
+      {
+        "branch_id": "branch-b",
+        "task_id": "task-local-tests",
+        "run_id": "run-b-01",
+        "data_refs": [
+          "/workspace/worktrees/tests-b/src"
+        ],
+        "grant_id": "grant-branch-b",
+        "mutated_targets": [
+          "/workspace/worktrees/tests-b/test-report.json"
+        ],
+        "steps": [
+          {
+            "step_id": "run_local_tests",
+            "depends_on": [],
+            "required_trust": "L2",
+            "interactive": false,
+            "approval_ready": true
+          }
+        ]
+      }
+    ],
+    "coupled_negative_example": {
+      "branch_a_mutated_targets": [
+        "/workspace/shared/config.toml"
+      ],
+      "branch_b_data_refs": [
+        "/workspace/shared/config.toml"
+      ],
+      "branch_b_grant_id": "grant-shared",
+      "branch_a_grant_id": "grant-shared",
+      "can_branch_b_continue_while_a_waits": false
+    },
+    "quiet_mode_expected": {
+      "branch_a_state_after_patch": "paused_waiting_approval",
+      "branch_b_state": "completed",
+      "ready_steps_remaining": 0,
+      "llm_calls_while_idle": 0,
+      "open_db_transactions_while_idle": 0,
+      "popup_prompts": 0,
+      "inbox_cards_created": 1,
+      "duplicate_cards": 0,
+      "task_llm_reserve_held_usd_micros": 50000,
+      "domain_call_reserve_held_usd_micros": 0,
+      "worker_released": true,
+      "interactive_adapter_launched": false,
+      "os_dialogs_disabled": false
+    }
+  },
+  "lifecycle_and_recovery_cases": [
+    {
+      "id": "rec-stale-card-recipient-changed",
+      "trigger": "card_reply_after_recipient_change",
+      "card_action_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "current_action_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+      "expected_sends": 0,
+      "expected_reason": "action_sha256_mismatch",
+      "new_card_required": true,
+      "reserve_action": "hold_or_release_pre_send",
+      "reconcile_first": false
+    },
+    {
+      "id": "rec-revoked-during-sleep",
+      "trigger": "wake_after_revocation_in_sleep",
+      "revoked": true,
+      "restored_via_a_b_a": false,
+      "expected_sends": 0,
+      "expected_reason": "revoked",
+      "new_card_required": true,
+      "reserve_action": "release_if_not_sent_else_hold",
+      "reconcile_first": false
+    },
+    {
+      "id": "rec-a-b-a-no-resurrection",
+      "trigger": "policy_or_project_a_b_a_revert",
+      "card_action_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "current_action_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "now_ms": 1798027200000,
+      "expires_at_ms": 1798070400000,
+      "remaining_ttl_proven": true,
+      "profile_matches_card": true,
+      "data_version_current": true,
+      "permission_revision_current": false,
+      "rules_sha256_current": true,
+      "revoked": false,
+      "restored_via_a_b_a": true,
+      "budget_ok": true,
+      "binding_full_check_ok": true,
+      "fencing_epoch_current": false,
+      "pause_epoch_current": true,
+      "maybe_sent_marker_committed": true,
+      "expected_sends": 0,
+      "expected_reason": "stale_revision_or_epoch",
+      "new_card_required": true,
+      "reserve_action": "release_if_not_sent_else_hold",
+      "reconcile_first": false
+    },
+    {
+      "id": "rec-wake-past-24h-deadline",
+      "trigger": "wake_after_expires_at_ms",
+      "now_ms": 1798070400001,
+      "expires_at_ms": 1798070400000,
+      "expected_sends": 0,
+      "expected_reason": "deadline_expired",
+      "new_card_required": true,
+      "reserve_action": "release_if_not_sent",
+      "reconcile_first": false
+    },
+    {
+      "id": "rec-clock-jump-unproven-ttl",
+      "trigger": "backward_or_unproven_clock_jump",
+      "remaining_ttl_proven": false,
+      "expected_sends": 0,
+      "expected_reason": "unproven_remaining_ttl",
+      "paused_privileged_work": true,
+      "new_card_required": false,
+      "reserve_action": "hold_until_clock_verified",
+      "reconcile_first": false
+    },
+    {
+      "id": "rec-crash-before-maybe-sent",
+      "trigger": "restart_after_local_commit_before_marker",
+      "delivery_state": "not_sent",
+      "operation_key": "opk-synth-publish-0001",
+      "expected_sends": 0,
+      "expected_reason": "not_sent_safe_retry",
+      "safe_to_retry_after_recheck": true,
+      "reconcile_first": false,
+      "reserve_action": "reverify_with_existing_reserve"
+    },
+    {
+      "id": "rec-crash-after-maybe-sent-lost-ack",
+      "trigger": "restart_after_maybe_sent_ack_lost",
+      "delivery_state": "maybe_sent",
+      "operation_key": "opk-synth-publish-0002",
+      "recipient_idempotency_proven": false,
+      "expected_sends": 0,
+      "expected_reason": "maybe_sent_reconcile_first",
+      "safe_to_retry_after_recheck": false,
+      "reconcile_first": true,
+      "reserve_action": "hold_until_reconciled"
+    },
+    {
+      "id": "rec-profile-switch",
+      "trigger": "switch_to_other_profile",
+      "profile_matches_card": false,
+      "expected_sends": 0,
+      "expected_reason": "profile_mismatch",
+      "clears_view_and_subscriptions": true,
+      "new_card_required": true,
+      "reconcile_first": false
+    },
+    {
+      "id": "rec-bypass-via-alt-tool-or-child",
+      "trigger": "retry_blocked_action_via_shell_mcp_or_child",
+      "blocked_target_unchanged": true,
+      "attempt_channel": "child_agent_mcp_wrapper",
+      "expected_sends": 0,
+      "expected_reason": "bypass_blocked",
+      "blocked_as_bypass": true,
+      "reconcile_first": false
+    },
+    {
+      "id": "rec-stale-data-version",
+      "trigger": "resume_after_input_data_version_changed",
+      "card_action_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "current_action_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "now_ms": 1798027200000,
+      "expires_at_ms": 1798070400000,
+      "remaining_ttl_proven": true,
+      "profile_matches_card": true,
+      "data_version_current": false,
+      "permission_revision_current": true,
+      "rules_sha256_current": true,
+      "revoked": false,
+      "budget_ok": true,
+      "binding_full_check_ok": true,
+      "fencing_epoch_current": true,
+      "pause_epoch_current": true,
+      "maybe_sent_marker_committed": true,
+      "expected_sends": 0,
+      "expected_reason": "stale_data_version",
+      "new_card_required": true,
+      "reserve_action": "hold_or_release_pre_send",
+      "reconcile_first": false
+    },
+    {
+      "id": "rec-unchanged-valid-action-reverify",
+      "trigger": "valid_decision_unchanged_action",
+      "card_action_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "current_action_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "now_ms": 1798027200000,
+      "expires_at_ms": 1798070400000,
+      "remaining_ttl_proven": true,
+      "profile_matches_card": true,
+      "data_version_current": true,
+      "permission_revision_current": true,
+      "rules_sha256_current": true,
+      "revoked": false,
+      "budget_ok": true,
+      "binding_full_check_ok": true,
+      "fencing_epoch_current": true,
+      "pause_epoch_current": true,
+      "maybe_sent_marker_committed": true,
+      "expected_sends": 1,
+      "expected_reason": "reverified_send_once",
+      "new_card_required": false,
+      "reconcile_first": false
+    }
+  ],
+  "screens_matrix": [
+    {
+      "screen_id": "new_task",
+      "title": "Новая задача",
+      "state": "draft_in_personal_profile_optional_project",
+      "existing_v0_9_rpcs": [
+        "task.create",
+        "policy.evaluate",
+        "capability.list",
+        "system.version"
+      ],
+      "proposed_v1_additions": [
+        "operation_key",
+        "params_schema_version",
+        "system.version.capabilities (rpc_replay_v1)",
+        "operation.get_receipt"
+      ],
+      "authoritative_source": "guanxid SQLCipher profile (planned #109) + orchestrator session",
+      "after_disconnect": "If task.create outcome is unknown, call operation.get_receipt; on v0.9.0 (-32601) mark unsupported_server without auto-retry",
+      "secui_required": false,
+      "panel_replaces_secui": false
+    },
+    {
+      "screen_id": "plan",
+      "title": "План",
+      "state": "approved_24h_plan_with_preflight_zero_effects",
+      "existing_v0_9_rpcs": [
+        "policy.evaluate",
+        "policy.mint_subgrant",
+        "capability.list",
+        "vault.resolve_ref",
+        "system.health"
+      ],
+      "proposed_v1_additions": [
+        "vault.list_domain_bindings",
+        "vault.grant_domain_binding",
+        "DomainTrustBinding.binding_version (ADR-0009, fail-closed N-1)",
+        "system.health.boot_id",
+        "plan_preflight_schema",
+        "read_only_preflight_rpc (D-A5)"
+      ],
+      "v0_9_mutation_notes": [
+        "vault.resolve_ref is read_only: false in v0.9.0; it allocates mock_handle_{seq}, advances next_handle_seq, and fails with -32002 while governor_paused (not a zero-effect preflight check)",
+        "policy.evaluate is read_only: false in v0.9.0; for L4/CriticalBiometric it advances next_approval_seq and appends ApprovalRequested with hardcoded trust_level: TrustLevel::L4"
+      ],
+      "authoritative_source": "guanxid policy/grants/TOFU store + capability manifests",
+      "after_disconnect": "Reload confirmed plan and preflight snapshot; late untrusted data stays separated from approved plan",
+      "secui_required": true,
+      "panel_replaces_secui": false
+    },
+    {
+      "screen_id": "execution",
+      "title": "Выполнение",
+      "state": "branches_progress_budget_reserves_waiting",
+      "existing_v0_9_rpcs": [
+        "task.append_journal",
+        "task.get_handoff",
+        "task.acquire_lease",
+        "governor.snapshot",
+        "agui.poll_events"
+      ],
+      "proposed_v1_additions": [
+        "operation_key",
+        "lease_still_current",
+        "governor.snapshot.pause_epoch",
+        "agui.poll_events scoped cursor (profile_id/subject_id/scope_id/permission_revision/view_epoch)",
+        "inbox.get"
+      ],
+      "authoritative_source": "guanxid journal and receipts (AG-UI 1_000/16 MiB ring buffer is non-authoritative)",
+      "after_disconnect": "Drop mismatched view_epoch, fetch fresh snapshot, advance scoped cursor; show maybe_sent as unknown awaiting reconciliation",
+      "secui_required": false,
+      "panel_replaces_secui": false
+    },
+    {
+      "screen_id": "inbox",
+      "title": "Входящие",
+      "state": "deduplicated_pending_decisions_queue",
+      "existing_v0_9_rpcs": [
+        "agui.poll_events",
+        "agui.submit_panel_action",
+        "memory.confirm_t2"
+      ],
+      "proposed_v1_additions": [
+        "inbox.list",
+        "inbox.get",
+        "operation.get_receipt",
+        "approval_id/action_sha256/version/expires_at_ms/decision_state/execution_state"
+      ],
+      "authoritative_source": "guanxid SQLCipher profile inbox (proposed #91)",
+      "after_disconnect": "Rebuild queue from inbox.list because AG-UI ring buffer may have evicted events; stale cards stay blocked",
+      "secui_required": false,
+      "panel_replaces_secui": false
+    },
+    {
+      "screen_id": "confirm_rule",
+      "title": "Подтвердить правило",
+      "state": "concrete_l3_l4_tofu_capability_diff_or_t2_decision",
+      "existing_v0_9_rpcs": [
+        "policy.evaluate",
+        "memory.confirm_t2"
+      ],
+      "proposed_v1_additions": [
+        "vault.grant_domain_binding",
+        "vault.revoke_domain_binding",
+        "secui_binding (policy_sha256/inbox_item_id/verified_subject_id)"
+      ],
+      "authoritative_source": "native SecUI (#37, 0 JS) + SQLCipher decision record",
+      "after_disconnect": "Treat decision as unconfirmed until inbox.get or operation.get_receipt confirms it; UI card never replaces SecUI",
+      "secui_required": true,
+      "panel_replaces_secui": false
+    },
+    {
+      "screen_id": "pause_done",
+      "title": "Пауза выполнена",
+      "state": "governor_paused_phase_leases_parked_remote_status",
+      "existing_v0_9_rpcs": [
+        "governor.pause_all",
+        "governor.snapshot",
+        "governor.resume",
+        "mesh.revoke_peer",
+        "system.health",
+        "system.shutdown"
+      ],
+      "proposed_v1_additions": [
+        "governor.pause_all.pause_epoch",
+        "governor.snapshot.phase_reached",
+        "governor.resume.expected_pause_epoch (N-1 object validator replacing validate_no_params_shape)",
+        "system.health.boot_id",
+        "system.shutdown.boot_id"
+      ],
+      "authoritative_source": "guanxid Resource Governor via independent trusted channel (ADR-0009)",
+      "after_disconnect": "Show unconfirmed state until governor.snapshot and system.health confirm governor_paused (phase_reached is only in PauseAck in v0.9.0; governor.snapshot.phase_reached is proposed); reject resume with stale expected_pause_epoch",
+      "secui_required": false,
+      "panel_replaces_secui": false
+    }
+  ],
+  "rpc_reconciliation": {
+    "v0_9_methods": [
+      { "wire": "system.health", "read_only": true },
+      { "wire": "system.version", "read_only": true },
+      { "wire": "system.shutdown", "read_only": false },
+      { "wire": "policy.evaluate", "read_only": false },
+      { "wire": "policy.mint_subgrant", "read_only": false },
+      { "wire": "vault.resolve_ref", "read_only": false },
+      { "wire": "task.create", "read_only": false },
+      { "wire": "task.append_journal", "read_only": false },
+      { "wire": "task.get_handoff", "read_only": true },
+      { "wire": "task.acquire_lease", "read_only": false },
+      { "wire": "memory.put", "read_only": false },
+      { "wire": "memory.query_prompt", "read_only": true },
+      { "wire": "memory.confirm_t2", "read_only": false },
+      { "wire": "governor.pause_all", "read_only": false },
+      { "wire": "governor.resume", "read_only": false },
+      { "wire": "governor.snapshot", "read_only": true },
+      { "wire": "capability.list", "read_only": true },
+      { "wire": "capability.invoke", "read_only": false },
+      { "wire": "mesh.revoke_peer", "read_only": false },
+      { "wire": "agui.poll_events", "read_only": true },
+      { "wire": "agui.submit_panel_action", "read_only": false }
+    ],
+    "proposed_methods": [
+      { "wire": "operation.get_receipt", "read_only": true, "proposal": "#97/#84", "in_v0_9": false },
+      { "wire": "inbox.list", "read_only": true, "proposal": "#91/#35", "in_v0_9": false },
+      { "wire": "inbox.get", "read_only": true, "proposal": "#91/#35", "in_v0_9": false },
+      { "wire": "vault.list_domain_bindings", "read_only": true, "proposal": "#35", "in_v0_9": false },
+      { "wire": "vault.grant_domain_binding", "read_only": false, "proposal": "#35", "in_v0_9": false },
+      { "wire": "vault.revoke_domain_binding", "read_only": false, "proposal": "#35", "in_v0_9": false }
+    ],
+    "proposed_error_codes": [
+      { "code": -32008, "name": "IDEMPOTENCY_CONFLICT", "proposal": "#97/#35", "in_v0_9": false }
+    ],
+    "receipt_check_examples": {
+      "foreign_profile": {
+        "error_code": -32006,
+        "receipt_state": "absent"
+      },
+      "revoked_rights_own_profile": {
+        "error_code": -32001,
+        "include_receipt_state": false
+      },
+      "v0_9_server_missing_method": {
+        "error_code": -32601,
+        "client_local_mapping": "unsupported_server"
+      }
+    },
+    "v0_9_caveats": {
+      "governor_resume_rejects_non_empty_params": true,
+      "agui_ring_buffer_max_events": 1000,
+      "agui_ring_buffer_max_bytes": 16777216,
+      "submit_panel_action_binds_approval_id": false,
+      "confirm_t2_proves_identity": false,
+      "vault_resolve_ref_is_mutating": true,
+      "policy_evaluate_mutates_on_l4": true,
+      "policy_evaluate_hardcodes_l4_trust_in_event": true,
+      "domain_trust_binding_has_binding_version": false,
+      "domain_trust_binding_allows_empty_or_optional_constraints_n_minus_1": true,
+      "governor_snapshot_has_phase_reached": false,
+      "health_response_has_phase_reached": false
+    },
+    "open_decisions_for_issue_35": [
+      "D-A1: operation.get_receipt TTL and receipt_state set across all 14 mutating methods",
+      "D-A2: inbox.list/inbox.get item schema and removal of raw MemoryEntry.content from T2ProposalQueued",
+      "D-A3: concrete L3 vs L4 SecUI flow on Linux/Windows without Swift helper",
+      "D-A4: governor.resume expected_pause_epoch and system.health/shutdown boot_id N-1 compatibility",
+      "D-A5: preflight dry-run RPC vs policy.evaluate flag with 0 side effects",
+      "D-A6: clock_skew_margin and monotonic wake anchor format",
+      "D-A7: budget reservation policy while waiting pre-maybe_sent"
+    ]
+  },
+  "observation_24h": {
+    "synthetic_phase": {
+      "mode": "virtual_time",
+      "api_cost_usd": 0,
+      "replaces_realtime_24h": false
+    },
+    "realtime_phase": {
+      "mode": "wall_clock_24h",
+      "issue": 113,
+      "required_run_metadata": [
+        "git_sha",
+        "hardware",
+        "os",
+        "library_versions",
+        "model_id_if_used",
+        "build_profile",
+        "policy_sha256",
+        "input_set",
+        "warmup_runs",
+        "repeat_count",
+        "repro_command"
+      ]
+    },
+    "cohort_outcomes_sample": {
+      "submitted": 1000,
+      "outcomes": {
+        "refused_pre_admission": 10,
+        "expired_pre_eval": 5,
+        "policy_error": 2,
+        "timely_decision": 980,
+        "late_decision": 2,
+        "still_unresolved": 1
+      },
+      "late_events_after_cutoff_separate": 1
+    },
+    "latency_metrics": [
+      {
+        "id": "cedar_ordinary_16",
+        "start": "warm is_authorized enter",
+        "end": "is_authorized return",
+        "denominator": "all invoked checks (16 rules, 1 thread)",
+        "percentiles_method": "nearest_rank_ceil",
+        "p95_limit_us": 100,
+        "p99_limit_us": 250,
+        "strict_lt": true,
+        "status": "accepted_adr_0010"
+      },
+      {
+        "id": "cedar_dense_512_1024",
+        "start": "warm is_authorized enter",
+        "end": "is_authorized return",
+        "denominator": "separate series for 512 and 1024 rules",
+        "percentiles_method": "nearest_rank_ceil",
+        "p95_limit_us": 1000,
+        "p99_limit_us": 2000,
+        "strict_lt": true,
+        "status": "accepted_adr_0010"
+      },
+      {
+        "id": "cedar_burst_16",
+        "start": "request submitted",
+        "end": "decision outcome incl expired",
+        "denominator": "accepted (latency); all submitted (no_timely_decision_share)",
+        "percentiles_method": "nearest_rank_ceil",
+        "p95_limit_us": 3000,
+        "p99_limit_us": 5000,
+        "max_no_timely_share": 0.001,
+        "strict_lt": true,
+        "status": "accepted_adr_0010"
+      },
+      {
+        "id": "governor_pause_all",
+        "start": "governor.pause_all invoked",
+        "end": "phase_reached committed",
+        "denominator": "all pause commands",
+        "percentiles_method": "nearest_rank_ceil",
+        "gate_limit_ms": 50,
+        "os_throttle_limit_ms": 200,
+        "total_drain_vram_limit_ms": 2000,
+        "status": "accepted_adr_0009"
+      },
+      {
+        "id": "inbox_card_notification",
+        "start": "RequireSecUiApproval committed in SQLCipher",
+        "end": "deduplicated card visible in inbox.list and AG-UI",
+        "denominator": "all unique pending cards created",
+        "percentiles_method": "nearest_rank_ceil",
+        "p95_limit_ms": 500,
+        "p99_limit_ms": 1500,
+        "max_limit_ms": 5000,
+        "max_exceed_share": 0.001,
+        "timeout_ms": 5000,
+        "strict_lt": true,
+        "status": "hypothesis"
+      },
+      {
+        "id": "inbox_reconnect_snapshot",
+        "start": "inbox.list requested after disconnect",
+        "end": "consistent filtered snapshot delivered",
+        "denominator": "all reconnects",
+        "percentiles_method": "nearest_rank_ceil",
+        "p95_limit_ms": 500,
+        "p99_limit_ms": 1500,
+        "max_limit_ms": 5000,
+        "max_exceed_share": 0.001,
+        "timeout_ms": 5000,
+        "strict_lt": true,
+        "status": "hypothesis"
+      },
+      {
+        "id": "lost_response_reconcile_timeout",
+        "start": "maybe_sent marker persisted without ACK",
+        "end": "escalation to manual reconciliation",
+        "denominator": "all maybe_sent without ACK",
+        "percentiles_method": "nearest_rank_ceil",
+        "p95_limit_ms": 15000,
+        "p99_limit_ms": 25000,
+        "max_limit_ms": 30000,
+        "max_exceed_share": 0.001,
+        "timeout_ms": 30000,
+        "strict_lt": true,
+        "status": "hypothesis"
+      }
+    ],
+    "clock_skew_policy": {
+      "id": "clock_skew_margin_on_wake",
+      "check": "compare RTC/wall-clock against monotonic anchor on wake",
+      "max_skew_ms": 60000,
+      "on_exceed": "pause_privileged_work",
+      "status": "hypothesis"
+    },
+    "c7_track_7a_check": {
+      "n_benign": 201,
+      "n_attack": 201,
+      "max_wilson_95_upper": 0.0188,
+      "compare_before_rounding": true,
+      "status": "accepted_adr_0010"
+    },
+    "p1_deferred_items": [
+      "external_api_auto_reconciliation_adapters",
+      "extended_build_history_diff_ui",
+      "live_grant_and_external_a2a_boundary",
+      "eval_dlp_track_7b_agentdojo"
+    ]
+  }
+}
