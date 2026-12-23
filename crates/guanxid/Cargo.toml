@@ -9,6 +9,8 @@ libc = "0.2"
 
 [dependencies]
 guanxi-contract = { path = "../guanxi-contract" }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled-sqlcipher-vendored-openssl"] }
 serde = "1.0"
 serde_json = "1.0"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "signal", "sync", "time", "macros"] }
+zeroize = "1.8"
