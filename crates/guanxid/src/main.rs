@@ -1,4 +1,4 @@
-//! Thin executable entrypoint for `guanxid --mock` (Gate 1 · 3/4).
+//! Thin executable entrypoint for `guanxid --mock` and `--local-test-profile`.
 //!
 //! Follows two-phase startup so listener binding and socket lock validation complete strictly
 //! before `Runtime::build()` (with zero process-global `umask` mutation), and returns
@@ -23,6 +23,17 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Ok(CliCommand::Run(cfg)) => cfg,
+        Ok(CliCommand::RunLocalTestProfile) => {
+            #[cfg(unix)]
+            {
+                return guanxid::local_profile::run_local_test_profile();
+            }
+            #[cfg(not(unix))]
+            {
+                eprintln!("guanxid: --local-test-profile is only supported on Unix platforms");
+                return ExitCode::from(2);
+            }
+        }
         Err(err) => {
             eprintln!("guanxid: {err}");
             return ExitCode::from(2);
