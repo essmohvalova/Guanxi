@@ -292,11 +292,23 @@ cargo test -p guanxid --locked --test restore measure_queued_rollback_normal_and
   через `dispatch::advance_generation_tx` в той же транзакции при `Rollback` и `BootBegin` в
   `RestoreHandler` (если таблицы `dispatch` созданы) и отклоняет частичную схему или ситуацию,
   когда поколение `dispatch` опережает эпоху `restore`.
+- `advance_dispatch_generation_checked_tx` — вызывается из
+  `RealDispatchService::advance_generation` и не позволяет опережать
+  `restore_meta.generation_epoch` (или обходить частичную/удалённую схему `#108` с историей
+  восстановления), сохраняя прежнее поведение на неинициализированных legacy-профилях без истории
+  восстановления и низкоуровневый `dispatch::advance_generation_tx` для `sync_*` и негативных
+  тестов. При успешном `AdvanceGeneration` обновляется `LeaseEpochBarrier` (`min_generation` и
+  проверка поколения в `FinalFirstByteBarrier`), поэтому попытка старого поколения отклоняется до
+  первого байта (`stale_generation`).
 - `EpochCheckedDispatchGuard` — адаптер `DispatchGuard`, переиспользующий то же чтение эпохи и
   проверяющий `dispatch_events.generation == active_epoch` в `verify_attempt`,
-  `mark_possible_send` и `check_coverage`; `confirm_usage` и `cancel_reservation` остаются
-  делегированными, чтобы уже начатые доставки можно было рассчитать или сверить после отката и
-  закрытого допуска.
+  `mark_possible_send` и `check_coverage`; `new` требует инициализированную схему `restore_*`,
+  а `new_for_dispatch` (используется в `RealDispatchService` поверх `RealDispatchGuard`) сохраняет
+  совместимость только для полностью неинициализированных legacy-профилей без истории.
+  Ветка повтора `RealDispatchGuard::verify_retry_in_tx` дополнительно вызывает
+  `verify_admission_epoch_tx` по аналогии с `finalgate::admit_in_tx`. `confirm_usage` и
+  `cancel_reservation` остаются делегированными, чтобы уже начатые доставки можно было рассчитать
+  или сверить после отката и закрытого допуска.
 
 В `crates/guanxid/src/storage/restore/epoch_link_tests.rs` собраны сквозные тесты на реальных
 `storage::atomic`, `budgets`, `trust`, `grants`, `finalgate`, `dispatch`, `restore` и
@@ -307,11 +319,16 @@ cargo test -p guanxid --locked --test restore measure_queued_rollback_normal_and
 `dispatch_blocks_old_epoch_preserves_unknown_reconcile_and_accounting_across_reopen`
 (включая неначатое и неопределённое события, повторный `ACK`, сверку, учёт и раздельные проверки
 отзыва на `PolicyStore` и в SQLCipher после переоткрытия),
-`missing_or_partial_restore_migration_cannot_bypass_epoch_gate` и
-`queued_rollback_lt_1s_halts_old_epoch_finalgate_and_dispatch`.
+`missing_or_partial_restore_migration_cannot_bypass_epoch_gate`,
+`queued_rollback_lt_1s_halts_old_epoch_finalgate_and_dispatch` и
+`real_dispatch_service_enforces_epoch_link_on_first_launch_and_retry` (прогон реальных
+`RealDispatchService`/`RealDispatchGuard` через `EpochCheckedDispatchGuard::new_for_dispatch`
+на первом запуске, `retry_wait`, `unknown`, несинхронизированном/синхронизированном закрытом
+допуске `A(2)→B(3)`, `A(2)→B(3)→A(4)` и режиме `Protected`).
 
-Граница текущей копии: транспорт `#109`, новый `DispatchGuard` из `#107`, внешний
-`emergency_block` и канал `Stop`, интерфейс Tauri/плагины, подписанный аварийный экран и
-подписанный слой TUF/Keychain находятся вне этих изменений. Приведённые выше замеры относятся к
-ранее опубликованному прогону на ревизии `3761f19b540b1e05630afb1af2411f8f42f19366` и не
+Граница текущей копии: транспорт `#109`, внешний `emergency_block` и канал `Stop`, интерфейс
+Tauri/плагины, подписанный аварийный экран и подписанный слой TUF/Keychain находятся вне этих
+изменений. Сборка, тесты, краш-процессы и замеры после стыковки `RealDispatchGuard` и
+`epoch_link` в рамках правки не запускались. Приведённые выше замеры относятся к ранее
+опубликованному прогону на ревизии `3761f19b540b1e05630afb1af2411f8f42f19366` и не
 пересчитывались; отдельные замеры для `epoch_link` в документе не приводятся.

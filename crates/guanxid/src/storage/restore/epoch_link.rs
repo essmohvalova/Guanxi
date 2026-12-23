@@ -8,9 +8,10 @@
 //! - Zero public API expansion, zero second writer, zero second rollback mechanism.
 //! - Dispatch generation synchronization strictly delegates to `dispatch::advance_generation_tx`.
 //! - Missing or partial restore migration fails closed whenever an operation claims a generation
-//!   epoch, when `EpochCheckedDispatchGuard` runs, when any `restore_*` table exists, or when
+//!   epoch, when `EpochCheckedDispatchGuard::new` runs, when any `restore_*` table exists, or when
 //!   prior restore/generation history exists. Completely uninitialized legacy profiles with no
-//!   expected generation and no restore/generation history continue to work.
+//!   expected generation and no restore/generation history continue to work (including through
+//!   `EpochCheckedDispatchGuard::new_for_dispatch`).
 //! - Already-started `#107` attempts keep authorized settlement (`confirm_usage`) and proven
 //!   no-effect reconciliation (`cancel_reservation`) available after rollback or closed admission.
 
@@ -103,21 +104,7 @@ fn read_dispatch_generation_if_present_tx(tx: &StorageTx<'_>) -> Result<Option<u
     Ok(Some(generation))
 }
 
-fn has_prior_generation_history_tx(tx: &StorageTx<'_>) -> Result<bool, StorageError> {
-    if let Some(dispatch_gen) = read_dispatch_generation_if_present_tx(tx)? {
-        if dispatch_gen > 1 {
-            return Ok(true);
-        }
-        let advanced_events = tx
-            .query_row(
-                "SELECT COUNT(*) FROM dispatch_events WHERE generation > 1;",
-                &[],
-            )?
-            .get_i64(0)?;
-        if advanced_events > 0 {
-            return Ok(true);
-        }
-    }
+fn has_prior_restore_records_tx(tx: &StorageTx<'_>) -> Result<bool, StorageError> {
     if schema::table_exists(tx, "atomic_authority")? {
         let auth_rows = tx
             .query_row(
@@ -152,6 +139,24 @@ fn has_prior_generation_history_tx(tx: &StorageTx<'_>) -> Result<bool, StorageEr
         }
     }
     Ok(false)
+}
+
+fn has_prior_generation_history_tx(tx: &StorageTx<'_>) -> Result<bool, StorageError> {
+    if let Some(dispatch_gen) = read_dispatch_generation_if_present_tx(tx)? {
+        if dispatch_gen > 1 {
+            return Ok(true);
+        }
+        let advanced_events = tx
+            .query_row(
+                "SELECT COUNT(*) FROM dispatch_events WHERE generation > 1;",
+                &[],
+            )?
+            .get_i64(0)?;
+        if advanced_events > 0 {
+            return Ok(true);
+        }
+    }
+    has_prior_restore_records_tx(tx)
 }
 
 fn verify_epoch_internal_tx(
@@ -237,6 +242,61 @@ pub(crate) fn sync_dispatch_generation_if_present_tx(
     }
 }
 
+/// Advances `_guanxi_dispatch_meta.generation` via `dispatch::advance_generation_tx` without
+/// allowing a service caller to bypass or outrun an initialized `#108` `restore_meta` epoch.
+///
+/// Uninitialized legacy profiles with no `restore_*` tables and no prior restore records keep
+/// using `dispatch::advance_generation_tx`. Partial restore schemas, dropped restore tables with
+/// prior restore records, or a dispatch generation ahead of `restore_meta.generation_epoch` fail
+/// closed.
+pub(crate) fn advance_dispatch_generation_checked_tx(
+    tx: &mut StorageTx<'_>,
+    ctx: &TrustedContext,
+    expected_generation: u64,
+    new_generation: u64,
+    now_ms: u64,
+) -> Result<EpochDecision, StorageError> {
+    let restore_count = restore_tables_present_tx(tx)?;
+    if restore_count == 0 {
+        if has_prior_restore_records_tx(tx)? {
+            return Err(fail("not_initialized"));
+        }
+        return dispatch::advance_generation_tx(
+            tx,
+            ctx,
+            expected_generation,
+            new_generation,
+            now_ms,
+        );
+    }
+    require_core_restore_tables_tx(tx)?;
+    let channel = TrustedChannel::new(ctx.profile_id().clone(), ctx.owner_id())?;
+    let state = schema::load_state(tx, &channel)?;
+    let Some(dispatch_gen) = read_dispatch_generation_if_present_tx(tx)? else {
+        return dispatch::advance_generation_tx(
+            tx,
+            ctx,
+            expected_generation,
+            new_generation,
+            now_ms,
+        );
+    };
+    if dispatch_gen > state.generation_epoch {
+        return Err(fail("state_corrupt"));
+    }
+    if expected_generation == 0
+        || new_generation <= expected_generation
+        || !is_js_safe_u64(new_generation)
+        || !is_js_safe_u64(now_ms)
+    {
+        return Ok(EpochDecision::Refused("invalid_generation"));
+    }
+    if new_generation != state.generation_epoch {
+        return Ok(EpochDecision::Refused("restore_epoch_mismatch"));
+    }
+    dispatch::advance_generation_tx(tx, ctx, expected_generation, new_generation, now_ms)
+}
+
 /// Runs `#106` `finalgate::admit_in_tx` bound to a caller-supplied `#108` generation and epoch.
 ///
 /// Reuses `verify_admission_epoch_tx` (no cached epoch, no second check implementation) and fails
@@ -283,9 +343,13 @@ fn verify_dispatch_event_epoch_tx(
     operation_key: &str,
     event_id: &str,
     expected_generation: Option<u64>,
+    require_initialized: bool,
 ) -> Result<(), StorageError> {
-    let active_epoch = verify_epoch_internal_tx(tx, ctx, None, expected_generation, true)?
-        .ok_or_else(|| fail("not_initialized"))?;
+    let Some(active_epoch) =
+        verify_epoch_internal_tx(tx, ctx, None, expected_generation, require_initialized)?
+    else {
+        return Ok(());
+    };
     let scope = [
         SqlValue::Text(ctx.owner_id().to_owned()),
         SqlValue::Text(ctx.profile_id().as_str().to_owned()),
@@ -347,12 +411,29 @@ fn map_epoch_err_to_tag(err: StorageError) -> Result<&'static str, StorageError>
 pub(crate) struct EpochCheckedDispatchGuard<G> {
     channel: TrustedChannel,
     inner: G,
+    require_initialized: bool,
 }
 
 #[allow(dead_code)]
 impl<G> EpochCheckedDispatchGuard<G> {
     pub(crate) fn new(channel: TrustedChannel, inner: G) -> Self {
-        Self { channel, inner }
+        Self {
+            channel,
+            inner,
+            require_initialized: true,
+        }
+    }
+
+    pub(crate) fn new_for_dispatch(channel: TrustedChannel, inner: G) -> Self {
+        Self {
+            channel,
+            inner,
+            require_initialized: false,
+        }
+    }
+
+    pub(crate) fn inner_mut(&mut self) -> &mut G {
+        &mut self.inner
     }
 
     fn check_scope(&self, owner_id: &str, profile_id: &str) -> Result<(), StorageError> {
@@ -386,6 +467,7 @@ impl<G: DispatchGuard> DispatchGuard for EpochCheckedDispatchGuard<G> {
             facts.operation_key,
             facts.event_id,
             Some(facts.generation),
+            self.require_initialized,
         ) {
             return Ok(Verification::Denied(map_epoch_err_to_tag(err)?));
         }
@@ -407,6 +489,7 @@ impl<G: DispatchGuard> DispatchGuard for EpochCheckedDispatchGuard<G> {
             request.operation_key,
             request.event_id,
             None,
+            self.require_initialized,
         ) {
             return Ok(MarkPossibleSendOutcome::Denied(map_epoch_err_to_tag(err)?));
         }
@@ -428,6 +511,7 @@ impl<G: DispatchGuard> DispatchGuard for EpochCheckedDispatchGuard<G> {
             request.operation_key,
             request.event_id,
             None,
+            self.require_initialized,
         ) {
             return Ok(CoverageOutcome::NotCovered(map_epoch_err_to_tag(err)?));
         }
