@@ -6,6 +6,7 @@
 //! `&self` port methods — **never** held across any `.await` point.
 
 mod capability;
+mod executor;
 mod governor;
 mod memory;
 mod mesh_agui;

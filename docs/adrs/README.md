@@ -17,3 +17,7 @@ python3 scripts/new_adr.py <slug> "<Название решения>" --author "
 | [ADR-0004](ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md) | 2026-12-17 | Accepted | `area:contract` | Обобщённый Tier-0 DLP + Human TOFU, бюджет `StructuredPanel` (`depth<=32/nodes<=512`) и путь миграции на Zed GPUI |
 | [ADR-0005](ADR-0005-evals-budget-and-gate1-freeze.md) | 2026-12-17 | Proposed | `area:contract` | Выбор бюджета evals (`$155–$220` vs `$450–$650`) и закрытие Gate 1 (`Contract v0.9 + --mock`) |
 | [ADR-0006](ADR-0006-gate1-rpc-and-contract-hardening.md) | 2026-12-22 | Proposed | `area:contract` | Инварианты обработки RPC, недоверенных данных и границ после аудита Gate 1 |
+| [ADR-0007](ADR-0007-core-persistence-and-delivery.md) | 2026-12-23 | Accepted | `area:runtime` | Локальное ядро, запись и восстановление операций |
+| [ADR-0008](ADR-0008-sessions-and-delegated-context.md) | 2026-12-23 | Accepted | `area:contract` | Владение сессиями и обмен контекстом между агентами |
+| [ADR-0009](ADR-0009-authority-and-profile-recovery.md) | 2026-12-23 | Accepted | `area:runtime` | Права на ресурсы, автономность и возврат сборки профиля |
+| [ADR-0010](ADR-0010-runtime-measurement-and-c7.md) | 2026-12-23 | Accepted | `area:runtime` | Измерения ядра и раздельная приёмка C7 |

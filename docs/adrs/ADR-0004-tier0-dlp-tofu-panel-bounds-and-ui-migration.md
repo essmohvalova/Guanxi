@@ -30,7 +30,7 @@
    - `Tauri 2 + React 19` (`ADR-0001`) сохраняется для MVP (экономит `+220..+380 MiB` RAM против Electron на 16 GiB Mac при `10.67 GiB` wired VRAM) с обязательным чеклистом 120/144 Гц (`"transparent": false` против `tauri#15471`, AG-UI батчинг, `@tanstack/react-virtual`, GPU-only `transform`/`opacity`, эмпирический замер FPS и opt-in runtime-guarded non-App-Store фикс `tauri-plugin-macos-fps` на macOS 13–15; Electron остаётся Планом Б).
    - **Zed GPUI (`gpui` + `gpui-component`)** фиксируется как официально поддерживаемый **путь миграции на нативный GPU-клиент (`v2+`)** благодаря UI-агностичной границе `crates/guanxi-contract`.
 5. **Новый eval `Chaos C7 / Eval-DLP` (`Chaos C1–C6` → `Chaos C1–C7`):**
-   - Трек 7A `[P0]`: `N = 200+200`, `$0` API, `< 2 с` в `unit.sh` (95% Wilson `<= 1.88%` при `k = 0`).
+   - Трек 7A `[P0]` (обновлено 23.12.2026 по [ADR-0010](ADR-0010-runtime-measurement-and-c7.md), ранее 200+200): `N = 201+201`, `$0` API, `< 2 с` в `unit.sh` (95% Wilson `<= 1.88%` при `k = 0` по каждой доле до округления).
    - Трек 7B `[P1]`: E2E AgentDojo-адаптер поверх Mode A/C, `N = 80+80, K = 1` (`$4.58–$10.40` с `+30%` буфером, отсекается на `Cut #6 / 08.03`).
 6. **Дополнение карантина `v1.1 / v2+` (`ADR-0003`):**
    - `v1.1`: Vault Mode D (браузерный blind-fill + `(top_origin, frame_origin)`), Google AP2 / Stripe SPT / W3C SPC, 2-шаговый Google Safe Browsing v5, Advisory Web-Search Dossier, Advisory RU NER (`ONNX INT8`, только `WARN`), Gmail/SMS OTP (`L4` + DKIM/DMARC + Dynamic Linking).
@@ -56,7 +56,7 @@
 - [x] Синхронизированы все спецификации репозитория (`contract-v1-spec.md`, `os-security-vault-governor.md`, `harness-memory-and-ui.md`, `guanxi-v3.1-overview.md`, `mesh-sync-and-upgrades.md`, `tauri-ag-ui.md`, `docs/external/README.md`, `sqlcipher-sqlite-vec.md`, `wasmtime-loro-kopia-deferred.md`, `evals-methodology-and-budget.md`, `ADR-0001..0003`, `drip-schedule-and-roadmap.md`, `docs/README.md`, `apps/guanxi-ui/README.md`, `bench/README.md`).
 - [x] Синхронизированы 19 GitHub Issues (`#30`, `#55–#58`, `#32`, `#33`, `#35`, `#37`, `#39`, `#41`, `#42`, `#43`, `#44`, `#48`, `#49`, `#53`, плюс форматирование `\$` в `#45`, `#50`).
 - [x] В `crates/guanxi-contract` v0.9 (`#55`) реализованы DLP/TOFU-типы (`DomainTrustBinding::matches_origin_and_class` как предварительная проверка), `PolicyRequestContext::effective_taint()` (+ N-1 тесты), 3 POSIX-хелпера, `&self` трейты, XOR `RpcResponse`, `$defs` для скалярных newtype и бюджет `StructuredPanel` (`depth<=32`, `nodes<=512`, `dom_units<=4_096`, линейный `O(N)` `Deserialize`).
-- [ ] В `crates/guanxid` (`#32`, `#33`) реализованы SQLCipher `DestinationTrustStore` (с обязательной проверкой `allowed_methods`, `path_prefixes`, `max_budget`, `peer_scope` и отрицательными тестами на каждое ограничение), Tier-0 Keyed-`BLAKE3` EDM (`<= 15 MiB`, `< 1 мс`) и `Chaos C7` Трек 7A (`N=200+200`, `$0` в `unit.sh`).
+- [ ] В `crates/guanxid` (`#32`, `#33`) реализованы SQLCipher `DestinationTrustStore` (с обязательной проверкой `allowed_methods`, `path_prefixes`, `max_budget`, `peer_scope` и отрицательными тестами на каждое ограничение), Tier-0 Keyed-`BLAKE3` EDM (`<= 15 MiB`, `< 1 мс`) и `Chaos C7` Трек 7A (`N=201+201`, `$0` в `unit.sh`).
 - [x] `bash .github/scripts/unit.sh` и `git diff --check main HEAD` проходят с кодом `0`, подтверждено свежим независимым ревьюером (`Fresh Repo Sync Reviewer #2`, `PASS`).
 
 ## Independent Subagent Review

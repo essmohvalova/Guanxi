@@ -9,5 +9,6 @@ libc = "0.2"
 
 [dependencies]
 guanxi-contract = { path = "../guanxi-contract" }
+serde = "1.0"
 serde_json = "1.0"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "signal", "sync", "time", "macros"] }
