@@ -157,6 +157,16 @@ pub fn switch_tx(
     request: &SwitchRequest,
     authority: &TrustedRecoveryAuthority,
 ) -> Result<RestoreState, StorageError> {
+    switch_tx_with_build(tx, channel, root, request, authority).map(|(state, _, _)| state)
+}
+
+pub(super) fn switch_tx_with_build(
+    tx: &mut StorageTx<'_>,
+    channel: &TrustedChannel,
+    root: &Path,
+    request: &SwitchRequest,
+    authority: &TrustedRecoveryAuthority,
+) -> Result<(RestoreState, String, String), StorageError> {
     let state = schema::load_state(tx, channel)?;
     if authority.index_metadata_version() < state.index_metadata_version {
         return Err(fail("metadata_rollback"));
@@ -209,7 +219,11 @@ pub fn switch_tx(
     };
     schema::write_state(tx, &next)?;
     let persisted = schema::load_state(tx, channel)?;
-    Ok(persisted.into_public())
+    Ok((
+        persisted.into_public(),
+        verified.row.digest_sha256,
+        verified.row.envelope_sha256,
+    ))
 }
 
 /// Returns the current persisted restore state after strict profile/owner/schema verification.

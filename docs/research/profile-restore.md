@@ -1,9 +1,10 @@
 # Доменная часть возврата сборки профиля (`#108` / `#87`)
 
-Статус: реализована первая доменная часть (`storage::restore`) для последующей интеграции с
-`#102` в общую транзакцию профиля. Это не полная приёмка `#108`: общая доставка, ключ повтора,
-журнал, результат операции, очередь, `Outbox`, бюджеты, Cedar, внешний `emergency_block` и
-исполнительская проверка эпохи остаются во второй части (`#102` и смежные задачи).
+Статус: реализованы первый доменный этап (`storage::restore`) и второй этап интеграции с
+очередью `#102` (`storage::restore::service`: атомарный rollback с квитанцией, `restore_journal`,
+`Outbox`, проверками прав/политики Cedar и воспроизводимым замером с очередью). Вне этой задачи
+остаются барьер отправки `#107`, собранный режим `#109`, внешний `emergency_block`, UI Tauri,
+подписанный аварийный экран и подписанный слой TUF/Keychain.
 
 ## Границы доверия и политики
 
@@ -192,7 +193,46 @@ cargo fmt --check
 исполнителя и полный порог `#108` и не заявляется как полноценное измерение с очередью.
 Числа появляются только в выводе реального запуска; в документе они не придумываются.
 
-Вторая часть (`#102`/`#108`): общий ключ повтора и квитанция в той же транзакции, журнал и
-результат, `Outbox` и проверка эпохи в точке исполнения, бюджеты/резервы/отзывы, Cedar и
-актуальная политика при `A → B → A`, внешний `emergency_block`, канал `Stop`, очередь и
-исполнительский замер полного порога, запуск UI/плагинов и подписанный TUF/Keychain-слой.
+Вторая часть (`#102`/`#108` — выполнено в `storage::restore::service`):
+
+- `RestoreProfile` и зарезервированный диспетчер `RestoreControlDispatcher` направляют откат
+  поколения (`profile.restore.switch`) строго в очередь `ProfileWriter` по классу
+  `WorkClass::Control` с доверенным `SourceId::trusted_core(...)` без обходных путей.
+- В одной SQLCipher-транзакции выполняются `atomic::begin_command`, проверка владельца,
+  профиля, схемы и `metadata_rollback`, проверка актуальной политики Cedar через
+  `RestorePolicyGate` (`PolicyStore::active_snapshot_for_scope` и `is_request_revoked`, только
+  чтение без отката Cedar), повтор по квитанции либо `switch_tx_with_build`, запись
+  `restore_journal` (append-only, `UNIQUE(operation_key)`, `UNIQUE(outbox_event_id)`,
+  `UNIQUE(new_epoch)`), `atomic::plan_command_usage`, `atomic::write_command_receipt`,
+  `atomic::plan_outbox_event`/`atomic::write_outbox_event` (`profile.generation.switched`,
+  `not_sent`) и `atomic::commit_command_usage`.
+- Откат не откатывает `atomic_budget`, открытые резервы, отзывы `atomic_authority`, прежние
+  `atomic_receipts`/`atomic_outbox`/`atomic_journal`, внешний `emergency_block` и `PolicyStore`.
+  После свежего отката, повтора или неясного `COMMIT` допуск не открывается
+  (`admission_open = false`): при `RollbackOutcome::Uncertain` диспетчер (и `run_simple` при любом
+  `SubmitOutcome::UncertainOutcome`) закрывает `AdmissionGate` для новых допусков (`NewCommand` и
+  др.), а `RestoreHandler` при `Ok` любой мутирующей команды (`Rollback`, `BootBegin`,
+  `ConfirmBoot`) без `on_committed` (`FailedDuringCommit`) защёлкивает `uncertain_commit` и
+  отклоняет `check_epoch`/`boot_begin`/`confirm_boot` до перезапуска/сверки с
+  `boot_begin_tx`/`confirm_boot_tx`. При повторе перепроверяются текущие права и политика, а поле
+  `epoch_still_current` отражает соответствие квитанции текущей эпохе.
+- Для N−1 баз, созданных на первом этапе без `restore_journal`, таблица создаётся через
+  `migrate_journal_tx` / при запуске `RestoreProfile::start`.
+- Новые автотесты в `crates/guanxid/tests/restore/atomic_rollback.rs` и
+  `crates/guanxid/tests/restore/queue_measure.rs` (подключены в `tests/restore.rs`; исходные 22
+  теста не менялись). Команда замера с очередью:
+
+```bash
+cargo test -p guanxid --test restore measure_queued_rollback_normal_and_concurrent_strict_lt_1s -- --nocapture
+```
+
+Замер использует монотонные часы `Instant` в обычном (0 фоновых потоков) и конкурентном (4
+потока `Background`/`NewCommand` на том же `ProfileWriter`) режимах с таймаутом `1 с` и печатает
+оба конца интервалов (`full`, `admission_wait`, `queue`, `total_wait_to_tx`, `handler`, `commit`,
+`reply`), объём, запуски, `p50/p95/p99/max`, счётчики и долю превышений, `timeouts`, `uncertain`,
+ошибки и снимок метрик `WorkClass::Control`; превышение `1 с` роняет тест. Числа появляются только
+в выводе реального запуска.
+
+Что остаётся вне этого этапа: барьер отправки `#107`, собранный режим `#109`, внешний
+`emergency_block` и канал `Stop`, запуск Tauri UI/плагинов, подписанный аварийный экран и
+подписанный TUF/Keychain-слой.

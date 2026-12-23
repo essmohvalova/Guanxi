@@ -1,3 +1,5 @@
+#[path = "restore/atomic_rollback.rs"]
+mod atomic_rollback;
 #[path = "restore/common.rs"]
 mod common;
 #[path = "restore/crashes.rs"]
@@ -8,6 +10,8 @@ mod faults;
 mod lifecycle;
 #[path = "restore/measure.rs"]
 mod measure;
+#[path = "restore/queue_measure.rs"]
+mod queue_measure;
 #[path = "restore/rejections.rs"]
 mod rejections;
 

@@ -16,6 +16,7 @@
 mod boot;
 mod lifecycle;
 mod schema;
+mod service;
 mod store;
 mod types;
 mod verify;
@@ -23,6 +24,11 @@ mod verify;
 pub use self::boot::{boot_begin_tx, confirm_boot_tx};
 pub use self::lifecycle::{
     check_epoch_tx, init_tx, load_confirmed_tx, prepare_tx, state_tx, switch_tx,
+};
+pub use self::service::{
+    migrate_journal_tx, ConfirmBootRequest, EpochCheckRequest, RestoreCommandError,
+    RestoreControlDispatcher, RestorePolicyGate, RestoreProfile, RollbackCommand, RollbackOutcome,
+    RollbackReceipt, RollbackTimings, RESTORE_METHOD_SWITCH, RESTORE_OUTBOX_TOPIC,
 };
 pub use self::types::{
     ArtifactDigest, ArtifactPart, BootDecision, BootPhase, BuildEnvelope, BuildKind, BuildManifest,

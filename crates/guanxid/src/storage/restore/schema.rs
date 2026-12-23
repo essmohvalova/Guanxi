@@ -15,6 +15,24 @@ use super::types::{
 
 const META_TABLE: &str = "restore_meta";
 const BOOT_TABLE: &str = "restore_boot";
+const JOURNAL_TABLE: &str = "restore_journal";
+
+#[derive(Debug, Clone)]
+pub(super) struct JournalRow<'a> {
+    pub journal_seq: u64,
+    pub profile_id: &'a str,
+    pub owner_user_id: &'a str,
+    pub operation_key: &'a str,
+    pub previous_generation_id: &'a str,
+    pub previous_epoch: u64,
+    pub target_generation_id: &'a str,
+    pub new_epoch: u64,
+    pub target_digest_sha256: &'a str,
+    pub target_envelope_sha256: &'a str,
+    pub index_metadata_version: u64,
+    pub authority_revision: u64,
+    pub outbox_event_id: &'a str,
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct StorageMeta {
@@ -612,6 +630,82 @@ pub(super) fn update_index_version(
     )?;
     if updated != 1 {
         return Err(fail("state_write_conflict"));
+    }
+    Ok(())
+}
+
+pub(super) fn journal_table_exists(tx: &StorageTx<'_>) -> Result<bool, StorageError> {
+    table_exists(tx, JOURNAL_TABLE)
+}
+
+pub(super) fn ensure_journal_table(tx: &mut StorageTx<'_>) -> Result<(), StorageError> {
+    tx.execute(
+        "CREATE TABLE IF NOT EXISTS restore_journal (
+            journal_seq INTEGER PRIMARY KEY CHECK(journal_seq >= 1),
+            profile_id TEXT NOT NULL,
+            owner_user_id TEXT NOT NULL,
+            operation_key TEXT NOT NULL UNIQUE,
+            previous_generation_id TEXT NOT NULL,
+            previous_epoch INTEGER NOT NULL CHECK(previous_epoch >= 1),
+            target_generation_id TEXT NOT NULL,
+            new_epoch INTEGER NOT NULL CHECK(new_epoch >= 1),
+            target_digest_sha256 TEXT NOT NULL,
+            target_envelope_sha256 TEXT NOT NULL,
+            index_metadata_version INTEGER NOT NULL CHECK(index_metadata_version >= 1),
+            authority_revision INTEGER NOT NULL CHECK(authority_revision >= 1),
+            outbox_event_id TEXT NOT NULL UNIQUE,
+            UNIQUE(new_epoch)
+        ) STRICT;",
+        &[],
+    )?;
+    Ok(())
+}
+
+pub(super) fn next_journal_seq(tx: &StorageTx<'_>) -> Result<u64, StorageError> {
+    let row = tx.query_row(
+        "SELECT COALESCE(MAX(journal_seq), 0) FROM restore_journal;",
+        &[],
+    )?;
+    let current = u64::try_from(row.get_i64(0)?).map_err(|_| fail("state_corrupt"))?;
+    let next = current
+        .checked_add(1)
+        .ok_or_else(|| fail("journal_overflow"))?;
+    checked_i64(next, "journal_overflow")?;
+    Ok(next)
+}
+
+pub(super) fn insert_journal_row(
+    tx: &mut StorageTx<'_>,
+    row: &JournalRow<'_>,
+) -> Result<(), StorageError> {
+    let inserted = tx.execute(
+        "INSERT INTO restore_journal (
+            journal_seq, profile_id, owner_user_id, operation_key,
+            previous_generation_id, previous_epoch, target_generation_id, new_epoch,
+            target_digest_sha256, target_envelope_sha256, index_metadata_version,
+            authority_revision, outbox_event_id
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13);",
+        &[
+            int(checked_i64(row.journal_seq, "journal_overflow")?),
+            text(row.profile_id),
+            text(row.owner_user_id),
+            text(row.operation_key),
+            text(row.previous_generation_id),
+            int(checked_i64(row.previous_epoch, "epoch_overflow")?),
+            text(row.target_generation_id),
+            int(checked_i64(row.new_epoch, "epoch_overflow")?),
+            text(row.target_digest_sha256),
+            text(row.target_envelope_sha256),
+            int(checked_i64(
+                row.index_metadata_version,
+                "metadata_version_overflow",
+            )?),
+            int(checked_i64(row.authority_revision, "authority_overflow")?),
+            text(row.outbox_event_id),
+        ],
+    )?;
+    if inserted != 1 {
+        return Err(fail("journal_write_conflict"));
     }
     Ok(())
 }
