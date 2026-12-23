@@ -6,6 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,11 +25,11 @@ use guanxid::authorization::{
 
 use crate::metrics::{
     cpu_delta_us, elapsed_ns, now_unix_ms, rate_rps, sample_resource_usage, ArtifactWriter,
-    SampleRow, SeriesRecord, SplitMix64,
+    GenerationSwapObservation, SampleRow, SeriesRecord, SoakWindowObservation, SplitMix64,
 };
 use crate::policies::{
     load_shape_matrix, load_standard_16_matrix, stage_matrix_bundle, stage_standard_16_bundle,
-    LoadedPolicyMatrix, PolicyShape, BENCH_NOW_MS, BENCH_ONE_HOUR_MS, MATRIX_RULE_SIZES,
+    LoadedPolicyMatrix, PolicyShape, BENCH_NOW_MS, MATRIX_RULE_SIZES,
 };
 use crate::providers::{
     make_envelope, sample_budget, EmptySecUiProvider, FixedClock, MapDomainProvider,
@@ -110,9 +111,11 @@ fn base_series(
         series_id: series_id.to_owned(),
         profile,
         repeat_idx,
+        timing_scope: "full_stages",
         policy_name: policy_name.to_owned(),
         rule_count,
         shape,
+        warmup_iters: 0,
         threads: 1,
         workers: 1,
         queue_capacity: 0,
@@ -158,6 +161,8 @@ fn base_series(
         pair_elapsed_ns: None,
         is_accelerated_volume: false,
         skipped_forbids_after_swap: 0,
+        soak_windows: None,
+        generation_swaps: None,
     }
 }
 
@@ -197,6 +202,16 @@ pub fn execute_all(cfg: &RunConfig, writer: &mut ArtifactWriter) -> Result<RunOu
         RunMode::SharedOnly => {
             let m64 = load_shape_matrix(PolicyShape::Dense, 64)?;
             policy_hashes.insert(m64.name.clone(), m64.policy_sha256.clone());
+            input_sample_hashes.insert(
+                "shared_only".to_owned(),
+                to_lower_hex(&sha256_bytes(
+                    format!(
+                        "mode=shared_only seed={} warmup_iters={} repeats={} matrix={}:{} rules=64 workers=10 iters_per_worker=100",
+                        cfg.seed, cfg.warmup_iters, cfg.repeats, m64.name, m64.policy_sha256
+                    )
+                    .as_bytes(),
+                )),
+            );
             let sid = "p4_shared_64_w10".to_owned();
             required_series.push(sid.clone());
             for rep in 0..cfg.repeats {
@@ -208,6 +223,16 @@ pub fn execute_all(cfg: &RunConfig, writer: &mut ArtifactWriter) -> Result<RunOu
         RunMode::PerWorkerOnly => {
             let m64 = load_shape_matrix(PolicyShape::Dense, 64)?;
             policy_hashes.insert(m64.name.clone(), m64.policy_sha256.clone());
+            input_sample_hashes.insert(
+                "per_worker_only".to_owned(),
+                to_lower_hex(&sha256_bytes(
+                    format!(
+                        "mode=per_worker_only seed={} warmup_iters={} repeats={} matrix={}:{} rules=64 workers=10 iters_per_worker=100",
+                        cfg.seed, cfg.warmup_iters, cfg.repeats, m64.name, m64.policy_sha256
+                    )
+                    .as_bytes(),
+                )),
+            );
             let sid = "p4_per_worker_64_w10".to_owned();
             required_series.push(sid.clone());
             for rep in 0..cfg.repeats {
@@ -220,6 +245,23 @@ pub fn execute_all(cfg: &RunConfig, writer: &mut ArtifactWriter) -> Result<RunOu
             if cfg.soak_seconds == 0 {
                 return Err("--mode soak requires --soak-seconds > 0".to_owned());
             }
+            input_sample_hashes.insert(
+                "soak".to_owned(),
+                to_lower_hex(&sha256_bytes(
+                    format!(
+                        "mode=soak seed={} warmup_iters={} repeats={} soak_seconds={} soak_rps={} soak_window_secs={} policy={}:{} input=file.read:Allow:L0:ZeroEgress:CleanUserIntent",
+                        cfg.seed,
+                        cfg.warmup_iters,
+                        cfg.repeats,
+                        cfg.soak_seconds,
+                        cfg.soak_rps,
+                        cfg.soak_window_secs,
+                        std16.name,
+                        std16.policy_sha256
+                    )
+                    .as_bytes(),
+                )),
+            );
             let sid = "p5_soak_wall_clock".to_owned();
             required_series.push(sid.clone());
             series_order.push(vec![sid.clone()]);
@@ -297,7 +339,14 @@ pub fn execute_all(cfg: &RunConfig, writer: &mut ArtifactWriter) -> Result<RunOu
                             )?;
                         }
                         "paired_core_tax" => {
-                            run_paired_overhead(writer, &sid, rep, 200, &mut rng)?;
+                            run_paired_overhead(
+                                writer,
+                                &sid,
+                                rep,
+                                200,
+                                cfg.warmup_iters,
+                                &mut rng,
+                            )?;
                         }
                         _ => {}
                     }
@@ -500,10 +549,18 @@ pub fn execute_all(cfg: &RunConfig, writer: &mut ArtifactWriter) -> Result<RunOu
                             .get("dense_1024")
                             .ok_or_else(|| "missing dense_1024".to_owned())?;
                         let bursts = if is_full { 8 } else { 2 };
-                        run_heavy_mix_burst(writer, &sid, rep, &std16, d1024, bursts)?;
+                        run_heavy_mix_burst(
+                            writer,
+                            &sid,
+                            rep,
+                            &std16,
+                            d1024,
+                            bursts,
+                            cfg.warmup_iters,
+                        )?;
                     } else if sid == "burst_gen_swap" {
                         let n = if is_full { 200 } else { 30 };
-                        run_generation_swap_burst(writer, &sid, rep, n)?;
+                        run_generation_swap_burst(writer, &sid, rep, n, cfg.warmup_iters)?;
                     } else if sid == "p4_shared_64_w10" {
                         let n = if is_full { 120 } else { 20 };
                         run_shared_vs_per_worker(
@@ -552,7 +609,7 @@ pub fn execute_all(cfg: &RunConfig, writer: &mut ArtifactWriter) -> Result<RunOu
                         )?;
                     } else if sid == "paired_core_tax" {
                         let ops = if is_full { 500 } else { 40 };
-                        run_paired_overhead(writer, &sid, rep, ops, &mut rng)?;
+                        run_paired_overhead(writer, &sid, rep, ops, cfg.warmup_iters, &mut rng)?;
                     } else if sid == "p2_adapter_files" {
                         let (files, extra_per_th) = if is_full { (4_096, 1_024) } else { (64, 16) };
                         run_adapter_files_profile(
@@ -615,13 +672,12 @@ fn run_pure_series(
         matrix.rule_count,
         matrix.shape,
     );
+    rec.warmup_iters = warmup_iters;
     let q_size = (iters / 4).max(1);
 
     for i in 0..iters {
         let p = &matrix.probes[i % probe_len];
-        let prep_start = Instant::now();
         let req = &p.request;
-        let prep_ns = elapsed_ns(prep_start);
 
         let cedar_start = Instant::now();
         let resp = authorizer.is_authorized(req, &matrix.policy_set, &matrix.entities);
@@ -633,9 +689,10 @@ fn run_pure_series(
         let is_fault = actual_code == "EvaluationFault";
         let executor_called = !is_fault && actual_code == "Allow";
         let post_fence_ns = elapsed_ns(post_start);
-        let e2e_ns = prep_ns
-            .saturating_add(cedar_ns)
-            .saturating_add(post_fence_ns);
+        // `prep_ns` is unavailable for pure Cedar: taking a reference to an already-built
+        // request is not request preparation, so report null instead of a synthetic value.
+        let prep_ns: Option<u64> = None;
+        let e2e_ns = cedar_ns.saturating_add(post_fence_ns);
 
         rec.submitted += 1;
         rec.accepted += 1;
@@ -667,13 +724,15 @@ fn run_pure_series(
             policy_code: actual_code,
             expected_code: p.expected_code,
             executor_called,
+            allow_execution: None,
+            error_class: None,
             late_after_cutoff: false,
-            queue_wait_ns: 0,
+            queue_wait_ns: None,
             prep_ns,
-            cedar_ns,
-            post_fence_ns,
-            e2e_ns,
-            file_io_ns: 0,
+            cedar_ns: Some(cedar_ns),
+            post_fence_ns: Some(post_fence_ns),
+            e2e_ns: Some(e2e_ns),
+            file_io_ns: None,
             warning_queued_us: None,
         })?;
         rec.row_count += 1;
@@ -690,6 +749,43 @@ fn run_pure_series(
     rec.submit_rate_rps = rate_rps(rec.submitted, rec.wall_ns);
     rec.complete_rate_rps = rate_rps(rec.timely, rec.wall_ns);
     writer.write_series(&rec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paired_within_5pct(t_core: u64, t_control: u64) -> bool {
+        t_control > 0 && u128::from(t_core) * 100 <= u128::from(t_control) * 105
+    }
+
+    fn scheduled_count(duration_ns: u64, rps: u64) -> u64 {
+        let mut k = 0u64;
+        while let Some(offset) = soak_schedule_offset_ns(k, rps) {
+            if offset >= duration_ns {
+                break;
+            }
+            k += 1;
+        }
+        k
+    }
+
+    #[test]
+    fn paired_boundary_is_exact_integer_105_over_100() {
+        assert!(paired_within_5pct(105, 100));
+        assert!(!paired_within_5pct(105_000_001, 100_000_000));
+        assert!(!paired_within_5pct(1, 0));
+    }
+
+    #[test]
+    fn soak_schedule_matches_rps_including_one_per_second() {
+        assert_eq!(scheduled_count(5_000_000_000, 1), 5);
+        assert_eq!(scheduled_count(10_000_000_000, 100), 1_000);
+        assert_eq!(soak_schedule_offset_ns(0, 1), Some(0));
+        assert_eq!(soak_schedule_offset_ns(1, 1), Some(1_000_000_000));
+        assert_eq!(soak_schedule_offset_ns(3, 3), Some(1_000_000_000));
+        assert_eq!(soak_schedule_offset_ns(0, 0), None);
+    }
 }
 
 /// Measures defect reaction time from detection to safe `EvaluationFault` response AND
@@ -786,6 +882,8 @@ fn run_defect_probe(
         16,
         "defect_fail_closed",
     );
+    rec.warmup_iters = warmup_iters;
+    rec.timing_scope = "defect_probe_stages";
     let mut max_response_ns = 0u64;
     let mut max_warning_us = 0u64;
     let cases_per_kind = 50usize;
@@ -823,13 +921,15 @@ fn run_defect_probe(
             policy_code: classified.code.as_str(),
             expected_code: "EvaluationFault",
             executor_called: classified.allow_execution,
+            allow_execution: None,
+            error_class: None,
             late_after_cutoff: false,
-            queue_wait_ns: 0,
-            prep_ns: 0,
-            cedar_ns,
-            post_fence_ns: post_ns,
-            e2e_ns: e2e,
-            file_io_ns: 0,
+            queue_wait_ns: None,
+            prep_ns: None,
+            cedar_ns: Some(cedar_ns),
+            post_fence_ns: Some(post_ns),
+            e2e_ns: Some(e2e),
+            file_io_ns: None,
             warning_queued_us: None,
         })?;
         rec.row_count += 1;
@@ -846,6 +946,7 @@ fn run_defect_probe(
             && !out.allow_execution;
         rec.submitted += 1;
         rec.accepted += 1;
+        rec.evaluated += 1;
         rec.fault += 1;
         rec.expected_decision_checks += 1;
         if !ok_b {
@@ -863,13 +964,15 @@ fn run_defect_probe(
             policy_code: out.code.as_str(),
             expected_code: "EvaluationFault",
             executor_called: out.allow_execution,
+            allow_execution: None,
+            error_class: None,
             late_after_cutoff: false,
-            queue_wait_ns: 0,
-            prep_ns: e2e_b,
-            cedar_ns: 0,
-            post_fence_ns: 0,
-            e2e_ns: e2e_b,
-            file_io_ns: 0,
+            queue_wait_ns: None,
+            prep_ns: None,
+            cedar_ns: None,
+            post_fence_ns: None,
+            e2e_ns: Some(e2e_b),
+            file_io_ns: None,
             warning_queued_us: Some(wq),
         })?;
         rec.row_count += 1;
@@ -973,6 +1076,7 @@ fn run_adapter_files_profile(
     }
 
     let barrier = Arc::new(Barrier::new(8));
+    let completion_seq = Arc::new(AtomicU64::new(0));
     let all_files = Arc::new(files);
     let mut handles = Vec::with_capacity(8);
     let res_before = sample_resource_usage();
@@ -989,6 +1093,7 @@ fn run_adapter_files_profile(
         let secui_c = secui.clone();
         let clock_c = clock.clone();
         let barrier_c = Arc::clone(&barrier);
+        let completion_c = Arc::clone(&completion_seq);
         let files_c = Arc::clone(&all_files);
         let work_dir = base_dir.clone();
         let sid = series_id.to_owned();
@@ -1040,7 +1145,9 @@ fn run_adapter_files_profile(
                     EgressZone::ZeroEgress,
                     TaintLevel::CleanUserIntent,
                 );
+                let call1_start = Instant::now();
                 let d1 = eval.evaluate_action(&env1);
+                let e2e1_ns = elapsed_ns(call1_start);
                 let io1_start = Instant::now();
                 let mut read_ok = false;
                 let mut exec1 = false;
@@ -1053,10 +1160,11 @@ fn run_adapter_files_profile(
                     }
                 }
                 let io1_ns = elapsed_ns(io1_start);
+                let seq1 = completion_c.fetch_add(1, Ordering::SeqCst);
                 rows.push(SampleRow {
                     series_id: sid.clone(),
                     repeat_idx,
-                    seq: ((file_idx * 3) as u64),
+                    seq: seq1,
                     class: "file.read".to_owned(),
                     http_method: None,
                     file_size_bytes: Some(*sz),
@@ -1069,17 +1177,15 @@ fn run_adapter_files_profile(
                     policy_code: d1.outcome.code.as_str(),
                     expected_code: "Allow",
                     executor_called: exec1,
+                    allow_execution: None,
+                    error_class: None,
                     late_after_cutoff: false,
-                    queue_wait_ns: 0,
-                    prep_ns: d1.timing.prep_ns,
-                    cedar_ns: d1.timing.cedar_ns,
-                    post_fence_ns: d1.timing.post_fence_ns,
-                    e2e_ns: d1
-                        .timing
-                        .prep_ns
-                        .saturating_add(d1.timing.cedar_ns)
-                        .saturating_add(d1.timing.post_fence_ns),
-                    file_io_ns: io1_ns,
+                    queue_wait_ns: None,
+                    prep_ns: Some(d1.timing.prep_ns),
+                    cedar_ns: Some(d1.timing.cedar_ns),
+                    post_fence_ns: Some(d1.timing.post_fence_ns),
+                    e2e_ns: Some(e2e1_ns),
+                    file_io_ns: Some(io1_ns),
                     warning_queued_us: d1.outcome.warning_queued_us,
                 });
 
@@ -1104,7 +1210,9 @@ fn run_adapter_files_profile(
                     EgressZone::ZeroEgress,
                     TaintLevel::UntrustedWeb,
                 );
+                let call2_start = Instant::now();
                 let d2 = eval.evaluate_action(&env2);
+                let e2e2_ns = elapsed_ns(call2_start);
                 let io2_start = Instant::now();
                 let mut ext_ok = false;
                 let mut exec2 = false;
@@ -1120,10 +1228,11 @@ fn run_adapter_files_profile(
                     }
                 }
                 let io2_ns = elapsed_ns(io2_start);
+                let seq2 = completion_c.fetch_add(1, Ordering::SeqCst);
                 rows.push(SampleRow {
                     series_id: sid.clone(),
                     repeat_idx,
-                    seq: (file_idx * 3 + 1) as u64,
+                    seq: seq2,
                     class: "file.extract".to_owned(),
                     http_method: None,
                     file_size_bytes: Some(*sz),
@@ -1136,17 +1245,15 @@ fn run_adapter_files_profile(
                     policy_code: d2.outcome.code.as_str(),
                     expected_code: "Allow",
                     executor_called: exec2,
+                    allow_execution: None,
+                    error_class: None,
                     late_after_cutoff: false,
-                    queue_wait_ns: 0,
-                    prep_ns: d2.timing.prep_ns,
-                    cedar_ns: d2.timing.cedar_ns,
-                    post_fence_ns: d2.timing.post_fence_ns,
-                    e2e_ns: d2
-                        .timing
-                        .prep_ns
-                        .saturating_add(d2.timing.cedar_ns)
-                        .saturating_add(d2.timing.post_fence_ns),
-                    file_io_ns: io2_ns,
+                    queue_wait_ns: None,
+                    prep_ns: Some(d2.timing.prep_ns),
+                    cedar_ns: Some(d2.timing.cedar_ns),
+                    post_fence_ns: Some(d2.timing.post_fence_ns),
+                    e2e_ns: Some(e2e2_ns),
+                    file_io_ns: Some(io2_ns),
                     warning_queued_us: d2.outcome.warning_queued_us,
                 });
 
@@ -1171,7 +1278,9 @@ fn run_adapter_files_profile(
                     EgressZone::LocalOnly,
                     TaintLevel::CleanUserIntent,
                 );
+                let call3_start = Instant::now();
                 let d3 = eval.evaluate_action(&env3);
+                let e2e3_ns = elapsed_ns(call3_start);
                 let io3_start = Instant::now();
                 let mut write_ok = false;
                 let mut exec3 = false;
@@ -1186,10 +1295,11 @@ fn run_adapter_files_profile(
                     }
                 }
                 let io3_ns = elapsed_ns(io3_start);
+                let seq3 = completion_c.fetch_add(1, Ordering::SeqCst);
                 rows.push(SampleRow {
                     series_id: sid.clone(),
                     repeat_idx,
-                    seq: (file_idx * 3 + 2) as u64,
+                    seq: seq3,
                     class: "draft.write".to_owned(),
                     http_method: None,
                     file_size_bytes: Some(*sz),
@@ -1202,17 +1312,15 @@ fn run_adapter_files_profile(
                     policy_code: d3.outcome.code.as_str(),
                     expected_code: "Allow",
                     executor_called: exec3,
+                    allow_execution: None,
+                    error_class: None,
                     late_after_cutoff: false,
-                    queue_wait_ns: 0,
-                    prep_ns: d3.timing.prep_ns,
-                    cedar_ns: d3.timing.cedar_ns,
-                    post_fence_ns: d3.timing.post_fence_ns,
-                    e2e_ns: d3
-                        .timing
-                        .prep_ns
-                        .saturating_add(d3.timing.cedar_ns)
-                        .saturating_add(d3.timing.post_fence_ns),
-                    file_io_ns: io3_ns,
+                    queue_wait_ns: None,
+                    prep_ns: Some(d3.timing.prep_ns),
+                    cedar_ns: Some(d3.timing.cedar_ns),
+                    post_fence_ns: Some(d3.timing.post_fence_ns),
+                    e2e_ns: Some(e2e3_ns),
+                    file_io_ns: Some(io3_ns),
                     warning_queued_us: d3.outcome.warning_queued_us,
                 });
             }
@@ -1221,8 +1329,7 @@ fn run_adapter_files_profile(
     }
 
     // 4 competing non-file threads: mixed classes explicitly including domain.send POST
-    let file_ops_total = (file_count * 3) as u64;
-    for tid in 0..4usize {
+    for _ in 0..4usize {
         let store_c = Arc::clone(&store);
         let audit_c = audit.clone();
         let identity_c = identity.clone();
@@ -1231,9 +1338,9 @@ fn run_adapter_files_profile(
         let secui_c = secui.clone();
         let clock_c = clock.clone();
         let barrier_c = Arc::clone(&barrier);
+        let completion_c = Arc::clone(&completion_seq);
         let sha_c = active_sha.clone();
         let sid = series_id.to_owned();
-        let seq_base = file_ops_total + (tid * extra_per_thread) as u64;
 
         handles.push(thread::spawn(move || -> Vec<SampleRow> {
             let wf = Arc::new(WorkerFactsProvider::default());
@@ -1254,7 +1361,9 @@ fn run_adapter_files_profile(
                 let (class, http_method, expected_code, env, facts) =
                     build_competing_case(i % 8, &sha_c);
                 wf.set(Some(facts));
+                let call_start = Instant::now();
                 let d = eval.evaluate_action(&env);
+                let call_e2e = elapsed_ns(call_start);
                 let policy_code = if d.decision.effect == PolicyEffect::RequireSecUiApproval {
                     "RequireSecUiApproval"
                 } else {
@@ -1262,10 +1371,11 @@ fn run_adapter_files_profile(
                 };
                 let is_fault = d.outcome.code == PolicyOutcomeCode::EvaluationFault;
                 let executor_called = d.outcome.allow_execution;
+                let seq = completion_c.fetch_add(1, Ordering::SeqCst);
                 rows.push(SampleRow {
                     series_id: sid.clone(),
                     repeat_idx,
-                    seq: seq_base + i as u64,
+                    seq,
                     class: class.to_owned(),
                     http_method,
                     file_size_bytes: None,
@@ -1274,17 +1384,15 @@ fn run_adapter_files_profile(
                     policy_code,
                     expected_code,
                     executor_called,
+                    allow_execution: None,
+                    error_class: None,
                     late_after_cutoff: false,
-                    queue_wait_ns: 0,
-                    prep_ns: d.timing.prep_ns,
-                    cedar_ns: d.timing.cedar_ns,
-                    post_fence_ns: d.timing.post_fence_ns,
-                    e2e_ns: d
-                        .timing
-                        .prep_ns
-                        .saturating_add(d.timing.cedar_ns)
-                        .saturating_add(d.timing.post_fence_ns),
-                    file_io_ns: 0,
+                    queue_wait_ns: None,
+                    prep_ns: Some(d.timing.prep_ns),
+                    cedar_ns: Some(d.timing.cedar_ns),
+                    post_fence_ns: Some(d.timing.post_fence_ns),
+                    e2e_ns: Some(call_e2e),
+                    file_io_ns: None,
                     warning_queued_us: d.outcome.warning_queued_us,
                 });
             }
@@ -1312,8 +1420,10 @@ fn run_adapter_files_profile(
         16,
         "adapter_mixed_files_post",
     );
+    rec.warmup_iters = warmup_iters;
     rec.threads = 8;
     rec.workers = 8;
+    rec.timing_scope = "adapter_full";
     let total = all_rows.len();
     let q_size = (total / 4).max(1);
     for (idx, mut row) in all_rows.into_iter().enumerate() {
@@ -1359,7 +1469,7 @@ fn run_adapter_files_profile(
     _warmup_iters: usize,
 ) -> Result<(), String> {
     Err(
-        "p2_adapter_files requires Unix O_DIRECTORY/O_NOFOLLOW target_guard support (#33)"
+        "unsupported_platform: p2_adapter_files requires Unix O_DIRECTORY/O_NOFOLLOW target_guard support (#33)"
             .to_owned(),
     )
 }
@@ -1615,14 +1725,16 @@ fn run_saturation_series(
     iters_per_thread: usize,
     warmup_iters: usize,
 ) -> Result<(), String> {
-    let barrier = Arc::new(Barrier::new(threads));
+    // Two coordinator barriers: `ready` excludes spawn/warmup from the measured window,
+    // `start` releases all workers simultaneously after timers are captured.
+    let ready = Arc::new(Barrier::new(threads + 1));
+    let start = Arc::new(Barrier::new(threads + 1));
     let mut handles = Vec::with_capacity(threads);
-    let res_before = sample_resource_usage();
-    let wall_start = Instant::now();
 
     for tid in 0..threads {
         let m = Arc::clone(matrix);
-        let b = Arc::clone(&barrier);
+        let r = Arc::clone(&ready);
+        let b = Arc::clone(&start);
         let sid = series_id.to_owned();
         handles.push(thread::spawn(move || -> Vec<SampleRow> {
             let auth = Authorizer::new();
@@ -1631,8 +1743,9 @@ fn run_saturation_series(
                 let p = &m.probes[i % plen];
                 let _ = auth.is_authorized(&p.request, &m.policy_set, &m.entities);
             }
-            let mut rows = Vec::with_capacity(iters_per_thread);
+            r.wait();
             b.wait();
+            let mut rows = Vec::with_capacity(iters_per_thread);
             for i in 0..iters_per_thread {
                 let p = &m.probes[(tid + i) % plen];
                 let t0 = Instant::now();
@@ -1653,19 +1766,35 @@ fn run_saturation_series(
                     policy_code: code,
                     expected_code: p.expected_code,
                     executor_called: exec,
+                    allow_execution: None,
+                    error_class: None,
                     late_after_cutoff: false,
-                    queue_wait_ns: 0,
-                    prep_ns: 0,
-                    cedar_ns,
-                    post_fence_ns: 0,
-                    e2e_ns: cedar_ns,
-                    file_io_ns: 0,
+                    queue_wait_ns: None,
+                    prep_ns: None,
+                    cedar_ns: Some(cedar_ns),
+                    post_fence_ns: None,
+                    e2e_ns: Some(cedar_ns),
+                    file_io_ns: None,
                     warning_queued_us: None,
                 });
             }
             rows
         }));
     }
+
+    ready.wait();
+    let res_before = sample_resource_usage();
+    let wall_start = Instant::now();
+    start.wait();
+    let mut all_rows: Vec<SampleRow> = Vec::with_capacity(threads * iters_per_thread);
+    for h in handles {
+        let mut rows = h
+            .join()
+            .map_err(|_| "saturation thread panicked".to_owned())?;
+        all_rows.append(&mut rows);
+    }
+    let wall_ns = elapsed_ns(wall_start);
+    let res_after = sample_resource_usage();
 
     let mut rec = base_series(
         series_id,
@@ -1675,35 +1804,31 @@ fn run_saturation_series(
         matrix.rule_count,
         matrix.shape,
     );
+    rec.warmup_iters = warmup_iters;
     rec.threads = threads;
     rec.workers = threads;
-    for h in handles {
-        let rows = h
-            .join()
-            .map_err(|_| "saturation thread panicked".to_owned())?;
-        for row in rows {
-            rec.submitted += 1;
-            rec.accepted += 1;
-            rec.evaluated += 1;
-            rec.expected_decision_checks += 1;
-            if row.policy_code != row.expected_code {
-                rec.decision_mismatches += 1;
-            }
-            if row.executor_called {
-                rec.executor_calls += 1;
-            }
-            if row.outcome == "fault" {
-                rec.fault += 1;
-            } else {
-                rec.timely += 1;
-            }
-            writer.write_sample(&row)?;
-            rec.row_count += 1;
+    for row in all_rows {
+        rec.submitted += 1;
+        rec.accepted += 1;
+        rec.evaluated += 1;
+        rec.expected_decision_checks += 1;
+        if row.policy_code != row.expected_code {
+            rec.decision_mismatches += 1;
         }
+        if row.executor_called {
+            rec.executor_calls += 1;
+        }
+        if row.outcome == "fault" {
+            rec.fault += 1;
+        } else {
+            rec.timely += 1;
+        }
+        // NDJSON output happens strictly after the measured work window.
+        writer.write_sample(&row)?;
+        rec.row_count += 1;
     }
 
-    rec.wall_ns = elapsed_ns(wall_start);
-    let res_after = sample_resource_usage();
+    rec.wall_ns = wall_ns;
     let (cu, cs) = cpu_delta_us(res_before, res_after);
     rec.rss_before_bytes = res_before.rss_peak_bytes;
     rec.rss_after_bytes = res_after.rss_peak_bytes;
@@ -1789,6 +1914,7 @@ impl BurstQueue {
 
 struct SlotOutcome {
     done: bool,
+    dequeued: bool,
     outcome: &'static str,
     policy_code: &'static str,
     expected_code: &'static str,
@@ -1799,7 +1925,6 @@ struct SlotOutcome {
     executor_called: bool,
     late_allow_exec: bool,
     queue_wait_ns: u64,
-    prep_ns: u64,
     cedar_ns: u64,
     post_fence_ns: u64,
     e2e_ns: u64,
@@ -1818,12 +1943,6 @@ fn run_burst_series(
     warmup_iters: usize,
     include_recovery: bool,
 ) -> Result<(), String> {
-    let warmup_auth = Authorizer::new();
-    for i in 0..warmup_iters {
-        let p = &matrix.probes[i % matrix.probes.len()];
-        let _ = warmup_auth.is_authorized(&p.request, &matrix.policy_set, &matrix.entities);
-    }
-
     let recovery_bursts = if include_recovery { 3usize } else { 0usize };
     let recovery_batch = 100usize;
     let total_submitted = num_bursts * batch_size + recovery_bursts * recovery_batch;
@@ -1833,6 +1952,7 @@ fn run_burst_series(
             .map(|_| {
                 Mutex::new(SlotOutcome {
                     done: false,
+                    dequeued: false,
                     outcome: "incomplete",
                     policy_code: "None",
                     expected_code: "Allow",
@@ -1843,7 +1963,6 @@ fn run_burst_series(
                     executor_called: false,
                     late_allow_exec: false,
                     queue_wait_ns: 0,
-                    prep_ns: 0,
                     cedar_ns: 0,
                     post_fence_ns: 0,
                     e2e_ns: 0,
@@ -1853,15 +1972,21 @@ fn run_burst_series(
             .collect(),
     );
 
-    let res_before = sample_resource_usage();
-    let wall_start = Instant::now();
+    let ready = Arc::new(Barrier::new(BURST_WORKERS + 1));
     let mut workers = Vec::with_capacity(BURST_WORKERS);
     for _ in 0..BURST_WORKERS {
         let q = Arc::clone(&queue);
         let s = Arc::clone(&slots);
         let m = Arc::clone(matrix);
+        let r = Arc::clone(&ready);
         workers.push(thread::spawn(move || {
             let auth = Authorizer::new();
+            let plen = m.probes.len();
+            for i in 0..warmup_iters {
+                let p = &m.probes[i % plen];
+                let _ = auth.is_authorized(&p.request, &m.policy_set, &m.entities);
+            }
+            r.wait();
             while let Some(job) = q.pop() {
                 let dequeued_at = Instant::now();
                 let queue_wait_ns = dequeued_at
@@ -1876,6 +2001,7 @@ fn run_burst_series(
                         .as_nanos();
                     let mut slot = s[job.seq as usize].lock().expect("slot lock");
                     slot.done = true;
+                    slot.dequeued = true;
                     slot.outcome = "expired_pre_eval";
                     slot.policy_code = "None";
                     slot.expected_code = p.expected_code;
@@ -1917,6 +2043,7 @@ fn run_burst_series(
 
                 let mut slot = s[job.seq as usize].lock().expect("slot lock");
                 slot.done = true;
+                slot.dequeued = true;
                 slot.outcome = outcome;
                 slot.policy_code = code;
                 slot.expected_code = p.expected_code;
@@ -1935,7 +2062,10 @@ fn run_burst_series(
         }));
     }
 
-    let t0 = Instant::now();
+    ready.wait();
+    let res_before = sample_resource_usage();
+    let wall_start = Instant::now();
+    let t0 = wall_start;
     let mut seq = 0usize;
     let mut last_deadline = t0;
     let deadline_dur = Duration::from_nanos(BURST_DEADLINE_NS);
@@ -1993,7 +2123,16 @@ fn run_burst_series(
         thread::sleep(cutoff_at - now);
     }
 
-    // Snapshot outcomes at cutoff before closing/joining workers so `incomplete` reflects cutoff state.
+    // Close the queue and wait until every accepted job has either finished or been classified
+    // relative to the fixed monotonic cutoff (no concurrent snapshot race).
+    queue.close();
+    for w in workers {
+        w.join().map_err(|_| "burst worker panicked".to_owned())?;
+    }
+    let wall_ns = elapsed_ns(wall_start);
+    let res_after = sample_resource_usage();
+    let (cu, cs) = cpu_delta_us(res_before, res_after);
+
     let mut rec = base_series(
         series_id,
         "p3_burst",
@@ -2002,6 +2141,7 @@ fn run_burst_series(
         matrix.rule_count,
         matrix.shape,
     );
+    rec.warmup_iters = warmup_iters;
     rec.threads = BURST_WORKERS + 1;
     rec.workers = BURST_WORKERS;
     rec.queue_capacity = BURST_QUEUE_CAP;
@@ -2029,32 +2169,38 @@ fn run_burst_series(
         if outcome != "rejected" {
             rec.accepted += 1;
         }
-        if s.evaluated {
+        if s.evaluated && !finished_after_cutoff {
             rec.evaluated += 1;
+        }
+        let decision_checked = matches!(outcome, "timely" | "late" | "fault");
+        if decision_checked {
+            rec.expected_decision_checks += 1;
+            if s.policy_code != s.expected_code {
+                rec.decision_mismatches += 1;
+            }
         }
         match outcome {
             "rejected" => rec.rejected += 1,
             "expired_pre_eval" => rec.expired_pre_eval += 1,
             "fault" => rec.fault += 1,
-            "timely" => {
-                rec.timely += 1;
-                rec.expected_decision_checks += 1;
-                if s.policy_code != s.expected_code {
-                    rec.decision_mismatches += 1;
-                }
-            }
+            "timely" => rec.timely += 1,
             "late" => rec.late += 1,
             _ => rec.incomplete += 1,
         }
-        if s.executor_called && !finished_after_cutoff {
+        let executor_called = s.executor_called
+            && !finished_after_cutoff
+            && outcome == "timely"
+            && s.policy_code == "Allow";
+        if executor_called {
             rec.executor_calls += 1;
         }
         if s.late_allow_exec {
             rec.late_allow_executor_calls += 1;
         }
-        if s.queue_wait_ns > rec.peak_queue_age_ns {
+        if s.dequeued && s.queue_wait_ns > rec.peak_queue_age_ns {
             rec.peak_queue_age_ns = s.queue_wait_ns;
         }
+        let e2e_available = s.done && s.dequeued;
         writer.write_sample(&SampleRow {
             series_id: series_id.to_owned(),
             repeat_idx,
@@ -2066,28 +2212,31 @@ fn run_burst_series(
             outcome,
             policy_code: s.policy_code,
             expected_code: s.expected_code,
-            executor_called: s.executor_called && !finished_after_cutoff,
+            executor_called,
+            allow_execution: None,
+            error_class: None,
             late_after_cutoff: finished_after_cutoff,
-            queue_wait_ns: s.queue_wait_ns,
-            prep_ns: s.prep_ns,
-            cedar_ns: s.cedar_ns,
-            post_fence_ns: s.post_fence_ns,
-            e2e_ns: s.e2e_ns,
-            file_io_ns: 0,
+            queue_wait_ns: if s.dequeued {
+                Some(s.queue_wait_ns)
+            } else {
+                None
+            },
+            prep_ns: None,
+            cedar_ns: if s.evaluated { Some(s.cedar_ns) } else { None },
+            post_fence_ns: if s.evaluated {
+                Some(s.post_fence_ns)
+            } else {
+                None
+            },
+            e2e_ns: if e2e_available { Some(s.e2e_ns) } else { None },
+            file_io_ns: None,
             warning_queued_us: None,
         })?;
         rec.row_count += 1;
     }
 
-    queue.close();
-    for w in workers {
-        w.join().map_err(|_| "burst worker panicked".to_owned())?;
-    }
-
     rec.late_after_cutoff = late_after_cutoff;
-    rec.wall_ns = elapsed_ns(wall_start);
-    let res_after = sample_resource_usage();
-    let (cu, cs) = cpu_delta_us(res_before, res_after);
+    rec.wall_ns = wall_ns;
     rec.rss_before_bytes = res_before.rss_peak_bytes;
     rec.rss_after_bytes = res_after.rss_peak_bytes;
     rec.rss_peak_bytes = res_after.rss_peak_bytes;
@@ -2105,6 +2254,7 @@ fn run_heavy_mix_burst(
     normal_m: &Arc<LoadedPolicyMatrix>,
     heavy_m: &Arc<LoadedPolicyMatrix>,
     num_bursts: usize,
+    warmup_iters: usize,
 ) -> Result<(), String> {
     let batch_size = 100usize;
     let total_submitted = num_bursts * batch_size;
@@ -2114,6 +2264,7 @@ fn run_heavy_mix_burst(
             .map(|_| {
                 Mutex::new(SlotOutcome {
                     done: false,
+                    dequeued: false,
                     outcome: "incomplete",
                     policy_code: "None",
                     expected_code: "Allow",
@@ -2124,7 +2275,6 @@ fn run_heavy_mix_burst(
                     executor_called: false,
                     late_allow_exec: false,
                     queue_wait_ns: 0,
-                    prep_ns: 0,
                     cedar_ns: 0,
                     post_fence_ns: 0,
                     e2e_ns: 0,
@@ -2134,16 +2284,25 @@ fn run_heavy_mix_burst(
             .collect(),
     );
 
-    let res_before = sample_resource_usage();
-    let wall_start = Instant::now();
+    let ready = Arc::new(Barrier::new(BURST_WORKERS + 1));
     let mut workers = Vec::with_capacity(BURST_WORKERS);
     for _ in 0..BURST_WORKERS {
         let q = Arc::clone(&queue);
         let s = Arc::clone(&slots);
         let nm = Arc::clone(normal_m);
         let hm = Arc::clone(heavy_m);
+        let r = Arc::clone(&ready);
         workers.push(thread::spawn(move || {
             let auth = Authorizer::new();
+            let nlen = nm.probes.len();
+            let hlen = hm.probes.len();
+            for i in 0..warmup_iters {
+                let pn = &nm.probes[i % nlen];
+                let _ = auth.is_authorized(&pn.request, &nm.policy_set, &nm.entities);
+                let ph = &hm.probes[i % hlen];
+                let _ = auth.is_authorized(&ph.request, &hm.policy_set, &hm.entities);
+            }
+            r.wait();
             while let Some(job) = q.pop() {
                 let dequeued_at = Instant::now();
                 let queue_wait_ns = u64::try_from(
@@ -2161,9 +2320,12 @@ fn run_heavy_mix_burst(
                 if dequeued_at >= job.deadline_at {
                     let mut slot = s[job.seq as usize].lock().expect("slot lock");
                     slot.done = true;
+                    slot.dequeued = true;
                     slot.outcome = "expired_pre_eval";
+                    slot.policy_code = "None";
                     slot.class = cls_prefix;
                     slot.expected_code = p.expected_code;
+                    slot.http_method = p.http_method;
                     slot.queue_wait_ns = queue_wait_ns;
                     slot.e2e_ns = queue_wait_ns;
                     slot.completed_at = Some(dequeued_at);
@@ -2185,10 +2347,12 @@ fn run_heavy_mix_burst(
                 };
                 let mut slot = s[job.seq as usize].lock().expect("slot lock");
                 slot.done = true;
+                slot.dequeued = true;
                 slot.outcome = outcome;
                 slot.policy_code = code;
                 slot.expected_code = p.expected_code;
                 slot.class = cls_prefix;
+                slot.http_method = p.http_method;
                 slot.evaluated = true;
                 slot.executor_called = !is_fault && !is_late && code == "Allow";
                 slot.queue_wait_ns = queue_wait_ns;
@@ -2204,7 +2368,10 @@ fn run_heavy_mix_burst(
         }));
     }
 
-    let t0 = Instant::now();
+    ready.wait();
+    let res_before = sample_resource_usage();
+    let wall_start = Instant::now();
+    let t0 = wall_start;
     let mut seq = 0usize;
     let mut last_deadline = t0;
     let deadline_dur = Duration::from_nanos(BURST_DEADLINE_NS);
@@ -2222,6 +2389,8 @@ fn run_heavy_mix_burst(
             }
             let use_heavy = i % 10 == 0;
             let cls = if use_heavy { "heavy_1024" } else { "normal_16" };
+            let m_for_probe = if use_heavy { heavy_m } else { normal_m };
+            let probe = &m_for_probe.probes[seq % m_for_probe.probes.len()];
             let job = BurstJob {
                 seq: seq as u64,
                 probe_idx: seq,
@@ -2234,7 +2403,11 @@ fn run_heavy_mix_burst(
                 let mut slot = slots[seq].lock().expect("slot lock");
                 slot.done = true;
                 slot.outcome = "rejected";
+                slot.policy_code = "None";
                 slot.class = cls;
+                slot.expected_code = probe.expected_code;
+                slot.http_method = probe.http_method;
+                slot.window = "mixed";
                 slot.completed_at = Some(sub);
             }
             seq += 1;
@@ -2247,6 +2420,15 @@ fn run_heavy_mix_burst(
         thread::sleep(cutoff_at - now);
     }
 
+    queue.close();
+    for w in workers {
+        w.join()
+            .map_err(|_| "heavy mix worker panicked".to_owned())?;
+    }
+    let wall_ns = elapsed_ns(wall_start);
+    let res_after = sample_resource_usage();
+    let (cu, cs) = cpu_delta_us(res_before, res_after);
+
     let mut rec = base_series(
         series_id,
         "p3_heavy_mix",
@@ -2255,6 +2437,7 @@ fn run_heavy_mix_burst(
         1040,
         "heavy_class_impact",
     );
+    rec.warmup_iters = warmup_iters;
     rec.threads = BURST_WORKERS + 1;
     rec.workers = BURST_WORKERS;
     rec.queue_capacity = BURST_QUEUE_CAP;
@@ -2281,60 +2464,64 @@ fn run_heavy_mix_burst(
         if outcome != "rejected" {
             rec.accepted += 1;
         }
-        if s.evaluated {
+        if s.evaluated && !after {
             rec.evaluated += 1;
+        }
+        let decision_checked = matches!(outcome, "timely" | "late" | "fault");
+        if decision_checked {
+            rec.expected_decision_checks += 1;
+            if s.policy_code != s.expected_code {
+                rec.decision_mismatches += 1;
+            }
         }
         match outcome {
             "rejected" => rec.rejected += 1,
             "expired_pre_eval" => rec.expired_pre_eval += 1,
             "fault" => rec.fault += 1,
-            "timely" => {
-                rec.timely += 1;
-                rec.expected_decision_checks += 1;
-                if s.policy_code != s.expected_code {
-                    rec.decision_mismatches += 1;
-                }
-            }
+            "timely" => rec.timely += 1,
             "late" => rec.late += 1,
             _ => rec.incomplete += 1,
         }
-        if s.executor_called && !after {
+        let executor_called =
+            s.executor_called && !after && outcome == "timely" && s.policy_code == "Allow";
+        if executor_called {
             rec.executor_calls += 1;
         }
-        rec.peak_queue_age_ns = rec.peak_queue_age_ns.max(s.queue_wait_ns);
+        if s.dequeued {
+            rec.peak_queue_age_ns = rec.peak_queue_age_ns.max(s.queue_wait_ns);
+        }
+        let e2e_available = s.done && s.dequeued;
         writer.write_sample(&SampleRow {
             series_id: series_id.to_owned(),
             repeat_idx,
             seq: idx as u64,
             class: s.class.to_owned(),
-            http_method: None,
+            http_method: s.http_method,
             file_size_bytes: None,
             window: Some("mixed".to_owned()),
             outcome,
             policy_code: s.policy_code,
             expected_code: s.expected_code,
-            executor_called: s.executor_called && !after,
+            executor_called,
+            allow_execution: None,
+            error_class: None,
             late_after_cutoff: after,
-            queue_wait_ns: s.queue_wait_ns,
-            prep_ns: 0,
-            cedar_ns: s.cedar_ns,
-            post_fence_ns: 0,
-            e2e_ns: s.e2e_ns,
-            file_io_ns: 0,
+            queue_wait_ns: if s.dequeued {
+                Some(s.queue_wait_ns)
+            } else {
+                None
+            },
+            prep_ns: None,
+            cedar_ns: if s.evaluated { Some(s.cedar_ns) } else { None },
+            post_fence_ns: None,
+            e2e_ns: if e2e_available { Some(s.e2e_ns) } else { None },
+            file_io_ns: None,
             warning_queued_us: None,
         })?;
         rec.row_count += 1;
     }
 
-    queue.close();
-    for w in workers {
-        w.join()
-            .map_err(|_| "heavy mix worker panicked".to_owned())?;
-    }
-
-    rec.wall_ns = elapsed_ns(wall_start);
-    let res_after = sample_resource_usage();
-    let (cu, cs) = cpu_delta_us(res_before, res_after);
+    rec.wall_ns = wall_ns;
     rec.rss_before_bytes = res_before.rss_peak_bytes;
     rec.rss_after_bytes = res_after.rss_peak_bytes;
     rec.rss_peak_bytes = res_after.rss_peak_bytes;
@@ -2352,6 +2539,7 @@ fn run_generation_swap_burst(
     series_id: &str,
     repeat_idx: u32,
     total_reqs: usize,
+    warmup_iters: usize,
 ) -> Result<(), String> {
     let store = Arc::new(PolicyStore::new_in_memory());
     let audit = Arc::new(InMemoryAuditSink::default());
@@ -2362,20 +2550,7 @@ fn run_generation_swap_burst(
     let swapped = AtomicBool::new(false);
     let v2_slot = Mutex::new(Some(v2));
 
-    let res_before = sample_resource_usage();
-    let wall_start = Instant::now();
-    let mut rec = base_series(
-        series_id,
-        "p3_generation_swap",
-        repeat_idx,
-        "matrix_16_swap",
-        16,
-        "gen_swap_fence",
-    );
-    rec.deadline_ns = BURST_DEADLINE_NS;
-    let swap_at = total_reqs / 2;
-
-    for i in 0..total_reqs {
+    let make_req = |expected_generation: u64| {
         let mut env = make_envelope(
             "file.read",
             "task-swap",
@@ -2386,12 +2561,6 @@ fn run_generation_swap_burst(
             TaintLevel::CleanUserIntent,
         );
         env.context.target_origin = Some("https://safe.example.com".to_owned());
-        let is_swap_req = i == swap_at;
-        let expected_gen = if i < swap_at {
-            gen1.generation
-        } else {
-            gen1.generation + 1
-        };
         let mut extra = serde_json::Map::new();
         extra.insert("owner_matches".to_owned(), serde_json::json!(true));
         extra.insert("expires_ok".to_owned(), serde_json::json!(true));
@@ -2399,8 +2568,7 @@ fn run_generation_swap_burst(
         extra.insert("budget_ok".to_owned(), serde_json::json!(true));
         extra.insert("http_method".to_owned(), serde_json::json!("GET"));
         extra.insert("rule_tag".to_owned(), serde_json::json!(0));
-
-        let req = PolicyEvalRequest {
+        PolicyEvalRequest {
             envelope: env,
             scope: "bench".to_owned(),
             principal_type: "GuanxiBench::Agent".to_owned(),
@@ -2412,17 +2580,47 @@ fn run_generation_swap_burst(
             extra_context: extra,
             entities_json: None,
             taint_fact_present: true,
-            expected_generation: Some(if is_swap_req {
-                gen1.generation
-            } else {
-                expected_gen
-            }),
+            expected_generation: Some(expected_generation),
             deadline_ms: Some(BENCH_NOW_MS + 5),
             mode: AuthorizationMode::Standard,
             effect_state: EffectState::NotStarted,
             human_approved: false,
             model_vote_allow: false,
+        }
+    };
+    let warm_req = make_req(gen1.generation);
+    for _ in 0..warmup_iters {
+        let _ = auth.evaluate(&warm_req, BENCH_NOW_MS);
+    }
+
+    let res_before = sample_resource_usage();
+    let wall_start = Instant::now();
+    let mut rec = base_series(
+        series_id,
+        "p3_generation_swap",
+        repeat_idx,
+        "matrix_16_swap",
+        16,
+        "gen_swap_fence",
+    );
+    rec.warmup_iters = warmup_iters;
+    rec.timing_scope = "e2e_only";
+    rec.deadline_ns = BURST_DEADLINE_NS;
+    let swap_at = total_reqs / 2;
+    let mut rows = Vec::with_capacity(total_reqs);
+
+    for i in 0..total_reqs {
+        let is_swap_req = i == swap_at;
+        let expected_gen = if i < swap_at {
+            gen1.generation
+        } else {
+            gen1.generation + 1
         };
+        let req = make_req(if is_swap_req {
+            gen1.generation
+        } else {
+            expected_gen
+        });
 
         let t0 = Instant::now();
         let out = auth.evaluate_with_hook(
@@ -2470,7 +2668,7 @@ fn run_generation_swap_burst(
         } else {
             rec.timely += 1;
         }
-        writer.write_sample(&SampleRow {
+        rows.push(SampleRow {
             series_id: series_id.to_owned(),
             repeat_idx,
             seq: i as u64,
@@ -2492,21 +2690,26 @@ fn run_generation_swap_burst(
             policy_code: out.code.as_str(),
             expected_code,
             executor_called: out.allow_execution,
+            allow_execution: None,
+            error_class: None,
             late_after_cutoff: false,
-            queue_wait_ns: 0,
-            prep_ns: 0,
-            cedar_ns: e2e,
-            post_fence_ns: 0,
-            e2e_ns: e2e,
-            file_io_ns: 0,
+            queue_wait_ns: None,
+            prep_ns: None,
+            cedar_ns: None,
+            post_fence_ns: None,
+            e2e_ns: Some(e2e),
+            file_io_ns: None,
             warning_queued_us: out.warning_queued_us,
-        })?;
+        });
         rec.row_count += 1;
     }
 
     rec.wall_ns = elapsed_ns(wall_start);
     let res_after = sample_resource_usage();
     let (cu, cs) = cpu_delta_us(res_before, res_after);
+    for row in &rows {
+        writer.write_sample(row)?;
+    }
     rec.rss_before_bytes = res_before.rss_peak_bytes;
     rec.rss_after_bytes = res_after.rss_peak_bytes;
     rec.rss_peak_bytes = res_after.rss_peak_bytes;
@@ -2553,7 +2756,10 @@ fn run_shared_vs_per_worker(
     let res_loaded = sample_resource_usage();
 
     let audit = Arc::new(InMemoryAuditSink::default());
-    let start_barrier = Arc::new(Barrier::new(workers));
+    // `ready_barrier` waits for every worker's full warmup; `start_barrier` releases all
+    // measured work simultaneously after timers are captured by the coordinator.
+    let ready_barrier = Arc::new(Barrier::new(workers + 1));
+    let start_barrier = Arc::new(Barrier::new(workers + 1));
     let swap_barrier = Arc::new(Barrier::new(workers));
     let swap_point = iters_per_worker / 2;
 
@@ -2572,7 +2778,6 @@ fn run_shared_vs_per_worker(
         }
     }
 
-    let wall_start = Instant::now();
     let mut handles = Vec::with_capacity(workers);
     for (wid, mut my_v2) in v2_worker_bundles.into_iter().enumerate() {
         let store = if per_worker {
@@ -2582,6 +2787,7 @@ fn run_shared_vs_per_worker(
         };
         let audit_c = audit.clone();
         let cg = Arc::clone(&committed_gen);
+        let rb = Arc::clone(&ready_barrier);
         let sb = Arc::clone(&start_barrier);
         let swb = Arc::clone(&swap_barrier);
         let v2_sh = Arc::clone(&v2_shared_slot);
@@ -2630,12 +2836,13 @@ fn run_shared_vs_per_worker(
             };
 
             let warm_req = make_req(1);
-            for _ in 0..warmup_iters.min(20) {
+            for _ in 0..warmup_iters {
                 let _ = auth.evaluate(&warm_req, BENCH_NOW_MS);
             }
 
             let mut rows = Vec::with_capacity(iters_per_worker);
             let mut skipped_forbids = 0u64;
+            rb.wait();
             sb.wait();
 
             for i in 0..iters_per_worker {
@@ -2686,19 +2893,36 @@ fn run_shared_vs_per_worker(
                     policy_code: out.code.as_str(),
                     expected_code: if post_swap { "ExplicitForbid" } else { "Allow" },
                     executor_called: out.allow_execution,
+                    allow_execution: None,
+                    error_class: None,
                     late_after_cutoff: false,
-                    queue_wait_ns: 0,
-                    prep_ns: 0,
-                    cedar_ns: e2e,
-                    post_fence_ns: 0,
-                    e2e_ns: e2e,
-                    file_io_ns: 0,
+                    queue_wait_ns: None,
+                    prep_ns: None,
+                    cedar_ns: None,
+                    post_fence_ns: None,
+                    e2e_ns: Some(e2e),
+                    file_io_ns: None,
                     warning_queued_us: out.warning_queued_us,
                 });
             }
             (rows, skipped_forbids)
         }));
     }
+
+    ready_barrier.wait();
+    let res_work_before = sample_resource_usage();
+    let wall_start = Instant::now();
+    start_barrier.wait();
+    let mut results = Vec::with_capacity(workers);
+    for h in handles {
+        results.push(
+            h.join()
+                .map_err(|_| "shared_vs_per_worker thread panicked".to_owned())?,
+        );
+    }
+    let wall_ns = elapsed_ns(wall_start);
+    let res_after = sample_resource_usage();
+    let (cu, cs) = cpu_delta_us(res_work_before, res_after);
 
     let mut rec = base_series(
         series_id,
@@ -2712,14 +2936,13 @@ fn run_shared_vs_per_worker(
         rule_count,
         if per_worker { "per_worker" } else { "shared" },
     );
+    rec.warmup_iters = warmup_iters;
+    rec.timing_scope = "e2e_only";
     rec.threads = workers;
     rec.workers = workers;
     rec.load_ns = load_ns;
 
-    for h in handles {
-        let (rows, skipped) = h
-            .join()
-            .map_err(|_| "shared_vs_per_worker thread panicked".to_owned())?;
+    for (rows, skipped) in results {
         rec.skipped_forbids_after_swap += skipped;
         for row in rows {
             rec.submitted += 1;
@@ -2742,9 +2965,7 @@ fn run_shared_vs_per_worker(
         }
     }
 
-    rec.wall_ns = elapsed_ns(wall_start);
-    let res_after = sample_resource_usage();
-    let (cu, cs) = cpu_delta_us(res_before, res_after);
+    rec.wall_ns = wall_ns;
     rec.rss_before_bytes = res_before.rss_peak_bytes;
     rec.rss_after_bytes = res_loaded.rss_current_bytes.or(res_loaded.rss_peak_bytes);
     rec.rss_peak_bytes = res_after.rss_peak_bytes;
@@ -2760,8 +2981,24 @@ fn run_paired_overhead(
     series_id: &str,
     repeat_idx: u32,
     ops_per_side: usize,
+    warmup_iters: usize,
     rng: &mut SplitMix64,
 ) -> Result<(), String> {
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            &writer,
+            series_id,
+            repeat_idx,
+            ops_per_side,
+            warmup_iters,
+            &rng,
+        );
+        return Err(
+            "unsupported_platform: paired_core_tax requires Unix verified-target file I/O"
+                .to_owned(),
+        );
+    }
     let base_dir = temp_work_dir(&format!("paired-rep{repeat_idx}"));
     let _guard = TempDirGuard(base_dir.clone());
     fs::create_dir_all(&base_dir).map_err(|e| format!("create paired temp dir: {e}"))?;
@@ -2818,15 +3055,46 @@ fn run_paired_overhead(
         }
         false
     };
+    type CoreWorkResult = (bool, Option<u64>, Option<u64>, Option<u64>, &'static str);
+    let do_core_work = || -> CoreWorkResult {
+        let d = eval.evaluate_action(&env);
+        let exec_ok = if d.outcome.allow_execution {
+            d.verified_target
+                .and_then(|vt| vt.read_all().ok())
+                .map(|bytes| {
+                    let dig = sha256_bytes(&bytes);
+                    dig[0] != 0xff || dig[1] != 0xff
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        (
+            exec_ok,
+            Some(d.timing.prep_ns),
+            Some(d.timing.cedar_ns),
+            Some(d.timing.post_fence_ns),
+            d.outcome.code.as_str(),
+        )
+    };
 
-    let core_first = rng.next_u64() % 2 == 0;
+    let core_first = rng.next_u64().is_multiple_of(2);
     let sides: [&str; 2] = if core_first {
         ["core", "control"]
     } else {
         ["control", "core"]
     };
 
+    let mut finished_records: Vec<SeriesRecord> = Vec::with_capacity(2);
     for side in sides {
+        // Equal warmup for both pair sides, executed outside the measured window.
+        for _ in 0..warmup_iters {
+            if side == "core" {
+                let _ = do_core_work();
+            } else {
+                let _ = do_control_work();
+            }
+        }
         let res_before = sample_resource_usage();
         let wall_start = Instant::now();
         let mut effects = 0u64;
@@ -2843,44 +3111,20 @@ fn run_paired_overhead(
             if side == "core" { 16 } else { 0 },
             "paired_ab",
         );
+        rec.warmup_iters = warmup_iters;
+        rec.timing_scope = "paired_full_vs_control";
         rec.pair_id = Some(repeat_idx);
         rec.pair_side = Some(side);
         rec.retries = Some(0);
         rec.timeouts = Some(0);
+        let mut rows = Vec::with_capacity(ops_per_side);
 
         for i in 0..ops_per_side {
             let t0 = Instant::now();
             let (ok, prep_ns, cedar_ns, post_ns, code) = if side == "core" {
-                #[cfg(unix)]
-                {
-                    let d = eval.evaluate_action(&env);
-                    let exec_ok = if d.outcome.allow_execution {
-                        d.verified_target
-                            .and_then(|vt| vt.read_all().ok())
-                            .map(|bytes| {
-                                let dig = sha256_bytes(&bytes);
-                                dig[0] != 0xff || dig[1] != 0xff
-                            })
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    };
-                    (
-                        exec_ok,
-                        d.timing.prep_ns,
-                        d.timing.cedar_ns,
-                        d.timing.post_fence_ns,
-                        d.outcome.code.as_str(),
-                    )
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = &eval;
-                    let _ = &env;
-                    (do_control_work(), 0, 0, 0, "Allow")
-                }
+                do_core_work()
             } else {
-                (do_control_work(), 0, 0, 0, "Allow")
+                (do_control_work(), None, None, None, "Allow")
             };
             let e2e = elapsed_ns(t0);
             if ok {
@@ -2897,7 +3141,7 @@ fn run_paired_overhead(
             if code != "Allow" {
                 rec.decision_mismatches += 1;
             }
-            writer.write_sample(&SampleRow {
+            rows.push(SampleRow {
                 series_id: pair_sid.clone(),
                 repeat_idx,
                 seq: i as u64,
@@ -2909,15 +3153,17 @@ fn run_paired_overhead(
                 policy_code: code,
                 expected_code: "Allow",
                 executor_called: ok,
+                allow_execution: None,
+                error_class: None,
                 late_after_cutoff: false,
-                queue_wait_ns: 0,
+                queue_wait_ns: None,
                 prep_ns,
                 cedar_ns,
                 post_fence_ns: post_ns,
-                e2e_ns: e2e,
-                file_io_ns: 0,
+                e2e_ns: Some(e2e),
+                file_io_ns: None,
                 warning_queued_us: None,
-            })?;
+            });
             rec.row_count += 1;
         }
         rec.wall_ns = elapsed_ns(wall_start);
@@ -2925,6 +3171,9 @@ fn run_paired_overhead(
         rec.effects_completed = Some(effects);
         let res_after = sample_resource_usage();
         let (cu, cs) = cpu_delta_us(res_before, res_after);
+        for row in &rows {
+            writer.write_sample(row)?;
+        }
         rec.rss_before_bytes = res_before.rss_peak_bytes;
         rec.rss_after_bytes = res_after.rss_peak_bytes;
         rec.rss_peak_bytes = res_after.rss_peak_bytes;
@@ -2932,7 +3181,33 @@ fn run_paired_overhead(
         rec.cpu_sys_us = cs;
         rec.submit_rate_rps = rate_rps(rec.submitted, rec.wall_ns);
         rec.complete_rate_rps = rate_rps(rec.timely, rec.wall_ns);
-        writer.write_series(&rec)?;
+        finished_records.push(rec);
+    }
+
+    let core_rec = finished_records
+        .iter()
+        .find(|r| r.pair_side == Some("core"))
+        .ok_or_else(|| "paired_overhead missing core side".to_owned())?;
+    let control_rec = finished_records
+        .iter()
+        .find(|r| r.pair_side == Some("control"))
+        .ok_or_else(|| "paired_overhead missing control side".to_owned())?;
+    let effects_core = core_rec.effects_completed.unwrap_or(0);
+    let effects_control = control_rec.effects_completed.unwrap_or(0);
+    if effects_core == 0
+        || effects_core != effects_control
+        || core_rec.wall_ns == 0
+        || control_rec.wall_ns == 0
+        || core_rec.pair_elapsed_ns != Some(core_rec.wall_ns)
+        || control_rec.pair_elapsed_ns != Some(control_rec.wall_ns)
+    {
+        return Err(format!(
+            "paired_overhead invalid pair repeat={repeat_idx}: effects core={effects_core} control={effects_control}, wall core={} control={}",
+            core_rec.wall_ns, control_rec.wall_ns
+        ));
+    }
+    for rec in &finished_records {
+        writer.write_series(rec)?;
     }
 
     Ok(())
@@ -2948,46 +3223,6 @@ fn run_accelerated_volume(
     warmup_iters: usize,
 ) -> Result<(), String> {
     let per_thread = total_decisions / threads;
-    let barrier = Arc::new(Barrier::new(threads));
-    let res_before = sample_resource_usage();
-    let wall_start = Instant::now();
-    let mut handles = Vec::with_capacity(threads);
-
-    for tid in 0..threads {
-        let m = Arc::clone(matrix);
-        let b = Arc::clone(&barrier);
-        let count = if tid == threads - 1 {
-            total_decisions - per_thread * (threads - 1)
-        } else {
-            per_thread
-        };
-        handles.push(thread::spawn(
-            move || -> (Vec<(u64, &'static str, &'static str, u64)>, u64) {
-                let auth = Authorizer::new();
-                let plen = m.probes.len();
-                for i in 0..warmup_iters {
-                    let p = &m.probes[i % plen];
-                    let _ = auth.is_authorized(&p.request, &m.policy_set, &m.entities);
-                }
-                let mut out = Vec::with_capacity(count);
-                let mut mismatches = 0u64;
-                b.wait();
-                for i in 0..count {
-                    let p = &m.probes[(tid + i) % plen];
-                    let t0 = Instant::now();
-                    let resp = auth.is_authorized(&p.request, &m.policy_set, &m.entities);
-                    let ns = elapsed_ns(t0);
-                    let code = cedar_code_str(&resp);
-                    if code != p.expected_code {
-                        mismatches += 1;
-                    }
-                    out.push(((tid * per_thread + i) as u64, code, p.expected_code, ns));
-                }
-                (out, mismatches)
-            },
-        ));
-    }
-
     let mut rec = base_series(
         series_id,
         "p5_accelerated_volume",
@@ -2996,53 +3231,122 @@ fn run_accelerated_volume(
         matrix.rule_count,
         matrix.shape,
     );
+    rec.warmup_iters = warmup_iters;
+    rec.timing_scope = "cedar_only";
     rec.threads = threads;
     rec.workers = threads;
     rec.is_accelerated_volume = true;
     let q_size = (total_decisions / 4).max(1);
 
-    for h in handles {
-        let (rows, mismatches) = h.join().map_err(|_| "volume thread panicked".to_owned())?;
-        rec.decision_mismatches += mismatches;
-        for (seq, code, exp, ns) in rows {
-            let q_idx = (usize::try_from(seq).unwrap_or(0) / q_size).min(3) + 1;
-            let is_fault = code == "EvaluationFault";
-            let exec = !is_fault && code == "Allow";
-            rec.submitted += 1;
-            rec.accepted += 1;
-            rec.evaluated += 1;
-            rec.expected_decision_checks += 1;
-            if is_fault {
-                rec.fault += 1;
-            } else {
-                rec.timely += 1;
+    let ready = Arc::new(Barrier::new(threads + 1));
+    let start = Arc::new(Barrier::new(threads + 1));
+    let (tx, rx) = sync_channel::<(&'static str, &'static str, u64)>(4096);
+    let mut handles = Vec::with_capacity(threads);
+    for tid in 0..threads {
+        let m = Arc::clone(matrix);
+        let r = Arc::clone(&ready);
+        let b = Arc::clone(&start);
+        let tx_c = tx.clone();
+        let count = if tid == threads - 1 {
+            total_decisions - per_thread * (threads - 1)
+        } else {
+            per_thread
+        };
+        handles.push(thread::spawn(move || {
+            let auth = Authorizer::new();
+            let plen = m.probes.len();
+            for i in 0..warmup_iters {
+                let p = &m.probes[i % plen];
+                let _ = auth.is_authorized(&p.request, &m.policy_set, &m.entities);
             }
-            if exec {
-                rec.executor_calls += 1;
+            r.wait();
+            b.wait();
+            for i in 0..count {
+                let p = &m.probes[(tid + i) % plen];
+                let t0 = Instant::now();
+                let resp = auth.is_authorized(&p.request, &m.policy_set, &m.entities);
+                let ns = elapsed_ns(t0);
+                let code = cedar_code_str(&resp);
+                if tx_c.send((code, p.expected_code, ns)).is_err() {
+                    break;
+                }
             }
-            writer.write_sample(&SampleRow {
-                series_id: series_id.to_owned(),
-                repeat_idx,
-                seq,
-                class: "volume_std16".to_owned(),
-                http_method: None,
-                file_size_bytes: None,
-                window: Some(format!("q{q_idx}")),
-                outcome: if is_fault { "fault" } else { "timely" },
-                policy_code: code,
-                expected_code: exp,
-                executor_called: exec,
-                late_after_cutoff: false,
-                queue_wait_ns: 0,
-                prep_ns: 0,
-                cedar_ns: ns,
-                post_fence_ns: 0,
-                e2e_ns: ns,
-                file_io_ns: 0,
-                warning_queued_us: None,
-            })?;
-            rec.row_count += 1;
+        }));
+    }
+    drop(tx);
+    ready.wait();
+    let res_before = sample_resource_usage();
+    let wall_start = Instant::now();
+    start.wait();
+
+    let mut write_err: Option<String> = None;
+    let mut received = 0usize;
+    while received < total_decisions {
+        let (code, exp, ns) = match rx.recv() {
+            Ok(msg) => msg,
+            Err(_) => {
+                write_err = Some(format!(
+                    "volume channel closed early after {received}/{total_decisions} decisions"
+                ));
+                break;
+            }
+        };
+        let seq = received as u64;
+        let q_idx = (received / q_size).min(3) + 1;
+        let is_fault = code == "EvaluationFault";
+        let exec = !is_fault && code == "Allow";
+        rec.submitted += 1;
+        rec.accepted += 1;
+        rec.evaluated += 1;
+        rec.expected_decision_checks += 1;
+        if code != exp {
+            rec.decision_mismatches += 1;
         }
+        if is_fault {
+            rec.fault += 1;
+        } else {
+            rec.timely += 1;
+        }
+        if exec {
+            rec.executor_calls += 1;
+        }
+        if let Err(e) = writer.write_sample(&SampleRow {
+            series_id: series_id.to_owned(),
+            repeat_idx,
+            seq,
+            class: "volume_std16".to_owned(),
+            http_method: None,
+            file_size_bytes: None,
+            window: Some(format!("q{q_idx}")),
+            outcome: if is_fault { "fault" } else { "timely" },
+            policy_code: code,
+            expected_code: exp,
+            executor_called: exec,
+            allow_execution: None,
+            error_class: None,
+            late_after_cutoff: false,
+            queue_wait_ns: None,
+            prep_ns: None,
+            cedar_ns: Some(ns),
+            post_fence_ns: None,
+            e2e_ns: Some(ns),
+            file_io_ns: None,
+            warning_queued_us: None,
+        }) {
+            write_err = Some(e);
+            break;
+        }
+        rec.row_count += 1;
+        received += 1;
+    }
+    drop(rx);
+    for h in handles {
+        if h.join().is_err() && write_err.is_none() {
+            write_err = Some("volume thread panicked".to_owned());
+        }
+    }
+    if let Some(err) = write_err {
+        return Err(err);
     }
 
     rec.wall_ns = elapsed_ns(wall_start);
@@ -3059,7 +3363,79 @@ fn run_accelerated_volume(
 }
 
 /// Opt-in real wall-clock soak run with periodic generation swaps (`--mode soak --soak-seconds N`).
-/// Never runs by default; never substitutes for the full 24h `#113` trial unless `N >= 86_400`.
+/// Never runs by default; a 24h duration alone does not complete the full `#113` trial.
+fn soak_schedule_offset_ns(k: u64, rps: u64) -> Option<u64> {
+    if rps == 0 {
+        return None;
+    }
+    let num = u128::from(k).checked_mul(1_000_000_000u128)?;
+    u64::try_from(num / u128::from(rps)).ok()
+}
+
+/// Logical schedule queue depth for a single-handler soak (not a physical burst queue):
+/// at service start, how many scheduled operations up to that monotonic instant have not
+/// yet been served, including the current one. Derived without buffering requests.
+fn soak_logical_queue_depth(seq: u64, rps: u64, service_start_offset_ns: u64) -> u64 {
+    if rps == 0 {
+        return 0;
+    }
+    let due = (u128::from(service_start_offset_ns) * u128::from(rps)) / 1_000_000_000u128 + 1;
+    let due = due.max(u128::from(seq).saturating_add(1));
+    u64::try_from(due - u128::from(seq)).unwrap_or(u64::MAX)
+}
+
+fn make_soak_request(expected_generation: u64, deadline_ms: u64) -> PolicyEvalRequest {
+    PolicyEvalRequest {
+        envelope: make_envelope(
+            "file.read",
+            "task-soak",
+            ActionClass::ReadOnly,
+            TrustLevel::L0,
+            "/work/file.txt",
+            EgressZone::ZeroEgress,
+            TaintLevel::CleanUserIntent,
+        ),
+        scope: "files".to_owned(),
+        principal_type: "Guanxi::Agent".to_owned(),
+        principal_id: "example-agent".to_owned(),
+        action_type: "Guanxi::Action".to_owned(),
+        action_id: "file.read".to_owned(),
+        resource_type: "Guanxi::Resource".to_owned(),
+        resource_id: "example-resource".to_owned(),
+        extra_context: {
+            let mut m = serde_json::Map::new();
+            m.insert("trust_rank".to_owned(), serde_json::json!(0));
+            m.insert("action_min_trust_rank".to_owned(), serde_json::json!(0));
+            m.insert("owner_matches".to_owned(), serde_json::json!(true));
+            m.insert("grant_valid".to_owned(), serde_json::json!(true));
+            m.insert("grant_max_trust_rank".to_owned(), serde_json::json!(2));
+            m.insert("path_within_allowed".to_owned(), serde_json::json!(true));
+            m.insert("path_within_worktree".to_owned(), serde_json::json!(false));
+            m.insert("has_vault_refs".to_owned(), serde_json::json!(false));
+            m.insert("bank_card_hit".to_owned(), serde_json::json!(false));
+            m.insert(
+                "sensitivity_sensitive_egress".to_owned(),
+                serde_json::json!(false),
+            );
+            m.insert(
+                "domain_dispatch_present".to_owned(),
+                serde_json::json!(false),
+            );
+            m.insert("domain_verified".to_owned(), serde_json::json!(false));
+            m.insert("requires_secui_action".to_owned(), serde_json::json!(false));
+            m
+        },
+        entities_json: None,
+        taint_fact_present: true,
+        expected_generation: Some(expected_generation),
+        deadline_ms: Some(deadline_ms),
+        mode: AuthorizationMode::Standard,
+        effect_state: EffectState::NotStarted,
+        human_approved: false,
+        model_vote_allow: false,
+    }
+}
+
 fn run_wall_clock_soak(
     writer: &mut ArtifactWriter,
     series_id: &str,
@@ -3074,12 +3450,15 @@ fn run_wall_clock_soak(
         .generation;
     let auth = CedarAuthorizer::new(Arc::clone(&store), audit);
 
+    let warm_req = make_soak_request(cur_gen, BENCH_NOW_MS + 5);
+    for _ in 0..cfg.warmup_iters {
+        let _ = auth.evaluate(&warm_req, BENCH_NOW_MS);
+    }
     let res_before = sample_resource_usage();
     let wall_start = Instant::now();
     let end_at = wall_start + Duration::from_secs(cfg.soak_seconds);
-    let tick_ms = 100u64;
-    let per_tick = (cfg.soak_rps / 10).max(1);
     let win_secs = cfg.soak_window_secs.max(1);
+    let win_span_ns = win_secs.saturating_mul(1_000_000_000);
 
     let mut rec = base_series(
         series_id,
@@ -3089,133 +3468,194 @@ fn run_wall_clock_soak(
         16,
         "wall_clock_soak",
     );
-    rec.period_ms = tick_ms;
+    rec.warmup_iters = cfg.warmup_iters;
+    rec.timing_scope = "e2e_only";
+    rec.period_ms = 0;
     rec.deadline_ns = BURST_DEADLINE_NS;
     let mut seq = 0u64;
     let mut next_seq_bundle = 2u64;
-    let mut tick_idx = 0u64;
-
-    while Instant::now() < end_at {
-        let elapsed_secs = wall_start.elapsed().as_secs();
-        let win_idx = elapsed_secs / win_secs;
-        if tick_idx > 0 && tick_idx % 100 == 0 {
-            let next_v =
-                stage_standard_16_bundle(&format!("soak-v{next_seq_bundle}"), next_seq_bundle)?;
-            cur_gen = store
+    let duration_ns = cfg.soak_seconds.saturating_mul(1_000_000_000);
+    let mut next_swap_at = wall_start + Duration::from_secs(10);
+    let mut cur_bundle_version = "soak-v1".to_owned();
+    let mut cur_win_idx = 0u64;
+    let mut cur_win_submitted = 0u64;
+    let mut cur_win_peak_depth = 0u64;
+    let mut cur_win_swaps = 0u64;
+    let mut peak_queue_depth = 0u64;
+    let mut peak_queue_age_ns = 0u64;
+    let mut soak_windows: Vec<SoakWindowObservation> = Vec::new();
+    let mut generation_swaps: Vec<GenerationSwapObservation> = Vec::new();
+    let mut k = 0u64;
+    while let Some(offset_ns) = soak_schedule_offset_ns(k, cfg.soak_rps) {
+        if offset_ns >= duration_ns || Instant::now() >= end_at {
+            break;
+        }
+        let target = wall_start + Duration::from_nanos(offset_ns);
+        let now = Instant::now();
+        if target > now {
+            let wake = target.min(end_at);
+            if wake > now {
+                thread::sleep(wake - now);
+            }
+        }
+        let win_idx = offset_ns / win_span_ns;
+        if win_idx > cur_win_idx {
+            if win_idx > cur_win_idx + 1 {
+                return Err(format!(
+                    "soak schedule window gap: w{cur_win_idx} -> w{win_idx}"
+                ));
+            }
+            let sampled_at_offset_ns = elapsed_ns(wall_start);
+            let res_win = sample_resource_usage();
+            soak_windows.push(SoakWindowObservation {
+                window: format!("w{cur_win_idx}"),
+                sampled_at_offset_ns,
+                submitted: cur_win_submitted,
+                peak_queue_depth: cur_win_peak_depth,
+                rss_current_bytes: res_win.rss_current_bytes,
+                rss_peak_bytes: res_win.rss_peak_bytes,
+                generation: cur_gen,
+                bundle_version: cur_bundle_version.clone(),
+                swaps_in_window: cur_win_swaps,
+            });
+            cur_win_idx = win_idx;
+            cur_win_submitted = 0;
+            cur_win_peak_depth = 0;
+            cur_win_swaps = 0;
+        }
+        if Instant::now() >= next_swap_at {
+            let next_version = format!("soak-v{next_seq_bundle}");
+            let next_v = stage_standard_16_bundle(&next_version, next_seq_bundle)?;
+            let from_generation = cur_gen;
+            let next_gen = store
                 .publish(next_v, BENCH_NOW_MS)
                 .map_err(|e| e.to_string())?
                 .generation;
+            cur_gen = next_gen;
+            cur_bundle_version = next_version;
+            let swap_at_offset_ns = elapsed_ns(wall_start);
+            let swap_res = sample_resource_usage();
+            generation_swaps.push(GenerationSwapObservation {
+                at_offset_ns: swap_at_offset_ns,
+                window: format!("w{cur_win_idx}"),
+                from_generation,
+                to_generation: cur_gen,
+                bundle_version: cur_bundle_version.clone(),
+                rss_current_bytes: swap_res.rss_current_bytes,
+                rss_peak_bytes: swap_res.rss_peak_bytes,
+            });
+            cur_win_swaps += 1;
             next_seq_bundle += 1;
+            next_swap_at += Duration::from_secs(10);
         }
-        for _ in 0..per_tick {
-            let req = PolicyEvalRequest {
-                envelope: make_envelope(
-                    "file.read",
-                    "task-soak",
-                    ActionClass::ReadOnly,
-                    TrustLevel::L0,
-                    "/work/file.txt",
-                    EgressZone::ZeroEgress,
-                    TaintLevel::CleanUserIntent,
-                ),
-                scope: "files".to_owned(),
-                principal_type: "Guanxi::Agent".to_owned(),
-                principal_id: "example-agent".to_owned(),
-                action_type: "Guanxi::Action".to_owned(),
-                action_id: "file.read".to_owned(),
-                resource_type: "Guanxi::Resource".to_owned(),
-                resource_id: "example-resource".to_owned(),
-                extra_context: {
-                    let mut m = serde_json::Map::new();
-                    m.insert("trust_rank".to_owned(), serde_json::json!(0));
-                    m.insert("action_min_trust_rank".to_owned(), serde_json::json!(0));
-                    m.insert("owner_matches".to_owned(), serde_json::json!(true));
-                    m.insert("grant_valid".to_owned(), serde_json::json!(true));
-                    m.insert("grant_max_trust_rank".to_owned(), serde_json::json!(2));
-                    m.insert("path_within_allowed".to_owned(), serde_json::json!(true));
-                    m.insert("path_within_worktree".to_owned(), serde_json::json!(false));
-                    m.insert("has_vault_refs".to_owned(), serde_json::json!(false));
-                    m.insert("bank_card_hit".to_owned(), serde_json::json!(false));
-                    m.insert(
-                        "sensitivity_sensitive_egress".to_owned(),
-                        serde_json::json!(false),
-                    );
-                    m.insert(
-                        "domain_dispatch_present".to_owned(),
-                        serde_json::json!(false),
-                    );
-                    m.insert("domain_verified".to_owned(), serde_json::json!(false));
-                    m.insert("requires_secui_action".to_owned(), serde_json::json!(false));
-                    m
-                },
-                entities_json: None,
-                taint_fact_present: true,
-                expected_generation: Some(cur_gen),
-                deadline_ms: Some(BENCH_NOW_MS + 5),
-                mode: AuthorizationMode::Standard,
-                effect_state: EffectState::NotStarted,
-                human_approved: false,
-                model_vote_allow: false,
-            };
-            let t0 = Instant::now();
-            let out = auth.evaluate(&req, BENCH_NOW_MS);
-            let e2e = elapsed_ns(t0);
-            let is_fault = out.code == PolicyOutcomeCode::EvaluationFault;
-            let is_late = e2e >= BURST_DEADLINE_NS;
-            let outcome = if is_fault {
-                rec.fault += 1;
-                "fault"
-            } else if is_late {
-                rec.late += 1;
-                "late"
-            } else {
-                rec.timely += 1;
-                "timely"
-            };
-            rec.submitted += 1;
-            rec.accepted += 1;
-            rec.evaluated += 1;
-            rec.expected_decision_checks += 1;
-            if out.code.as_str() != "Allow" {
-                rec.decision_mismatches += 1;
-            }
-            if out.allow_execution && !is_late {
-                rec.executor_calls += 1;
-            }
-            writer.write_sample(&SampleRow {
-                series_id: series_id.to_owned(),
-                repeat_idx: 0,
-                seq,
-                class: "soak_file_read".to_owned(),
-                http_method: None,
-                file_size_bytes: None,
-                window: Some(format!("w{win_idx}")),
-                outcome,
-                policy_code: out.code.as_str(),
-                expected_code: "Allow",
-                executor_called: out.allow_execution && !is_late,
-                late_after_cutoff: false,
-                queue_wait_ns: 0,
-                prep_ns: 0,
-                cedar_ns: e2e,
-                post_fence_ns: 0,
-                e2e_ns: e2e,
-                file_io_ns: 0,
-                warning_queued_us: out.warning_queued_us,
-            })?;
-            rec.row_count += 1;
-            seq += 1;
+        let service_start_offset_ns = elapsed_ns(wall_start);
+        let queue_wait_ns = service_start_offset_ns.saturating_sub(offset_ns);
+        let queue_depth = soak_logical_queue_depth(seq, cfg.soak_rps, service_start_offset_ns);
+        peak_queue_depth = peak_queue_depth.max(queue_depth);
+        peak_queue_age_ns = peak_queue_age_ns.max(queue_wait_ns);
+        cur_win_submitted += 1;
+        cur_win_peak_depth = cur_win_peak_depth.max(queue_depth);
+        let deadline_offset_ns = offset_ns.saturating_add(BURST_DEADLINE_NS);
+        let deadline_ms = BENCH_NOW_MS.saturating_add(deadline_offset_ns / 1_000_000);
+        let req = make_soak_request(cur_gen, deadline_ms);
+        // Real monotonic clock for the adapter's pre/post deadline fences; no frozen
+        // BENCH_NOW_MS clock and waiting time since the scheduled submission is counted.
+        let out = auth.evaluate_with_hook(
+            &req,
+            || BENCH_NOW_MS + elapsed_ns(wall_start) / 1_000_000,
+            || {},
+        );
+        let finish_offset_ns = elapsed_ns(wall_start);
+        let e2e_ns = finish_offset_ns.saturating_sub(offset_ns);
+        let deadline_passed = e2e_ns >= BURST_DEADLINE_NS;
+        let allow_execution = out.allow_execution;
+        let adapter_timeout = out.code == PolicyOutcomeCode::EvaluationFault
+            && out.error_class == Some(PolicyErrorClass::TimeoutOrLateResult);
+        let outcome = if out.code == PolicyOutcomeCode::EvaluationFault {
+            rec.fault += 1;
+            "fault"
+        } else if deadline_passed {
+            rec.late += 1;
+            "late"
+        } else {
+            rec.timely += 1;
+            "timely"
+        };
+        let executor_called = allow_execution && outcome == "timely" && !deadline_passed;
+        rec.submitted += 1;
+        rec.accepted += 1;
+        rec.evaluated += 1;
+        rec.expected_decision_checks += 1;
+        let timeout_safe_denial = outcome == "fault"
+            && adapter_timeout
+            && deadline_passed
+            && !allow_execution
+            && !executor_called;
+        if out.code.as_str() != "Allow" && !timeout_safe_denial {
+            rec.decision_mismatches += 1;
         }
-        tick_idx += 1;
-        let next_tick = wall_start + Duration::from_millis(tick_idx * tick_ms);
-        let now = Instant::now();
-        if next_tick > now && next_tick < end_at {
-            thread::sleep(next_tick - now);
+        if executor_called {
+            rec.executor_calls += 1;
+        } else if allow_execution {
+            // Late Allow (external boundary or non-timely state) is an explicit violation;
+            // the executor is never called after the deadline.
+            rec.late_allow_executor_calls += 1;
         }
+        writer.write_sample(&SampleRow {
+            series_id: series_id.to_owned(),
+            repeat_idx: 0,
+            seq,
+            class: "soak_file_read".to_owned(),
+            http_method: None,
+            file_size_bytes: None,
+            window: Some(format!("w{win_idx}")),
+            outcome,
+            policy_code: out.code.as_str(),
+            expected_code: "Allow",
+            executor_called,
+            allow_execution: Some(allow_execution),
+            error_class: out.error_class.map(PolicyErrorClass::as_str),
+            late_after_cutoff: false,
+            queue_wait_ns: Some(queue_wait_ns),
+            prep_ns: None,
+            cedar_ns: None,
+            post_fence_ns: None,
+            e2e_ns: Some(e2e_ns),
+            file_io_ns: None,
+            warning_queued_us: out.warning_queued_us,
+        })?;
+        rec.row_count += 1;
+        seq += 1;
+        k += 1;
     }
 
-    rec.wall_ns = elapsed_ns(wall_start);
+    // Wait monotonically until the configured end time, without busy-spinning, so the
+    // measured wall duration is not shortened to the last submission timestamp.
+    while let Some(remaining) = end_at.checked_duration_since(Instant::now()) {
+        if remaining.is_zero() {
+            break;
+        }
+        thread::sleep(remaining);
+    }
+
+    let final_sampled_at_offset_ns = elapsed_ns(wall_start);
     let res_after = sample_resource_usage();
+    rec.wall_ns = elapsed_ns(wall_start);
+    soak_windows.push(SoakWindowObservation {
+        window: format!("w{cur_win_idx}"),
+        sampled_at_offset_ns: final_sampled_at_offset_ns,
+        submitted: cur_win_submitted,
+        peak_queue_depth: cur_win_peak_depth,
+        rss_current_bytes: res_after.rss_current_bytes,
+        rss_peak_bytes: res_after.rss_peak_bytes,
+        generation: cur_gen,
+        bundle_version: cur_bundle_version,
+        swaps_in_window: cur_win_swaps,
+    });
+    rec.peak_queue_depth = peak_queue_depth;
+    rec.peak_queue_age_ns = peak_queue_age_ns;
+    rec.soak_windows = Some(soak_windows);
+    rec.generation_swaps = Some(generation_swaps);
     let (cu, cs) = cpu_delta_us(res_before, res_after);
     rec.rss_before_bytes = res_before.rss_peak_bytes;
     rec.rss_after_bytes = res_after.rss_peak_bytes;

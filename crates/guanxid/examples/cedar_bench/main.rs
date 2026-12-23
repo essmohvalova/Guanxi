@@ -18,6 +18,13 @@ use metrics::{
 };
 use profiles::{execute_all, RunConfig, RunMode};
 
+fn is_full_git_sha(sha: &str) -> bool {
+    sha.len() == 40
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn parse_args() -> Result<(RunConfig, PathBuf, String, String), String> {
     let args: Vec<String> = env::args().collect();
     let command = args.join(" ");
@@ -105,6 +112,24 @@ fn parse_args() -> Result<(RunConfig, PathBuf, String, String), String> {
     }
     if repeats < 3 && mode != RunMode::Soak {
         return Err("--repeats must be >= 3 (ADR-0010)".to_owned());
+    }
+    if mode == RunMode::Soak {
+        if soak_seconds == 0 {
+            return Err("--mode soak requires --soak-seconds > 0".to_owned());
+        }
+        if soak_rps == 0 {
+            return Err("--soak-rps must be > 0".to_owned());
+        }
+        if soak_window_secs == 0 {
+            return Err("--soak-window-secs must be > 0".to_owned());
+        }
+        // Wall-clock soak emits one continuous series/repeat (ADR-0010 / #113).
+        repeats = 1;
+    }
+    if !is_full_git_sha(&git_sha) {
+        return Err(format!(
+            "--git-sha must be a full 40-character lowercase hex git commit SHA (got `{git_sha}`)"
+        ));
     }
 
     Ok((
@@ -206,6 +231,9 @@ fn run() -> Result<(), String> {
         seed: cfg.seed,
         warmup_iters: cfg.warmup_iters,
         repeats: cfg.repeats,
+        soak_seconds: cfg.soak_seconds,
+        soak_rps: cfg.soak_rps,
+        soak_window_secs: cfg.soak_window_secs,
         no_paid_models: true,
         no_network: true,
         no_mock_engine: true,

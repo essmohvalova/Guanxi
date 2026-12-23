@@ -234,6 +234,9 @@ pub struct RunManifest {
     pub seed: u64,
     pub warmup_iters: usize,
     pub repeats: u32,
+    pub soak_seconds: u64,
+    pub soak_rps: u64,
+    pub soak_window_secs: u64,
     pub no_paid_models: bool,
     pub no_network: bool,
     pub no_mock_engine: bool,
@@ -267,15 +270,43 @@ pub struct SampleRow {
     pub policy_code: &'static str,
     pub expected_code: &'static str,
     pub executor_called: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_execution: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_class: Option<&'static str>,
     pub late_after_cutoff: bool,
-    pub queue_wait_ns: u64,
-    pub prep_ns: u64,
-    pub cedar_ns: u64,
-    pub post_fence_ns: u64,
-    pub e2e_ns: u64,
-    pub file_io_ns: u64,
+    pub queue_wait_ns: Option<u64>,
+    pub prep_ns: Option<u64>,
+    pub cedar_ns: Option<u64>,
+    pub post_fence_ns: Option<u64>,
+    pub e2e_ns: Option<u64>,
+    pub file_io_ns: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning_queued_us: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SoakWindowObservation {
+    pub window: String,
+    pub sampled_at_offset_ns: u64,
+    pub submitted: u64,
+    pub peak_queue_depth: u64,
+    pub rss_current_bytes: Option<u64>,
+    pub rss_peak_bytes: Option<u64>,
+    pub generation: u64,
+    pub bundle_version: String,
+    pub swaps_in_window: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GenerationSwapObservation {
+    pub at_offset_ns: u64,
+    pub window: String,
+    pub from_generation: u64,
+    pub to_generation: u64,
+    pub bundle_version: String,
+    pub rss_current_bytes: Option<u64>,
+    pub rss_peak_bytes: Option<u64>,
 }
 
 /// Summary metadata for one `(series_id, repeat_idx)` execution emitted into `series.ndjson`.
@@ -288,9 +319,11 @@ pub struct SeriesRecord {
     pub series_id: String,
     pub profile: &'static str,
     pub repeat_idx: u32,
+    pub timing_scope: &'static str,
     pub policy_name: String,
     pub rule_count: usize,
     pub shape: &'static str,
+    pub warmup_iters: usize,
     pub threads: usize,
     pub workers: usize,
     pub queue_capacity: usize,
@@ -349,6 +382,10 @@ pub struct SeriesRecord {
     pub pair_elapsed_ns: Option<u64>,
     pub is_accelerated_volume: bool,
     pub skipped_forbids_after_swap: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub soak_windows: Option<Vec<SoakWindowObservation>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation_swaps: Option<Vec<GenerationSwapObservation>>,
 }
 
 /// Streaming artifact writer keeping memory bounded even during large volume/soak runs.
