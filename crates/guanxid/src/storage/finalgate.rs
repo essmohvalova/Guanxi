@@ -63,8 +63,8 @@ pub(crate) use self::facts::{
 };
 
 const DENY_PREFIX: &str = "finalgate-deny:";
-const CEDAR_DOMAIN_ACTION_ID: &str = "domain.send";
-const CEDAR_EGRESS_SCOPE: &str = "egress";
+pub(crate) const CEDAR_DOMAIN_ACTION_ID: &str = "domain.send";
+pub(crate) const CEDAR_EGRESS_SCOPE: &str = "egress";
 
 /// Deterministic test-only fault injection points across the `#106` admission pipeline.
 #[cfg(test)]
@@ -173,14 +173,26 @@ pub(crate) enum FinalAdmissionOutcome {
 
 /// Deadlines enforced consistently at reservation, pre-send, pre-COMMIT, and post-COMMIT.
 #[derive(Debug, Clone, Copy)]
-struct AdmissionDeadlines {
+pub(crate) struct AdmissionDeadlines {
     request_deadline_ms: u64,
     budget_deadline_ms: u64,
     request_wall_time_ms: u64,
 }
 
 impl AdmissionDeadlines {
-    fn check(self, now_ms: u64) -> Result<(), FinalDenyCode> {
+    pub(crate) fn budget_deadline_ms(self) -> u64 {
+        self.budget_deadline_ms
+    }
+
+    pub(crate) fn with_budget_deadline_cap(mut self, cap_ms: u64) -> Result<Self, FinalDenyCode> {
+        if !is_js_safe_u64(cap_ms) {
+            return Err(FinalDenyCode::DeadlineExpired);
+        }
+        self.budget_deadline_ms = self.budget_deadline_ms.min(cap_ms);
+        Ok(self)
+    }
+
+    pub(crate) fn check(self, now_ms: u64) -> Result<(), FinalDenyCode> {
         if !is_js_safe_u64(now_ms)
             || now_ms >= self.request_deadline_ms
             || now_ms >= self.budget_deadline_ms
@@ -215,7 +227,7 @@ fn account_effective_deadline(
     Ok(deadline)
 }
 
-fn compute_admission_deadlines(
+pub(crate) fn compute_admission_deadlines(
     request: &FinalAdmissionRequest,
     binding_deadline_ms: u64,
     stored_source_deadline_ms: u64,
@@ -270,24 +282,24 @@ struct ControlRevocationState {
 }
 
 #[derive(Default)]
-struct ControlRevocationBarrier {
+pub(crate) struct ControlRevocationBarrier {
     state: Mutex<ControlRevocationState>,
 }
 
 impl ControlRevocationBarrier {
-    fn record_grant(&self, grant_id: &str) {
+    pub(crate) fn record_grant(&self, grant_id: &str) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.revoked_grants.insert(grant_id.to_owned());
     }
 
-    fn record_binding(&self, owner_id: &str, binding_id: &str) {
+    pub(crate) fn record_binding(&self, owner_id: &str, binding_id: &str) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .revoked_bindings
             .insert((owner_id.to_owned(), binding_id.to_owned()));
     }
 
-    fn check(
+    pub(crate) fn check(
         &self,
         grant_chain_ids: &[String],
         owner_id: &str,
@@ -323,6 +335,34 @@ pub(crate) struct CommittedAdmission {
     grant_chain_ids: Vec<String>,
 }
 
+impl CommittedAdmission {
+    pub(crate) fn new_verified(
+        action: VerifiedDispatchAction,
+        deadlines: AdmissionDeadlines,
+        last_checked_now_ms: u64,
+        bundle_version: String,
+        action_id: String,
+        grant_chain_ids: Vec<String>,
+    ) -> Self {
+        Self {
+            action,
+            deadlines,
+            last_checked_now_ms,
+            bundle_version,
+            action_id,
+            grant_chain_ids,
+        }
+    }
+
+    pub(crate) fn action(&self) -> &VerifiedDispatchAction {
+        &self.action
+    }
+
+    pub(crate) fn last_checked_now_ms(&self) -> u64 {
+        self.last_checked_now_ms
+    }
+}
+
 impl fmt::Debug for CommittedAdmission {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CommittedAdmission")
@@ -334,15 +374,15 @@ impl fmt::Debug for CommittedAdmission {
 }
 
 #[derive(Debug)]
-struct ActivePolicyPin {
-    bundle_version: String,
-    revocation_epoch: u64,
+pub(crate) struct ActivePolicyPin {
+    pub(crate) bundle_version: String,
+    pub(crate) revocation_epoch: u64,
 }
 
 /// Checks active policy generation, digest, version, epoch, freshness, and revocations under
 /// `PolicyStore`'s internal lock without I/O or reentrancy.
 #[allow(clippy::too_many_arguments)]
-fn verify_policy_locked(
+pub(crate) fn verify_policy_locked(
     policy_store: &PolicyStore,
     expected_policy: &PolicyBinding,
     expected_bundle_version: Option<&str>,
@@ -408,7 +448,7 @@ fn verify_policy_locked(
     inner
 }
 
-fn check_stop_and_deadline(
+pub(crate) fn check_stop_and_deadline(
     admission_gate: &AdmissionGate,
     deadline_ms: u64,
     now_ms: u64,
@@ -422,7 +462,7 @@ fn check_stop_and_deadline(
     Ok(())
 }
 
-fn check_stop_and_deadlines(
+pub(crate) fn check_stop_and_deadlines(
     admission_gate: &AdmissionGate,
     deadlines: AdmissionDeadlines,
     now_ms: u64,
@@ -431,6 +471,36 @@ fn check_stop_and_deadlines(
         return Err(FinalDenyCode::Stopped);
     }
     deadlines.check(now_ms)
+}
+
+/// Verifies a committed admission strictly after SQLCipher `COMMIT` and before any external byte.
+pub(crate) fn verify_committed_before_first_byte(
+    committed: &CommittedAdmission,
+    policy_store: &PolicyStore,
+    admission_gate: &AdmissionGate,
+    control_revocations: &ControlRevocationBarrier,
+    post_now_ms: u64,
+) -> Result<(), FinalDenyCode> {
+    if post_now_ms < committed.last_checked_now_ms {
+        return Err(FinalDenyCode::DeadlineExpired);
+    }
+    check_stop_and_deadlines(admission_gate, committed.deadlines, post_now_ms)?;
+    control_revocations.check(
+        &committed.grant_chain_ids,
+        &committed.action.owner_user_id,
+        &committed.action.binding_id,
+    )?;
+    verify_policy_locked(
+        policy_store,
+        &committed.action.policy,
+        Some(committed.bundle_version.as_str()),
+        Some(committed.action.revocation_epoch),
+        &committed.grant_chain_ids,
+        &committed.action_id,
+        None,
+        post_now_ms,
+    )?;
+    Ok(())
 }
 
 /// Runs the complete `#106` final admission barrier inside one caller-owned SQLCipher `StorageTx`.
@@ -1018,26 +1088,13 @@ impl FinalAdmissionService {
         committed: &CommittedAdmission,
         post_now_ms: u64,
     ) -> Result<(), FinalDenyCode> {
-        if post_now_ms < committed.last_checked_now_ms {
-            return Err(FinalDenyCode::DeadlineExpired);
-        }
-        check_stop_and_deadlines(&self.admission_gate, committed.deadlines, post_now_ms)?;
-        self.control_revocations.check(
-            &committed.grant_chain_ids,
-            &committed.action.owner_user_id,
-            &committed.action.binding_id,
-        )?;
-        verify_policy_locked(
+        verify_committed_before_first_byte(
+            committed,
             &self.policy_store,
-            &committed.action.policy,
-            Some(committed.bundle_version.as_str()),
-            Some(committed.action.revocation_epoch),
-            &committed.grant_chain_ids,
-            &committed.action_id,
-            None,
+            &self.admission_gate,
+            &self.control_revocations,
             post_now_ms,
-        )?;
-        Ok(())
+        )
     }
 
     /// Runs the full `#106` pre-tx, single-transaction, and post-COMMIT dispatch barrier.
@@ -1349,7 +1406,7 @@ fn hit_fault(
     Ok(())
 }
 
-fn deny_err(code: FinalDenyCode) -> StorageError {
+pub(crate) fn deny_err(code: FinalDenyCode) -> StorageError {
     StorageError::TransactionFailed(format!("{DENY_PREFIX}{}", code.as_tag()))
 }
 
@@ -1363,7 +1420,7 @@ fn map_send_deny(reason: SendDenyReason) -> FinalDenyCode {
     }
 }
 
-fn decode_storage_error(err: StorageError) -> FinalDenyCode {
+pub(crate) fn decode_storage_error(err: StorageError) -> FinalDenyCode {
     match err {
         StorageError::ProfileMismatch => FinalDenyCode::OwnerOrChannelMismatch,
         StorageError::KeyUnavailable(_) | StorageError::EmptyKey | StorageError::InvalidKey(_) => {

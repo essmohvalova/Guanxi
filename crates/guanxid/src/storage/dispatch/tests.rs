@@ -3919,7 +3919,7 @@ fn backoff_shift_max_retry_after_and_prior_ambiguous_fact() {
         writer.submit(register_cmd(cfg, 1, 1_000), WorkClass::DeliveryAssign);
     }
 
-    // ConfirmedNotSent with JS-safe max retry_after_ms records and clamps to deadline_ms.
+    // ConfirmedNotSent with JS-safe max retry_after_ms records and closes cleanly.
     let TestOutput::Mark(AttemptDecision::Marked(_)) = writer.submit(
         mark_cmd(&cns, "exec-cns", 0, 1, 500, 1_000),
         WorkClass::DeliveryAssign,
@@ -3944,8 +3944,9 @@ fn backoff_shift_max_retry_after_and_prior_ambiguous_fact() {
         Ok(TestOutput::Outcome(OutcomeDecision::Recorded))
     ));
     let st_cns = status_for(&writer, &cns.event_id);
-    assert_eq!(st_cns.state, "retry_wait");
-    assert_eq!(st_cns.next_attempt_ms, 20_000);
+    assert_eq!(st_cns.state, "blocked");
+    assert_eq!(st_cns.last_error_code, "deadline_expired");
+    assert_eq!(st_cns.next_attempt_ms, 0);
     assert_eq!(st_cns.reservation_state, "released");
     assert_eq!(st_cns.current_attempt_state.as_deref(), Some("cancelled"));
 
@@ -4761,5 +4762,132 @@ fn inspect_events_surfaces_non_terminal_past_100_and_paginates() {
             Ok(())
         })
         .expect("inspect pagination tx");
+    storage.close().expect("close");
+}
+
+#[test]
+fn confirmed_not_sent_terminal_blocks_or_holds_for_reconcile() {
+    let seeded = seed_events("cns-term", &[("task-cns-ex", 2), ("task-cns-amb", 1)]);
+    let ex1 = cfg_for(
+        find_event(&seeded, "task-cns-ex", 1),
+        "ce",
+        1_000,
+        1,
+        20_000,
+    );
+    let ex2 = cfg_for(
+        find_event(&seeded, "task-cns-ex", 2),
+        "ce",
+        1_000,
+        1,
+        20_000,
+    );
+    let amb = cfg_for(
+        find_event(&seeded, "task-cns-amb", 1),
+        "ca",
+        1_000,
+        2,
+        20_000,
+    );
+    let mut storage = open_storage_key(&seeded.db, &seeded.pid, OpenMode::OpenExisting, KEY_BYTE);
+    migrate(&mut storage).expect("migrate");
+    init_test_ledger(&mut storage).expect("ledger");
+    let facts = Arc::new(Mutex::new(Facts::new(&seeded.pid)));
+    {
+        let mut f = facts.lock().unwrap_or_else(|e| e.into_inner());
+        f.coverage_enabled = true;
+        f.coverage_until_ms = 9_000;
+    }
+    let writer = TestWriter::start(storage, seeded.pid.clone(), facts);
+    for cfg in [&ex1, &ex2, &amb] {
+        writer.submit(register_cmd(cfg, 1, 1_000), WorkClass::DeliveryAssign);
+    }
+
+    // max_attempts = 1 with no prior ambiguous attempt blocks and releases reservation.
+    let TestOutput::Mark(AttemptDecision::Marked(_)) = writer.submit(
+        mark_cmd(&ex1, "exec-ex1", 0, 1, 500, 1_000),
+        WorkClass::DeliveryAssign,
+    ) else {
+        panic!("ex1 mark");
+    };
+    let TestOutput::Outcome(OutcomeDecision::Recorded) = writer.submit(
+        outcome_cmd(
+            &ex1,
+            1,
+            "exec-ex1",
+            SendObservation::ConfirmedNotSent {
+                code: "conn_refused",
+                retry_after_ms: 50,
+            },
+            1_010,
+        ),
+        WorkClass::DeliveryAssign,
+    ) else {
+        panic!("ex1 outcome");
+    };
+    let st_ex1 = status_for(&writer, &ex1.event_id);
+    assert_eq!(st_ex1.state, "blocked");
+    assert_eq!(st_ex1.last_error_code, "attempts_exhausted");
+    assert_eq!(st_ex1.reservation_state, "released");
+    assert_eq!(st_ex1.retry_after_ms, 0);
+    assert_eq!(st_ex1.next_attempt_ms, 0);
+    assert_eq!(st_ex1.current_attempt_state.as_deref(), Some("cancelled"));
+    let TestOutput::Mark(dep) = writer.submit(
+        mark_cmd(&ex2, "exec-ex2", 0, 1, 500, 1_020),
+        WorkClass::DeliveryAssign,
+    ) else {
+        panic!("ex2 mark");
+    };
+    assert!(matches!(dep, AttemptDecision::Refused("chain_blocked")));
+
+    // Prior ambiguous attempt moves to manual_reconcile with reservation held.
+    let TestOutput::Mark(AttemptDecision::Marked(_)) = writer.submit(
+        mark_cmd(&amb, "exec-a1", 0, 1, 500, 1_000),
+        WorkClass::DeliveryAssign,
+    ) else {
+        panic!("amb mark1");
+    };
+    writer.submit(
+        outcome_cmd(
+            &amb,
+            1,
+            "exec-a1",
+            SendObservation::Ambiguous { code: "ack_lost" },
+            1_010,
+        ),
+        WorkClass::DeliveryAssign,
+    );
+    let TestOutput::Mark(AttemptDecision::Marked(_)) = writer.submit(
+        mark_cmd(&amb, "exec-a2", 1, 1, 500, 1_100),
+        WorkClass::DeliveryAssign,
+    ) else {
+        panic!("amb mark2");
+    };
+    let TestOutput::Outcome(OutcomeDecision::Recorded) = writer.submit(
+        outcome_cmd(
+            &amb,
+            2,
+            "exec-a2",
+            SendObservation::ConfirmedNotSent {
+                code: "conn_refused",
+                retry_after_ms: 50,
+            },
+            1_110,
+        ),
+        WorkClass::DeliveryAssign,
+    ) else {
+        panic!("amb outcome2");
+    };
+    let st_amb = status_for(&writer, &amb.event_id);
+    assert_eq!(st_amb.state, "manual_reconcile");
+    assert_eq!(st_amb.last_error_code, "attempts_exhausted");
+    assert_eq!(st_amb.reservation_state, "held");
+    assert_eq!(st_amb.retry_after_ms, 0);
+    assert_eq!(st_amb.next_attempt_ms, 0);
+    assert_eq!(st_amb.current_attempt_state.as_deref(), Some("cancelled"));
+
+    writer.shutdown().expect("shutdown");
+    let mut storage = open_storage_key(&seeded.db, &seeded.pid, OpenMode::OpenExisting, KEY_BYTE);
+    assert_eq!(ledger_summary(&mut storage), (99, 0, 0, 1));
     storage.close().expect("close");
 }
