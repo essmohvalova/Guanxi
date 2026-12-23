@@ -1,6 +1,6 @@
-//! Manual CLI parser for `guanxid --mock` (no extra CLI crate dependency).
+//! Manual CLI parser for `guanxid --mock` and `--local-test-profile`.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -31,6 +31,8 @@ pub enum CliCommand {
     Help,
     Version,
     Run(CliConfig),
+    /// Isolated Unix-only test profile entrypoint (`--local-test-profile`).
+    RunLocalTestProfile,
 }
 
 /// CLI validation error mapped to process exit code `2`.
@@ -72,11 +74,14 @@ guanxid {} — Guanxi Tier-0 TCB microkernel daemon (Gate 1 / v0.9.0 mock mode)
 
 USAGE:
     guanxid --mock [--stdio | --socket <path> | --tcp <loopback:port>] [--ready-file <path>]
+    guanxid --local-test-profile
     guanxid --help | --version
 
 OPTIONS:
     --mock                  Run deterministic in-memory mock daemon for all 8 contract ports
                             (required in Gate 1 / v0.9.0; production SQLCipher + AWS Cedar TCB is #32)
+    --local-test-profile    Unix-only isolated local test profile (no mock fallback, no listeners);
+                            must be the only argument and is not production identity
     --stdio                 Serve NDJSON JSON-RPC 2.0 over stdin/stdout (default transport)
     --socket <path>         Serve over a 0600 Unix domain socket (Unix only, canonical sun_path < 104/108 bytes)
     --tcp <ip:port>         Serve over a strictly loopback TCP socket (e.g. 127.0.0.1:0, [::1]:0)
@@ -98,9 +103,28 @@ where
     I: IntoIterator<Item = S>,
     S: Into<OsString>,
 {
-    let mut iter = args.into_iter().map(Into::into);
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let local_flag = OsStr::new("--local-test-profile");
+    if args.len() > 1 && args.iter().skip(1).any(|arg| arg.as_os_str() == local_flag) {
+        if args.len() != 2 {
+            return Err(CliError::new(
+                "--local-test-profile must be used alone and is incompatible with any other flag or argument",
+            ));
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(CliError::new(
+                "--local-test-profile is only supported on Unix platforms",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            return Ok(CliCommand::RunLocalTestProfile);
+        }
+    }
+
     // Skip argv[0] (program name).
-    let _program = iter.next();
+    let mut iter = args.into_iter().skip(1);
 
     let mut show_help = false;
     let mut show_version = false;
@@ -422,10 +446,48 @@ mod tests {
         .is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn local_test_profile_flag_must_be_standalone() {
+        assert_eq!(
+            parse(&["guanxid", "--local-test-profile"]).unwrap(),
+            CliCommand::RunLocalTestProfile
+        );
+        assert!(help_text().contains("--local-test-profile"));
+        for bad in [
+            vec!["guanxid", "--local-test-profile", "--mock"],
+            vec!["guanxid", "--mock", "--local-test-profile"],
+            vec!["guanxid", "--local-test-profile", "--stdio"],
+            vec![
+                "guanxid",
+                "--local-test-profile",
+                "--socket",
+                "/tmp/gx.sock",
+            ],
+            vec![
+                "guanxid",
+                "--local-test-profile",
+                "--ready-file",
+                "/tmp/gx.ready",
+            ],
+            vec!["guanxid", "--local-test-profile", "--help"],
+            vec!["guanxid", "--local-test-profile", "--local-test-profile"],
+            vec!["guanxid", "--local-test-profile", "positional"],
+        ] {
+            let err = parse_args(bad).unwrap_err().to_string();
+            assert!(
+                err.contains("--local-test-profile"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
     #[cfg(not(unix))]
     #[test]
     fn rejects_unix_socket_on_non_unix_platforms() {
         let err = parse(&["guanxid", "--mock", "--socket", "/tmp/gx.sock"]).unwrap_err();
         assert!(err.to_string().contains("--socket"));
+        let local_err = parse(&["guanxid", "--local-test-profile"]).unwrap_err();
+        assert!(local_err.to_string().contains("Unix"));
     }
 }
