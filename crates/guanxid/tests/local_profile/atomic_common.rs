@@ -349,3 +349,18 @@ pub fn inspect_authority_revoked(profile: &TestProfile, owner: &str, method: &st
     storage.close().expect("close DB");
     revoked
 }
+
+pub fn inspect_budget_remaining(profile: &TestProfile) -> i64 {
+    let mut storage = open_profile_db(profile);
+    let remaining = storage
+        .with_transaction(|tx| {
+            let r = tx.query_row(
+                "SELECT remaining_units FROM atomic_budget WHERE singleton_id = 1;",
+                &[],
+            )?;
+            r.get_i64(0)
+        })
+        .expect("query budget remaining");
+    storage.close().expect("close DB");
+    remaining
+}

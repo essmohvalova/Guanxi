@@ -3,7 +3,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
-use guanxi_contract::rpc::RpcErrorCode;
+use guanxi_contract::rpc::{RpcErrorCode, VersionCapabilitiesResponse, RPC_REPLAY_V1_CAPABILITY};
 use guanxid::storage::atomic::{
     ATOMIC_METHOD_APPEND_JOURNAL, ATOMIC_METHOD_CREATE, ATOMIC_METHOD_GET_HANDOFF,
 };
@@ -327,7 +327,7 @@ fn stage2_no_mock_fallback_and_startup_failures_before_ready() {
     );
     for (id, method) in [
         (1, "capability.list"),
-        (2, "system.version"),
+        (2, "task.acquire_lease"),
         (3, "vault.resolve_ref"),
         (4, "unknown.v2.method"),
         (5, "capability.invoke"),
@@ -335,6 +335,70 @@ fn stage2_no_mock_fallback_and_startup_failures_before_ready() {
         let resp = rpc_call(daemon.client(), id, method, None);
         assert_error(&resp, id, RpcErrorCode::METHOD_NOT_FOUND);
     }
+
+    // Active opt-in v2 serves system.version with VersionCapabilitiesResponse and rejects
+    // overrides, extra/invalid params, and notifications.
+    let ver = rpc_call(daemon.client(), 20, "system.version", None);
+    assert!(ver.get("error").is_none(), "system.version failed: {ver}");
+    let caps: VersionCapabilitiesResponse =
+        serde_json::from_value(ver["result"].clone()).expect("VersionCapabilitiesResponse DTO");
+    assert!(caps.ports.is_empty());
+    assert_eq!(caps.capabilities, vec![RPC_REPLAY_V1_CAPABILITY.to_owned()]);
+    assert!(caps.allows_idempotent_replay_send(ATOMIC_METHOD_CREATE, true));
+    assert!(!caps.allows_idempotent_replay_send(ATOMIC_METHOD_CREATE, false));
+
+    let ver_null_params = rpc_call(
+        daemon.client(),
+        21,
+        "system.version",
+        Some(serde_json::Value::Null),
+    );
+    assert_eq!(ver_null_params["result"], ver["result"]);
+    let ver_empty_params = rpc_call(daemon.client(), 22, "system.version", Some(json!({})));
+    assert_eq!(ver_empty_params["result"], ver["result"]);
+    let ver_null_id = send_rpc_value(
+        &mut daemon,
+        &json!({ "jsonrpc": "2.0", "id": null, "method": "system.version" }),
+    );
+    assert_eq!(ver_null_id.get("id"), Some(&serde_json::Value::Null));
+    assert_eq!(ver_null_id["result"], ver["result"]);
+    assert_error(
+        &send_rpc_value(
+            &mut daemon,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "system.version",
+                "profile_id": "other-profile",
+            }),
+        ),
+        23,
+        RpcErrorCode::INVALID_REQUEST,
+    );
+    assert_error(
+        &rpc_call(
+            daemon.client(),
+            24,
+            "system.version",
+            Some(json!({"extra": 1})),
+        ),
+        24,
+        RpcErrorCode::INVALID_PARAMS,
+    );
+    assert_error(
+        &rpc_call(daemon.client(), 25, "system.version", Some(json!([]))),
+        25,
+        RpcErrorCode::INVALID_PARAMS,
+    );
+    assert_error(
+        &rpc_call(daemon.client(), 26, "system.version", Some(json!(123))),
+        26,
+        RpcErrorCode::INVALID_REQUEST,
+    );
+    send_raw_line(
+        daemon.client(),
+        b"{\"jsonrpc\":\"2.0\",\"method\":\"system.version\"}\n",
+    );
 
     // Disabled param-requiring methods return METHOD_NOT_FOUND (-32601) before shape checks,
     // while top-level extras (-32600) and forbidden override keys (-32602) stay pinned.
