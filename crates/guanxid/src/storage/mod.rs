@@ -26,6 +26,7 @@
 
 mod allocator;
 pub mod atomic;
+pub mod grants;
 mod guard;
 mod key;
 pub mod trust;
