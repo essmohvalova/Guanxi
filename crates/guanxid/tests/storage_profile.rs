@@ -857,7 +857,7 @@ fn open_create_reopen_rejects_all_failure_modes_without_mutating_existing_db() {
         expect_open_err(
             ProfileStorage::open(
                 &StaticResolver::with_raw(db.clone(), 0x44),
-                ProfileId::new("prof-impostor").unwrap(),
+                ProfileId::new("prof-impostor-open-reopen").unwrap(),
                 OpenMode::OpenExisting,
                 cfg,
             ),
@@ -1386,7 +1386,7 @@ fn process_kill_before_and_after_commit_and_corrupted_copy_check() {
             expect_open_err(
                 ProfileStorage::open(
                     &StaticResolver::with_raw(db.clone(), 0x73),
-                    ProfileId::new("prof-impostor").unwrap(),
+                    ProfileId::new("prof-impostor-crash-commit").unwrap(),
                     OpenMode::OpenExisting,
                     StorageConfig::default(),
                 ),

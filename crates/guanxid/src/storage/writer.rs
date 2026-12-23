@@ -32,10 +32,12 @@ use super::{ProfileId, ProfileStorage, StorageError, StorageTx};
 /// Maximum UTF-8 byte length for [`SourceId`], [`OperationKey`], [`OrderingKey`], and
 /// [`CoalesceKey`].
 pub const MAX_WRITER_ID_LEN: usize = 128;
-/// Conservative fixed overhead in bytes charged per admitted command (envelope, keys, reply slot,
-/// and queue node metadata).
+/// Conservative accounting charge in bytes per admitted command (envelope, keys, reply slot, and
+/// queue node metadata) used by queue limits. This is a limit unit, not a measured hard bound on
+/// actual RSS or allocator overhead.
 pub const ENTRY_OVERHEAD_BYTES: usize = 512;
-/// Conservative fixed overhead in bytes charged per pending waiter blocked in `reserve_wait`.
+/// Conservative accounting charge in bytes per pending waiter blocked in `reserve_wait`. This is a
+/// limit unit, not a measured hard bound on actual thread/synchronization memory.
 pub const WAITER_SLOT_BYTES: usize = 256;
 /// Number of work classes in [`WorkClass`].
 pub const WORK_CLASS_COUNT: usize = 5;
@@ -76,6 +78,11 @@ pub const DEFAULT_PER_SOURCE_CONTROL_MAX_BYTES: usize = 256 * 1024;
 /// Default cap on distinct active [`SourceId`] entries tracked simultaneously.
 pub const DEFAULT_MAX_SOURCES: usize = 128;
 /// Default cap on senders blocked in `reserve_wait`.
+///
+/// Waiters are split by confirmed [`SourceId`] and pool under this common ceiling: by default at
+/// least `8` slots are protected for trusted `Control`/`Settlement` waiters (`4` each), `Normal`
+/// waiters are capped at `56` total and `28` per source, and each source is capped at `32` waiters
+/// overall, leaving a nonzero reserve for other sources.
 pub const DEFAULT_MAX_PENDING_WAITERS: usize = 64;
 /// Default raw latency sample ring capacity per [`WorkClass`] (`ADR-0010`).
 pub const DEFAULT_METRICS_WINDOW_SAMPLES: usize = 4_096;
@@ -189,6 +196,82 @@ enum PoolKind {
     ControlReserve,
     SettlementReserve,
     Normal,
+}
+
+impl PoolKind {
+    const fn index(self) -> usize {
+        match self {
+            Self::ControlReserve => 0,
+            Self::SettlementReserve => 1,
+            Self::Normal => 2,
+        }
+    }
+}
+
+/// Derived waiter quota split under the common `max_pending_waiters` ceiling.
+///
+/// Small configurations stay usable: `0` disables parking, `1` keeps one shared slot (so existing
+/// single-slot callers still work), and `2` reserves one shared slot for trusted critical waiters.
+/// From `3` onward at least two slots are protected for `Control`/`Settlement`, split between both
+/// trusted pools once the reserve reaches two. Normal waiters can never consume critical reserves,
+/// and the per-source Normal cap leaves at least half of the Normal waiter ceiling for other
+/// confirmed sources whenever that ceiling is at least two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WaiterPolicy {
+    max_total: usize,
+    critical_reserve: usize,
+    shared_critical_reserve: bool,
+    control_reserve: usize,
+    settlement_reserve: usize,
+    normal_pool_max: usize,
+    per_source_normal_max: usize,
+    per_source_total_max: usize,
+}
+
+impl WaiterPolicy {
+    fn for_max_pending(max_total: usize) -> Self {
+        if max_total == 0 {
+            return Self {
+                max_total: 0,
+                critical_reserve: 0,
+                shared_critical_reserve: false,
+                control_reserve: 0,
+                settlement_reserve: 0,
+                normal_pool_max: 0,
+                per_source_normal_max: 0,
+                per_source_total_max: 0,
+            };
+        }
+        let critical_reserve = match max_total {
+            0 | 1 => 0,
+            2 => 1,
+            n => (n / 8).max(2),
+        };
+        let shared_critical_reserve = critical_reserve == 1;
+        let (control_reserve, settlement_reserve) = if critical_reserve >= 2 {
+            let control = critical_reserve.div_ceil(2);
+            (control, critical_reserve - control)
+        } else {
+            (0, 0)
+        };
+        let normal_pool_max = max_total.saturating_sub(critical_reserve);
+        let per_source_normal_max = if normal_pool_max == 0 {
+            0
+        } else {
+            (normal_pool_max / 2).max(1)
+        };
+        let per_source_total_max = (max_total / 2).max(1);
+        Self {
+            max_total,
+            critical_reserve,
+            shared_critical_reserve,
+            control_reserve,
+            settlement_reserve,
+            normal_pool_max,
+            per_source_normal_max,
+            per_source_total_max,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1129,6 +1212,26 @@ impl SourceUsage {
     }
 }
 
+#[derive(Default)]
+struct WaiterUsage {
+    total: usize,
+    per_pool: [usize; 3],
+}
+
+impl WaiterUsage {
+    fn pool(&self, pool: PoolKind) -> usize {
+        self.per_pool[pool.index()]
+    }
+
+    fn pool_mut(&mut self, pool: PoolKind) -> &mut usize {
+        &mut self.per_pool[pool.index()]
+    }
+
+    fn is_empty(&self) -> bool {
+        self.total == 0 && self.per_pool.iter().all(|&count| count == 0)
+    }
+}
+
 struct ClassMetricsState {
     depth: usize,
     in_flight: usize,
@@ -1270,6 +1373,8 @@ struct QueueInner<C, O> {
     control_bytes: usize,
     pending_waiters: usize,
     waiter_bytes: usize,
+    waiter_pools: [usize; 3],
+    waiter_sources: BTreeMap<SourceId, WaiterUsage>,
     peak_total_commands: usize,
     peak_total_bytes: usize,
     sources: BTreeMap<SourceId, SourceUsage>,
@@ -1303,6 +1408,8 @@ impl<C, O> QueueInner<C, O> {
             control_bytes: 0,
             pending_waiters: 0,
             waiter_bytes: 0,
+            waiter_pools: [0; 3],
+            waiter_sources: BTreeMap::new(),
             peak_total_commands: 0,
             peak_total_bytes: 0,
             sources: BTreeMap::new(),
@@ -1577,6 +1684,117 @@ impl<C, O> QueueInner<C, O> {
         if let Some(usage) = self.sources.get_mut(source_id) {
             let (_, sp_bytes) = usage.pool_mut(pool);
             *sp_bytes = sp_bytes.saturating_sub(slack);
+        }
+    }
+
+    fn try_park_waiter(
+        &mut self,
+        cfg: &WriterConfig,
+        source_id: &SourceId,
+        pool: PoolKind,
+    ) -> Result<(), QueueError> {
+        let policy = WaiterPolicy::for_max_pending(cfg.max_pending_waiters);
+        let next_waiters = self
+            .pending_waiters
+            .checked_add(1)
+            .ok_or(QueueError::SizeOverflow)?;
+        if next_waiters > policy.max_total {
+            return Err(QueueError::TooManyWaiters);
+        }
+
+        let usage = self.waiter_sources.get(source_id);
+        let src_total = usage.map_or(0, |u| u.total);
+        let src_pool = usage.map_or(0, |u| u.pool(pool));
+        if src_total >= policy.per_source_total_max {
+            return Err(QueueError::TooManyWaiters);
+        }
+        if pool == PoolKind::Normal && src_pool >= policy.per_source_normal_max {
+            return Err(QueueError::TooManyWaiters);
+        }
+        let next_src_total = src_total.checked_add(1).ok_or(QueueError::SizeOverflow)?;
+        let next_src_pool = src_pool.checked_add(1).ok_or(QueueError::SizeOverflow)?;
+
+        let normal_in_use = self.waiter_pools[PoolKind::Normal.index()];
+        let control_in_use = self.waiter_pools[PoolKind::ControlReserve.index()];
+        let settlement_in_use = self.waiter_pools[PoolKind::SettlementReserve.index()];
+        if pool == PoolKind::Normal && normal_in_use >= policy.normal_pool_max {
+            return Err(QueueError::TooManyWaiters);
+        }
+        let next_pool_count = self.waiter_pools[pool.index()]
+            .checked_add(1)
+            .ok_or(QueueError::SizeOverflow)?;
+
+        let critical_split_active = !policy.shared_critical_reserve && policy.critical_reserve > 0;
+        let unmet_other_critical = if !critical_split_active {
+            0
+        } else {
+            let unmet_control = if pool == PoolKind::ControlReserve {
+                0
+            } else {
+                policy.control_reserve.saturating_sub(control_in_use)
+            };
+            let unmet_settlement = if pool == PoolKind::SettlementReserve {
+                0
+            } else {
+                policy.settlement_reserve.saturating_sub(settlement_in_use)
+            };
+            unmet_control
+                .checked_add(unmet_settlement)
+                .ok_or(QueueError::SizeOverflow)?
+        };
+        let available_for_new = policy
+            .max_total
+            .checked_sub(unmet_other_critical)
+            .ok_or(QueueError::TooManyWaiters)?;
+        if next_waiters > available_for_new {
+            return Err(QueueError::TooManyWaiters);
+        }
+
+        let max_waiter_bytes = cfg.max_waiter_bytes()?;
+        let total_max_bytes = cfg.profile_total_max_bytes()?;
+        let next_waiter_bytes = self
+            .waiter_bytes
+            .checked_add(WAITER_SLOT_BYTES)
+            .ok_or(QueueError::SizeOverflow)?;
+        if next_waiter_bytes > max_waiter_bytes {
+            return Err(QueueError::SizeOverflow);
+        }
+        let next_total_bytes = self
+            .total_bytes
+            .checked_add(WAITER_SLOT_BYTES)
+            .ok_or(QueueError::SizeOverflow)?;
+        if next_total_bytes > total_max_bytes {
+            return Err(QueueError::ByteLimitExceeded);
+        }
+        let next_peak_total_bytes = self.peak_total_bytes.max(next_total_bytes);
+
+        // All checks passed: commit the waiter charge atomically.
+        self.pending_waiters = next_waiters;
+        self.waiter_bytes = next_waiter_bytes;
+        self.total_bytes = next_total_bytes;
+        self.peak_total_bytes = next_peak_total_bytes;
+        self.waiter_pools[pool.index()] = next_pool_count;
+        let usage = self.waiter_sources.entry(source_id.clone()).or_default();
+        usage.total = next_src_total;
+        *usage.pool_mut(pool) = next_src_pool;
+        Ok(())
+    }
+
+    fn release_waiter_locked(&mut self, source_id: &SourceId, pool: PoolKind) {
+        self.pending_waiters = self.pending_waiters.saturating_sub(1);
+        self.waiter_bytes = self.waiter_bytes.saturating_sub(WAITER_SLOT_BYTES);
+        self.total_bytes = self.total_bytes.saturating_sub(WAITER_SLOT_BYTES);
+        self.waiter_pools[pool.index()] = self.waiter_pools[pool.index()].saturating_sub(1);
+        let remove_empty = if let Some(usage) = self.waiter_sources.get_mut(source_id) {
+            usage.total = usage.total.saturating_sub(1);
+            let pool_count = usage.pool_mut(pool);
+            *pool_count = pool_count.saturating_sub(1);
+            usage.is_empty()
+        } else {
+            false
+        };
+        if remove_empty {
+            self.waiter_sources.remove(source_id);
         }
     }
 
@@ -1867,12 +2085,15 @@ impl<C, O> QueueInner<C, O> {
         (picked, freed_space)
     }
 
+    /// Oldest queued wait is derived from the minimum `admitted_at` across all queued entries,
+    /// not only `deque.front()`: coalesced `Background` replacements are appended at the back
+    /// while inheriting the superseded entry's older `admitted_at`.
     fn oldest_wait_ns_for_class(&self, class_idx: usize, now: Instant) -> u64 {
         let mut oldest = 0u64;
         for deque in self.queues[class_idx].values() {
-            if let Some(front) = deque.front() {
+            for entry in deque {
                 oldest = oldest.max(duration_to_u64_ns(
-                    now.saturating_duration_since(front.admitted_at),
+                    now.saturating_duration_since(entry.admitted_at),
                 ));
             }
         }
@@ -1985,24 +2206,33 @@ impl<C, O> WriterShared<C, O> {
         err
     }
 
-    fn release_waiter_slot(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.pending_waiters = inner.pending_waiters.saturating_sub(1);
-        inner.waiter_bytes = inner.waiter_bytes.saturating_sub(WAITER_SLOT_BYTES);
-        inner.total_bytes = inner.total_bytes.saturating_sub(WAITER_SLOT_BYTES);
+    fn release_waiter_locked(
+        &self,
+        inner: &mut QueueInner<C, O>,
+        source_id: &SourceId,
+        pool: PoolKind,
+    ) {
+        inner.release_waiter_locked(source_id, pool);
         self.reserve_cv.notify_all();
+    }
+
+    fn release_waiter(&self, source_id: &SourceId, pool: PoolKind) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.release_waiter_locked(&mut inner, source_id, pool);
     }
 }
 
 struct WaiterGuard<'a, C, O> {
     shared: &'a WriterShared<C, O>,
+    source_id: SourceId,
+    pool: PoolKind,
     armed: bool,
 }
 
 impl<C, O> Drop for WaiterGuard<'_, C, O> {
     fn drop(&mut self) {
         if self.armed {
-            self.shared.release_waiter_slot();
+            self.shared.release_waiter(&self.source_id, self.pool);
         }
     }
 }
@@ -2362,7 +2592,12 @@ impl<C: WriterCommand, O: Send + 'static> WriterHandle<C, O> {
 
     /// Bounded blocking wait for capacity without allocating or copying payload bytes while waiting.
     ///
-    /// Counts the waiting sender strictly against `max_pending_waiters` and `WAITER_SLOT_BYTES`.
+    /// Waiters are accounted per confirmed [`SourceId`] and pool under the common
+    /// `max_pending_waiters` ceiling, with protected reserves for trusted `Control`/`Settlement`
+    /// waiters and a per-source reserve for other senders. A directly available permit is returned
+    /// before any waiter-quota check. Senders with pre-allocated `extra_buffer_bytes` are rejected
+    /// explicitly if they would have to park (`QueueError::InvalidWorkSpec`); they do not hold
+    /// unaccounted buffers while waiting.
     pub fn reserve_wait(
         &self,
         spec: WorkSpec,
@@ -2412,60 +2647,27 @@ impl<C: WriterCommand, O: Send + 'static> WriterHandle<C, O> {
             }
         }
 
-        let max_waiter_bytes = match self.shared.config.max_waiter_bytes() {
-            Ok(v) => v,
-            Err(err) => {
-                inner.record_rejection(spec.work_class, &err);
-                return Err(err);
-            }
-        };
-        let total_max_bytes = match self.shared.config.profile_total_max_bytes() {
-            Ok(v) => v,
-            Err(err) => {
-                inner.record_rejection(spec.work_class, &err);
-                return Err(err);
-            }
-        };
-        let next_waiters = match inner.pending_waiters.checked_add(1) {
-            Some(v) if v <= self.shared.config.max_pending_waiters => v,
-            Some(_) => {
-                inner.record_rejection(spec.work_class, &QueueError::TooManyWaiters);
-                return Err(QueueError::TooManyWaiters);
-            }
-            None => {
-                inner.record_rejection(spec.work_class, &QueueError::SizeOverflow);
-                return Err(QueueError::SizeOverflow);
-            }
-        };
-        let next_waiter_bytes = match inner.waiter_bytes.checked_add(WAITER_SLOT_BYTES) {
-            Some(v) if v <= max_waiter_bytes => v,
-            _ => {
-                inner.record_rejection(spec.work_class, &QueueError::SizeOverflow);
-                return Err(QueueError::SizeOverflow);
-            }
-        };
-        let next_total_bytes = match inner.total_bytes.checked_add(WAITER_SLOT_BYTES) {
-            Some(v) if v <= total_max_bytes => v,
-            Some(_) => {
-                inner.record_rejection(spec.work_class, &QueueError::ByteLimitExceeded);
-                return Err(QueueError::ByteLimitExceeded);
-            }
-            None => {
-                inner.record_rejection(spec.work_class, &QueueError::SizeOverflow);
-                return Err(QueueError::SizeOverflow);
-            }
-        };
+        if spec.extra_buffer_bytes > 0 {
+            let err = QueueError::InvalidWorkSpec(
+                "reserve_wait cannot park with pre-allocated extra_buffer_bytes",
+            );
+            inner.record_rejection(spec.work_class, &err);
+            return Err(err);
+        }
 
-        inner.pending_waiters = next_waiters;
-        inner.waiter_bytes = next_waiter_bytes;
-        inner.total_bytes = next_total_bytes;
-        inner.peak_total_bytes = inner.peak_total_bytes.max(inner.total_bytes);
-        drop(inner);
-
+        let waiter_pool = spec.work_class.pool();
+        if let Err(err) = inner.try_park_waiter(&self.shared.config, &spec.source_id, waiter_pool) {
+            inner.record_rejection(spec.work_class, &err);
+            return Err(err);
+        }
         let mut waiter_guard = WaiterGuard {
             shared: &self.shared,
+            source_id: spec.source_id.clone(),
+            pool: waiter_pool,
             armed: true,
         };
+        drop(inner);
+
         let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let mut swept_freed = false;
@@ -2482,9 +2684,11 @@ impl<C: WriterCommand, O: Send + 'static> WriterHandle<C, O> {
             }
             match res {
                 Ok(reserved_bytes) => {
-                    inner.pending_waiters = inner.pending_waiters.saturating_sub(1);
-                    inner.waiter_bytes = inner.waiter_bytes.saturating_sub(WAITER_SLOT_BYTES);
-                    inner.total_bytes = inner.total_bytes.saturating_sub(WAITER_SLOT_BYTES);
+                    self.shared.release_waiter_locked(
+                        &mut inner,
+                        &waiter_guard.source_id,
+                        waiter_guard.pool,
+                    );
                     waiter_guard.armed = false;
                     return Ok(AdmissionPermit {
                         shared: Arc::clone(&self.shared),
@@ -2535,12 +2739,14 @@ impl<C: WriterCommand, O: Send + 'static> WriterHandle<C, O> {
         mut permit: AdmissionPermit<C, O>,
         command: C,
     ) -> Result<SubmitHandle<C, O>, QueueError> {
-        let Some(spec) = permit.spec.take() else {
-            return Err(QueueError::InvalidWorkSpec("permit already consumed"));
-        };
+        // Read command metadata before disarming the permit so a panic here unwinds with the
+        // permit still able to return its reserved command slot and bytes on Drop.
         let actual_payload = command.payload_bytes();
         let stop_epoch = command.control_stop_epoch();
         let recoverable_bg = command.is_recoverable_background();
+        let Some(spec) = permit.spec.take() else {
+            return Err(QueueError::InvalidWorkSpec("permit already consumed"));
+        };
         let now = Instant::now();
 
         let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -3092,6 +3298,218 @@ mod tests {
             bad_source.validate(),
             Err(QueueError::InvalidConfig(_))
         ));
+    }
+
+    #[test]
+    fn waiter_policy_handles_zero_one_two_and_default_limits() {
+        let p0 = WaiterPolicy::for_max_pending(0);
+        assert_eq!(p0.max_total, 0);
+        assert_eq!(p0.critical_reserve, 0);
+        assert_eq!(p0.normal_pool_max, 0);
+        assert_eq!(p0.per_source_normal_max, 0);
+        assert_eq!(p0.per_source_total_max, 0);
+
+        let p1 = WaiterPolicy::for_max_pending(1);
+        assert_eq!(p1.critical_reserve, 0);
+        assert_eq!(p1.normal_pool_max, 1);
+        assert_eq!(p1.per_source_normal_max, 1);
+        assert_eq!(p1.per_source_total_max, 1);
+
+        let p2 = WaiterPolicy::for_max_pending(2);
+        assert_eq!(p2.critical_reserve, 1);
+        assert!(p2.shared_critical_reserve);
+        assert_eq!(p2.normal_pool_max, 1);
+        assert_eq!(p2.per_source_normal_max, 1);
+        assert_eq!(p2.per_source_total_max, 1);
+
+        let p4 = WaiterPolicy::for_max_pending(4);
+        assert_eq!(p4.critical_reserve, 2);
+        assert!(!p4.shared_critical_reserve);
+        assert_eq!(p4.control_reserve, 1);
+        assert_eq!(p4.settlement_reserve, 1);
+        assert_eq!(p4.normal_pool_max, 2);
+        assert_eq!(p4.per_source_normal_max, 1);
+        assert_eq!(p4.per_source_total_max, 2);
+
+        let default = WaiterPolicy::for_max_pending(DEFAULT_MAX_PENDING_WAITERS);
+        assert_eq!(default.max_total, DEFAULT_MAX_PENDING_WAITERS);
+        assert_eq!(default.critical_reserve, 8);
+        assert!(!default.shared_critical_reserve);
+        assert_eq!(default.control_reserve, 4);
+        assert_eq!(default.settlement_reserve, 4);
+        assert_eq!(default.normal_pool_max, 56);
+        assert_eq!(default.per_source_normal_max, 28);
+        assert_eq!(default.per_source_total_max, 32);
+        assert_eq!(
+            default.control_reserve + default.settlement_reserve,
+            default.critical_reserve
+        );
+        assert_eq!(
+            default.critical_reserve + default.normal_pool_max,
+            default.max_total
+        );
+        assert!(default.per_source_normal_max < default.normal_pool_max);
+    }
+
+    #[test]
+    fn waiter_accounting_tracks_source_and_pool_and_removes_empty_entries() {
+        let cfg = WriterConfig {
+            max_pending_waiters: 4,
+            ..WriterConfig::default()
+        };
+        let mut inner = QueueInner::<(), ()>::new(&cfg);
+        let peer_a = SourceId::peer("peer-a").unwrap();
+        let peer_b = SourceId::peer("peer-b").unwrap();
+        let peer_c = SourceId::peer("peer-c").unwrap();
+        let core_ctl = SourceId::trusted_core("core-ctl").unwrap();
+        let core_settle = SourceId::trusted_core("core-settle").unwrap();
+
+        assert_eq!(
+            inner.try_park_waiter(&cfg, &peer_a, PoolKind::Normal),
+            Ok(())
+        );
+        // Per-source Normal waiter cap (1 for max_pending_waiters = 4) rejects A + 1.
+        assert_eq!(
+            inner.try_park_waiter(&cfg, &peer_a, PoolKind::Normal),
+            Err(QueueError::TooManyWaiters)
+        );
+        assert_eq!(
+            inner.try_park_waiter(&cfg, &peer_b, PoolKind::Normal),
+            Ok(())
+        );
+        // Normal pool ceiling (2) rejects another source even though total has room.
+        assert_eq!(
+            inner.try_park_waiter(&cfg, &peer_c, PoolKind::Normal),
+            Err(QueueError::TooManyWaiters)
+        );
+        assert_eq!(
+            inner.try_park_waiter(&cfg, &core_ctl, PoolKind::ControlReserve),
+            Ok(())
+        );
+        assert_eq!(
+            inner.try_park_waiter(&cfg, &core_settle, PoolKind::SettlementReserve),
+            Ok(())
+        );
+        assert_eq!(inner.pending_waiters, 4);
+        assert_eq!(inner.waiter_bytes, 4 * WAITER_SLOT_BYTES);
+        assert_eq!(inner.total_bytes, 4 * WAITER_SLOT_BYTES);
+        assert_eq!(inner.waiter_pools, [1, 1, 2]);
+        assert_eq!(inner.waiter_sources.len(), 4);
+        assert_eq!(
+            inner.try_park_waiter(&cfg, &core_ctl, PoolKind::ControlReserve),
+            Err(QueueError::TooManyWaiters)
+        );
+
+        inner.release_waiter_locked(&peer_a, PoolKind::Normal);
+        assert_eq!(inner.pending_waiters, 3);
+        assert_eq!(inner.waiter_bytes, 3 * WAITER_SLOT_BYTES);
+        assert_eq!(inner.waiter_pools, [1, 1, 1]);
+        assert!(!inner.waiter_sources.contains_key(&peer_a));
+        assert_eq!(inner.waiter_sources.len(), 3);
+
+        inner.release_waiter_locked(&peer_b, PoolKind::Normal);
+        inner.release_waiter_locked(&core_ctl, PoolKind::ControlReserve);
+        inner.release_waiter_locked(&core_settle, PoolKind::SettlementReserve);
+        assert_eq!(inner.pending_waiters, 0);
+        assert_eq!(inner.waiter_bytes, 0);
+        assert_eq!(inner.total_bytes, 0);
+        assert_eq!(inner.waiter_pools, [0, 0, 0]);
+        assert!(inner.waiter_sources.is_empty());
+
+        // Freed slots and source entries are reusable without stale accounting.
+        assert_eq!(
+            inner.try_park_waiter(&cfg, &peer_a, PoolKind::Normal),
+            Ok(())
+        );
+        inner.release_waiter_locked(&peer_a, PoolKind::Normal);
+        assert!(inner.waiter_sources.is_empty());
+        assert_eq!(inner.total_bytes, 0);
+    }
+
+    fn make_background_entry(
+        profile_id: &ProfileId,
+        source_id: &SourceId,
+        coalesce_key: &CoalesceKey,
+        item_id: u64,
+        enqueue_seq: u64,
+        admitted_at: Instant,
+        operation_key: &str,
+    ) -> QueuedEntry<(), ()> {
+        QueuedEntry {
+            item_id,
+            enqueue_seq,
+            admitted_at,
+            spec: WorkSpec {
+                profile_id: profile_id.clone(),
+                source_id: source_id.clone(),
+                work_class: WorkClass::Background,
+                operation_key: OperationKey::new(operation_key).unwrap(),
+                ordering_key: None,
+                coalesce: CoalescePolicy::ReplacePending(coalesce_key.clone()),
+                deadline: None,
+                extra_buffer_bytes: 0,
+            },
+            command: (),
+            stop_epoch: None,
+            accounted_bytes: ENTRY_OVERHEAD_BYTES,
+            reply: Arc::new(ReplySlot::new()),
+        }
+    }
+
+    #[test]
+    fn oldest_wait_uses_oldest_admitted_at_after_background_coalesce() {
+        let cfg = WriterConfig::default();
+        let mut inner = QueueInner::<(), ()>::new(&cfg);
+        let pid = ProfileId::new("prof-oldest").unwrap();
+        let peer = SourceId::peer("peer-bg").unwrap();
+        let ck = CoalesceKey::new("status-card").unwrap();
+        let bg_idx = WorkClass::Background.index();
+
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(20);
+        let t2 = t0 + Duration::from_millis(35);
+        let now = t0 + Duration::from_millis(50);
+
+        // [B1(t0, key k1), B2(t1)] in one source deque.
+        let deque = inner.queues[bg_idx].entry(peer.clone()).or_default();
+        deque.push_back(make_background_entry(&pid, &peer, &ck, 1, 1, t0, "bg-b1"));
+        deque.push_back(make_background_entry(&pid, &peer, &ck, 2, 2, t1, "bg-b2"));
+        inner.source_rings[bg_idx].push_back(peer.clone());
+        inner.class_metrics[bg_idx].depth = 2;
+
+        let superseded = inner
+            .coalesce_pending_background(&peer, &ck)
+            .expect("pending B1 must be superseded");
+        assert_eq!(superseded.spec.operation_key.as_str(), "bg-b1");
+
+        // Mirror submit_reserved: replacement B1' is appended at the back while inheriting t0.
+        let replacement = make_background_entry(
+            &pid,
+            &peer,
+            &ck,
+            3,
+            3,
+            superseded.admitted_at.min(t2),
+            "bg-b1-prime",
+        );
+        inner.queues[bg_idx]
+            .get_mut(&peer)
+            .unwrap()
+            .push_back(replacement);
+        inner.class_metrics[bg_idx].depth += 1;
+
+        // Deque is [B2(t1), B1'(t0)]: the front is newer than the oldest admitted entry.
+        let deque = inner.queues[bg_idx].get(&peer).unwrap();
+        assert_eq!(deque.front().unwrap().admitted_at, t1);
+        assert_eq!(deque.back().unwrap().admitted_at, t0);
+
+        let expected = duration_to_u64_ns(now.saturating_duration_since(t0));
+        let front_only = duration_to_u64_ns(now.saturating_duration_since(t1));
+        assert_eq!(inner.oldest_wait_ns_for_class(bg_idx, now), expected);
+        assert!(
+            expected > front_only,
+            "regression requires oldest entry to be older than deque.front()"
+        );
     }
 
     #[test]
