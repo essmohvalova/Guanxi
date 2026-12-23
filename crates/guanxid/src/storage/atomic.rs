@@ -50,6 +50,10 @@ use guanxi_contract::{is_clean_identifier, is_js_safe_u64, parse_json_unique, MA
 use serde::Serialize;
 
 use crate::rpc::{fits_result_budget_with, ok_result_byte_budget};
+#[cfg(unix)]
+use crate::storage::restore::{verify_admission_epoch_tx, ExpectedGeneration};
+#[cfg(unix)]
+use crate::storage::trust::TRUST_METHOD_USE;
 use crate::storage::{
     AdmissionGate, CancelReason, OperationKey, ProfileId, ProfileStorage, ProfileTxHandler,
     ProfileWriter, QueueError, SourceId, SubmitOutcome, UncertaintyReason, WorkClass, WorkSpec,
@@ -2105,12 +2109,22 @@ impl ProfileTxHandler for AtomicHandler {
             AtomicCommand::CreateTask { prepared } => {
                 let ctx_profile = prepared.ctx.profile_id().clone();
                 self.verify_profile(tx, Some(&ctx_profile))?;
-                self.exec_create_task(tx, *prepared)
+                self.exec_create_task(
+                    tx,
+                    *prepared,
+                    #[cfg(unix)]
+                    None,
+                )
             }
             AtomicCommand::AppendJournal { prepared } => {
                 let ctx_profile = prepared.ctx.profile_id().clone();
                 self.verify_profile(tx, Some(&ctx_profile))?;
-                self.exec_append(tx, *prepared)
+                self.exec_append(
+                    tx,
+                    *prepared,
+                    #[cfg(unix)]
+                    None,
+                )
             }
             AtomicCommand::GetHandoff { prepared } => {
                 let ctx_profile = prepared.ctx.profile_id().clone();
@@ -2185,6 +2199,7 @@ impl AtomicHandler {
         &self,
         tx: &mut StorageTx<'_>,
         prepared: PreparedCreateTask,
+        #[cfg(unix)] protected_generation: Option<ExpectedGeneration<'_>>,
     ) -> Result<AtomicOutput, StorageError> {
         let PreparedCreateTask {
             ctx,
@@ -2203,6 +2218,16 @@ impl AtomicHandler {
             params_schema_version,
             canonical_payload: &canonical_payload,
         };
+        #[cfg(unix)]
+        if protected_generation.is_some() {
+            verify_command_access(tx, &ctx, ATOMIC_METHOD_CREATE)?;
+            ensure_distinct_protected_task_operation_key(
+                tx,
+                &ctx,
+                ATOMIC_METHOD_CREATE,
+                operation_key.as_str(),
+            )?;
+        }
         let meta = match begin_command(tx, &request)? {
             CommandStart::Replay(stored) => {
                 let record: TaskRecord =
@@ -2219,6 +2244,18 @@ impl AtomicHandler {
             }
             CommandStart::Fresh(meta) => meta,
         };
+        #[cfg(unix)]
+        if let Some(expected_generation) = protected_generation {
+            verify_protected_generation_tx(tx, &ctx, expected_generation)?;
+        } else {
+            ensure_distinct_task_operation_key(
+                tx,
+                &ctx,
+                ATOMIC_METHOD_CREATE,
+                operation_key.as_str(),
+            )?;
+        }
+        #[cfg(not(unix))]
         ensure_distinct_task_operation_key(tx, &ctx, ATOMIC_METHOD_CREATE, operation_key.as_str())?;
         let task_id = spec.task_id.clone();
         let record = TaskRecord {
@@ -2378,6 +2415,7 @@ impl AtomicHandler {
         &self,
         tx: &mut StorageTx<'_>,
         prepared: PreparedAppendJournal,
+        #[cfg(unix)] protected_generation: Option<ExpectedGeneration<'_>>,
     ) -> Result<AtomicOutput, StorageError> {
         let PreparedAppendJournal {
             ctx,
@@ -2399,6 +2437,16 @@ impl AtomicHandler {
             params_schema_version,
             canonical_payload: &canonical_payload,
         };
+        #[cfg(unix)]
+        if protected_generation.is_some() {
+            verify_command_access(tx, &ctx, ATOMIC_METHOD_APPEND_JOURNAL)?;
+            ensure_distinct_protected_task_operation_key(
+                tx,
+                &ctx,
+                ATOMIC_METHOD_APPEND_JOURNAL,
+                operation_key.as_str(),
+            )?;
+        }
         let meta = match begin_command(tx, &request)? {
             CommandStart::Replay(stored) => {
                 let ack: AppendJournalAck =
@@ -2415,6 +2463,18 @@ impl AtomicHandler {
             }
             CommandStart::Fresh(meta) => meta,
         };
+        #[cfg(unix)]
+        if let Some(expected_generation) = protected_generation {
+            verify_protected_generation_tx(tx, &ctx, expected_generation)?;
+        } else {
+            ensure_distinct_task_operation_key(
+                tx,
+                &ctx,
+                ATOMIC_METHOD_APPEND_JOURNAL,
+                operation_key.as_str(),
+            )?;
+        }
+        #[cfg(not(unix))]
         ensure_distinct_task_operation_key(
             tx,
             &ctx,
@@ -3245,6 +3305,124 @@ fn row_delivery_state(row: &SqlRow, index: usize) -> Result<Option<DeliveryState
     }
 }
 
+/// Runs `task.create` through the shared `#102` [`AtomicHandler`] path inside an existing
+/// caller-owned transaction without spawning a second writer or session.
+///
+/// Preserves `#109` v3 invariants: cross-method key uniqueness (`task.create`,
+/// `task.append_journal`, `vault.use_domain_binding`), pre-mutation `#108` epoch verification for
+/// fresh commands only, and authority re-check on replay.
+#[cfg(unix)]
+pub(crate) fn create_task_in_protected_tx(
+    tx: &mut StorageTx<'_>,
+    expected_profile_id: &ProfileId,
+    prepared: PreparedCreateTask,
+    expected_generation: ExpectedGeneration<'_>,
+) -> Result<TaskRecord, StorageError> {
+    let handler = protected_handler(expected_profile_id);
+    let ctx_profile = prepared.ctx.profile_id().clone();
+    handler.verify_profile(tx, Some(&ctx_profile))?;
+    match handler.exec_create_task(tx, prepared, Some(expected_generation))? {
+        AtomicOutput::Create { record, .. } => Ok(record),
+        _ => Err(StorageError::TransactionFailed(
+            "unexpected atomic output".to_owned(),
+        )),
+    }
+}
+
+/// Runs `task.append_journal` through the shared `#102` [`AtomicHandler`] path inside an existing
+/// caller-owned transaction without spawning a second writer or session.
+///
+/// Preserves `#109` v3 invariants: cross-method key uniqueness (`task.create`,
+/// `task.append_journal`, `vault.use_domain_binding`), pre-mutation `#108` epoch verification for
+/// fresh commands only, and authority re-check on replay.
+#[cfg(unix)]
+pub(crate) fn append_journal_in_protected_tx(
+    tx: &mut StorageTx<'_>,
+    expected_profile_id: &ProfileId,
+    prepared: PreparedAppendJournal,
+    expected_generation: ExpectedGeneration<'_>,
+) -> Result<AppendJournalAck, StorageError> {
+    let handler = protected_handler(expected_profile_id);
+    let ctx_profile = prepared.ctx.profile_id().clone();
+    handler.verify_profile(tx, Some(&ctx_profile))?;
+    match handler.exec_append(tx, prepared, Some(expected_generation))? {
+        AtomicOutput::Append { ack, .. } => Ok(ack),
+        _ => Err(StorageError::TransactionFailed(
+            "unexpected atomic output".to_owned(),
+        )),
+    }
+}
+
+/// Runs read-only `task.get_handoff` through the shared `#102` [`AtomicHandler`] path inside an
+/// existing caller-owned transaction without spawning a second writer or session.
+#[cfg(unix)]
+pub(crate) fn get_handoff_in_protected_tx(
+    tx: &mut StorageTx<'_>,
+    expected_profile_id: &ProfileId,
+    prepared: PreparedGetHandoff,
+) -> Result<HandoffEnvelope, StorageError> {
+    let handler = protected_handler(expected_profile_id);
+    let ctx_profile = prepared.ctx.profile_id().clone();
+    handler.verify_profile(tx, Some(&ctx_profile))?;
+    match handler.exec_get_handoff(tx, prepared)? {
+        AtomicOutput::Handoff(handoff) => Ok(handoff),
+        _ => Err(StorageError::TransactionFailed(
+            "unexpected atomic output".to_owned(),
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn protected_handler(expected_profile_id: &ProfileId) -> AtomicHandler {
+    AtomicHandler {
+        profile_id: expected_profile_id.clone(),
+        #[cfg(test)]
+        fault_hook: None,
+        local_test_fault: LocalTestFault::None,
+        local_test_fault_method: None,
+    }
+}
+
+#[cfg(unix)]
+fn verify_protected_generation_tx(
+    tx: &mut StorageTx<'_>,
+    ctx: &TrustedContext,
+    expected_generation: ExpectedGeneration<'_>,
+) -> Result<(), StorageError> {
+    verify_admission_epoch_tx(tx, ctx, Some(expected_generation))?
+        .ok_or_else(|| StorageError::TransactionFailed("restore:not_initialized".to_owned()))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_distinct_protected_task_operation_key(
+    tx: &StorageTx<'_>,
+    ctx: &TrustedContext,
+    method: &str,
+    operation_key: &str,
+) -> Result<(), StorageError> {
+    let count = count_rows(
+        tx,
+        "SELECT COUNT(*) FROM atomic_receipts
+         WHERE owner_id = ?1 AND profile_id = ?2 AND operation_key = ?3
+           AND method IN (?4, ?5, ?6)
+           AND method != ?7;",
+        &[
+            SqlValue::Text(ctx.owner_id().to_owned()),
+            SqlValue::Text(ctx.profile_id().as_str().to_owned()),
+            SqlValue::Text(operation_key.to_owned()),
+            SqlValue::Text(ATOMIC_METHOD_CREATE.to_owned()),
+            SqlValue::Text(ATOMIC_METHOD_APPEND_JOURNAL.to_owned()),
+            SqlValue::Text(TRUST_METHOD_USE.to_owned()),
+            SqlValue::Text(method.to_owned()),
+        ],
+    )?;
+    if count != 0 {
+        return Err(refuse(AtomicError::IdempotencyConflict));
+    }
+    Ok(())
+}
+
 fn ensure_distinct_task_operation_key(
     tx: &StorageTx<'_>,
     ctx: &TrustedContext,
@@ -3498,3 +3676,1023 @@ fn u64_from_i64(value: i64) -> Result<u64, StorageError> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod protected_seam_tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Barrier;
+    use std::thread;
+
+    use guanxi_contract::mesh_ops::FencingEpoch;
+    use guanxi_contract::task_handoff::{ActorRole, TaskId, TaskJournalEntry};
+    use guanxi_contract::CONTRACT_VERSION;
+    use serde_json::{json, Value};
+
+    use crate::authorization::{sha256_bytes, to_lower_hex};
+    use crate::storage::restore::{
+        boot_begin_tx, canonical_artifact_bytes, canonical_envelope_sha256, confirm_boot_tx,
+        init_tx, prepare_tx, switch_tx, ArtifactPart, BuildEnvelope, BuildKind, BuildManifest,
+        DependencyVersion, ExpectedGeneration, PreparedBuild, SwitchRequest, TrustedBuildPin,
+        TrustedChannel, TrustedRecoveryAuthority,
+    };
+    use crate::storage::trust::TRUST_METHOD_USE;
+    use crate::storage::{
+        AdmissionGate, CoalescePolicy, OpenMode, OperationKey, ProfileId, ProfileResolver,
+        ProfileStorage, ProfileTxHandler, ProfileWriter, ResolvedProfile, SourceId, SqlValue,
+        StorageConfig, StorageError, StorageKey, StorageTx, SubmitOutcome, WorkClass, WorkSpec,
+        WriterCommand, WriterConfig,
+    };
+
+    use super::{
+        append_journal_in_protected_tx, create_task_in_protected_tx, decode_refusal,
+        get_handoff_in_protected_tx, migrate, prepare_append_journal_frame,
+        prepare_create_task_frame, prepare_get_handoff_frame, set_authority_tx, AtomicError,
+        AtomicLimits, PreparedAppendJournal, PreparedCreateTask, TrustedContext,
+        ATOMIC_METHOD_APPEND_JOURNAL, ATOMIC_METHOD_CREATE, ATOMIC_METHOD_GET_HANDOFF,
+    };
+
+    const OWNER: &str = "owner-seam-1";
+    const TASK_ID: &str = "task-seam-1";
+    const GEN_1: &str = "seam-gen-1";
+    const GEN_2: &str = "seam-gen-2";
+    const KEY_BYTE: u8 = 0x63;
+    const OP_CREATE: &str = "opk-seam-create-00000000001";
+    const OP_CREATE_ALT: &str = "opk-seam-create-00000000002";
+    const OP_APPEND_1: &str = "opk-seam-append-00000000001";
+    const OP_APPEND_2: &str = "opk-seam-append-00000000002";
+    const OP_APPEND_3: &str = "opk-seam-append-00000000003";
+    const OP_TRUST: &str = "opk-seam-trust-000000000001";
+    const CREATED_AT_MS: u64 = 1_734_437_215_000;
+
+    static SEAM_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct SeamTempDir {
+        path: PathBuf,
+    }
+
+    impl SeamTempDir {
+        fn new(tag: &str) -> Self {
+            use std::os::unix::fs::DirBuilderExt;
+
+            let pid = std::process::id();
+            let base = std::env::temp_dir();
+            for _ in 0..64 {
+                let seq = SEAM_SEQ.fetch_add(1, Ordering::Relaxed);
+                let dir = base.join(format!("gx-seam-{pid}-{seq}-{tag}"));
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(&dir) {
+                    Ok(()) => return Self { path: dir },
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => panic!("create temp dir {}: {err}", dir.display()),
+                }
+            }
+            panic!("exhausted seam temp dir attempts for {tag}");
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.path.join(name)
+        }
+    }
+
+    impl Drop for SeamTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct SeamResolver {
+        path: PathBuf,
+    }
+
+    impl ProfileResolver for SeamResolver {
+        fn resolve(&self, _profile_id: &ProfileId) -> Result<ResolvedProfile, StorageError> {
+            Ok(ResolvedProfile {
+                path: self.path.clone(),
+                key: StorageKey::from_raw_bytes([KEY_BYTE; 32])?,
+            })
+        }
+    }
+
+    fn open_storage(path: &Path, profile_id: &ProfileId, mode: OpenMode) -> ProfileStorage {
+        ProfileStorage::open(
+            &SeamResolver {
+                path: path.to_path_buf(),
+            },
+            profile_id.clone(),
+            mode,
+            StorageConfig::default(),
+        )
+        .expect("open seam storage")
+    }
+
+    fn ctx(profile_id: &ProfileId) -> TrustedContext {
+        TrustedContext::new(OWNER, profile_id.clone(), 1).expect("trusted context")
+    }
+
+    fn build_test_build(
+        profile_id: &ProfileId,
+        generation_id: &str,
+        build_kind: BuildKind,
+        db_schema_version: u32,
+        settings: Value,
+    ) -> (PreparedBuild, TrustedBuildPin) {
+        let mut deps = BTreeMap::new();
+        deps.insert(
+            "guanxi-seam-test".to_owned(),
+            DependencyVersion {
+                version: "1.0.0".to_owned(),
+                lock_sha256: to_lower_hex(&sha256_bytes(b"guanxi-seam-test-dep-v1")),
+            },
+        );
+        let manifest = BuildManifest {
+            theme: json!({}),
+            layout: json!({}),
+            ui_components: Vec::new(),
+            features: Vec::new(),
+            plugins: Vec::new(),
+            dependency_versions: deps,
+            settings,
+        };
+        let envelope = BuildEnvelope {
+            generation_id: generation_id.to_owned(),
+            build_kind,
+            built_at_ms: i64::try_from(CREATED_AT_MS).expect("timestamp fits i64"),
+            contract_version: CONTRACT_VERSION.to_owned(),
+            db_schema_min: 1,
+            db_schema_max: db_schema_version,
+            build_metadata_version: 1,
+            manifest,
+        };
+        let mut artifacts = BTreeMap::new();
+        let mut digest_input = Vec::new();
+        digest_input.extend_from_slice(b"guanxi.atomic_seam.test.build.v1\0");
+        for part in ArtifactPart::ALL {
+            let bytes =
+                canonical_artifact_bytes(part, &envelope.manifest).expect("canonical artifact");
+            digest_input.extend_from_slice(part.as_str().as_bytes());
+            digest_input.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+            digest_input.extend_from_slice(&bytes);
+            artifacts.insert(part, bytes);
+        }
+        let digest_sha256 = to_lower_hex(&sha256_bytes(&digest_input));
+        let envelope_sha256 = canonical_envelope_sha256(&envelope).expect("envelope sha256");
+        let pin = TrustedBuildPin::new(
+            profile_id.as_str(),
+            generation_id,
+            &digest_sha256,
+            &envelope_sha256,
+            1,
+        )
+        .expect("trusted build pin");
+        (
+            PreparedBuild {
+                digest_sha256,
+                envelope,
+                artifacts,
+            },
+            pin,
+        )
+    }
+
+    fn setup_db(
+        tag: &str,
+        initial_budget_units: i64,
+    ) -> (SeamTempDir, PathBuf, ProfileId, TrustedBuildPin) {
+        let tmp = SeamTempDir::new(tag);
+        let db = tmp.join("seam.db");
+        let seq = SEAM_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = ProfileId::new(format!("prof-seam-{seq}")).expect("profile id");
+        let mut storage = open_storage(&db, &pid, OpenMode::CreateNew);
+        let limits = AtomicLimits {
+            initial_budget_units,
+            append_reserve_units: 1,
+            ..AtomicLimits::default()
+        };
+        migrate(&mut storage, limits).expect("migrate atomic schema");
+        let schema_version = storage.build_info().schema_version;
+        let (build1, pin1) = build_test_build(
+            &pid,
+            GEN_1,
+            BuildKind::BuiltinSafe,
+            schema_version,
+            json!({}),
+        );
+        let authority = TrustedRecoveryAuthority::new(
+            1,
+            vec![pin1.clone()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("recovery authority");
+        let channel = TrustedChannel::new(pid.clone(), OWNER).expect("restore channel");
+        storage
+            .with_transaction(|tx| {
+                for method in [
+                    ATOMIC_METHOD_CREATE,
+                    ATOMIC_METHOD_APPEND_JOURNAL,
+                    ATOMIC_METHOD_GET_HANDOFF,
+                ] {
+                    set_authority_tx(tx, OWNER, &pid, method, 1, false)?;
+                }
+                init_tx(tx, &channel, tmp.path(), &build1, &authority)?;
+                let decision = boot_begin_tx(tx, &channel, tmp.path(), &authority)?;
+                let state = confirm_boot_tx(
+                    tx,
+                    &channel,
+                    tmp.path(),
+                    GEN_1,
+                    decision.attempt_epoch,
+                    decision.attempt_sequence,
+                    &authority,
+                )?;
+                assert!(state.admission_open);
+                assert_eq!(state.generation_epoch, 1);
+                Ok(())
+            })
+            .expect("seed seam db");
+        storage.close().expect("close seam storage");
+        (tmp, db, pid, pin1)
+    }
+
+    fn create_frame(id: Value, op_key: &str, schema_ver: u32, goal: &str) -> Vec<u8> {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": ATOMIC_METHOD_CREATE,
+            "params": {
+                "task_id": TASK_ID,
+                "goal": goal,
+                "budget": {
+                    "max_usd_micros": 1000,
+                    "max_tokens": 100,
+                    "max_wall_time_ms": 5000,
+                    "max_steps": 5
+                },
+                "locality": "local_bound",
+                "lease_scope": "LocalSingleNode"
+            },
+            "operation_key": op_key,
+            "params_schema_version": schema_ver
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn append_frame(
+        id: Value,
+        op_key: &str,
+        schema_ver: u32,
+        entry_id: &str,
+        step_index: u64,
+        expected_task_version: u64,
+    ) -> Vec<u8> {
+        let entry = TaskJournalEntry {
+            entry_id: entry_id.to_owned(),
+            task_id: TaskId::new(TASK_ID).expect("task id"),
+            step_index,
+            fencing_epoch: FencingEpoch::new(1),
+            actor_role: ActorRole::Executor,
+            summary: "synthetic seam step".to_owned(),
+            artifacts: Vec::new(),
+            verdict: None,
+            timestamp_ms: CREATED_AT_MS,
+        };
+        let mut params = serde_json::to_value(entry).expect("serialize entry");
+        params["expected_task_version"] = json!(expected_task_version);
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": ATOMIC_METHOD_APPEND_JOURNAL,
+            "params": params,
+            "operation_key": op_key,
+            "params_schema_version": schema_ver
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn handoff_frame(id: Value) -> Vec<u8> {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": ATOMIC_METHOD_GET_HANDOFF,
+            "params": {
+                "task_id": TASK_ID
+            }
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn counts(storage: &mut ProfileStorage) -> (i64, i64, i64, i64, i64, i64) {
+        storage
+            .with_transaction(|tx| {
+                let tasks = tx
+                    .query_row("SELECT COUNT(*) FROM atomic_tasks;", &[])?
+                    .get_i64(0)?;
+                let journal = tx
+                    .query_row("SELECT COUNT(*) FROM atomic_journal;", &[])?
+                    .get_i64(0)?;
+                let receipts = tx
+                    .query_row("SELECT COUNT(*) FROM atomic_receipts;", &[])?
+                    .get_i64(0)?;
+                let outbox = tx
+                    .query_row("SELECT COUNT(*) FROM atomic_outbox;", &[])?
+                    .get_i64(0)?;
+                let budget = tx
+                    .query_row(
+                        "SELECT remaining_units FROM atomic_budget WHERE singleton_id = 1;",
+                        &[],
+                    )?
+                    .get_i64(0)?;
+                let used = tx
+                    .query_row(
+                        "SELECT used_bytes FROM _guanxi_atomic_meta WHERE singleton_id = 1;",
+                        &[],
+                    )?
+                    .get_i64(0)?;
+                Ok((tasks, journal, receipts, outbox, budget, used))
+            })
+            .expect("read counts")
+    }
+
+    #[test]
+    fn cross_method_and_payload_conflicts_leave_state_unchanged() {
+        let (_tmp, db, pid, _pin1) = setup_db("conflict", 10);
+        let mut storage = open_storage(&db, &pid, OpenMode::OpenExisting);
+        let good_ctx = ctx(&pid);
+        let gen1 = ExpectedGeneration {
+            generation_id: GEN_1,
+            generation_epoch: 1,
+        };
+
+        let create_req = prepare_create_task_frame(
+            &create_frame(json!(1), OP_CREATE, 1, "goal-a"),
+            good_ctx.clone(),
+            CREATED_AT_MS,
+        )
+        .expect("prepare create");
+        storage
+            .with_transaction(|tx| create_task_in_protected_tx(tx, &pid, create_req, gen1))
+            .expect("create task");
+        storage
+            .with_transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO atomic_receipts (
+                        owner_id, profile_id, method, operation_key, params_schema_version,
+                        canonical_payload, canonical_payload_len, result_json, receipt_state,
+                        delivery_state, outbox_event_id
+                     ) VALUES (?1, ?2, ?3, ?4, 1, X'7B7D', 2, '{}', 'committed', NULL, NULL);",
+                    &[
+                        SqlValue::Text(OWNER.to_owned()),
+                        SqlValue::Text(pid.as_str().to_owned()),
+                        SqlValue::Text(TRUST_METHOD_USE.to_owned()),
+                        SqlValue::Text(OP_TRUST.to_owned()),
+                    ],
+                )?;
+                Ok(())
+            })
+            .expect("seed trust receipt");
+        let before = counts(&mut storage);
+
+        // Reuse task.create key in task.append_journal (schema v1 and v2).
+        for schema_ver in [1_u32, 2_u32] {
+            let append_conflict = prepare_append_journal_frame(
+                &append_frame(json!(2), OP_CREATE, schema_ver, "e-1", 1, 1),
+                good_ctx.clone(),
+            )
+            .expect("prepare append conflict");
+            let err = storage
+                .with_transaction(|tx| {
+                    append_journal_in_protected_tx(tx, &pid, append_conflict, gen1)
+                })
+                .expect_err("cross-method create->append must fail");
+            assert_eq!(decode_refusal(&err), AtomicError::IdempotencyConflict);
+        }
+
+        // Reuse task.create key with altered payload.
+        let payload_conflict = prepare_create_task_frame(
+            &create_frame(json!(3), OP_CREATE, 1, "goal-b"),
+            good_ctx.clone(),
+            CREATED_AT_MS,
+        )
+        .expect("prepare payload conflict");
+        let err = storage
+            .with_transaction(|tx| create_task_in_protected_tx(tx, &pid, payload_conflict, gen1))
+            .expect_err("payload conflict must fail");
+        assert_eq!(decode_refusal(&err), AtomicError::IdempotencyConflict);
+
+        // Reuse vault.use_domain_binding key in task.create and task.append_journal (schema v2).
+        let trust_create = prepare_create_task_frame(
+            &create_frame(json!(4), OP_TRUST, 2, "goal-c"),
+            good_ctx.clone(),
+            CREATED_AT_MS,
+        )
+        .expect("prepare trust create conflict");
+        let err = storage
+            .with_transaction(|tx| create_task_in_protected_tx(tx, &pid, trust_create, gen1))
+            .expect_err("trust->create key conflict must fail");
+        assert_eq!(decode_refusal(&err), AtomicError::IdempotencyConflict);
+
+        let trust_append = prepare_append_journal_frame(
+            &append_frame(json!(5), OP_TRUST, 2, "e-2", 1, 1),
+            good_ctx.clone(),
+        )
+        .expect("prepare trust append conflict");
+        let err = storage
+            .with_transaction(|tx| append_journal_in_protected_tx(tx, &pid, trust_append, gen1))
+            .expect_err("trust->append key conflict must fail");
+        assert_eq!(decode_refusal(&err), AtomicError::IdempotencyConflict);
+
+        // Writer profile mismatch is rejected inside the seam.
+        let other_pid = ProfileId::new("prof-seam-other").expect("other profile id");
+        let wrong_ctx = prepare_create_task_frame(
+            &create_frame(json!(6), OP_CREATE_ALT, 1, "goal-d"),
+            good_ctx,
+            CREATED_AT_MS,
+        )
+        .expect("prepare wrong profile");
+        let err = storage
+            .with_transaction(|tx| create_task_in_protected_tx(tx, &other_pid, wrong_ctx, gen1))
+            .expect_err("mismatched writer profile must fail");
+        assert_eq!(decode_refusal(&err), AtomicError::ProfileMismatch);
+
+        assert_eq!(counts(&mut storage), before);
+        storage.close().expect("close");
+    }
+
+    #[test]
+    fn fresh_stale_epoch_rejected_before_mutation_while_replay_rechecks_authority() {
+        let (tmp, db, pid, pin1) = setup_db("epoch", 10);
+        let mut storage = open_storage(&db, &pid, OpenMode::OpenExisting);
+        let good_ctx = ctx(&pid);
+        let gen1 = ExpectedGeneration {
+            generation_id: GEN_1,
+            generation_epoch: 1,
+        };
+        let stale_future = ExpectedGeneration {
+            generation_id: GEN_1,
+            generation_epoch: 2,
+        };
+
+        // Fresh create with wrong epoch fails before any mutation.
+        let stale_create = prepare_create_task_frame(
+            &create_frame(json!(1), OP_CREATE, 1, "goal-a"),
+            good_ctx.clone(),
+            CREATED_AT_MS,
+        )
+        .expect("prepare create");
+        let err = storage
+            .with_transaction(|tx| {
+                create_task_in_protected_tx(tx, &pid, stale_create, stale_future)
+            })
+            .expect_err("fresh create with wrong epoch must fail");
+        assert_eq!(
+            err,
+            StorageError::TransactionFailed("restore:fencing_conflict".to_owned())
+        );
+        assert_eq!(counts(&mut storage), (0, 0, 0, 0, 10, 0));
+
+        // Create and append at epoch 1.
+        let create_req = prepare_create_task_frame(
+            &create_frame(json!(2), OP_CREATE, 1, "goal-a"),
+            good_ctx.clone(),
+            CREATED_AT_MS,
+        )
+        .expect("prepare create");
+        storage
+            .with_transaction(|tx| create_task_in_protected_tx(tx, &pid, create_req, gen1))
+            .expect("create at epoch 1");
+        let append_req = prepare_append_journal_frame(
+            &append_frame(json!(3), OP_APPEND_1, 1, "e-1", 1, 1),
+            good_ctx.clone(),
+        )
+        .expect("prepare append");
+        let first_ack = storage
+            .with_transaction(|tx| append_journal_in_protected_tx(tx, &pid, append_req, gen1))
+            .expect("append at epoch 1");
+        let schema_version = storage.build_info().schema_version;
+
+        // Advance generation epoch from 1 -> 2.
+        let (build2, pin2) = build_test_build(
+            &pid,
+            GEN_2,
+            BuildKind::UserBuild,
+            schema_version,
+            json!({ "v": 2 }),
+        );
+        let authority = TrustedRecoveryAuthority::new(
+            1,
+            vec![pin1, pin2],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("authority for gen2");
+        let channel = TrustedChannel::new(pid.clone(), OWNER).expect("restore channel");
+        storage
+            .with_transaction(|tx| {
+                prepare_tx(tx, &channel, tmp.path(), &build2, &authority)?;
+                switch_tx(
+                    tx,
+                    &channel,
+                    tmp.path(),
+                    &SwitchRequest {
+                        expected_generation_id: GEN_1.to_owned(),
+                        expected_epoch: 1,
+                        target_generation_id: GEN_2.to_owned(),
+                    },
+                    &authority,
+                )?;
+                let decision = boot_begin_tx(tx, &channel, tmp.path(), &authority)?;
+                let state = confirm_boot_tx(
+                    tx,
+                    &channel,
+                    tmp.path(),
+                    GEN_2,
+                    decision.attempt_epoch,
+                    decision.attempt_sequence,
+                    &authority,
+                )?;
+                assert_eq!(state.generation_epoch, 2);
+                Ok(())
+            })
+            .expect("advance to gen2");
+        let after_gen2 = counts(&mut storage);
+
+        // Fresh append with stale epoch 1 fails before mutating task, journal, or budget.
+        let fresh_stale = prepare_append_journal_frame(
+            &append_frame(json!(4), OP_APPEND_2, 1, "e-2", 2, 2),
+            good_ctx.clone(),
+        )
+        .expect("prepare stale append");
+        let err = storage
+            .with_transaction(|tx| append_journal_in_protected_tx(tx, &pid, fresh_stale, gen1))
+            .expect_err("fresh append with stale epoch must fail");
+        assert_eq!(
+            err,
+            StorageError::TransactionFailed("restore:fencing_conflict".to_owned())
+        );
+        assert_eq!(counts(&mut storage), after_gen2);
+
+        // Replay of committed OP_APPEND_1 succeeds without new write or budget debit even with epoch 1.
+        let replay_ok = prepare_append_journal_frame(
+            &append_frame(json!(5), OP_APPEND_1, 1, "e-1", 1, 1),
+            good_ctx.clone(),
+        )
+        .expect("prepare replay");
+        let replayed_ack = storage
+            .with_transaction(|tx| append_journal_in_protected_tx(tx, &pid, replay_ok, gen1))
+            .expect("replay committed append");
+        assert_eq!(replayed_ack, first_ack);
+        assert_eq!(counts(&mut storage), after_gen2);
+
+        // Revoking authority blocks replay of create/append and handoff reads.
+        storage
+            .with_transaction(|tx| {
+                for method in [
+                    ATOMIC_METHOD_CREATE,
+                    ATOMIC_METHOD_APPEND_JOURNAL,
+                    ATOMIC_METHOD_GET_HANDOFF,
+                ] {
+                    set_authority_tx(tx, OWNER, &pid, method, 1, true)?;
+                }
+                Ok(())
+            })
+            .expect("revoke authorities");
+        let revoked_create = prepare_create_task_frame(
+            &create_frame(json!(6), OP_CREATE, 1, "goal-a"),
+            good_ctx.clone(),
+            CREATED_AT_MS,
+        )
+        .expect("prepare revoked create replay");
+        assert_eq!(
+            decode_refusal(
+                &storage
+                    .with_transaction(|tx| create_task_in_protected_tx(
+                        tx,
+                        &pid,
+                        revoked_create,
+                        gen1
+                    ))
+                    .expect_err("revoked create replay must fail")
+            ),
+            AtomicError::PolicyDenied
+        );
+        let revoked_append = prepare_append_journal_frame(
+            &append_frame(json!(7), OP_APPEND_1, 1, "e-1", 1, 1),
+            good_ctx.clone(),
+        )
+        .expect("prepare revoked append replay");
+        assert_eq!(
+            decode_refusal(
+                &storage
+                    .with_transaction(|tx| append_journal_in_protected_tx(
+                        tx,
+                        &pid,
+                        revoked_append,
+                        gen1
+                    ))
+                    .expect_err("revoked append replay must fail")
+            ),
+            AtomicError::PolicyDenied
+        );
+        let revoked_handoff =
+            prepare_get_handoff_frame(&handoff_frame(json!(8)), good_ctx).expect("prepare handoff");
+        assert_eq!(
+            decode_refusal(
+                &storage
+                    .with_transaction(|tx| get_handoff_in_protected_tx(tx, &pid, revoked_handoff))
+                    .expect_err("revoked handoff must fail")
+            ),
+            AtomicError::PolicyDenied
+        );
+        assert_eq!(counts(&mut storage), after_gen2);
+        storage.close().expect("close");
+    }
+
+    enum SeamCmd {
+        Create(Box<PreparedCreateTask>),
+        Append(Box<PreparedAppendJournal>),
+    }
+
+    impl WriterCommand for SeamCmd {
+        fn payload_bytes(&self) -> usize {
+            512
+        }
+    }
+
+    struct SeamWriterHandler {
+        profile_id: ProfileId,
+    }
+
+    impl ProfileTxHandler for SeamWriterHandler {
+        type Command = SeamCmd;
+        type Output = ();
+
+        fn execute_tx(&mut self, tx: &mut StorageTx<'_>, cmd: SeamCmd) -> Result<(), StorageError> {
+            let gen1 = ExpectedGeneration {
+                generation_id: GEN_1,
+                generation_epoch: 1,
+            };
+            match cmd {
+                SeamCmd::Create(req) => {
+                    create_task_in_protected_tx(tx, &self.profile_id, *req, gen1).map(|_| ())
+                }
+                SeamCmd::Append(req) => {
+                    append_journal_in_protected_tx(tx, &self.profile_id, *req, gen1).map(|_| ())
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn toctou_version_conflict_and_concurrent_duplicate_key_mutate_once() {
+        let (_tmp, db, pid, _pin1) = setup_db("toctou", 10);
+        let storage = open_storage(&db, &pid, OpenMode::OpenExisting);
+        let writer = ProfileWriter::spawn(
+            storage,
+            SeamWriterHandler {
+                profile_id: pid.clone(),
+            },
+            AdmissionGate::new(),
+            WriterConfig::default(),
+        )
+        .expect("spawn seam writer");
+        let handle = writer.handle();
+        let good_ctx = ctx(&pid);
+
+        let make_spec = |key: &str| WorkSpec {
+            profile_id: pid.clone(),
+            source_id: SourceId::trusted_core("seam-test").expect("source"),
+            work_class: WorkClass::NewCommand,
+            operation_key: OperationKey::new(key).expect("op key"),
+            ordering_key: None,
+            coalesce: CoalescePolicy::None,
+            deadline: None,
+            extra_buffer_bytes: 0,
+        };
+
+        let create_req = prepare_create_task_frame(
+            &create_frame(json!(1), OP_CREATE, 1, "goal-a"),
+            good_ctx.clone(),
+            CREATED_AT_MS,
+        )
+        .expect("prepare create");
+        let p = handle
+            .try_reserve(make_spec(OP_CREATE), 512)
+            .expect("reserve create");
+        assert!(matches!(
+            handle
+                .submit_reserved(p, SeamCmd::Create(Box::new(create_req)))
+                .expect("submit create")
+                .wait(),
+            SubmitOutcome::Committed { .. }
+        ));
+
+        // Two concurrent appends with the same operation_key mutate state and journal once.
+        let barrier = Barrier::new(2);
+        let outcomes = thread::scope(|scope| {
+            let h1 = scope.spawn(|| {
+                let req = prepare_append_journal_frame(
+                    &append_frame(json!(2), OP_APPEND_1, 1, "e-1", 1, 1),
+                    good_ctx.clone(),
+                )
+                .expect("prepare append 1");
+                barrier.wait();
+                let permit = handle
+                    .try_reserve(make_spec(OP_APPEND_1), 512)
+                    .expect("reserve append 1");
+                handle
+                    .submit_reserved(permit, SeamCmd::Append(Box::new(req)))
+                    .expect("submit append 1")
+                    .wait()
+            });
+            let h2 = scope.spawn(|| {
+                let req = prepare_append_journal_frame(
+                    &append_frame(json!(3), OP_APPEND_1, 1, "e-1", 1, 1),
+                    good_ctx.clone(),
+                )
+                .expect("prepare append 2");
+                barrier.wait();
+                let permit = handle
+                    .try_reserve(make_spec(OP_APPEND_1), 512)
+                    .expect("reserve append 2");
+                handle
+                    .submit_reserved(permit, SeamCmd::Append(Box::new(req)))
+                    .expect("submit append 2")
+                    .wait()
+            });
+            (h1.join().expect("thread 1"), h2.join().expect("thread 2"))
+        });
+        assert!(matches!(outcomes.0, SubmitOutcome::Committed { .. }));
+        assert!(matches!(outcomes.1, SubmitOutcome::Committed { .. }));
+
+        // Stale expected_task_version (1 when current version is 2) rolls back atomically.
+        let stale_ver = prepare_append_journal_frame(
+            &append_frame(json!(4), OP_APPEND_3, 1, "e-stale", 2, 1),
+            good_ctx,
+        )
+        .expect("prepare stale version");
+        let p = handle
+            .try_reserve(make_spec(OP_APPEND_3), 512)
+            .expect("reserve stale");
+        let stale_outcome = handle
+            .submit_reserved(p, SeamCmd::Append(Box::new(stale_ver)))
+            .expect("submit stale")
+            .wait();
+        match stale_outcome {
+            SubmitOutcome::RolledBackBeforeCommit { error, .. } => {
+                assert_eq!(decode_refusal(&error), AtomicError::FencingConflict);
+            }
+            other => panic!("expected fencing rollback, got {other:?}"),
+        }
+        writer.shutdown_drain().expect("shutdown writer");
+
+        let mut reopened = open_storage(&db, &pid, OpenMode::OpenExisting);
+        let (tasks, journal, receipts, outbox, budget, _used) = counts(&mut reopened);
+        assert_eq!((tasks, journal, receipts, outbox, budget), (1, 1, 2, 0, 9));
+        reopened.close().expect("close");
+    }
+
+    #[test]
+    fn reserve_failure_budget_overflow_and_rollback_leak_nothing() {
+        let (_tmp, db, pid, _pin1) = setup_db("reserve-rollback", 0);
+        let mut storage = open_storage(&db, &pid, OpenMode::OpenExisting);
+        let good_ctx = ctx(&pid);
+        let gen1 = ExpectedGeneration {
+            generation_id: GEN_1,
+            generation_epoch: 1,
+        };
+
+        // Exhausted response budget refuses create with zero writes.
+        let mut no_budget_create = prepare_create_task_frame(
+            &create_frame(json!(1), OP_CREATE, 1, "goal-a"),
+            good_ctx.clone(),
+            CREATED_AT_MS,
+        )
+        .expect("prepare create without budget");
+        no_budget_create.result_budget = None;
+        assert_eq!(
+            decode_refusal(
+                &storage
+                    .with_transaction(|tx| create_task_in_protected_tx(
+                        tx,
+                        &pid,
+                        no_budget_create,
+                        gen1
+                    ))
+                    .expect_err("exhausted budget create must fail")
+            ),
+            AtomicError::CapacityLimitExceeded("capacity limit exceeded")
+        );
+        assert_eq!(counts(&mut storage), (0, 0, 0, 0, 0, 0));
+
+        // Create succeeds without budget debit.
+        let create_req = prepare_create_task_frame(
+            &create_frame(json!(1), OP_CREATE, 1, "goal-a"),
+            good_ctx.clone(),
+            CREATED_AT_MS,
+        )
+        .expect("prepare create");
+        storage
+            .with_transaction(|tx| create_task_in_protected_tx(tx, &pid, create_req, gen1))
+            .expect("create without reserve");
+        let after_create = counts(&mut storage);
+        assert_eq!(after_create.4, 0);
+
+        // Append with insufficient reserve fails with zero state/journal/receipt changes.
+        let no_reserve_append = prepare_append_journal_frame(
+            &append_frame(json!(2), OP_APPEND_1, 1, "e-1", 1, 1),
+            good_ctx.clone(),
+        )
+        .expect("prepare append");
+        assert_eq!(
+            decode_refusal(
+                &storage
+                    .with_transaction(|tx| append_journal_in_protected_tx(
+                        tx,
+                        &pid,
+                        no_reserve_append,
+                        gen1
+                    ))
+                    .expect_err("insufficient reserve must fail")
+            ),
+            AtomicError::CapacityLimitExceeded("capacity limit exceeded")
+        );
+        assert_eq!(counts(&mut storage), after_create);
+
+        // Top up reserve, verify response-budget overflow refuses append and handoff without writes.
+        storage
+            .with_transaction(|tx| {
+                tx.execute(
+                    "UPDATE atomic_budget SET remaining_units = 5 WHERE singleton_id = 1;",
+                    &[],
+                )?;
+                Ok(())
+            })
+            .expect("top up reserve");
+        let topped = counts(&mut storage);
+        let mut no_budget_append = prepare_append_journal_frame(
+            &append_frame(json!(2), OP_APPEND_1, 1, "e-1", 1, 1),
+            good_ctx.clone(),
+        )
+        .expect("prepare tight budget append");
+        no_budget_append.result_budget = Some(1);
+        assert_eq!(
+            decode_refusal(
+                &storage
+                    .with_transaction(|tx| append_journal_in_protected_tx(
+                        tx,
+                        &pid,
+                        no_budget_append,
+                        gen1
+                    ))
+                    .expect_err("tight budget append must fail")
+            ),
+            AtomicError::CapacityLimitExceeded("capacity limit exceeded")
+        );
+        let mut no_budget_handoff =
+            prepare_get_handoff_frame(&handoff_frame(json!(3)), good_ctx.clone())
+                .expect("prepare handoff without budget");
+        no_budget_handoff.result_budget = None;
+        assert_eq!(
+            decode_refusal(
+                &storage
+                    .with_transaction(|tx| get_handoff_in_protected_tx(tx, &pid, no_budget_handoff))
+                    .expect_err("exhausted budget handoff must fail")
+            ),
+            AtomicError::CapacityLimitExceeded("capacity limit exceeded")
+        );
+        assert_eq!(counts(&mut storage), topped);
+
+        // Pre-COMMIT failure rolls back task, journal, receipt, reserve, and used_bytes cleanly.
+        let disk_full_append = prepare_append_journal_frame(
+            &append_frame(json!(3), OP_APPEND_1, 1, "e-1", 1, 1),
+            good_ctx.clone(),
+        )
+        .expect("prepare disk full append");
+        let err = storage
+            .with_transaction(|tx| {
+                let _ = append_journal_in_protected_tx(tx, &pid, disk_full_append, gen1)?;
+                Err::<(), StorageError>(StorageError::Database {
+                    code: 13,
+                    extended_code: 13,
+                    message: "disk full",
+                })
+            })
+            .expect_err("simulated pre-commit failure");
+        assert_eq!(
+            err,
+            StorageError::Database {
+                code: 13,
+                extended_code: 13,
+                message: "disk full",
+            }
+        );
+        assert_eq!(counts(&mut storage), topped);
+
+        // Retry with the same key succeeds cleanly after rollback.
+        let retry_append = prepare_append_journal_frame(
+            &append_frame(json!(4), OP_APPEND_1, 1, "e-1", 1, 1),
+            good_ctx,
+        )
+        .expect("prepare retry append");
+        let ack = storage
+            .with_transaction(|tx| append_journal_in_protected_tx(tx, &pid, retry_append, gen1))
+            .expect("retry after rollback");
+        assert_eq!(ack.step_index, 1);
+        let final_counts = counts(&mut storage);
+        assert_eq!(
+            (
+                final_counts.0,
+                final_counts.1,
+                final_counts.2,
+                final_counts.3,
+                final_counts.4
+            ),
+            (1, 1, 2, 0, 4)
+        );
+        storage.close().expect("close");
+    }
+
+    #[test]
+    fn zero_outbox_and_stable_handoff_order_after_reopen() {
+        let (_tmp, db, pid, _pin1) = setup_db("handoff-order", 10);
+        let good_ctx = ctx(&pid);
+        let gen1 = ExpectedGeneration {
+            generation_id: GEN_1,
+            generation_epoch: 1,
+        };
+        {
+            let mut storage = open_storage(&db, &pid, OpenMode::OpenExisting);
+            let create_req = prepare_create_task_frame(
+                &create_frame(json!(1), OP_CREATE, 1, "goal-a"),
+                good_ctx.clone(),
+                CREATED_AT_MS,
+            )
+            .expect("prepare create");
+            let append_1 = prepare_append_journal_frame(
+                &append_frame(json!(2), OP_APPEND_1, 1, "entry-a", 1, 1),
+                good_ctx.clone(),
+            )
+            .expect("prepare append 1");
+            let append_2 = prepare_append_journal_frame(
+                &append_frame(json!(3), OP_APPEND_2, 1, "entry-b", 2, 2),
+                good_ctx.clone(),
+            )
+            .expect("prepare append 2");
+            storage
+                .with_transaction(|tx| create_task_in_protected_tx(tx, &pid, create_req, gen1))
+                .expect("create task");
+            storage
+                .with_transaction(|tx| append_journal_in_protected_tx(tx, &pid, append_1, gen1))
+                .expect("append 1");
+            storage
+                .with_transaction(|tx| append_journal_in_protected_tx(tx, &pid, append_2, gen1))
+                .expect("append 2");
+            storage.close().expect("close");
+        }
+
+        let mut reopened = open_storage(&db, &pid, OpenMode::OpenExisting);
+        let handoff_req =
+            prepare_get_handoff_frame(&handoff_frame(json!(4)), good_ctx).expect("prepare handoff");
+        let handoff = reopened
+            .with_transaction(|tx| get_handoff_in_protected_tx(tx, &pid, handoff_req))
+            .expect("get handoff after reopen");
+        assert_eq!(handoff.to_cycle, 2);
+        assert_eq!(handoff.fencing_epoch.get(), 1);
+        assert_eq!(
+            handoff.confirmed_progress,
+            vec![
+                "seq=1:step=1:entry=entry-a".to_owned(),
+                "seq=2:step=2:entry=entry-b".to_owned(),
+            ]
+        );
+        let linked_receipts = reopened
+            .with_transaction(|tx| {
+                tx.query_row(
+                    "SELECT COUNT(*) FROM atomic_receipts
+                     WHERE outbox_event_id IS NOT NULL OR delivery_state IS NOT NULL;",
+                    &[],
+                )?
+                .get_i64(0)
+            })
+            .expect("check receipt linkage");
+        assert_eq!(linked_receipts, 0);
+        let (tasks, journal, receipts, outbox, budget, _used) = counts(&mut reopened);
+        assert_eq!((tasks, journal, receipts, outbox, budget), (1, 2, 3, 0, 8));
+        reopened.close().expect("close");
+    }
+}

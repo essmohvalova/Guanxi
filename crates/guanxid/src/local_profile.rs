@@ -23,6 +23,8 @@ pub fn run_local_test_profile() -> ExitCode {
 #[cfg(unix)]
 mod atomic_rpc;
 #[cfg(unix)]
+mod protected_dispatch;
+#[cfg(unix)]
 mod protected_rpc;
 
 #[cfg(unix)]
@@ -1187,13 +1189,14 @@ mod imp {
                     serde_json::json!(info.restore_mode),
                 );
                 obj.insert(
-                    "settlement_ready".to_owned(),
-                    serde_json::Value::Bool(false),
+                    "dispatch_generation".to_owned(),
+                    serde_json::json!(info.dispatch_generation),
                 );
                 obj.insert(
-                    "pending_integration".to_owned(),
-                    serde_json::json!("dispatch_finalgate_epochlink_107"),
+                    "recovered_events".to_owned(),
+                    serde_json::json!(info.recovered_events),
                 );
+                obj.insert("settlement_ready".to_owned(), serde_json::Value::Bool(true));
             }
         }
         value.to_string()

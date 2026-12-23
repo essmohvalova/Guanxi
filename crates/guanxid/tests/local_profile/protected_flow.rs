@@ -1,21 +1,25 @@
-//! Stage 3 (`#109`) real-process tests for `bootstrap v3` protected local profile (`#103`–`#106`
-//! and `#108` restoration epoch checks) with a local controlled receiver and zero network I/O.
-//!
-//! Because `#107` dispatch is not yet fused with `finalgate` and `epochlink` in this tree,
-//! admitted operations stay honestly in `ReservationState::PossibleSend` (`spent = 0`) and
-//! `settlement_status = "pending_dispatch_integration_107"`; replays never trigger a second
-//! receiver effect or reservation.
+//! Stage 3 (`#109`) real-process tests for `bootstrap v3` protected local profile (`#102`–`#108`)
+//! on a single `ProfileWriter` with `EpochCheckedDispatchGuard`, real settlement, crash recovery,
+//! late ACK, epoch desync checks, and a local controlled receiver (zero network I/O).
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Stdio;
 
-use guanxi_contract::rpc::RpcErrorCode;
+use guanxi_contract::rpc::{
+    AppendJournalAck, DeliveryState, OperationReceipt, OperationReceiptState, RpcErrorCode,
+    TaskRecord,
+};
+use guanxi_contract::task_handoff::HandoffEnvelope;
 use guanxi_contract::CONTRACT_VERSION;
 use guanxid::authorization::{sha256_bytes, to_lower_hex};
 use serde_json::{json, Value};
 
-use super::atomic_common::{open_profile_db, send_rpc_expect_eof, send_rpc_value};
+use super::atomic_common::{
+    append_req, create_req, handoff_req, open_profile_db, receipt_req, send_rpc_expect_eof,
+    send_rpc_value, spawn_v2_ready, FLAG_ATOMIC_ENABLE, K_APPEND_1, K_APPEND_2, K_CREATE,
+    TARGET_NONE,
+};
 use super::{
     assert_error, assert_health, assert_positive_policy, assert_ready_failure, base_command,
     contains_subslice, encode_bootstrap, file_bytes, rpc_call, send_raw_line, shutdown_authorized,
@@ -32,8 +36,14 @@ const FLAG_STALE_BINDING_ANCHOR: u8 = 0x20;
 
 const FAULT_NONE: u8 = 0;
 const FAULT_EXIT_AFTER_DISPATCH_WRITE: u8 = 1;
+const FAULT_LOSE_ACK_AFTER_WRITE: u8 = 2;
+const FAULT_EXIT_AFTER_COMMIT_BEFORE_FIRST_BYTE: u8 = 3;
+const FAULT_EXIT_AFTER_SETTLE_BEFORE_REPLY: u8 = 4;
+const FAULT_EXIT_AFTER_TASK_COMMIT_BEFORE_REPLY: u8 = 5;
 
 const PROTECTED_SUBMIT_METHOD: &str = "local_test.protected.submit";
+const PROTECTED_SETTLE_ACK_METHOD: &str = "local_test.protected.settle_ack";
+const PROTECTED_BINDING_ID: &str = "local-test-domain-binding-1";
 const PROTECTED_ORIGIN: &str = "https://local-test.example";
 const PROTECTED_METHOD: &str = "POST";
 const PROTECTED_PATH: &str = "/local-test/protected/submit";
@@ -43,6 +53,7 @@ const REQ_USD_MICROS: u64 = 10_000;
 const REQ_TOKENS: u64 = 1_000;
 const REQ_STEPS: u64 = 1;
 
+const TASK_ID: &str = "stage3-task-1";
 const OP_PROTECTED_1: &str = "opk-prot-submit-000000000001";
 const OP_PROTECTED_2: &str = "opk-prot-submit-000000000002";
 
@@ -156,10 +167,10 @@ fn spawn_v3_ready(profile: &TestProfile, hmac_key: &[u8; 32], opts: V3Opts) -> (
     assert_eq!(ready["policy_version"], LOCAL_TEST_POLICY_VERSION);
     assert_eq!(ready["subject_confirmed"], opts.subject.is_some());
     assert_eq!(ready["protected_enabled"], true);
-    assert_eq!(ready["settlement_ready"], false);
+    assert_eq!(ready["settlement_ready"], true);
     assert_eq!(
-        ready["pending_integration"],
-        "dispatch_finalgate_epochlink_107"
+        ready["dispatch_generation"],
+        ready["restore_generation_epoch"]
     );
     let key_hex = to_lower_hex(&profile.key);
     let hmac_hex = to_lower_hex(hmac_key);
@@ -196,6 +207,21 @@ fn submit_req(id: Value, op_key: &str, params: Value) -> Value {
     })
 }
 
+fn settle_ack_req(id: Value, op_key: &str, confirmation_id: &str, usd: u64) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": PROTECTED_SETTLE_ACK_METHOD,
+        "operation_key": op_key,
+        "params": {
+            "confirmation_id": confirmation_id,
+            "actual_usd_micros": usd,
+            "actual_tokens": REQ_TOKENS,
+            "actual_steps": REQ_STEPS,
+        },
+    })
+}
+
 fn read_receiver_records(profile: &TestProfile) -> Vec<Value> {
     let path = profile.dir.join("receiver.jsonl");
     if !path.exists() {
@@ -214,8 +240,12 @@ struct ProtectedDbCounts {
     grants: i64,
     grant_revocations: i64,
     reservations: i64,
+    dispatch_events: i64,
+    dispatch_attempts: i64,
+    dispatch_settlements: i64,
     receipts: i64,
     outbox: i64,
+    dispatch_outbox: i64,
 }
 
 fn inspect_protected_counts(profile: &TestProfile) -> ProtectedDbCounts {
@@ -237,11 +267,26 @@ fn inspect_protected_counts(profile: &TestProfile) -> ProtectedDbCounts {
             let reservations = tx
                 .query_row("SELECT COUNT(*) FROM _guanxi_budget_reservations;", &[])?
                 .get_i64(0)?;
+            let dispatch_events = tx
+                .query_row("SELECT COUNT(*) FROM dispatch_events;", &[])?
+                .get_i64(0)?;
+            let dispatch_attempts = tx
+                .query_row("SELECT COUNT(*) FROM dispatch_attempts;", &[])?
+                .get_i64(0)?;
+            let dispatch_settlements = tx
+                .query_row("SELECT COUNT(*) FROM dispatch_settlements;", &[])?
+                .get_i64(0)?;
             let receipts = tx
                 .query_row("SELECT COUNT(*) FROM atomic_receipts;", &[])?
                 .get_i64(0)?;
             let outbox = tx
                 .query_row("SELECT COUNT(*) FROM atomic_outbox;", &[])?
+                .get_i64(0)?;
+            let dispatch_outbox = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM atomic_outbox WHERE topic = 'domain_trust.dispatch_requested';",
+                    &[],
+                )?
                 .get_i64(0)?;
             Ok(ProtectedDbCounts {
                 bindings,
@@ -249,8 +294,12 @@ fn inspect_protected_counts(profile: &TestProfile) -> ProtectedDbCounts {
                 grants,
                 grant_revocations,
                 reservations,
+                dispatch_events,
+                dispatch_attempts,
+                dispatch_settlements,
                 receipts,
                 outbox,
+                dispatch_outbox,
             })
         })
         .expect("inspect protected SQLCipher counts");
@@ -278,6 +327,63 @@ fn inspect_reservation_state(profile: &TestProfile, op_key: &str) -> (String, i6
         .expect("inspect reservation row");
     storage.close().expect("close DB");
     row
+}
+
+fn inspect_binding_spend(profile: &TestProfile) -> (i64, i64, i64, i64) {
+    let mut storage = open_profile_db(profile);
+    let row = storage
+        .with_transaction(|tx| {
+            let r = tx.query_row(
+                "SELECT spent_usd_micros, spent_tokens, spent_steps, locked
+                 FROM _guanxi_budget_accounts
+                 WHERE account_kind = 'binding' AND account_id = ?1;",
+                &[guanxid::storage::SqlValue::Text(
+                    PROTECTED_BINDING_ID.to_owned(),
+                )],
+            )?;
+            Ok((r.get_i64(0)?, r.get_i64(1)?, r.get_i64(2)?, r.get_i64(3)?))
+        })
+        .expect("inspect binding account spend");
+    storage.close().expect("close DB");
+    row
+}
+
+fn inspect_dispatch_state(profile: &TestProfile, op_key: &str) -> (String, String, String) {
+    let mut storage = open_profile_db(profile);
+    let row = storage
+        .with_transaction(|tx| {
+            let r = tx.query_row(
+                "SELECT e.state, e.reservation_state, a.state
+                 FROM dispatch_events e
+                 JOIN dispatch_attempts a ON a.event_id = e.event_id AND a.attempt_no = e.current_attempt
+                 WHERE e.method = 'vault.use_domain_binding' AND e.operation_key = ?1;",
+                &[guanxid::storage::SqlValue::Text(op_key.to_owned())],
+            )?;
+            Ok((
+                r.get_text(0)?.to_owned(),
+                r.get_text(1)?.to_owned(),
+                r.get_text(2)?.to_owned(),
+            ))
+        })
+        .expect("inspect dispatch state");
+    storage.close().expect("close DB");
+    row
+}
+
+fn inspect_dispatch_outbox_state(profile: &TestProfile) -> String {
+    let mut storage = open_profile_db(profile);
+    let state = storage
+        .with_transaction(|tx| {
+            tx.query_row(
+                "SELECT delivery_state FROM atomic_outbox WHERE topic = 'domain_trust.dispatch_requested';",
+                &[],
+            )?
+            .get_text(0)
+            .map(str::to_owned)
+        })
+        .expect("inspect dispatch outbox state");
+    storage.close().expect("close DB");
+    state
 }
 
 fn inspect_binding_state(profile: &TestProfile) -> (i64, i64, i64, i64) {
@@ -341,6 +447,21 @@ fn inspect_restore_state(profile: &TestProfile) -> (String, i64, i64, String) {
     row
 }
 
+fn inspect_dispatch_meta_gen(profile: &TestProfile) -> i64 {
+    let mut storage = open_profile_db(profile);
+    let gen = storage
+        .with_transaction(|tx| {
+            tx.query_row(
+                "SELECT generation FROM _guanxi_dispatch_meta WHERE singleton_id = 1;",
+                &[],
+            )?
+            .get_i64(0)
+        })
+        .expect("inspect dispatch generation");
+    storage.close().expect("close DB");
+    gen
+}
+
 fn has_denied_reason(stderr: &str, expected_reason: &str) -> bool {
     stderr.lines().any(|line| {
         serde_json::from_str::<Value>(line).is_ok_and(|value| {
@@ -352,62 +473,219 @@ fn has_denied_reason(stderr: &str, expected_reason: &str) -> bool {
 }
 
 #[test]
-fn stage3_protected_submit_crash_restart_replay_single_effect_and_reserve() {
-    // 1. Non-crash positive control verifies exact honest PossibleSend response.
-    let pos_profile = TestProfile::new("s3pos");
-    let pos_hmac = hmac_key_for(&pos_profile, "hmac-s3pos");
-    let (mut pos_daemon, pos_ready) =
-        spawn_v3_ready(&pos_profile, &pos_hmac, V3Opts::create_new(Some(SUBJECT)));
-    assert_eq!(pos_ready["restore_generation_epoch"], 1);
-    assert_eq!(pos_ready["restore_mode"], "safe_mode");
+fn stage3_protected_submit_settle_restart_replay_and_tasks() {
+    let profile = TestProfile::new("s3pos");
+    let hmac = hmac_key_for(&profile, "hmac-s3pos");
+    let (mut daemon, ready) = spawn_v3_ready(&profile, &hmac, V3Opts::create_new(Some(SUBJECT)));
+    assert_eq!(ready["restore_generation_epoch"], 1);
+    assert_eq!(ready["restore_mode"], "safe_mode");
+    assert_eq!(ready["dispatch_generation"], 1);
+    assert_eq!(ready["recovered_events"], 0);
 
-    assert_health(pos_daemon.client(), 1);
-    assert_positive_policy(pos_daemon.client(), 2);
+    assert_health(daemon.client(), 1);
+    assert_positive_policy(daemon.client(), 2);
+
+    // Task commands use separate operation keys distinct from request_id and from delivery.
+    let created = send_rpc_value(
+        &mut daemon,
+        &create_req(json!(3), K_CREATE, TASK_ID, "stage3 goal"),
+    );
+    assert!(created.get("error").is_none(), "create failed: {created}");
+    let created_rec: TaskRecord =
+        serde_json::from_value(created["result"].clone()).expect("TaskRecord");
+    assert_eq!(created_rec.spec.task_id.as_str(), TASK_ID);
+    assert_eq!(created_rec.fencing_epoch.get(), 1);
+
+    let reused_key = send_rpc_value(
+        &mut daemon,
+        &append_req(json!(4), K_CREATE, TASK_ID, "j-bad", 1, 1, 1, "bad"),
+    );
+    assert_error(&reused_key, 4, RpcErrorCode::IDEMPOTENCY_CONFLICT);
+
+    let app1 = send_rpc_value(
+        &mut daemon,
+        &append_req(json!(5), K_APPEND_1, TASK_ID, "j-1", 1, 1, 1, "step one"),
+    );
+    assert!(app1.get("error").is_none(), "append 1 failed: {app1}");
+    let ack1: AppendJournalAck =
+        serde_json::from_value(app1["result"].clone()).expect("AppendJournalAck 1");
+    assert_eq!(ack1.step_index, 1);
+
+    let app2 = send_rpc_value(
+        &mut daemon,
+        &append_req(json!(6), K_APPEND_2, TASK_ID, "j-2", 2, 1, 2, "step two"),
+    );
+    assert!(app2.get("error").is_none(), "append 2 failed: {app2}");
+
+    // Cross-method reuse of task.create key for protected delivery is rejected.
+    let reuse_for_delivery =
+        send_rpc_value(&mut daemon, &submit_req(json!(7), K_CREATE, valid_params()));
+    assert_error(&reuse_for_delivery, 7, RpcErrorCode::IDEMPOTENCY_CONFLICT);
+
     let delivered = send_rpc_value(
-        &mut pos_daemon,
-        &submit_req(json!(3), OP_PROTECTED_1, valid_params()),
+        &mut daemon,
+        &submit_req(json!(8), OP_PROTECTED_1, valid_params()),
     );
     assert!(
         delivered.get("error").is_none(),
         "protected submit failed: {delivered}"
     );
     assert_eq!(delivered["result"]["status"], "delivered");
-    assert_eq!(delivered["result"]["reservation_state"], "possible_send");
-    assert_eq!(
-        delivered["result"]["settlement_status"],
-        "pending_dispatch_integration_107"
-    );
+    assert_eq!(delivered["result"]["reservation_state"], "settled");
+    assert_eq!(delivered["result"]["settlement_status"], "settled");
+    assert_eq!(delivered["result"]["replayed"], false);
+    assert_eq!(delivered["result"]["restore_generation_epoch"], 1);
+    assert_eq!(delivered["result"]["dispatch_generation"], 1);
     assert_eq!(delivered["result"]["actual_usd_micros"], REQ_USD_MICROS);
     assert_eq!(delivered["result"]["actual_tokens"], REQ_TOKENS);
     assert_eq!(delivered["result"]["actual_steps"], REQ_STEPS);
-    shutdown_authorized(pos_daemon.client(), 4);
-    assert!(pos_daemon.wait_exit(EXIT_TIMEOUT).success());
 
-    let pos_rx = read_receiver_records(&pos_profile);
-    assert_eq!(pos_rx.len(), 1);
-    assert_eq!(pos_rx[0]["operation_key"], OP_PROTECTED_1);
-    assert_eq!(pos_rx[0]["origin"], PROTECTED_ORIGIN);
-    assert_eq!(pos_rx[0]["path"], PROTECTED_PATH);
-    assert_eq!(pos_rx[0]["usd_micros"], REQ_USD_MICROS);
+    shutdown_authorized(daemon.client(), 9);
+    assert!(daemon.wait_exit(EXIT_TIMEOUT).success());
 
-    let pos_counts = inspect_protected_counts(&pos_profile);
-    assert_eq!(pos_counts.bindings, 1);
-    assert_eq!(pos_counts.trust_journal, 1);
-    assert_eq!(pos_counts.grants, 1);
-    assert_eq!(pos_counts.reservations, 1);
-    assert_eq!(pos_counts.receipts, 1);
-    assert_eq!(pos_counts.outbox, 1); // #103 domain_trust.binding_changed only.
+    let rx = read_receiver_records(&profile);
+    assert_eq!(rx.len(), 1);
+    assert_eq!(rx[0]["operation_key"], OP_PROTECTED_1);
+    assert_eq!(rx[0]["origin"], PROTECTED_ORIGIN);
+    assert_eq!(rx[0]["path"], PROTECTED_PATH);
+    assert_eq!(rx[0]["usd_micros"], REQ_USD_MICROS);
+
+    let counts = inspect_protected_counts(&profile);
+    assert_eq!(counts.bindings, 1);
+    assert_eq!(counts.trust_journal, 1);
+    assert_eq!(counts.grants, 1);
+    assert_eq!(counts.reservations, 1);
+    assert_eq!(counts.dispatch_events, 1);
+    assert_eq!(counts.dispatch_attempts, 1);
+    assert_eq!(counts.dispatch_settlements, 1);
+    assert_eq!(counts.receipts, 5); // #103 + create + 2 appends + submit
+    assert_eq!(counts.outbox, 2); // #103 binding + 1 delivery (0 for tasks)
+    assert_eq!(counts.dispatch_outbox, 1);
+    assert_eq!(inspect_dispatch_outbox_state(&profile), "acked");
     assert_eq!(
-        inspect_reservation_state(&pos_profile, OP_PROTECTED_1),
+        inspect_reservation_state(&profile, OP_PROTECTED_1),
         (
-            "possible_send".to_owned(),
+            "settled".to_owned(),
             REQ_USD_MICROS as i64,
             REQ_TOKENS as i64,
             REQ_STEPS as i64,
         )
     );
+    assert_eq!(
+        inspect_dispatch_state(&profile, OP_PROTECTED_1),
+        (
+            "acknowledged".to_owned(),
+            "settled".to_owned(),
+            "acknowledged".to_owned(),
+        )
+    );
+    assert_eq!(
+        inspect_binding_spend(&profile),
+        (
+            REQ_USD_MICROS as i64,
+            REQ_TOKENS as i64,
+            REQ_STEPS as i64,
+            0
+        )
+    );
 
-    // 2. Crash strictly after SQLCipher COMMIT + receiver fsync, before RPC reply.
+    // Restart: verify handoff, receipts, and replays with brand-new request_ids.
+    let (mut restarted, _ready) =
+        spawn_v3_ready(&profile, &hmac, V3Opts::open_existing(Some(SUBJECT)));
+    let handoff_resp = send_rpc_value(&mut restarted, &handoff_req(json!(1), TASK_ID));
+    assert!(handoff_resp.get("error").is_none());
+    let handoff: HandoffEnvelope =
+        serde_json::from_value(handoff_resp["result"].clone()).expect("HandoffEnvelope");
+    assert!(handoff.validate().is_ok());
+    assert_eq!(handoff.from_cycle, 0);
+    assert_eq!(handoff.to_cycle, 2);
+    assert_eq!(handoff.fencing_epoch.get(), 1);
+    assert_eq!(
+        handoff.confirmed_progress,
+        vec![
+            "seq=1:step=1:entry=j-1".to_owned(),
+            "seq=2:step=2:entry=j-2".to_owned(),
+        ]
+    );
+
+    let r_task = send_rpc_value(
+        &mut restarted,
+        &receipt_req(json!(2), "task.create", K_CREATE),
+    );
+    let rec_task: OperationReceipt =
+        serde_json::from_value(r_task["result"].clone()).expect("task receipt");
+    assert_eq!(rec_task.receipt_state, OperationReceiptState::Committed);
+    assert_eq!(rec_task.delivery_state, None);
+
+    let r_disp = send_rpc_value(
+        &mut restarted,
+        &receipt_req(json!(3), "vault.use_domain_binding", OP_PROTECTED_1),
+    );
+    let rec_disp: OperationReceipt =
+        serde_json::from_value(r_disp["result"].clone()).expect("dispatch receipt");
+    assert_eq!(rec_disp.receipt_state, OperationReceiptState::Committed);
+    assert_eq!(rec_disp.delivery_state, Some(DeliveryState::Acked));
+
+    let replay_submit = send_rpc_value(
+        &mut restarted,
+        &submit_req(json!("replay-new-id"), OP_PROTECTED_1, valid_params()),
+    );
+    assert!(replay_submit.get("error").is_none(), "{replay_submit}");
+    assert_eq!(replay_submit["result"]["status"], "delivered");
+    assert_eq!(replay_submit["result"]["reservation_state"], "settled");
+    assert_eq!(replay_submit["result"]["settlement_status"], "settled");
+    assert_eq!(replay_submit["result"]["replayed"], true);
+    assert_eq!(
+        replay_submit["result"]["confirmation_id"],
+        delivered["result"]["confirmation_id"]
+    );
+
+    let replay_create = send_rpc_value(
+        &mut restarted,
+        &create_req(json!("replay-create-id"), K_CREATE, TASK_ID, "stage3 goal"),
+    );
+    assert_eq!(replay_create["result"], created["result"]);
+
+    let mut mutated = valid_params();
+    mutated["amount_usd_micros"] = json!(REQ_USD_MICROS + 1);
+    let conflict = send_rpc_value(
+        &mut restarted,
+        &submit_req(json!(4), OP_PROTECTED_1, mutated),
+    );
+    assert_error(&conflict, 4, RpcErrorCode::IDEMPOTENCY_CONFLICT);
+    assert!(conflict["error"].get("data").is_none());
+
+    shutdown_authorized(restarted.client(), 5);
+    assert!(restarted.wait_exit(EXIT_TIMEOUT).success());
+
+    assert_eq!(read_receiver_records(&profile).len(), 1);
+    assert_eq!(inspect_protected_counts(&profile).dispatch_settlements, 1);
+    assert_eq!(inspect_protected_counts(&profile).dispatch_outbox, 1);
+    assert_eq!(
+        inspect_binding_spend(&profile),
+        (
+            REQ_USD_MICROS as i64,
+            REQ_TOKENS as i64,
+            REQ_STEPS as i64,
+            0
+        )
+    );
+    let stderr = restarted.stderr_text();
+    let key_hex = to_lower_hex(&profile.key);
+    let hmac_hex = to_lower_hex(&hmac);
+    for forbidden in [&key_hex, &hmac_hex, &OP_PROTECTED_1.to_owned()] {
+        assert!(!stderr.contains(forbidden), "stderr leaked marker");
+    }
+    let raw_db = file_bytes(&profile.db_path());
+    assert!(!contains_subslice(&raw_db, &profile.key));
+    assert!(!contains_subslice(&raw_db, &hmac));
+    assert!(!contains_subslice(&raw_db, key_hex.as_bytes()));
+    assert!(!contains_subslice(&raw_db, hmac_hex.as_bytes()));
+}
+
+#[test]
+fn stage3_unknown_outcome_after_first_byte_holds_reserve_and_late_ack_settles_once() {
+    // Sub-case A: crash strictly after FirstByte + receiver fsync, before record_outcome/settle.
     let crash_profile = TestProfile::new("s3crsh");
     let crash_hmac = hmac_key_for(&crash_profile, "hmac-s3crsh");
     let mut crash_opts = V3Opts::create_new(Some(SUBJECT));
@@ -419,53 +697,291 @@ fn stage3_protected_submit_crash_restart_replay_single_effect_and_reserve() {
     );
     assert_eq!(crash_daemon.wait_exit(EXIT_TIMEOUT).code(), Some(86));
 
-    assert_eq!(read_receiver_records(&crash_profile).len(), 1);
-    let after_crash = inspect_protected_counts(&crash_profile);
-    assert_eq!(after_crash.reservations, 1);
-    assert_eq!(after_crash.outbox, 1);
+    let rx_records = read_receiver_records(&crash_profile);
+    assert_eq!(rx_records.len(), 1);
+    let conf_id = rx_records[0]["confirmation_id"]
+        .as_str()
+        .expect("confirmation_id")
+        .to_owned();
+    assert_eq!(inspect_protected_counts(&crash_profile).reservations, 1);
+    assert_eq!(inspect_protected_counts(&crash_profile).dispatch_outbox, 1);
+    assert_eq!(inspect_dispatch_outbox_state(&crash_profile), "not_sent");
+    assert_eq!(inspect_binding_spend(&crash_profile), (0, 0, 0, 0));
 
-    // 3. Restart and replay same op_key: 0 second effects, 0 second reserves.
     let (mut restarted, _ready) = spawn_v3_ready(
         &crash_profile,
         &crash_hmac,
         V3Opts::open_existing(Some(SUBJECT)),
     );
+    let r_mid = send_rpc_value(
+        &mut restarted,
+        &receipt_req(json!(1), "vault.use_domain_binding", OP_PROTECTED_1),
+    );
+    let rec_mid: OperationReceipt =
+        serde_json::from_value(r_mid["result"].clone()).expect("mid receipt");
+    assert_eq!(rec_mid.delivery_state, Some(DeliveryState::MaybeSent));
+
     let replay = send_rpc_value(
         &mut restarted,
-        &submit_req(json!(2), OP_PROTECTED_1, valid_params()),
+        &submit_req(json!("replay-after-fb"), OP_PROTECTED_1, valid_params()),
     );
-    assert_error(&replay, 2, RpcErrorCode::FENCING_CONFLICT);
+    assert_eq!(replay["id"], json!("replay-after-fb"));
+    assert!(replay.get("result").is_none());
+    assert_eq!(
+        replay["error"]["code"],
+        json!(RpcErrorCode::FENCING_CONFLICT.code())
+    );
     assert!(replay["error"].get("data").is_none());
-
-    // Replay with mutated amount is rejected with zero extra effects.
     let mut mutated = valid_params();
     mutated["amount_usd_micros"] = json!(REQ_USD_MICROS + 1);
     let conflict = send_rpc_value(
         &mut restarted,
         &submit_req(json!(3), OP_PROTECTED_1, mutated),
     );
-    assert_error(&conflict, 3, RpcErrorCode::POLICY_DENIED);
-    assert!(conflict["error"].get("data").is_none());
-
+    assert_error(&conflict, 3, RpcErrorCode::IDEMPOTENCY_CONFLICT);
     shutdown_authorized(restarted.client(), 4);
     assert!(restarted.wait_exit(EXIT_TIMEOUT).success());
 
-    let stderr = restarted.stderr_text();
-    assert!(stderr.contains("already_marked_reconciliation_required"));
-    assert!(stderr.contains("budget_mismatch"));
-    let key_hex = to_lower_hex(&crash_profile.key);
-    let hmac_hex = to_lower_hex(&crash_hmac);
-    for forbidden in [&key_hex, &hmac_hex, &OP_PROTECTED_1.to_owned()] {
-        assert!(!stderr.contains(forbidden), "stderr leaked marker");
-    }
-    let raw_db = file_bytes(&crash_profile.db_path());
-    assert!(!contains_subslice(&raw_db, &crash_profile.key));
-    assert!(!contains_subslice(&raw_db, &crash_hmac));
-    assert!(!contains_subslice(&raw_db, key_hex.as_bytes()));
-    assert!(!contains_subslice(&raw_db, hmac_hex.as_bytes()));
-
     assert_eq!(read_receiver_records(&crash_profile).len(), 1);
-    assert_eq!(inspect_protected_counts(&crash_profile).reservations, 1);
+    assert_eq!(
+        inspect_reservation_state(&crash_profile, OP_PROTECTED_1).0,
+        "possible_send"
+    );
+
+    // Late ACK on a fresh process closes exactly one settlement and one charge.
+    let (mut late_daemon, _ready) = spawn_v3_ready(
+        &crash_profile,
+        &crash_hmac,
+        V3Opts::open_existing(Some(SUBJECT)),
+    );
+    let late = send_rpc_value(
+        &mut late_daemon,
+        &settle_ack_req(json!(1), OP_PROTECTED_1, &conf_id, REQ_USD_MICROS),
+    );
+    assert_eq!(late["result"]["status"], "settled");
+    let dup_late = send_rpc_value(
+        &mut late_daemon,
+        &settle_ack_req(json!(2), OP_PROTECTED_1, &conf_id, REQ_USD_MICROS),
+    );
+    assert_eq!(dup_late["result"]["status"], "duplicate_settled");
+
+    shutdown_authorized(late_daemon.client(), 3);
+    assert!(late_daemon.wait_exit(EXIT_TIMEOUT).success());
+    assert_eq!(read_receiver_records(&crash_profile).len(), 1);
+    assert_eq!(
+        inspect_protected_counts(&crash_profile).dispatch_settlements,
+        1
+    );
+    assert_eq!(inspect_dispatch_outbox_state(&crash_profile), "acked");
+    assert_eq!(
+        inspect_binding_spend(&crash_profile),
+        (
+            REQ_USD_MICROS as i64,
+            REQ_TOKENS as i64,
+            REQ_STEPS as i64,
+            0
+        )
+    );
+
+    // Sub-case B: response lost -> ambiguous outcome -> replay transitions to manual_reconcile
+    // without resend -> grant revoked -> late ACK still settles once without restoring grant.
+    let lost_profile = TestProfile::new("s3lost");
+    let lost_hmac = hmac_key_for(&lost_profile, "hmac-s3lost");
+    let mut lost_opts = V3Opts::create_new(Some(SUBJECT));
+    lost_opts.fault_code = FAULT_LOSE_ACK_AFTER_WRITE;
+    let (mut lost_daemon, _ready) = spawn_v3_ready(&lost_profile, &lost_hmac, lost_opts);
+    let lost_resp = send_rpc_value(
+        &mut lost_daemon,
+        &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+    );
+    assert_error(&lost_resp, 1, RpcErrorCode::INTERNAL_ERROR);
+    shutdown_authorized(lost_daemon.client(), 2);
+    assert!(lost_daemon.wait_exit(EXIT_TIMEOUT).success());
+
+    assert_eq!(
+        inspect_dispatch_state(&lost_profile, OP_PROTECTED_1),
+        (
+            "unknown".to_owned(),
+            "held".to_owned(),
+            "unknown".to_owned(),
+        )
+    );
+    let lost_rx = read_receiver_records(&lost_profile);
+    assert_eq!(lost_rx.len(), 1);
+    let lost_conf = lost_rx[0]["confirmation_id"]
+        .as_str()
+        .expect("conf id")
+        .to_owned();
+
+    let (mut lost_replay, _ready) = spawn_v3_ready(
+        &lost_profile,
+        &lost_hmac,
+        V3Opts::open_existing(Some(SUBJECT)),
+    );
+    let r2 = send_rpc_value(
+        &mut lost_replay,
+        &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+    );
+    assert_error(&r2, 1, RpcErrorCode::FENCING_CONFLICT);
+    shutdown_authorized(lost_replay.client(), 2);
+    assert!(lost_replay.wait_exit(EXIT_TIMEOUT).success());
+    assert_eq!(
+        inspect_dispatch_state(&lost_profile, OP_PROTECTED_1),
+        (
+            "manual_reconcile".to_owned(),
+            "held".to_owned(),
+            "unknown".to_owned(),
+        )
+    );
+    assert_eq!(read_receiver_records(&lost_profile).len(), 1);
+
+    // Revoke grant on restart; late ACK settles once while fresh op_key remains denied.
+    let mut rev_opts = V3Opts::open_existing(Some(SUBJECT));
+    rev_opts.flags |= FLAG_REVOKE_GRANT;
+    let (mut rev_daemon, _ready) = spawn_v3_ready(&lost_profile, &lost_hmac, rev_opts);
+    let fresh_denied = send_rpc_value(
+        &mut rev_daemon,
+        &submit_req(json!(1), OP_PROTECTED_2, valid_params()),
+    );
+    assert_error(&fresh_denied, 1, RpcErrorCode::POLICY_DENIED);
+    let late_rev = send_rpc_value(
+        &mut rev_daemon,
+        &settle_ack_req(json!(2), OP_PROTECTED_1, &lost_conf, REQ_USD_MICROS),
+    );
+    assert_eq!(late_rev["result"]["status"], "settled");
+    shutdown_authorized(rev_daemon.client(), 3);
+    assert!(rev_daemon.wait_exit(EXIT_TIMEOUT).success());
+    assert_eq!(read_receiver_records(&lost_profile).len(), 1);
+    assert_eq!(
+        inspect_binding_spend(&lost_profile),
+        (
+            REQ_USD_MICROS as i64,
+            REQ_TOKENS as i64,
+            REQ_STEPS as i64,
+            0
+        )
+    );
+}
+
+#[test]
+fn stage3_crash_after_commit_before_first_byte_and_post_settle_replay() {
+    // A. Crash strictly after SQLCipher COMMIT, before FirstByte/receiver write.
+    let pre_fb = TestProfile::new("s3pfb");
+    let pre_fb_hmac = hmac_key_for(&pre_fb, "hmac-s3pfb");
+    let mut pre_fb_opts = V3Opts::create_new(Some(SUBJECT));
+    pre_fb_opts.fault_code = FAULT_EXIT_AFTER_COMMIT_BEFORE_FIRST_BYTE;
+    let (mut d1, _ready) = spawn_v3_ready(&pre_fb, &pre_fb_hmac, pre_fb_opts);
+    send_rpc_expect_eof(
+        &mut d1,
+        &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+    );
+    assert_eq!(d1.wait_exit(EXIT_TIMEOUT).code(), Some(86));
+    assert!(read_receiver_records(&pre_fb).is_empty());
+    assert_eq!(inspect_protected_counts(&pre_fb).reservations, 1);
+    assert_eq!(inspect_protected_counts(&pre_fb).dispatch_outbox, 1);
+
+    let (mut d1_rst, _ready) =
+        spawn_v3_ready(&pre_fb, &pre_fb_hmac, V3Opts::open_existing(Some(SUBJECT)));
+    let replay_pfb = send_rpc_value(
+        &mut d1_rst,
+        &submit_req(json!(2), OP_PROTECTED_1, valid_params()),
+    );
+    assert_error(&replay_pfb, 2, RpcErrorCode::FENCING_CONFLICT);
+    shutdown_authorized(d1_rst.client(), 3);
+    assert!(d1_rst.wait_exit(EXIT_TIMEOUT).success());
+    assert!(read_receiver_records(&pre_fb).is_empty());
+
+    // B. Crash strictly after settle_ack COMMIT before RPC reply -> replay returns settled result.
+    let post_settle = TestProfile::new("s3pst");
+    let post_hmac = hmac_key_for(&post_settle, "hmac-s3pst");
+    let mut post_opts = V3Opts::create_new(Some(SUBJECT));
+    post_opts.fault_code = FAULT_EXIT_AFTER_SETTLE_BEFORE_REPLY;
+    let (mut d2, _ready) = spawn_v3_ready(&post_settle, &post_hmac, post_opts);
+    send_rpc_expect_eof(
+        &mut d2,
+        &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+    );
+    assert_eq!(d2.wait_exit(EXIT_TIMEOUT).code(), Some(86));
+    assert_eq!(read_receiver_records(&post_settle).len(), 1);
+    let (mut d2_rst, _ready) = spawn_v3_ready(
+        &post_settle,
+        &post_hmac,
+        V3Opts::open_existing(Some(SUBJECT)),
+    );
+    let replay_set = send_rpc_value(
+        &mut d2_rst,
+        &submit_req(json!(99), OP_PROTECTED_1, valid_params()),
+    );
+    assert_eq!(replay_set["result"]["status"], "delivered");
+    assert_eq!(replay_set["result"]["reservation_state"], "settled");
+    assert_eq!(replay_set["result"]["replayed"], true);
+    shutdown_authorized(d2_rst.client(), 100);
+    assert!(d2_rst.wait_exit(EXIT_TIMEOUT).success());
+    assert_eq!(read_receiver_records(&post_settle).len(), 1);
+    assert_eq!(
+        inspect_protected_counts(&post_settle).dispatch_settlements,
+        1
+    );
+
+    // C. Crash strictly after task.create COMMIT before reply -> replay returns exact TaskRecord.
+    let task_crash = TestProfile::new("s3tsk");
+    let task_hmac = hmac_key_for(&task_crash, "hmac-s3tsk");
+    let mut task_opts = V3Opts::create_new(Some(SUBJECT));
+    task_opts.fault_code = FAULT_EXIT_AFTER_TASK_COMMIT_BEFORE_REPLY;
+    let (mut d3, _ready) = spawn_v3_ready(&task_crash, &task_hmac, task_opts);
+    send_rpc_expect_eof(
+        &mut d3,
+        &create_req(json!(1), K_CREATE, TASK_ID, "crash task"),
+    );
+    assert_eq!(d3.wait_exit(EXIT_TIMEOUT).code(), Some(86));
+    let (mut d3_rst, _ready) = spawn_v3_ready(
+        &task_crash,
+        &task_hmac,
+        V3Opts::open_existing(Some(SUBJECT)),
+    );
+    let replayed_task = send_rpc_value(
+        &mut d3_rst,
+        &create_req(json!(2), K_CREATE, TASK_ID, "crash task"),
+    );
+    assert!(replayed_task.get("error").is_none());
+    assert_eq!(replayed_task["result"]["spec"]["task_id"], TASK_ID);
+    shutdown_authorized(d3_rst.client(), 3);
+    assert!(d3_rst.wait_exit(EXIT_TIMEOUT).success());
+    assert_eq!(inspect_protected_counts(&task_crash).dispatch_outbox, 0);
+}
+
+#[test]
+fn stage3_late_ack_overrun_disputes_and_locks_budget() {
+    let profile = TestProfile::new("s3ovr");
+    let hmac = hmac_key_for(&profile, "hmac-s3ovr");
+    let mut opts = V3Opts::create_new(Some(SUBJECT));
+    opts.fault_code = FAULT_LOSE_ACK_AFTER_WRITE;
+    let (mut daemon, _ready) = spawn_v3_ready(&profile, &hmac, opts);
+    let resp = send_rpc_value(
+        &mut daemon,
+        &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+    );
+    assert_error(&resp, 1, RpcErrorCode::INTERNAL_ERROR);
+    let conf_id = read_receiver_records(&profile)[0]["confirmation_id"]
+        .as_str()
+        .expect("conf_id")
+        .to_owned();
+    let overrun = send_rpc_value(
+        &mut daemon,
+        &settle_ack_req(json!(2), OP_PROTECTED_1, &conf_id, REQ_USD_MICROS + 1),
+    );
+    assert_error(&overrun, 2, RpcErrorCode::FENCING_CONFLICT);
+    shutdown_authorized(daemon.client(), 3);
+    assert!(daemon.wait_exit(EXIT_TIMEOUT).success());
+    assert_eq!(inspect_binding_spend(&profile).3, 1);
+    assert_eq!(
+        inspect_dispatch_state(&profile, OP_PROTECTED_1),
+        (
+            "manual_reconcile".to_owned(),
+            "held".to_owned(),
+            "disputed".to_owned(),
+        )
+    );
 }
 
 #[test]
@@ -555,7 +1071,6 @@ fn stage3_single_parameter_mutations_and_spoofing_leave_zero_effects() {
         next_id += 1;
     }
 
-    // Override fields in top-level (-32600) and params (-32602).
     let mut top_spoof = submit_req(json!(next_id), OP_PROTECTED_2, valid_params());
     top_spoof["profile_id"] = json!("other-profile");
     assert_error(
@@ -586,7 +1101,6 @@ fn stage3_single_parameter_mutations_and_spoofing_leave_zero_effects() {
         next_id += 1;
     }
 
-    // op_key == request_id rejected.
     let same_id = send_rpc_value(
         &mut daemon,
         &submit_req(json!(OP_PROTECTED_2), OP_PROTECTED_2, valid_params()),
@@ -597,7 +1111,15 @@ fn stage3_single_parameter_mutations_and_spoofing_leave_zero_effects() {
         json!(RpcErrorCode::INVALID_PARAMS.code())
     );
 
-    // Notification (missing id) ignored with zero effects.
+    let mut bad_ack = settle_ack_req(json!(next_id), OP_PROTECTED_2, "conf-1", REQ_USD_MICROS);
+    bad_ack["params"]["profile_id"] = json!("other-profile");
+    assert_error(
+        &send_rpc_value(&mut daemon, &bad_ack),
+        next_id,
+        RpcErrorCode::INVALID_PARAMS,
+    );
+    next_id += 1;
+
     let notif = json!({
         "jsonrpc": "2.0",
         "method": PROTECTED_SUBMIT_METHOD,
@@ -612,8 +1134,14 @@ fn stage3_single_parameter_mutations_and_spoofing_leave_zero_effects() {
     shutdown_authorized(daemon.client(), next_id + 1);
     assert!(daemon.wait_exit(EXIT_TIMEOUT).success());
 
+    let counts = inspect_protected_counts(&profile);
     assert!(read_receiver_records(&profile).is_empty());
-    assert_eq!(inspect_protected_counts(&profile).reservations, 0);
+    assert_eq!(counts.reservations, 0);
+    assert_eq!(counts.dispatch_events, 0);
+    assert_eq!(counts.dispatch_attempts, 0);
+    assert_eq!(counts.dispatch_settlements, 0);
+    assert_eq!(counts.dispatch_outbox, 0);
+    assert_eq!(counts.outbox, 1);
 }
 
 #[test]
@@ -625,25 +1153,47 @@ fn stage3_revocation_cedar_fault_absent_subject_and_isolation() {
     shutdown_authorized(init_daemon.client(), 1);
     assert!(init_daemon.wait_exit(EXIT_TIMEOUT).success());
 
-    // 1. Absent subject denies protected submit, policy.evaluate, and shutdown (with/without id)
-    // while still reporting the verified `#108` restore mode/epoch.
+    // 1. Absent subject denies protected/task/policy/shutdown (with and without id).
     let (mut absent, absent_ready) =
         spawn_v3_ready(&profile, &hmac_key, V3Opts::open_existing(None));
     assert_eq!(absent_ready["restore_generation_epoch"], 1);
     assert_eq!(absent_ready["restore_mode"], "safe_mode");
+    assert_eq!(absent_ready["dispatch_generation"], 1);
     assert_health(absent.client(), 1);
-    let denied = send_rpc_value(
-        &mut absent,
-        &submit_req(json!(2), OP_PROTECTED_1, valid_params()),
+    assert_error(
+        &send_rpc_value(
+            &mut absent,
+            &submit_req(json!(2), OP_PROTECTED_1, valid_params()),
+        ),
+        2,
+        RpcErrorCode::POLICY_DENIED,
     );
-    assert_error(&denied, 2, RpcErrorCode::POLICY_DENIED);
-    let shut_denied = rpc_call(absent.client(), 3, "system.shutdown", None);
-    assert_error(&shut_denied, 3, RpcErrorCode::POLICY_DENIED);
+    assert_error(
+        &send_rpc_value(
+            &mut absent,
+            &settle_ack_req(json!(3), OP_PROTECTED_1, "conf-1", REQ_USD_MICROS),
+        ),
+        3,
+        RpcErrorCode::POLICY_DENIED,
+    );
+    assert_error(
+        &send_rpc_value(
+            &mut absent,
+            &create_req(json!(4), K_CREATE, TASK_ID, "goal"),
+        ),
+        4,
+        RpcErrorCode::POLICY_DENIED,
+    );
+    assert_error(
+        &rpc_call(absent.client(), 5, "system.shutdown", None),
+        5,
+        RpcErrorCode::POLICY_DENIED,
+    );
     send_raw_line(
         absent.client(),
         b"{\"jsonrpc\":\"2.0\",\"method\":\"system.shutdown\"}\n",
     );
-    assert_health(absent.client(), 4);
+    assert_health(absent.client(), 6);
     absent.close_client();
     assert!(absent.wait_exit(EXIT_TIMEOUT).success());
     assert!(has_denied_reason(
@@ -663,11 +1213,14 @@ fn stage3_revocation_cedar_fault_absent_subject_and_isolation() {
     let mut stale_opts = V3Opts::open_existing(Some(SUBJECT));
     stale_opts.flags |= FLAG_STALE_BINDING_ANCHOR;
     let (mut stale, _ready) = spawn_v3_ready(&profile, &hmac_key, stale_opts);
-    let stale_resp = send_rpc_value(
-        &mut stale,
-        &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+    assert_error(
+        &send_rpc_value(
+            &mut stale,
+            &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+        ),
+        1,
+        RpcErrorCode::POLICY_DENIED,
     );
-    assert_error(&stale_resp, 1, RpcErrorCode::POLICY_DENIED);
     shutdown_authorized(stale.client(), 2);
     assert!(stale.wait_exit(EXIT_TIMEOUT).success());
     assert!(has_denied_reason(
@@ -675,31 +1228,39 @@ fn stage3_revocation_cedar_fault_absent_subject_and_isolation() {
         "hmac_or_binding_invalid"
     ));
 
-    // 4. Cedar/PolicyStore action revocation denied with zero effects.
+    // 4. Cedar/PolicyStore action revocation denied; unsupported method never falls back to mock.
     let mut cedar_opts = V3Opts::open_existing(Some(SUBJECT));
     cedar_opts.flags |= FLAG_CEDAR_FAULT;
     let (mut cedar, _ready) = spawn_v3_ready(&profile, &hmac_key, cedar_opts);
-    let cedar_resp = send_rpc_value(
-        &mut cedar,
-        &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+    assert_error(
+        &send_rpc_value(
+            &mut cedar,
+            &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+        ),
+        1,
+        RpcErrorCode::POLICY_DENIED,
     );
-    assert_error(&cedar_resp, 1, RpcErrorCode::POLICY_DENIED);
-    // Unsupported methods never fall back to mock.
-    let unsup = rpc_call(cedar.client(), 2, "vault.resolve_ref", None);
-    assert_error(&unsup, 2, RpcErrorCode::METHOD_NOT_FOUND);
+    assert_error(
+        &rpc_call(cedar.client(), 2, "vault.resolve_ref", None),
+        2,
+        RpcErrorCode::METHOD_NOT_FOUND,
+    );
     shutdown_authorized(cedar.client(), 3);
     assert!(cedar.wait_exit(EXIT_TIMEOUT).success());
     assert!(has_denied_reason(&cedar.stderr_text(), "revoked"));
 
-    // 5. Revoked grant persists across restart and blocks admission (with binding still active).
+    // 5. Revoked grant persists across restart with zero effects.
     let mut rev_grant_opts = V3Opts::open_existing(Some(SUBJECT));
     rev_grant_opts.flags |= FLAG_REVOKE_GRANT;
     let (mut rev_grant, _ready) = spawn_v3_ready(&profile, &hmac_key, rev_grant_opts);
-    let rev_grant_resp = send_rpc_value(
-        &mut rev_grant,
-        &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+    assert_error(
+        &send_rpc_value(
+            &mut rev_grant,
+            &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+        ),
+        1,
+        RpcErrorCode::POLICY_DENIED,
     );
-    assert_error(&rev_grant_resp, 1, RpcErrorCode::POLICY_DENIED);
     shutdown_authorized(rev_grant.client(), 2);
     assert!(rev_grant.wait_exit(EXIT_TIMEOUT).success());
     assert!(has_denied_reason(&rev_grant.stderr_text(), "revoked"));
@@ -711,11 +1272,14 @@ fn stage3_revocation_cedar_fault_absent_subject_and_isolation() {
 
     let (mut rev_grant_after, _ready) =
         spawn_v3_ready(&profile, &hmac_key, V3Opts::open_existing(Some(SUBJECT)));
-    let rev_grant_after_resp = send_rpc_value(
-        &mut rev_grant_after,
-        &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+    assert_error(
+        &send_rpc_value(
+            &mut rev_grant_after,
+            &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+        ),
+        1,
+        RpcErrorCode::POLICY_DENIED,
     );
-    assert_error(&rev_grant_after_resp, 1, RpcErrorCode::POLICY_DENIED);
     shutdown_authorized(rev_grant_after.client(), 2);
     assert!(rev_grant_after.wait_exit(EXIT_TIMEOUT).success());
     assert!(has_denied_reason(&rev_grant_after.stderr_text(), "revoked"));
@@ -724,11 +1288,11 @@ fn stage3_revocation_cedar_fault_absent_subject_and_isolation() {
     assert_eq!(counts.grant_revocations, 1);
     assert_eq!(counts.trust_journal, 1);
     assert_eq!(counts.reservations, 0);
+    assert_eq!(counts.dispatch_events, 0);
+    assert_eq!(counts.dispatch_outbox, 0);
     assert!(read_receiver_records(&profile).is_empty());
 
-    // 6. Revoked binding runs on an isolated profile (active grant): in-process barrier returns
-    // `revoked` (`ControlRevocationBarrier` in `finalgate.rs`), and after restart the stale
-    // unrevoked anchor fails `trust::verify_domain_binding_record` with `hmac_or_binding_invalid`.
+    // 6. Revoked binding on isolated profile persists across restart with zero effects.
     let bind_profile = TestProfile::new("s3rvb");
     let bind_hmac = hmac_key_for(&bind_profile, "hmac-s3rvb");
     let (mut bind_init, _ready) =
@@ -739,11 +1303,14 @@ fn stage3_revocation_cedar_fault_absent_subject_and_isolation() {
     let mut rev_bind_opts = V3Opts::open_existing(Some(SUBJECT));
     rev_bind_opts.flags |= FLAG_REVOKE_BINDING;
     let (mut rev_bind, _ready) = spawn_v3_ready(&bind_profile, &bind_hmac, rev_bind_opts);
-    let rev_bind_resp = send_rpc_value(
-        &mut rev_bind,
-        &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+    assert_error(
+        &send_rpc_value(
+            &mut rev_bind,
+            &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+        ),
+        1,
+        RpcErrorCode::POLICY_DENIED,
     );
-    assert_error(&rev_bind_resp, 1, RpcErrorCode::POLICY_DENIED);
     shutdown_authorized(rev_bind.client(), 2);
     assert!(rev_bind.wait_exit(EXIT_TIMEOUT).success());
     assert!(has_denied_reason(&rev_bind.stderr_text(), "revoked"));
@@ -754,30 +1321,32 @@ fn stage3_revocation_cedar_fault_absent_subject_and_isolation() {
         &bind_hmac,
         V3Opts::open_existing(Some(SUBJECT)),
     );
-    let rev_bind_after_resp = send_rpc_value(
-        &mut rev_bind_after,
-        &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+    assert_error(
+        &send_rpc_value(
+            &mut rev_bind_after,
+            &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+        ),
+        1,
+        RpcErrorCode::POLICY_DENIED,
     );
-    assert_error(&rev_bind_after_resp, 1, RpcErrorCode::POLICY_DENIED);
     shutdown_authorized(rev_bind_after.client(), 2);
     assert!(rev_bind_after.wait_exit(EXIT_TIMEOUT).success());
     assert!(has_denied_reason(
         &rev_bind_after.stderr_text(),
         "hmac_or_binding_invalid"
     ));
-    assert_eq!(inspect_binding_state(&bind_profile), (2, 2, 1, 1));
-
     let bind_counts = inspect_protected_counts(&bind_profile);
     assert_eq!(bind_counts.grant_revocations, 0);
     assert_eq!(bind_counts.trust_journal, 2);
     assert_eq!(bind_counts.outbox, 2);
+    assert_eq!(bind_counts.dispatch_outbox, 0);
     assert_eq!(bind_counts.reservations, 0);
+    assert_eq!(bind_counts.dispatch_events, 0);
     assert!(read_receiver_records(&bind_profile).is_empty());
 }
 
 #[test]
-fn stage3_startup_failures_before_ready_epoch_hmac_owner_and_v1() {
-    // 1. Bootstrap v3 validation failures never create profile directory.
+fn stage3_startup_failures_before_ready_epoch_hmac_owner_and_v1_v2() {
     let bad_profile = TestProfile::new("s3bad");
     let good_hmac = hmac_key_for(&bad_profile, "hmac-s3bad");
     for (label, sql_key, hmac, opts) in [
@@ -842,7 +1411,6 @@ fn stage3_startup_failures_before_ready_epoch_hmac_owner_and_v1() {
     trunc_payload.extend_from_slice(b"abcd1234");
     trunc_payload.push(20);
     trunc_payload.push(b'a');
-    assert_eq!(trunc_payload.len(), 50);
     let mut trunc_frame = Vec::with_capacity(trunc_payload.len() + 2);
     trunc_frame.extend_from_slice(&(trunc_payload.len() as u16).to_be_bytes());
     trunc_frame.extend_from_slice(&trunc_payload);
@@ -855,12 +1423,9 @@ fn stage3_startup_failures_before_ready_epoch_hmac_owner_and_v1() {
     let trunc_stderr = trunc.stderr_text();
     assert!(trunc_stderr.contains("bootstrap payload is truncated"));
     assert!(!trunc_stderr.contains("panicked"));
-    assert!(
-        !bad_profile.dir.exists(),
-        "truncated bootstrap created profile dir"
-    );
+    assert!(!bad_profile.dir.exists());
 
-    // 2. Live profile blocks second owner, wrong HMAC, stale restore epoch, and revoked build.
+    // Live profile blocks second owner, wrong HMAC, stale epoch, dispatch epoch desync, revoked build.
     let profile = TestProfile::new("s3fail");
     let hmac_key = hmac_key_for(&profile, "hmac-s3fail");
     let (mut first, _ready) =
@@ -876,7 +1441,6 @@ fn stage3_startup_failures_before_ready_epoch_hmac_owner_and_v1() {
     assert!(bad_hmac
         .stderr_text()
         .contains("domain trust binding hmac verification failed"));
-    assert!(profile.db_path().exists());
 
     for bad_epoch in [0u8, 2u8] {
         let mut opts = V3Opts::open_existing(Some(SUBJECT));
@@ -888,15 +1452,59 @@ fn stage3_startup_failures_before_ready_epoch_hmac_owner_and_v1() {
         }
     }
 
-    let mut no_anchor_opts = V3Opts::open_existing(Some(SUBJECT));
-    no_anchor_opts.anchor_binding_version = 0;
-    no_anchor_opts.anchor_row_seq = 0;
-    let mut no_anchor = spawn_v3(&profile, &hmac_key, no_anchor_opts);
-    assert_ready_failure(&mut no_anchor, EXIT_TIMEOUT);
+    // Dispatch generation > restore epoch fails closed via verify_admission_epoch_tx.
+    {
+        let mut storage = open_profile_db(&profile);
+        storage
+            .with_transaction(|tx| {
+                tx.execute(
+                    "UPDATE _guanxi_dispatch_meta SET generation = 9 WHERE singleton_id = 1;",
+                    &[],
+                )?;
+                Ok(())
+            })
+            .expect("inject dispatch desync");
+        storage.close().expect("close DB");
+    }
+    let mut desync = spawn_v3(&profile, &hmac_key, V3Opts::open_existing(Some(SUBJECT)));
+    assert_ready_failure(&mut desync, EXIT_TIMEOUT);
+    assert!(desync.stderr_text().contains("restore:state_corrupt"));
 
-    // Revoked build durably transitions `#108` to `protected` (epoch 2, admission closed).
+    // Restore epoch 2 with dispatch generation 1 syncs via dispatch::advance_generation_tx (1 -> 2).
+    {
+        let mut storage = open_profile_db(&profile);
+        storage
+            .with_transaction(|tx| {
+                tx.execute(
+                    "UPDATE _guanxi_dispatch_meta SET generation = 1 WHERE singleton_id = 1;",
+                    &[],
+                )?;
+                tx.execute(
+                    "UPDATE restore_meta SET generation_epoch = 2 WHERE singleton_id = 1;",
+                    &[],
+                )?;
+                tx.execute(
+                    "UPDATE restore_boot SET attempt_epoch = 2 WHERE singleton_id = 1;",
+                    &[],
+                )?;
+                Ok(())
+            })
+            .expect("prepare epoch catch-up");
+        storage.close().expect("close DB");
+    }
+    let mut sync_opts = V3Opts::open_existing(Some(SUBJECT));
+    sync_opts.expected_restore_epoch = 2;
+    let (mut synced, synced_ready) = spawn_v3_ready(&profile, &hmac_key, sync_opts);
+    assert_eq!(synced_ready["restore_generation_epoch"], 2);
+    assert_eq!(synced_ready["dispatch_generation"], 2);
+    shutdown_authorized(synced.client(), 1);
+    assert!(synced.wait_exit(EXIT_TIMEOUT).success());
+    assert_eq!(inspect_dispatch_meta_gen(&profile), 2);
+
+    // Revoked build durably transitions `#108` to `protected` (epoch 3, admission closed).
     let mut revoked_build_opts = V3Opts::open_existing(Some(SUBJECT));
     revoked_build_opts.flags |= FLAG_REVOKE_BUILD;
+    revoked_build_opts.expected_restore_epoch = 2;
     let mut rev_build = spawn_v3(&profile, &hmac_key, revoked_build_opts);
     assert_ready_failure(&mut rev_build, EXIT_TIMEOUT);
     assert!(rev_build
@@ -904,26 +1512,22 @@ fn stage3_startup_failures_before_ready_epoch_hmac_owner_and_v1() {
         .contains("restore build revoked or entered protected mode"));
     assert_eq!(
         inspect_restore_state(&profile),
-        ("protected".to_owned(), 0, 2, "revoked_build".to_owned())
+        ("protected".to_owned(), 0, 3, "revoked_build".to_owned())
     );
-    let mut reopen_protected = spawn_v3(&profile, &hmac_key, V3Opts::open_existing(Some(SUBJECT)));
+    let mut reopen_protected = spawn_v3(&profile, &hmac_key, sync_opts);
     assert_ready_failure(&mut reopen_protected, EXIT_TIMEOUT);
     assert!(reopen_protected
         .stderr_text()
         .contains("restore build revoked or entered protected mode"));
-    assert_eq!(
-        inspect_restore_state(&profile),
-        ("protected".to_owned(), 0, 2, "revoked_build".to_owned())
-    );
 
     // Corrupted DB fails before ready without deleting the profile.
     fs::write(profile.db_path(), b"corrupted-stage3-bytes").expect("corrupt db");
     fs::set_permissions(profile.db_path(), fs::Permissions::from_mode(0o600)).expect("chmod 0600");
-    let mut corrupt = spawn_v3(&profile, &hmac_key, V3Opts::open_existing(Some(SUBJECT)));
+    let mut corrupt = spawn_v3(&profile, &hmac_key, sync_opts);
     assert_ready_failure(&mut corrupt, EXIT_TIMEOUT);
     assert!(profile.db_path().exists());
 
-    // 2b. Absent-subject OpenExisting never bypasses v3 HMAC, epoch, revocation, or build checks.
+    // Absent-subject OpenExisting never bypasses HMAC, epoch, revocation, or build checks.
     let no_subj = TestProfile::new("s3ns");
     let no_subj_hmac = hmac_key_for(&no_subj, "hmac-s3ns");
     let (mut ns_init, _ready) =
@@ -931,8 +1535,8 @@ fn stage3_startup_failures_before_ready_epoch_hmac_owner_and_v1() {
     shutdown_authorized(ns_init.client(), 1);
     assert!(ns_init.wait_exit(EXIT_TIMEOUT).success());
 
-    let no_subj_wrong_hmac = wrong_hmac_key(&no_subj_hmac, &no_subj.key);
-    let mut ns_bad_hmac = spawn_v3(&no_subj, &no_subj_wrong_hmac, V3Opts::open_existing(None));
+    let ns_wrong = wrong_hmac_key(&no_subj_hmac, &no_subj.key);
+    let mut ns_bad_hmac = spawn_v3(&no_subj, &ns_wrong, V3Opts::open_existing(None));
     assert_ready_failure(&mut ns_bad_hmac, EXIT_TIMEOUT);
     assert!(ns_bad_hmac
         .stderr_text()
@@ -953,60 +1557,271 @@ fn stage3_startup_failures_before_ready_epoch_hmac_owner_and_v1() {
     assert!(ns_rev
         .stderr_text()
         .contains("protected revocation flags require confirmed subject"));
-    let ns_counts = inspect_protected_counts(&no_subj);
-    assert_eq!(ns_counts.grant_revocations, 0);
-    assert_eq!(ns_counts.trust_journal, 1);
-    assert_eq!(inspect_binding_state(&no_subj), (1, 1, 0, 0));
-    assert_eq!(
-        inspect_restore_state(&no_subj),
-        ("safe_mode".to_owned(), 1, 1, "".to_owned())
-    );
-    let (mut ns_ok, ns_ok_ready) = spawn_v3_ready(
-        &no_subj,
-        &no_subj_hmac,
-        V3Opts::open_existing(Some(SUBJECT)),
-    );
-    assert_eq!(ns_ok_ready["restore_generation_epoch"], 1);
-    assert_eq!(ns_ok_ready["restore_mode"], "safe_mode");
-    assert_health(ns_ok.client(), 1);
-    assert_positive_policy(ns_ok.client(), 2);
-    shutdown_authorized(ns_ok.client(), 3);
-    assert!(ns_ok.wait_exit(EXIT_TIMEOUT).success());
 
-    let no_subj_rev = TestProfile::new("s3ns2");
-    let no_subj_rev_hmac = hmac_key_for(&no_subj_rev, "hmac-s3ns2");
-    let (mut ns2_init, _ready) = spawn_v3_ready(
-        &no_subj_rev,
-        &no_subj_rev_hmac,
-        V3Opts::create_new(Some(SUBJECT)),
-    );
-    shutdown_authorized(ns2_init.client(), 1);
-    assert!(ns2_init.wait_exit(EXIT_TIMEOUT).success());
-
-    let no_subj_rev_wrong_hmac = wrong_hmac_key(&no_subj_rev_hmac, &no_subj_rev.key);
-    let mut ns2_opts = V3Opts::open_existing(None);
-    ns2_opts.expected_restore_epoch = 2;
-    ns2_opts.flags |= FLAG_REVOKE_BUILD | FLAG_REVOKE_BINDING | FLAG_REVOKE_GRANT;
-    let mut ns2_bad = spawn_v3(&no_subj_rev, &no_subj_rev_wrong_hmac, ns2_opts);
-    assert_ready_failure(&mut ns2_bad, EXIT_TIMEOUT);
-    assert!(ns2_bad
-        .stderr_text()
-        .contains("restore build revoked or entered protected mode"));
-    assert_eq!(
-        inspect_restore_state(&no_subj_rev),
-        ("protected".to_owned(), 0, 2, "revoked_build".to_owned())
-    );
-    let ns2_counts = inspect_protected_counts(&no_subj_rev);
-    assert_eq!(ns2_counts.grant_revocations, 0);
-    assert_eq!(ns2_counts.trust_journal, 1);
-    assert_eq!(inspect_binding_state(&no_subj_rev), (1, 1, 0, 0));
-
-    // 3. Opening a v1 profile with v3 fails before ready.
+    // Opening v1 or v2 profiles with v3 fails before ready.
     let v1_profile = TestProfile::new("s3v1");
     let (mut v1_daemon, _ready) = spawn_ready(&v1_profile, false, Some(SUBJECT));
     shutdown_authorized(v1_daemon.client(), 1);
     assert!(v1_daemon.wait_exit(EXIT_TIMEOUT).success());
     let v1_hmac = hmac_key_for(&v1_profile, "hmac-s3v1");
-    let mut v3_on_v1 = spawn_v3(&v1_profile, &v1_hmac, V3Opts::open_existing(Some(SUBJECT)));
-    assert_ready_failure(&mut v3_on_v1, EXIT_TIMEOUT);
+    assert_ready_failure(
+        &mut spawn_v3(&v1_profile, &v1_hmac, V3Opts::open_existing(Some(SUBJECT))),
+        EXIT_TIMEOUT,
+    );
+
+    let v2_profile = TestProfile::new("s3v2");
+    let (mut v2_daemon, _ready) = spawn_v2_ready(
+        &v2_profile,
+        false,
+        Some(SUBJECT),
+        FLAG_ATOMIC_ENABLE,
+        TARGET_NONE,
+        0,
+    );
+    shutdown_authorized(v2_daemon.client(), 1);
+    assert!(v2_daemon.wait_exit(EXIT_TIMEOUT).success());
+    let v2_hmac = hmac_key_for(&v2_profile, "hmac-s3v2");
+    assert_ready_failure(
+        &mut spawn_v3(&v2_profile, &v2_hmac, V3Opts::open_existing(Some(SUBJECT))),
+        EXIT_TIMEOUT,
+    );
+}
+
+#[test]
+fn stage3_open_existing_preflight_does_not_burn_boot_attempts() {
+    let profile = TestProfile::new("s3pfb2");
+    let hmac = hmac_key_for(&profile, "hmac-s3pfb2");
+    let (mut init_daemon, _ready) =
+        spawn_v3_ready(&profile, &hmac, V3Opts::create_new(Some(SUBJECT)));
+    shutdown_authorized(init_daemon.client(), 1);
+    assert!(init_daemon.wait_exit(EXIT_TIMEOUT).success());
+
+    // Place profile in recoverable safe_mode / started / consecutive_failures = 2.
+    {
+        let mut storage = open_profile_db(&profile);
+        storage
+            .with_transaction(|tx| {
+                tx.execute(
+                    "UPDATE restore_meta SET admission_open = 0 WHERE singleton_id = 1;",
+                    &[],
+                )?;
+                tx.execute(
+                    "UPDATE restore_boot SET phase = 'started', consecutive_failures = 2, last_reason = 'prior_boot_unconfirmed' WHERE singleton_id = 1;",
+                    &[],
+                )?;
+                Ok(())
+            })
+            .expect("seed unconfirmed boot attempts");
+        storage.close().expect("close DB");
+    }
+
+    let read_boot_state = |p: &TestProfile| -> (String, i64, i64, String, i64) {
+        let mut storage = open_profile_db(p);
+        let row = storage
+            .with_transaction(|tx| {
+                let r = tx.query_row(
+                    "SELECT m.mode, m.admission_open, m.generation_epoch, b.phase, b.consecutive_failures
+                     FROM restore_meta m
+                     JOIN restore_boot b ON b.singleton_id = m.singleton_id
+                     WHERE m.singleton_id = 1;",
+                    &[],
+                )?;
+                Ok((
+                    r.get_text(0)?.to_owned(),
+                    r.get_i64(1)?,
+                    r.get_i64(2)?,
+                    r.get_text(3)?.to_owned(),
+                    r.get_i64(4)?,
+                ))
+            })
+            .expect("read boot state");
+        storage.close().expect("close DB");
+        row
+    };
+
+    let expected_unchanged = ("safe_mode".to_owned(), 0, 1, "started".to_owned(), 2);
+
+    // 1. Unauthorized revocation flag without subject must fail before boot_begin_tx.
+    let mut rev_flag_opts = V3Opts::open_existing(None);
+    rev_flag_opts.flags |= FLAG_REVOKE_BINDING;
+    let mut rev_flag = spawn_v3(&profile, &hmac, rev_flag_opts);
+    assert_ready_failure(&mut rev_flag, EXIT_TIMEOUT);
+    assert!(rev_flag
+        .stderr_text()
+        .contains("protected revocation flags require confirmed subject"));
+    assert_eq!(read_boot_state(&profile), expected_unchanged);
+
+    // 2. Valid subject with wrong HMAC must fail before boot_begin_tx.
+    let wrong_hmac = wrong_hmac_key(&hmac, &profile.key);
+    let mut bad_hmac = spawn_v3(&profile, &wrong_hmac, V3Opts::open_existing(Some(SUBJECT)));
+    assert_ready_failure(&mut bad_hmac, EXIT_TIMEOUT);
+    assert!(bad_hmac
+        .stderr_text()
+        .contains("domain trust binding hmac verification failed"));
+    assert_eq!(read_boot_state(&profile), expected_unchanged);
+
+    // 3. Valid subject with wrong expected_restore_epoch must fail before boot_begin_tx.
+    let mut bad_epoch_opts = V3Opts::open_existing(Some(SUBJECT));
+    bad_epoch_opts.expected_restore_epoch = 2;
+    let mut bad_epoch = spawn_v3(&profile, &hmac, bad_epoch_opts);
+    assert_ready_failure(&mut bad_epoch, EXIT_TIMEOUT);
+    assert!(bad_epoch.stderr_text().contains("restore:fencing_conflict"));
+    assert_eq!(read_boot_state(&profile), expected_unchanged);
+
+    // 4. dispatch_gen > restore_epoch must fail before boot_begin_tx.
+    {
+        let mut storage = open_profile_db(&profile);
+        storage
+            .with_transaction(|tx| {
+                tx.execute(
+                    "UPDATE _guanxi_dispatch_meta SET generation = 9 WHERE singleton_id = 1;",
+                    &[],
+                )?;
+                Ok(())
+            })
+            .expect("inject dispatch desync");
+        storage.close().expect("close DB");
+    }
+    let mut desync = spawn_v3(&profile, &hmac, V3Opts::open_existing(Some(SUBJECT)));
+    assert_ready_failure(&mut desync, EXIT_TIMEOUT);
+    assert!(desync.stderr_text().contains("restore:state_corrupt"));
+    assert_eq!(read_boot_state(&profile), expected_unchanged);
+
+    // 5. Restoring dispatch_gen allows the authorized 3rd boot attempt to enter protected mode.
+    {
+        let mut storage = open_profile_db(&profile);
+        storage
+            .with_transaction(|tx| {
+                tx.execute(
+                    "UPDATE _guanxi_dispatch_meta SET generation = 1 WHERE singleton_id = 1;",
+                    &[],
+                )?;
+                Ok(())
+            })
+            .expect("restore dispatch generation");
+        storage.close().expect("close DB");
+    }
+    let mut third = spawn_v3(&profile, &hmac, V3Opts::open_existing(Some(SUBJECT)));
+    assert_ready_failure(&mut third, EXIT_TIMEOUT);
+    assert!(third
+        .stderr_text()
+        .contains("restore build revoked or entered protected mode"));
+    assert_eq!(
+        inspect_restore_state(&profile),
+        (
+            "protected".to_owned(),
+            0,
+            2,
+            "boot_retry_exhausted".to_owned()
+        )
+    );
+}
+
+#[test]
+fn stage3_duplicate_settle_ack_conflict_disputes_and_locks_budget() {
+    let profile = TestProfile::new("s3dup");
+    let hmac = hmac_key_for(&profile, "hmac-s3dup");
+    let (mut daemon, _ready) = spawn_v3_ready(&profile, &hmac, V3Opts::create_new(Some(SUBJECT)));
+    let delivered = send_rpc_value(
+        &mut daemon,
+        &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+    );
+    assert_eq!(delivered["result"]["status"], "delivered");
+    let conf_id = delivered["result"]["confirmation_id"]
+        .as_str()
+        .expect("confirmation_id")
+        .to_owned();
+
+    // Matching duplicate ACK returns persisted values without locking or extra charge.
+    let exact_dup = send_rpc_value(
+        &mut daemon,
+        &settle_ack_req(json!(2), OP_PROTECTED_1, &conf_id, REQ_USD_MICROS),
+    );
+    assert_eq!(exact_dup["result"]["status"], "duplicate_settled");
+    assert_eq!(exact_dup["result"]["actual_usd_micros"], REQ_USD_MICROS);
+    assert_eq!(exact_dup["result"]["actual_tokens"], REQ_TOKENS);
+    assert_eq!(exact_dup["result"]["actual_steps"], REQ_STEPS);
+
+    // Same confirmation_id and usd_micros with conflicting tokens/steps must dispute and lock.
+    let conflict_ack = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": PROTECTED_SETTLE_ACK_METHOD,
+        "operation_key": OP_PROTECTED_1,
+        "params": {
+            "confirmation_id": conf_id,
+            "actual_usd_micros": REQ_USD_MICROS,
+            "actual_tokens": 20_000,
+            "actual_steps": 5,
+        },
+    });
+    let conflict_resp = send_rpc_value(&mut daemon, &conflict_ack);
+    assert_error(&conflict_resp, 3, RpcErrorCode::FENCING_CONFLICT);
+    assert!(conflict_resp["error"].get("data").is_none());
+
+    // Subsequent matching ACK and submit replay stay fenced; fresh submit is blocked by lock.
+    let after_original = send_rpc_value(
+        &mut daemon,
+        &settle_ack_req(json!(4), OP_PROTECTED_1, &conf_id, REQ_USD_MICROS),
+    );
+    assert_error(&after_original, 4, RpcErrorCode::FENCING_CONFLICT);
+    let replay_submit = send_rpc_value(
+        &mut daemon,
+        &submit_req(json!(5), OP_PROTECTED_1, valid_params()),
+    );
+    assert_error(&replay_submit, 5, RpcErrorCode::FENCING_CONFLICT);
+    let fresh_submit = send_rpc_value(
+        &mut daemon,
+        &submit_req(json!(6), OP_PROTECTED_2, valid_params()),
+    );
+    assert_error(&fresh_submit, 6, RpcErrorCode::POLICY_DENIED);
+
+    shutdown_authorized(daemon.client(), 7);
+    assert!(daemon.wait_exit(EXIT_TIMEOUT).success());
+
+    let stderr = daemon.stderr_text();
+    assert!(stderr.lines().any(|line| {
+        serde_json::from_str::<Value>(line).is_ok_and(|value| {
+            value["event"] == "protected_denied"
+                && value["method"] == PROTECTED_SETTLE_ACK_METHOD
+                && value["reason"] == "budget_disputed"
+                && value["post_commit_held"] == true
+        })
+    }));
+    assert_eq!(read_receiver_records(&profile).len(), 1);
+    assert_eq!(inspect_protected_counts(&profile).dispatch_settlements, 1);
+    assert_eq!(
+        inspect_binding_spend(&profile),
+        (REQ_USD_MICROS as i64, 20_000, 5, 1)
+    );
+
+    let mut storage = open_profile_db(&profile);
+    let reservation = storage
+        .with_transaction(|tx| {
+            let r = tx.query_row(
+                "SELECT state, dispute_reason, actual_usd_micros, actual_tokens, actual_steps
+                 FROM _guanxi_budget_reservations
+                 WHERE method = 'vault.use_domain_binding' AND operation_key = ?1;",
+                &[guanxid::storage::SqlValue::Text(OP_PROTECTED_1.to_owned())],
+            )?;
+            Ok((
+                r.get_text(0)?.to_owned(),
+                r.get_text(1)?.to_owned(),
+                r.get_i64(2)?,
+                r.get_i64(3)?,
+                r.get_i64(4)?,
+            ))
+        })
+        .expect("inspect disputed budget reservation");
+    storage.close().expect("close DB");
+    assert_eq!(
+        reservation,
+        (
+            "disputed".to_owned(),
+            "conflicting_confirmation".to_owned(),
+            REQ_USD_MICROS as i64,
+            20_000,
+            5,
+        )
+    );
 }

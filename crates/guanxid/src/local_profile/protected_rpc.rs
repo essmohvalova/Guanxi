@@ -1,15 +1,13 @@
 //! Opt-in Stage 3 (`#109`) protected local test profile (`bootstrap v3`).
 //!
-//! Wires real `#103` (`storage::trust`), `#104` (`storage::grants`), `#105` (`storage::budgets`),
-//! `#106` (`storage::finalgate`), and `#108` (`storage::restore`) inside `--local-test-profile`
-//! using one fixed synthetic HTTPS origin (`https://local-test.example`, zero network), a
-//! separate synthetic HMAC key, and a local controlled receiver (`<profile_dir>/receiver.jsonl`).
+//! Wires real `#102` (`storage::atomic`), `#103` (`storage::trust`), `#104` (`storage::grants`),
+//! `#105` (`storage::budgets`), `#106` (`storage::finalgate`), `#107` (`storage::dispatch`), and
+//! `#108` (`storage::restore` + `epoch_link::EpochCheckedDispatchGuard`) on one `ProfileWriter`
+//! inside `--local-test-profile`, using one fixed synthetic HTTPS origin
+//! (`https://local-test.example`, zero network), a separate synthetic HMAC key, and a local
+//! controlled receiver (`<profile_dir>/receiver.jsonl`).
 //!
-//! Explicitly does **not** add a second `DispatchGuard` or settlement path: until `#107` is
-//! connected to `finalgate` and `epochlink`, admitted operations remain durably in
-//! `ReservationState::PossibleSend` (`settlement_status = "pending_dispatch_integration_107"`),
-//! and any retry with the same `operation_key` is refused with `AlreadyMarkedReconciliationRequired`
-//! and zero second receiver effects or reservations.
+//! Does **not** touch `v1`, `v2`, CLI flags, `guanxi-contract`, or `--mock` Gate 1.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -22,7 +20,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use guanxi_contract::policy::{
     ActionClass, BudgetEnvelope, EgressZone, PolicyEffect, TaintLevel, TrustLevel,
 };
-use guanxi_contract::rpc::{RpcErrorCode, RpcId, RpcRequestId, JSONRPC_VERSION, MAX_FRAME_BYTES};
+use guanxi_contract::rpc::{
+    canonicalize_replay_request_payload, RpcErrorCode, RpcId, RpcRequestId, JSONRPC_VERSION,
+    MAX_FRAME_BYTES, OPERATION_GET_RECEIPT_METHOD,
+};
 use guanxi_contract::vault_ipc::{DataSensitivityClass, DomainTrustBinding, PeerTrustScope};
 use guanxi_contract::{is_clean_identifier, is_js_safe_u64, parse_json_unique, CONTRACT_VERSION};
 use serde::Serialize;
@@ -31,45 +32,51 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::authorization::{
     sha256_bytes, stage_and_validate, standard_policy_bundle_candidate,
     standard_trusted_policy_config, strictest_taint, to_lower_hex, CedarAuthorizer,
-    InMemoryAuditSink, OwnerContext, PolicyClock, PolicyStore, RevocationTarget, SecretKey,
-    SystemPolicyClock,
+    DecisionPolicyEvaluator, InMemoryAuditSink, OwnerContext, PolicyClock, PolicyStore,
+    RevocationTarget, SecretKey, SystemPolicyClock,
 };
-use crate::rpc::{encode_error_frame, BoundedVecWriter};
+use crate::rpc::{encode_error_frame, ok_result_byte_budget, BoundedVecWriter};
 use crate::storage::atomic::{
-    migrate as migrate_atomic, set_authority_tx, verify_migrated_for_local_test, AtomicLimits,
-    TrustedContext,
+    migrate as migrate_atomic, prepare_append_journal_frame, prepare_create_task_frame,
+    prepare_get_handoff_frame, set_authority_tx, verify_migrated_for_local_test, AtomicError,
+    AtomicLimits, TrustedContext, ATOMIC_METHOD_APPEND_JOURNAL, ATOMIC_METHOD_CREATE,
+    ATOMIC_METHOD_GET_HANDOFF,
 };
-use crate::storage::budgets::{self, TrustedSource, TrustedTariff};
+use crate::storage::budgets::{self, BudgetUsage, TrustedSource, TrustedTariff};
+use crate::storage::dispatch::{self, AttemptView};
 use crate::storage::finalgate::{
-    capture_preflight_snapshot, ControlledExecutor, DispatchTargetKind, ExecutorOutcome,
-    ExpectedOperationFacts, FinalAdmissionOutcome, FinalAdmissionRequest, FinalAdmissionService,
-    FinalDenyCode, PreparedExecutorRequest, TrustedChannelFacts, VerifiedDispatchAction,
+    DispatchTargetKind, ExpectedOperationFacts, FinalAdmissionRequest, FinalDenyCode,
+    PreparedExecutorRequest, TrustedChannelFacts,
 };
 use crate::storage::grants::{
     self, GrantConstraints, PolicyBinding, RevocationKind, RevokeGrantRequest, RootGrantRequest,
     TrustedActorBinding, TrustedAuthority,
 };
 use crate::storage::restore::{
-    self, ArtifactPart, BuildEnvelope, BuildKind, BuildManifest, DependencyVersion, PreparedBuild,
-    RestoreMode, TrustedBuildPin, TrustedChannel as RestoreChannel, TrustedRecoveryAuthority,
+    self, ArtifactPart, BuildEnvelope, BuildKind, BuildManifest, DependencyVersion,
+    ExpectedGeneration, PreparedBuild, RestoreMode, TrustedBuildPin,
+    TrustedChannel as RestoreChannel, TrustedRecoveryAuthority,
 };
 use crate::storage::trust::{
     self, DestinationTrustHmacKey, DestinationTrustHmacKeyResolver, GrantDomainTrustBindingRequest,
     IndependentTrustFreshness, L4GrantConsent, TrustAccessContext, TrustCommandEnvelope,
     TrustFreshness, TRUST_METHOD_GRANT, TRUST_METHOD_LIST, TRUST_METHOD_REVOKE, TRUST_METHOD_USE,
 };
-use crate::storage::{
-    AdmissionGate, OpenMode, OperationKey, ProfileId, ProfileStorage, SqlValue, StorageError,
-    StorageTx, WriterConfig,
-};
+use crate::storage::{OpenMode, OperationKey, ProfileId, ProfileStorage, SqlValue, StorageError};
 
 use super::imp::{
-    fail, fixed_synthetic_envelope, is_forbidden_context_key, LocalPolicy, ProfileResult,
-    LOCAL_TEST_POLICY_VERSION, POLICY_ISSUER, POLICY_KEY_ID, PROFILE_ID_PREFIX,
+    build_evaluator_with_facts, fail, fixed_synthetic_envelope, is_forbidden_context_key,
+    now_unix_ms, LocalPolicy, ProfileResult, LOCAL_TEST_POLICY_VERSION, POLICY_ISSUER,
+    POLICY_KEY_ID, PROFILE_ID_PREFIX,
+};
+use super::protected_dispatch::{
+    parse_get_receipt, protected_method_is_supported, ProtectedDispatchService, ReceiverDelivery,
+    SettleOutcomeKind, SubmitInput, SubmitOutcomeKind,
 };
 
-/// Internal test-only RPC method accepted strictly under `bootstrap v3`.
+/// Internal test-only RPC methods accepted strictly under `bootstrap v3`.
 pub(super) const PROTECTED_SUBMIT_METHOD: &str = "local_test.protected.submit";
+pub(super) const PROTECTED_SETTLE_ACK_METHOD: &str = "local_test.protected.settle_ack";
 
 const FLAG_PROTECTED_ENABLE: u8 = 0x01;
 const FLAG_REVOKE_BINDING: u8 = 0x02;
@@ -86,6 +93,10 @@ const ALLOWED_FLAGS_MASK: u8 = FLAG_PROTECTED_ENABLE
 
 const FAULT_NONE: u8 = 0;
 const FAULT_EXIT_AFTER_DISPATCH_WRITE: u8 = 1;
+const FAULT_LOSE_ACK_AFTER_WRITE: u8 = 2;
+const FAULT_EXIT_AFTER_COMMIT_BEFORE_FIRST_BYTE: u8 = 3;
+const FAULT_EXIT_AFTER_SETTLE_BEFORE_REPLY: u8 = 4;
+const FAULT_EXIT_AFTER_TASK_COMMIT_BEFORE_REPLY: u8 = 5;
 const BOOTSTRAP_V3_TAIL_LEN: usize = 32 + 5;
 
 const PROTECTED_META_TABLE: &str = "local_test_protected_meta";
@@ -141,6 +152,10 @@ const REQUIRED_PROTECTED_TABLES: &[&str] = &[
     "_guanxi_budget_reservation_accounts",
     "restore_meta",
     "restore_boot",
+    "_guanxi_dispatch_meta",
+    "dispatch_events",
+    "dispatch_attempts",
+    "dispatch_settlements",
 ];
 
 const ALLOWED_PARAMS_KEYS: &[&str] = &[
@@ -157,11 +172,15 @@ const ALLOWED_PARAMS_KEYS: &[&str] = &[
     "peer_scope",
 ];
 
+const ALLOWED_SETTLE_ACK_KEYS: &[&str] = &[
+    "confirmation_id",
+    "actual_usd_micros",
+    "actual_tokens",
+    "actual_steps",
+];
+
 /// Unforgeable internal proof allowing [`L4GrantConsent::for_local_test_profile`] only for the
 /// single fixed synthetic binding created by `--local-test-profile` (`bootstrap v3`).
-///
-/// Fields and constructor are strictly private to this module; neither IPC clients nor other
-/// crate modules can forge arbitrary L4 consent.
 pub(crate) struct LocalTestConsentProof {
     owner_id: String,
     profile_id: String,
@@ -227,7 +246,7 @@ pub(super) struct ProtectedBootstrapOptions {
     cedar_fault: bool,
     revoke_build: bool,
     stale_binding_anchor: bool,
-    exit_after_dispatch_write: bool,
+    fault_code: u8,
     expected_restore_epoch: u64,
     anchor_binding_version: u64,
     anchor_row_seq: u64,
@@ -236,6 +255,8 @@ pub(super) struct ProtectedBootstrapOptions {
 pub(super) struct ProtectedReadyInfo {
     pub(super) restore_generation_epoch: u64,
     pub(super) restore_mode: &'static str,
+    pub(super) dispatch_generation: u64,
+    pub(super) recovered_events: u32,
 }
 
 pub(super) fn parse_bootstrap_v3_tail(
@@ -268,11 +289,17 @@ pub(super) fn parse_bootstrap_v3_tail(
         return Err("bootstrap v3 requires protected opt-in flag");
     }
     let fault_code = tail[33];
-    let exit_after_dispatch_write = match fault_code {
-        FAULT_NONE => false,
-        FAULT_EXIT_AFTER_DISPATCH_WRITE => true,
-        _ => return Err("invalid bootstrap v3 fault code"),
-    };
+    if !matches!(
+        fault_code,
+        FAULT_NONE
+            | FAULT_EXIT_AFTER_DISPATCH_WRITE
+            | FAULT_LOSE_ACK_AFTER_WRITE
+            | FAULT_EXIT_AFTER_COMMIT_BEFORE_FIRST_BYTE
+            | FAULT_EXIT_AFTER_SETTLE_BEFORE_REPLY
+            | FAULT_EXIT_AFTER_TASK_COMMIT_BEFORE_REPLY
+    ) {
+        return Err("invalid bootstrap v3 fault code");
+    }
     let expected_restore_epoch = u64::from(tail[34]);
     if expected_restore_epoch == 0 {
         return Err("bootstrap v3 expected restore epoch must be >= 1");
@@ -307,7 +334,7 @@ pub(super) fn parse_bootstrap_v3_tail(
         cedar_fault: (flags & FLAG_CEDAR_FAULT) != 0,
         revoke_build: (flags & FLAG_REVOKE_BUILD) != 0,
         stale_binding_anchor: (flags & FLAG_STALE_BINDING_ANCHOR) != 0,
-        exit_after_dispatch_write,
+        fault_code,
         expected_restore_epoch,
         anchor_binding_version: if anchor_binding_version == 0 {
             1
@@ -347,6 +374,7 @@ struct LocalFileReceiver {
     path: PathBuf,
     dir: PathBuf,
     exit_after_write: bool,
+    lose_ack_after_write: bool,
 }
 
 #[derive(Serialize)]
@@ -369,29 +397,36 @@ struct ReceiverRecord<'a> {
     confirmation_id: &'a str,
 }
 
-impl ControlledExecutor for LocalFileReceiver {
-    fn dispatch(&self, action: VerifiedDispatchAction) -> ExecutorOutcome {
-        let confirmation_id = format!("local-rx-{}", &action.action_sha256[..16]);
+impl LocalFileReceiver {
+    fn deliver(
+        &self,
+        view: &AttemptView<'_>,
+        request: &FinalAdmissionRequest,
+        binding_version: u64,
+        revocation_epoch: u64,
+    ) -> ReceiverDelivery {
+        let action_hex = to_lower_hex(&view.action_sha256);
+        let confirmation_id = format!("local-rx-{}", &action_hex[..16]);
         let record = ReceiverRecord {
-            operation_key: action.operation_key.as_str(),
-            origin: &action.origin,
-            method: &action.method,
-            path: &action.path,
-            intent: &action.operation_intent,
-            body_sha256: &action.body_sha256,
-            grant_id: &action.grant_id,
-            grant_version: action.grant_version,
-            binding_id: &action.binding_id,
-            binding_version: action.binding_version,
-            usd_micros: action.request_budget.max_usd_micros,
-            tokens: action.request_budget.max_tokens,
-            steps: action.request_budget.max_steps,
-            policy_generation: action.policy.generation,
-            revocation_epoch: action.revocation_epoch,
+            operation_key: request.operation_key.as_str(),
+            origin: &request.prepared.origin,
+            method: &request.prepared.method,
+            path: &request.prepared.path,
+            intent: &request.prepared.operation_intent,
+            body_sha256: &request.prepared.body_sha256,
+            grant_id: &request.grant_id,
+            grant_version: request.expected_grant_version,
+            binding_id: &request.binding_id,
+            binding_version,
+            usd_micros: request.request_budget.max_usd_micros,
+            tokens: request.request_budget.max_tokens,
+            steps: request.request_budget.max_steps,
+            policy_generation: request.expected_policy.generation,
+            revocation_epoch,
             confirmation_id: &confirmation_id,
         };
         let Ok(mut line) = serde_json::to_vec(&record) else {
-            return ExecutorOutcome::ResponseLost;
+            return ReceiverDelivery::ResponseLost;
         };
         line.push(b'\n');
 
@@ -402,10 +437,10 @@ impl ControlledExecutor for LocalFileReceiver {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&self.path);
         let Ok(mut file) = open_res else {
-            return ExecutorOutcome::ResponseLost;
+            return ReceiverDelivery::ResponseLost;
         };
         let Ok(meta) = file.metadata() else {
-            return ExecutorOutcome::ResponseLost;
+            return ReceiverDelivery::ResponseLost;
         };
         // SAFETY: `geteuid()` takes no pointers and cannot fail.
         let euid = unsafe { libc::geteuid() };
@@ -414,10 +449,10 @@ impl ControlledExecutor for LocalFileReceiver {
             || meta.uid() != euid
             || (meta.mode() & 0o077) != 0
         {
-            return ExecutorOutcome::ResponseLost;
+            return ReceiverDelivery::ResponseLost;
         }
         if file.write_all(&line).is_err() || file.sync_all().is_err() {
-            return ExecutorOutcome::ResponseLost;
+            return ReceiverDelivery::ResponseLost;
         }
         if let Ok(dir_file) = File::open(&self.dir) {
             let _ = dir_file.sync_all();
@@ -425,13 +460,16 @@ impl ControlledExecutor for LocalFileReceiver {
         if self.exit_after_write {
             std::process::exit(86);
         }
-        ExecutorOutcome::Delivered {
+        if self.lose_ack_after_write {
+            return ReceiverDelivery::ResponseLost;
+        }
+        ReceiverDelivery::Delivered {
             confirmation_id,
-            actual_usage: crate::storage::budgets::BudgetUsage {
-                usd_micros: action.request_budget.max_usd_micros,
-                tokens: action.request_budget.max_tokens,
+            actual_usage: BudgetUsage {
+                usd_micros: request.request_budget.max_usd_micros,
+                tokens: request.request_budget.max_tokens,
                 wall_time_ms: 100,
-                steps: u64::from(action.request_budget.max_steps),
+                steps: u64::from(request.request_budget.max_steps),
             },
         }
     }
@@ -444,14 +482,19 @@ struct ProtectedMeta {
 }
 
 pub(super) struct ProtectedSession {
-    service: Option<FinalAdmissionService>,
+    service: Option<ProtectedDispatchService>,
     closed_storage: Option<ProfileStorage>,
     channel: Option<TrustedChannelFacts>,
+    evaluator: Option<DecisionPolicyEvaluator>,
     policy_store: Arc<PolicyStore>,
     policy_binding: PolicyBinding,
     fixture_t0_ms: u64,
+    restore_generation_epoch: u64,
     anchor_binding_version: u64,
     anchor_row_seq: u64,
+    exit_after_commit_before_first_byte: bool,
+    exit_after_settle_before_reply: bool,
+    exit_after_task_commit_before_reply: bool,
     receiver: LocalFileReceiver,
 }
 
@@ -665,7 +708,7 @@ fn build_protected_policy(
         peer_id: None,
         is_owner_local: true,
     };
-    let sanity = super::imp::build_evaluator_with_facts(
+    let sanity = build_evaluator_with_facts(
         Arc::clone(&authorizer),
         &sanity_owner,
         Arc::new(SanityFactsProvider),
@@ -711,7 +754,7 @@ impl crate::authorization::ActionFactsProvider for SanityFactsProvider {
     }
 }
 
-fn verify_required_tables(tx: &StorageTx<'_>) -> Result<(), StorageError> {
+fn verify_required_tables(tx: &crate::storage::StorageTx<'_>) -> Result<(), StorageError> {
     for table in REQUIRED_PROTECTED_TABLES {
         let row = tx.query_row(
             "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = ?1;",
@@ -727,7 +770,7 @@ fn verify_required_tables(tx: &StorageTx<'_>) -> Result<(), StorageError> {
 }
 
 fn write_protected_meta(
-    tx: &mut StorageTx<'_>,
+    tx: &mut crate::storage::StorageTx<'_>,
     owner_id: &str,
     profile_id: &ProfileId,
     fixture_t0_ms: u64,
@@ -774,7 +817,7 @@ fn write_protected_meta(
 }
 
 fn read_protected_meta(
-    tx: &StorageTx<'_>,
+    tx: &crate::storage::StorageTx<'_>,
     expected_profile_id: &ProfileId,
 ) -> Result<ProtectedMeta, StorageError> {
     let select_sql = format!(
@@ -824,8 +867,28 @@ fn current_unix_u64_ms() -> ProfileResult<u64> {
     Ok(ms)
 }
 
+fn build_task_evaluator(
+    local_policy: &LocalPolicy,
+    owner_id: &str,
+    profile_id: &ProfileId,
+) -> DecisionPolicyEvaluator {
+    let owner = OwnerContext {
+        user_id: owner_id.to_owned(),
+        profile_id: profile_id.as_str().to_owned(),
+        project_id: Some(super::imp::SYNTHETIC_PROJECT_ID.to_owned()),
+        membership_revision: 1,
+        peer_id: None,
+        is_owner_local: true,
+    };
+    build_evaluator_with_facts(
+        Arc::clone(&local_policy.authorizer),
+        &owner,
+        Arc::new(SanityFactsProvider),
+    )
+}
+
 fn apply_post_start_options(
-    service: &FinalAdmissionService,
+    service: &ProtectedDispatchService,
     policy_store: &PolicyStore,
     policy_binding: &PolicyBinding,
     owner: &OwnerContext,
@@ -842,7 +905,7 @@ fn apply_post_start_options(
                 let op_key = OperationKey::new(PROTECTED_REVOKE_BINDING_OP_KEY)
                     .map_err(|err| fail(format!("invalid revoke op key: {err}")))?;
                 service
-                    .submit_control_revoke_binding(
+                    .revoke_binding(
                         trust_ctx,
                         owner.clone(),
                         op_key,
@@ -858,7 +921,7 @@ fn apply_post_start_options(
         let authority = TrustedAuthority::bind(profile_id.as_str())
             .map_err(|err| fail(format!("invalid grant authority: {err}")))?;
         service
-            .submit_control_revoke_grant(
+            .revoke_grant(
                 authority,
                 RevokeGrantRequest {
                     grant_id: PROTECTED_ROOT_GRANT_ID.to_owned(),
@@ -892,8 +955,15 @@ impl ProtectedSession {
         let receiver = LocalFileReceiver {
             path: profile_dir.join(RECEIVER_FILE_NAME),
             dir: profile_dir.to_path_buf(),
-            exit_after_write: options.exit_after_dispatch_write,
+            exit_after_write: options.fault_code == FAULT_EXIT_AFTER_DISPATCH_WRITE,
+            lose_ack_after_write: options.fault_code == FAULT_LOSE_ACK_AFTER_WRITE,
         };
+        let exit_after_commit_before_first_byte =
+            options.fault_code == FAULT_EXIT_AFTER_COMMIT_BEFORE_FIRST_BYTE;
+        let exit_after_settle_before_reply =
+            options.fault_code == FAULT_EXIT_AFTER_SETTLE_BEFORE_REPLY;
+        let exit_after_task_commit_before_reply =
+            options.fault_code == FAULT_EXIT_AFTER_TASK_COMMIT_BEFORE_REPLY;
         let hmac_resolver = Arc::new(FixedHmacResolver {
             key: Zeroizing::new(*options.hmac_key),
             expected_profile: profile_id.clone(),
@@ -961,7 +1031,7 @@ impl ProtectedSession {
                         can_delegate: false,
                     },
                 };
-                let restore_epoch = storage
+                let (restore_epoch, dispatch_generation) = storage
                     .with_transaction(|tx| {
                         write_protected_meta(
                             tx,
@@ -973,11 +1043,15 @@ impl ProtectedSession {
                         trust::migrate_domain_trust_bindings(tx)?;
                         grants::ensure_grant_schema(tx)?;
                         budgets::ensure_budget_schema(tx, profile_id.as_str())?;
+                        dispatch::migrate_dispatch_tx(tx)?;
                         for method in [
                             TRUST_METHOD_GRANT,
                             TRUST_METHOD_REVOKE,
                             TRUST_METHOD_LIST,
                             TRUST_METHOD_USE,
+                            ATOMIC_METHOD_CREATE,
+                            ATOMIC_METHOD_APPEND_JOURNAL,
+                            ATOMIC_METHOD_GET_HANDOFF,
                         ] {
                             set_authority_tx(tx, owner_id, profile_id, method, 1, false)?;
                         }
@@ -1019,6 +1093,22 @@ impl ProtectedSession {
                             PROTECTED_GENERATION_ID,
                             options.expected_restore_epoch,
                         )?;
+                        restore::sync_dispatch_generation_if_present_tx(
+                            tx,
+                            &trust_ctx,
+                            fixture_t0_ms,
+                        )?;
+                        let verified_epoch = restore::verify_admission_epoch_tx(
+                            tx,
+                            &trust_ctx,
+                            Some(ExpectedGeneration {
+                                generation_id: PROTECTED_GENERATION_ID,
+                                generation_epoch: rstate.generation_epoch,
+                            }),
+                        )?
+                        .ok_or_else(|| {
+                            StorageError::TransactionFailed("restore:not_initialized".to_owned())
+                        })?;
                         let trust_env = TrustCommandEnvelope {
                             ctx: &trust_ctx,
                             owner: &channel.owner,
@@ -1052,7 +1142,7 @@ impl ProtectedSession {
                             &policy_binding,
                             fixture_t0_ms,
                         )?;
-                        Ok(rstate.generation_epoch)
+                        Ok((rstate.generation_epoch, verified_epoch))
                     })
                     .map_err(|err| {
                         fail(format!("failed to initialize protected profile: {err}"))
@@ -1061,16 +1151,23 @@ impl ProtectedSession {
                 storage
                     .verify_integrity()
                     .map_err(|err| fail(format!("protected profile integrity failed: {err}")))?;
-                let service = FinalAdmissionService::new(
+                let service = ProtectedDispatchService::new(
                     storage,
-                    AdmissionGate::new(),
-                    WriterConfig::default(),
                     Arc::clone(&policy_store),
                     Arc::new(InMemoryAuditSink::default()),
                     hmac_resolver,
                     Arc::new(SystemPolicyClock),
                 )
-                .map_err(|err| fail(format!("failed to start final admission service: {err}")))?;
+                .map_err(|err| {
+                    fail(format!("failed to start protected dispatch service: {err}"))
+                })?;
+                let recovered_events = match service.recover(trust_ctx, fixture_t0_ms) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        let _ = service.shutdown_drain();
+                        return Err(fail(format!("failed to recover dispatch state: {err}")));
+                    }
+                };
                 if let Err(err) = apply_post_start_options(
                     &service,
                     &policy_store,
@@ -1083,20 +1180,28 @@ impl ProtectedSession {
                     let _ = service.shutdown_drain();
                     return Err(err);
                 }
+                let evaluator = build_task_evaluator(&local_policy, owner_id, profile_id);
                 let ready_info = ProtectedReadyInfo {
                     restore_generation_epoch: restore_epoch,
                     restore_mode: RestoreMode::SafeMode.as_str(),
+                    dispatch_generation,
+                    recovered_events,
                 };
                 Ok((
                     Self {
                         service: Some(service),
                         closed_storage: None,
                         channel: Some(channel),
+                        evaluator: Some(evaluator),
                         policy_store,
                         policy_binding,
                         fixture_t0_ms,
+                        restore_generation_epoch: restore_epoch,
                         anchor_binding_version,
                         anchor_row_seq,
+                        exit_after_commit_before_first_byte,
+                        exit_after_settle_before_reply,
+                        exit_after_task_commit_before_reply,
                         receiver,
                     },
                     local_policy,
@@ -1135,32 +1240,22 @@ impl ProtectedSession {
                 let channel = build_channel(owner_id, profile_id);
                 let restore_channel = RestoreChannel::new(profile_id.clone(), owner_id)
                     .map_err(|err| fail(format!("invalid restore channel: {err}")))?;
-                // Before calling `boot_begin_tx` (which durably marks `boot_phase = 'started'`
-                // and consumes retry budget), run read-only caller/epoch/HMAC checks when the
-                // profile is already in a confirmed, valid `#108` state so rejected `OpenExisting`
-                // calls cannot lock out a healthy profile. If `load_confirmed_tx` fails (e.g.
-                // `revoked_build`, protected mode, corrupt artifacts, or an unconfirmed boot
-                // attempt), fall through so `boot_begin_tx` commits the fail-closed transition.
+                let now_ms = current_unix_u64_ms()?;
+
+                if subject.is_none()
+                    && (options.revoke_binding || options.revoke_grant || options.cedar_fault)
+                {
+                    let _ = storage.close();
+                    return Err(fail("protected revocation flags require confirmed subject"));
+                }
+
+                // Read-only preflight before `boot_begin_tx` prevents rejected opens from burning
+                // retry budget on a healthy or recoverable `#108` profile.
                 let mut preflight_rejection = None;
                 let preflight = storage.with_transaction(|tx| {
-                    if restore::load_confirmed_tx(
-                        tx,
-                        &restore_channel,
-                        profile_dir,
-                        &recovery_authority,
-                    )
-                    .is_err()
-                    {
+                    let rstate = restore::state_tx(tx, &restore_channel)?;
+                    if rstate.mode == RestoreMode::Protected {
                         return Ok(());
-                    }
-                    if subject.is_none()
-                        && (options.revoke_binding || options.revoke_grant || options.cedar_fault)
-                    {
-                        preflight_rejection =
-                            Some(fail("protected revocation flags require confirmed subject"));
-                        return Err(StorageError::TransactionFailed(
-                            "preflight_rejected".to_owned(),
-                        ));
                     }
                     let hmac_key = match hmac_resolver.resolve_hmac_key(profile_id) {
                         Ok(key) => key,
@@ -1180,12 +1275,47 @@ impl ProtectedSession {
                             ));
                         }
                     };
-                    if let Err(err) = restore::check_epoch_tx(
-                        tx,
-                        &restore_channel,
-                        PROTECTED_GENERATION_ID,
-                        options.expected_restore_epoch,
-                    ) {
+                    if let Err(err) = dispatch::inspect_events_tx(tx, &trust_ctx, 1) {
+                        preflight_rejection = Some(fail(format!(
+                            "protected dispatch schema check failed: {err}"
+                        )));
+                        return Err(err);
+                    }
+                    if options.expected_restore_epoch != rstate.generation_epoch
+                        || rstate.active_generation_id != PROTECTED_GENERATION_ID
+                    {
+                        let err =
+                            StorageError::TransactionFailed("restore:fencing_conflict".to_owned());
+                        preflight_rejection =
+                            Some(fail(format!("failed to verify protected profile: {err}")));
+                        return Err(err);
+                    }
+                    let dispatch_gen_raw = tx
+                        .query_row(
+                            "SELECT generation FROM _guanxi_dispatch_meta WHERE singleton_id = 1;",
+                            &[],
+                        )?
+                        .get_i64(0)?;
+                    let dispatch_gen = match u64::try_from(dispatch_gen_raw) {
+                        Ok(g) if g >= 1 => g,
+                        _ => {
+                            let err =
+                                StorageError::TransactionFailed("restore:state_corrupt".to_owned());
+                            preflight_rejection =
+                                Some(fail(format!("failed to verify protected profile: {err}")));
+                            return Err(err);
+                        }
+                    };
+                    if dispatch_gen > rstate.generation_epoch
+                        || (subject.is_none() && dispatch_gen != rstate.generation_epoch)
+                    {
+                        let err = StorageError::TransactionFailed(
+                            if dispatch_gen > rstate.generation_epoch {
+                                "restore:state_corrupt".to_owned()
+                            } else {
+                                "restore:fencing_conflict".to_owned()
+                            },
+                        );
                         preflight_rejection =
                             Some(fail(format!("failed to verify protected profile: {err}")));
                         return Err(err);
@@ -1212,9 +1342,9 @@ impl ProtectedSession {
                     let _ = storage.close();
                     return Err(fail(format!("failed to verify protected profile: {err}")));
                 }
-                // Commit `boot_begin_tx` in its own transaction as required by `#108` so
-                // fail-closed transitions (e.g. `revoked_build` -> `Protected`, bumped epoch)
-                // remain durable even when startup refuses before `ready`.
+
+                // Commit `boot_begin_tx` in its own transaction so fail-closed transitions remain
+                // durable even if startup fails before readiness.
                 let decision = storage
                     .with_transaction(|tx| {
                         restore::boot_begin_tx(
@@ -1240,7 +1370,7 @@ impl ProtectedSession {
                     .map_err(|err| fail(format!("hmac key unavailable: {err}")))?;
                 let trust_ctx = TrustedContext::new(owner_id, profile_id.clone(), 1)
                     .map_err(|err| fail(format!("invalid trust context: {err}")))?;
-                let (restore_epoch, stored_binding_state) = storage
+                let (restore_epoch, dispatch_generation, stored_binding_state) = storage
                     .with_transaction(|tx| {
                         let rstate = restore::confirm_boot_tx(
                             tx,
@@ -1257,6 +1387,23 @@ impl ProtectedSession {
                             PROTECTED_GENERATION_ID,
                             options.expected_restore_epoch,
                         )?;
+                        dispatch::inspect_events_tx(tx, &trust_ctx, 1)?;
+                        if subject.is_some() {
+                            restore::sync_dispatch_generation_if_present_tx(
+                                tx, &trust_ctx, now_ms,
+                            )?;
+                        }
+                        let verified_epoch = restore::verify_admission_epoch_tx(
+                            tx,
+                            &trust_ctx,
+                            Some(ExpectedGeneration {
+                                generation_id: PROTECTED_GENERATION_ID,
+                                generation_epoch: rstate.generation_epoch,
+                            }),
+                        )?
+                        .ok_or_else(|| {
+                            StorageError::TransactionFailed("restore:not_initialized".to_owned())
+                        })?;
                         let access = TrustAccessContext {
                             ctx: &trust_ctx,
                             owner: &channel.owner,
@@ -1270,6 +1417,7 @@ impl ProtectedSession {
                         )?;
                         Ok((
                             rstate.generation_epoch,
+                            verified_epoch,
                             (stored.version, stored.binding.revoked),
                         ))
                     })
@@ -1282,33 +1430,47 @@ impl ProtectedSession {
                     let ready_info = ProtectedReadyInfo {
                         restore_generation_epoch: restore_epoch,
                         restore_mode: RestoreMode::SafeMode.as_str(),
+                        dispatch_generation,
+                        recovered_events: 0,
                     };
                     return Ok((
                         Self {
                             service: None,
                             closed_storage: Some(storage),
                             channel: None,
+                            evaluator: None,
                             policy_store,
                             policy_binding,
                             fixture_t0_ms: meta.fixture_t0_ms,
+                            restore_generation_epoch: restore_epoch,
                             anchor_binding_version,
                             anchor_row_seq,
+                            exit_after_commit_before_first_byte,
+                            exit_after_settle_before_reply,
+                            exit_after_task_commit_before_reply,
                             receiver,
                         },
                         local_policy,
                         ready_info,
                     ));
                 }
-                let service = FinalAdmissionService::new(
+                let service = ProtectedDispatchService::new(
                     storage,
-                    AdmissionGate::new(),
-                    WriterConfig::default(),
                     Arc::clone(&policy_store),
                     Arc::new(InMemoryAuditSink::default()),
                     hmac_resolver,
                     Arc::new(SystemPolicyClock),
                 )
-                .map_err(|err| fail(format!("failed to start final admission service: {err}")))?;
+                .map_err(|err| {
+                    fail(format!("failed to start protected dispatch service: {err}"))
+                })?;
+                let recovered_events = match service.recover(trust_ctx, now_ms) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        let _ = service.shutdown_drain();
+                        return Err(fail(format!("failed to recover dispatch state: {err}")));
+                    }
+                };
                 if let Err(err) = apply_post_start_options(
                     &service,
                     &policy_store,
@@ -1321,20 +1483,28 @@ impl ProtectedSession {
                     let _ = service.shutdown_drain();
                     return Err(err);
                 }
+                let evaluator = build_task_evaluator(&local_policy, owner_id, profile_id);
                 let ready_info = ProtectedReadyInfo {
                     restore_generation_epoch: restore_epoch,
                     restore_mode: RestoreMode::SafeMode.as_str(),
+                    dispatch_generation,
+                    recovered_events,
                 };
                 Ok((
                     Self {
                         service: Some(service),
                         closed_storage: None,
                         channel: Some(channel),
+                        evaluator: Some(evaluator),
                         policy_store,
                         policy_binding,
                         fixture_t0_ms: meta.fixture_t0_ms,
+                        restore_generation_epoch: restore_epoch,
                         anchor_binding_version,
                         anchor_row_seq,
+                        exit_after_commit_before_first_byte,
+                        exit_after_settle_before_reply,
+                        exit_after_task_commit_before_reply,
                         receiver,
                     },
                     local_policy,
@@ -1346,9 +1516,9 @@ impl ProtectedSession {
 
     pub(super) fn shutdown_drain(self) -> ProfileResult<()> {
         if let Some(service) = self.service {
-            service
-                .shutdown_drain()
-                .map_err(|err| fail(format!("failed to close final admission service: {err}")))?;
+            service.shutdown_drain().map_err(|err| {
+                fail(format!("failed to close protected dispatch service: {err}"))
+            })?;
         } else if let Some(storage) = self.closed_storage {
             storage
                 .close()
@@ -1356,9 +1526,22 @@ impl ProtectedSession {
         }
         Ok(())
     }
+
+    fn check_task_cedar(&self, method: &str) -> Result<(), &'static str> {
+        let Some(evaluator) = self.evaluator.as_ref() else {
+            log_protected_method_event(method, "no_confirmed_subject", false);
+            return Err("no confirmed local test subject");
+        };
+        let eval = evaluator.evaluate_action(&fixed_synthetic_envelope());
+        if eval.outcome.allow_execution && eval.decision.effect == PolicyEffect::Allow {
+            return Ok(());
+        }
+        log_protected_method_event(method, "cedar_denied", false);
+        Err("policy denied")
+    }
 }
 
-/// Returns `true` iff `raw_frame` is a unique-key JSON object targeting `local_test.protected.submit`.
+/// Returns `true` iff `raw_frame` is a unique-key JSON object targeting one of the `v3` methods.
 pub(super) fn classify_protected_frame(raw_frame: &[u8]) -> bool {
     let line = strip_crlf(raw_frame);
     let Ok(text) = std::str::from_utf8(line) else {
@@ -1374,7 +1557,11 @@ pub(super) fn classify_protected_frame(raw_frame: &[u8]) -> bool {
         .as_object()
         .and_then(|obj| obj.get("method"))
         .and_then(serde_json::Value::as_str)
-        == Some(PROTECTED_SUBMIT_METHOD)
+        .is_some_and(|m| {
+            m == PROTECTED_SUBMIT_METHOD
+                || m == PROTECTED_SETTLE_ACK_METHOD
+                || protected_method_is_supported(m)
+        })
 }
 
 pub(super) fn handle_protected_frame(
@@ -1445,82 +1632,144 @@ pub(super) fn handle_protected_frame(
             None,
         ));
     }
-    const ALLOWED_TOP_LEVEL: &[&str] = &["jsonrpc", "id", "method", "params", "operation_key"];
-    if map
-        .keys()
-        .any(|key| !ALLOWED_TOP_LEVEL.contains(&key.as_str()))
-    {
-        log_protected_event("forbidden_top_level_field", false);
-        return Some(encode_error_frame(
+    let method = match map.get("method").and_then(serde_json::Value::as_str) {
+        Some(m) => m,
+        None => {
+            return Some(encode_error_frame(
+                resp_id,
+                RpcErrorCode::INVALID_REQUEST,
+                "missing method".to_owned(),
+                None,
+            ));
+        }
+    };
+    match method {
+        PROTECTED_SUBMIT_METHOD => handle_submit(session, &map, &req_id, resp_id),
+        PROTECTED_SETTLE_ACK_METHOD => handle_settle_ack(session, &map, &req_id, resp_id),
+        ATOMIC_METHOD_CREATE
+        | ATOMIC_METHOD_APPEND_JOURNAL
+        | ATOMIC_METHOD_GET_HANDOFF
+        | OPERATION_GET_RECEIPT_METHOD => {
+            handle_task_method(session, method, &map, &req_id, resp_id, raw_frame)
+        }
+        _ => Some(encode_error_frame(
             resp_id,
+            RpcErrorCode::METHOD_NOT_FOUND,
+            "method not found".to_owned(),
+            None,
+        )),
+    }
+}
+
+fn check_top_level_and_key(
+    method: &str,
+    map: &serde_json::Map<String, serde_json::Value>,
+    allowed: &[&str],
+    req_id: &RpcRequestId,
+    resp_id: &Option<RpcId>,
+) -> Result<Option<OperationKey>, Option<Vec<u8>>> {
+    if map.keys().any(|key| !allowed.contains(&key.as_str())) {
+        log_protected_method_event(method, "forbidden_top_level_field", false);
+        return Err(Some(encode_error_frame(
+            resp_id.clone(),
             RpcErrorCode::INVALID_REQUEST,
             "unsupported top-level request field".to_owned(),
             None,
-        ));
+        )));
     }
     if req_id.is_missing() {
-        return None;
+        return Err(None);
     }
-    let op_key_str = match map.get("operation_key").and_then(serde_json::Value::as_str) {
-        Some(raw) => raw,
-        None => {
-            log_protected_event("invalid_operation_key", false);
-            return Some(encode_error_frame(
-                resp_id,
-                RpcErrorCode::INVALID_PARAMS,
-                "missing or invalid operation_key".to_owned(),
-                None,
-            ));
-        }
+    if !allowed.contains(&"operation_key") {
+        return Ok(None);
+    }
+    let Some(op_key_str) = map.get("operation_key").and_then(serde_json::Value::as_str) else {
+        log_protected_method_event(method, "invalid_operation_key", false);
+        return Err(Some(encode_error_frame(
+            resp_id.clone(),
+            RpcErrorCode::INVALID_PARAMS,
+            "missing or invalid operation_key".to_owned(),
+            None,
+        )));
     };
-    let operation_key = match OperationKey::new(op_key_str) {
-        Ok(key) => key,
-        Err(_) => {
-            log_protected_event("invalid_operation_key", false);
-            return Some(encode_error_frame(
-                resp_id,
-                RpcErrorCode::INVALID_PARAMS,
-                "invalid operation_key".to_owned(),
-                None,
-            ));
-        }
+    let Ok(operation_key) = OperationKey::new(op_key_str) else {
+        log_protected_method_event(method, "invalid_operation_key", false);
+        return Err(Some(encode_error_frame(
+            resp_id.clone(),
+            RpcErrorCode::INVALID_PARAMS,
+            "invalid operation_key".to_owned(),
+            None,
+        )));
     };
-    let id_matches_op_key = match &req_id {
+    let id_matches_op_key = match req_id {
         RpcRequestId::Value(RpcId::String(s)) => s == operation_key.as_str(),
         RpcRequestId::Value(RpcId::Number(n)) => n.to_string() == operation_key.as_str(),
         RpcRequestId::Missing | RpcRequestId::Null => false,
     };
     if id_matches_op_key {
-        log_protected_event("operation_key_matches_request_id", false);
-        return Some(encode_error_frame(
-            resp_id,
+        log_protected_method_event(method, "operation_key_matches_request_id", false);
+        return Err(Some(encode_error_frame(
+            resp_id.clone(),
             RpcErrorCode::INVALID_PARAMS,
             "operation_key must be distinct from request id".to_owned(),
             None,
-        ));
+        )));
     }
-    let (params_val, params) = match map.get("params") {
-        Some(value @ serde_json::Value::Object(obj)) => (value, obj),
+    Ok(Some(operation_key))
+}
+
+fn extract_params<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    resp_id: &Option<RpcId>,
+) -> Result<
+    (
+        &'a serde_json::Value,
+        &'a serde_json::Map<String, serde_json::Value>,
+    ),
+    Vec<u8>,
+> {
+    match map.get("params") {
+        Some(value @ serde_json::Value::Object(obj)) => Ok((value, obj)),
         Some(
             serde_json::Value::Bool(_)
             | serde_json::Value::Number(_)
             | serde_json::Value::String(_),
-        ) => {
-            return Some(encode_error_frame(
-                resp_id,
-                RpcErrorCode::INVALID_REQUEST,
-                "params must be a JSON object".to_owned(),
-                None,
-            ));
-        }
-        _ => {
-            return Some(encode_error_frame(
-                resp_id,
-                RpcErrorCode::INVALID_PARAMS,
-                "params must be a JSON object".to_owned(),
-                None,
-            ));
-        }
+        ) => Err(encode_error_frame(
+            resp_id.clone(),
+            RpcErrorCode::INVALID_REQUEST,
+            "params must be a JSON object".to_owned(),
+            None,
+        )),
+        _ => Err(encode_error_frame(
+            resp_id.clone(),
+            RpcErrorCode::INVALID_PARAMS,
+            "params must be a JSON object".to_owned(),
+            None,
+        )),
+    }
+}
+
+fn handle_submit(
+    session: &ProtectedSession,
+    map: &serde_json::Map<String, serde_json::Value>,
+    req_id: &RpcRequestId,
+    resp_id: Option<RpcId>,
+) -> Option<Vec<u8>> {
+    const ALLOWED_TOP_LEVEL: &[&str] = &["jsonrpc", "id", "method", "params", "operation_key"];
+    let operation_key = match check_top_level_and_key(
+        PROTECTED_SUBMIT_METHOD,
+        map,
+        ALLOWED_TOP_LEVEL,
+        req_id,
+        &resp_id,
+    ) {
+        Ok(Some(k)) => k,
+        Ok(None) => return Some(invalid_params(resp_id)),
+        Err(resp) => return resp,
+    };
+    let (params_val, params) = match extract_params(map, &resp_id) {
+        Ok(pair) => pair,
+        Err(frame) => return Some(frame),
     };
     if let Err(msg) = reject_protected_forbidden_fields(params_val) {
         log_protected_event("forbidden_override_field", false);
@@ -1610,6 +1859,11 @@ pub(super) fn handle_protected_frame(
         Some(v) => v,
         None => return Some(invalid_params(resp_id)),
     };
+    let Ok(canonical_payload) =
+        canonicalize_replay_request_payload(TRUST_METHOD_USE, 1, params_val)
+    else {
+        return Some(invalid_params(resp_id));
+    };
 
     let effective_taint = strictest_taint(TaintLevel::CleanUserIntent, requested_taint);
     let expected_body_sha = synthetic_body_sha256();
@@ -1672,34 +1926,6 @@ pub(super) fn handle_protected_frame(
         preflight: None,
         deadline_ms: session.fixture_t0_ms.saturating_add(DEADLINE_WINDOW_MS),
     };
-
-    let now_ms = PolicyClock::now_ms(&SystemPolicyClock);
-    let revocation_epoch = match session.policy_store.active_snapshot(now_ms) {
-        Ok(snap) => snap.revocations.revocation_epoch,
-        Err(_) => {
-            log_protected_event(FinalDenyCode::PolicyMismatchOrFault.as_tag(), false);
-            return Some(encode_error_frame(
-                resp_id,
-                RpcErrorCode::POLICY_DENIED,
-                "policy denied".to_owned(),
-                None,
-            ));
-        }
-    };
-    let mut request = request;
-    match capture_preflight_snapshot(&request, revocation_epoch, now_ms) {
-        Ok(preflight) => request.preflight = Some(preflight),
-        Err(code) => {
-            log_protected_event(code.as_tag(), false);
-            return Some(encode_error_frame(
-                resp_id,
-                deny_code_to_rpc(code),
-                "policy denied".to_owned(),
-                None,
-            ));
-        }
-    }
-
     let freshness = match IndependentTrustFreshness::from_independent_source(
         &channel.owner.user_id,
         channel.profile_id.as_str(),
@@ -1720,36 +1946,45 @@ pub(super) fn handle_protected_frame(
             ));
         }
     };
+    let Ok(trust_ctx) =
+        TrustedContext::new(channel.owner.user_id.clone(), channel.profile_id.clone(), 1)
+    else {
+        return Some(encode_error_frame(
+            resp_id,
+            RpcErrorCode::POLICY_DENIED,
+            "policy denied".to_owned(),
+            None,
+        ));
+    };
+    let req_for_rx = request.clone();
+    let rev_epoch = session
+        .policy_store
+        .active_snapshot(PolicyClock::now_ms(&SystemPolicyClock))
+        .map_or(0, |s| s.revocations.revocation_epoch);
+    let binding_version = session.anchor_binding_version;
+    let input = SubmitInput {
+        ctx: trust_ctx,
+        canonical_payload: canonical_payload.into_bytes(),
+        request,
+        freshness,
+        expected_generation_id: PROTECTED_GENERATION_ID.to_owned(),
+        expected_generation_epoch: session.restore_generation_epoch,
+    };
 
-    match service.admit_and_dispatch(request, freshness, &session.receiver) {
-        FinalAdmissionOutcome::Delivered {
-            action,
-            confirmation_id,
-            actual_usage,
-            ..
-        } => {
-            let result = serde_json::json!({
-                "status": "delivered",
-                "reservation_state": "possible_send",
-                "settlement_status": "pending_dispatch_integration_107",
-                "confirmation_id": confirmation_id,
-                "action_sha256": action.action_sha256,
-                "binding_id": action.binding_id,
-                "binding_version": action.binding_version,
-                "grant_id": action.grant_id,
-                "grant_version": action.grant_version,
-                "policy_generation": action.policy.generation,
-                "revocation_epoch": action.revocation_epoch,
-                "actual_usd_micros": actual_usage.usd_micros,
-                "actual_tokens": actual_usage.tokens,
-                "actual_steps": actual_usage.steps,
-            });
-            Some(encode_ok_value(resp_id, &result))
-        }
-        FinalAdmissionOutcome::Denied {
+    match service.submit_and_deliver(
+        input,
+        session.exit_after_commit_before_first_byte,
+        session.exit_after_settle_before_reply,
+        |view| {
+            session
+                .receiver
+                .deliver(view, &req_for_rx, binding_version, rev_epoch)
+        },
+    ) {
+        SubmitOutcomeKind::Delivered { result } => Some(encode_ok_value(resp_id, &result)),
+        SubmitOutcomeKind::Denied {
             code,
             post_commit_held,
-            ..
         } => {
             log_protected_event(code.as_tag(), post_commit_held);
             Some(encode_error_frame(
@@ -1759,8 +1994,8 @@ pub(super) fn handle_protected_frame(
                 None,
             ))
         }
-        FinalAdmissionOutcome::UncertainAfterSend { .. } => {
-            log_protected_event("uncertain_after_send", true);
+        SubmitOutcomeKind::UncertainAfterSend(reason) => {
+            log_protected_event(reason, true);
             Some(encode_error_frame(
                 resp_id,
                 RpcErrorCode::INTERNAL_ERROR,
@@ -1768,7 +2003,7 @@ pub(super) fn handle_protected_frame(
                 None,
             ))
         }
-        FinalAdmissionOutcome::UncertainBeforeSend { .. } => {
+        SubmitOutcomeKind::UncertainBeforeSend => {
             log_protected_event("uncertain_before_send", false);
             Some(encode_error_frame(
                 resp_id,
@@ -1778,6 +2013,326 @@ pub(super) fn handle_protected_frame(
             ))
         }
     }
+}
+
+fn handle_settle_ack(
+    session: &ProtectedSession,
+    map: &serde_json::Map<String, serde_json::Value>,
+    req_id: &RpcRequestId,
+    resp_id: Option<RpcId>,
+) -> Option<Vec<u8>> {
+    const ALLOWED_TOP_LEVEL: &[&str] = &["jsonrpc", "id", "method", "params", "operation_key"];
+    let operation_key = match check_top_level_and_key(
+        PROTECTED_SETTLE_ACK_METHOD,
+        map,
+        ALLOWED_TOP_LEVEL,
+        req_id,
+        &resp_id,
+    ) {
+        Ok(Some(k)) => k,
+        Ok(None) => return Some(invalid_params(resp_id)),
+        Err(resp) => return resp,
+    };
+    let (params_val, params) = match extract_params(map, &resp_id) {
+        Ok(pair) => pair,
+        Err(frame) => return Some(frame),
+    };
+    if let Err(msg) = reject_protected_forbidden_fields(params_val) {
+        log_protected_method_event(
+            PROTECTED_SETTLE_ACK_METHOD,
+            "forbidden_override_field",
+            false,
+        );
+        return Some(encode_error_frame(
+            resp_id,
+            RpcErrorCode::INVALID_PARAMS,
+            msg.to_owned(),
+            None,
+        ));
+    }
+    if params.len() != ALLOWED_SETTLE_ACK_KEYS.len()
+        || params
+            .keys()
+            .any(|key| !ALLOWED_SETTLE_ACK_KEYS.contains(&key.as_str()))
+    {
+        return Some(invalid_params(resp_id));
+    }
+    let (Some(service), Some(channel)) = (session.service.as_ref(), session.channel.as_ref())
+    else {
+        log_protected_method_event(PROTECTED_SETTLE_ACK_METHOD, "no_confirmed_subject", false);
+        return Some(encode_error_frame(
+            resp_id,
+            RpcErrorCode::POLICY_DENIED,
+            "policy denied".to_owned(),
+            None,
+        ));
+    };
+    let confirmation_id = match req_str(params, "confirmation_id") {
+        Some(v) if is_clean_identifier(v, 256) => v.to_owned(),
+        _ => return Some(invalid_params(resp_id)),
+    };
+    let actual_usd_micros = match req_u64(params, "actual_usd_micros") {
+        Some(v) if is_js_safe_u64(v) => v,
+        _ => return Some(invalid_params(resp_id)),
+    };
+    let actual_tokens = match req_u64(params, "actual_tokens") {
+        Some(v) if is_js_safe_u64(v) => v,
+        _ => return Some(invalid_params(resp_id)),
+    };
+    let actual_steps = match req_u64(params, "actual_steps") {
+        Some(v) if is_js_safe_u64(v) => v,
+        _ => return Some(invalid_params(resp_id)),
+    };
+    let Ok(trust_ctx) =
+        TrustedContext::new(channel.owner.user_id.clone(), channel.profile_id.clone(), 1)
+    else {
+        return Some(encode_error_frame(
+            resp_id,
+            RpcErrorCode::POLICY_DENIED,
+            "policy denied".to_owned(),
+            None,
+        ));
+    };
+    let now_ms = PolicyClock::now_ms(&SystemPolicyClock);
+    let actual = BudgetUsage {
+        usd_micros: actual_usd_micros,
+        tokens: actual_tokens,
+        wall_time_ms: 100,
+        steps: actual_steps,
+    };
+    match service.settle_ack(
+        trust_ctx,
+        operation_key.as_str().to_owned(),
+        confirmation_id,
+        actual,
+        now_ms,
+    ) {
+        Ok(SettleOutcomeKind::Settled {
+            event_id,
+            confirmation_id,
+            actual,
+            duplicate,
+        }) => {
+            let result = serde_json::json!({
+                "status": if duplicate { "duplicate_settled" } else { "settled" },
+                "event_id": event_id,
+                "confirmation_id": confirmation_id,
+                "actual_usd_micros": actual.usd_micros,
+                "actual_tokens": actual.tokens,
+                "actual_steps": actual.steps,
+            });
+            Some(encode_ok_value(resp_id, &result))
+        }
+        Ok(SettleOutcomeKind::Disputed(tag)) => {
+            log_protected_method_event(PROTECTED_SETTLE_ACK_METHOD, tag, true);
+            Some(encode_error_frame(
+                resp_id,
+                RpcErrorCode::FENCING_CONFLICT,
+                "settlement disputed".to_owned(),
+                None,
+            ))
+        }
+        Ok(SettleOutcomeKind::Denied(tag)) => {
+            log_protected_method_event(PROTECTED_SETTLE_ACK_METHOD, tag, false);
+            Some(encode_error_frame(
+                resp_id,
+                RpcErrorCode::POLICY_DENIED,
+                "settlement denied".to_owned(),
+                None,
+            ))
+        }
+        Err(_) => {
+            log_protected_method_event(PROTECTED_SETTLE_ACK_METHOD, "storage_error", true);
+            Some(encode_error_frame(
+                resp_id,
+                RpcErrorCode::INTERNAL_ERROR,
+                "settlement failed".to_owned(),
+                None,
+            ))
+        }
+    }
+}
+
+fn handle_task_method(
+    session: &ProtectedSession,
+    method: &str,
+    map: &serde_json::Map<String, serde_json::Value>,
+    req_id: &RpcRequestId,
+    resp_id: Option<RpcId>,
+    raw_frame: &[u8],
+) -> Option<Vec<u8>> {
+    let allowed_top: &[&str] = match method {
+        ATOMIC_METHOD_CREATE | ATOMIC_METHOD_APPEND_JOURNAL => &[
+            "jsonrpc",
+            "id",
+            "method",
+            "params",
+            "operation_key",
+            "params_schema_version",
+        ],
+        _ => &["jsonrpc", "id", "method", "params"],
+    };
+    if let Err(resp) = check_top_level_and_key(method, map, allowed_top, req_id, &resp_id) {
+        return resp;
+    }
+    let (params_val, _) = match extract_params(map, &resp_id) {
+        Ok(pair) => pair,
+        Err(frame) => return Some(frame),
+    };
+    if let Err(msg) = reject_task_forbidden_fields(method, params_val) {
+        log_protected_method_event(method, "forbidden_override_field", false);
+        return Some(encode_error_frame(
+            resp_id,
+            RpcErrorCode::INVALID_PARAMS,
+            msg.to_owned(),
+            None,
+        ));
+    }
+    let (Some(service), Some(channel)) = (session.service.as_ref(), session.channel.as_ref())
+    else {
+        log_protected_method_event(method, "no_confirmed_subject", false);
+        return Some(encode_error_frame(
+            resp_id,
+            RpcErrorCode::POLICY_DENIED,
+            "policy denied".to_owned(),
+            None,
+        ));
+    };
+    if let Err(msg) = session.check_task_cedar(method) {
+        return Some(encode_error_frame(
+            resp_id,
+            RpcErrorCode::POLICY_DENIED,
+            msg.to_owned(),
+            None,
+        ));
+    }
+    let Ok(ctx) = TrustedContext::new(channel.owner.user_id.clone(), channel.profile_id.clone(), 1)
+    else {
+        return Some(encode_error_frame(
+            resp_id,
+            RpcErrorCode::POLICY_DENIED,
+            "policy denied".to_owned(),
+            None,
+        ));
+    };
+    match method {
+        ATOMIC_METHOD_CREATE => {
+            let created_at_ms = u64::try_from(now_unix_ms().max(0)).unwrap_or(0);
+            let prepared = match prepare_create_task_frame(raw_frame, ctx, created_at_ms) {
+                Ok(prepared) => prepared,
+                Err(err) => return Some(task_error_frame(method, resp_id, err)),
+            };
+            match service.task_create(
+                prepared,
+                PROTECTED_GENERATION_ID.to_owned(),
+                session.restore_generation_epoch,
+            ) {
+                Ok(record) => {
+                    if session.exit_after_task_commit_before_reply {
+                        std::process::exit(86);
+                    }
+                    Some(encode_ok_value(resp_id, &record))
+                }
+                Err(err) => Some(task_error_frame(method, resp_id, err)),
+            }
+        }
+        ATOMIC_METHOD_APPEND_JOURNAL => {
+            let prepared = match prepare_append_journal_frame(raw_frame, ctx) {
+                Ok(prepared) => prepared,
+                Err(err) => return Some(task_error_frame(method, resp_id, err)),
+            };
+            match service.task_append(
+                prepared,
+                PROTECTED_GENERATION_ID.to_owned(),
+                session.restore_generation_epoch,
+            ) {
+                Ok(ack) => {
+                    if session.exit_after_task_commit_before_reply {
+                        std::process::exit(86);
+                    }
+                    Some(encode_ok_value(resp_id, &ack))
+                }
+                Err(err) => Some(task_error_frame(method, resp_id, err)),
+            }
+        }
+        ATOMIC_METHOD_GET_HANDOFF => {
+            let prepared = match prepare_get_handoff_frame(raw_frame, ctx) {
+                Ok(prepared) => prepared,
+                Err(err) => return Some(task_error_frame(method, resp_id, err)),
+            };
+            match service.task_get_handoff(prepared) {
+                Ok(handoff) => Some(encode_ok_value(resp_id, &handoff)),
+                Err(err) => Some(task_error_frame(method, resp_id, err)),
+            }
+        }
+        OPERATION_GET_RECEIPT_METHOD => {
+            let result_budget = ok_result_byte_budget(resp_id.as_ref());
+            let req = match parse_get_receipt(params_val) {
+                Ok(r) => r,
+                Err(err) => return Some(task_error_frame(method, resp_id, err)),
+            };
+            match service.get_receipt(ctx, req, result_budget) {
+                Ok(receipt) => Some(encode_ok_value(resp_id, &receipt)),
+                Err(err) => Some(task_error_frame(method, resp_id, err)),
+            }
+        }
+        _ => Some(encode_error_frame(
+            resp_id,
+            RpcErrorCode::METHOD_NOT_FOUND,
+            "method not found".to_owned(),
+            None,
+        )),
+    }
+}
+
+fn task_error_frame(method: &str, id: Option<RpcId>, error: AtomicError) -> Vec<u8> {
+    let tag = match &error {
+        AtomicError::PolicyDenied => "policy_denied",
+        AtomicError::ProfileMismatch => "profile_mismatch",
+        AtomicError::InvalidParams(_) => "invalid_params",
+        AtomicError::NotFound => "not_found",
+        AtomicError::ReceiptNotFound => "receipt_not_found",
+        AtomicError::FencingConflict => "fencing_conflict",
+        AtomicError::IdempotencyConflict => "idempotency_conflict",
+        AtomicError::CapacityLimitExceeded(_) => "capacity_limit_exceeded",
+        AtomicError::Queue(_) => "queue_rejected",
+        AtomicError::Cancelled(_) => "cancelled",
+        AtomicError::Storage(_) => "storage_error",
+    };
+    log_protected_method_event(method, tag, false);
+    let port_err = error.port_error();
+    encode_error_frame(id, port_err.code, port_err.message, port_err.data)
+}
+
+fn reject_task_forbidden_fields(
+    method: &str,
+    value: &serde_json::Value,
+) -> Result<(), &'static str> {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, nested) in map {
+                let lower = key.to_ascii_lowercase();
+                let is_create_only = method == ATOMIC_METHOD_CREATE
+                    && matches!(lower.as_str(), "fencing_epoch" | "state");
+                let is_always = is_forbidden_context_key(key)
+                    || matches!(
+                        lower.as_str(),
+                        "authority_revision" | "revoked" | "deliver_events" | "object_version"
+                    );
+                if is_always || is_create_only {
+                    return Err("profile, epoch, or authority override field is not permitted");
+                }
+                reject_task_forbidden_fields(method, nested)?;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                reject_task_forbidden_fields(method, item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn deny_code_to_rpc(code: FinalDenyCode) -> RpcErrorCode {
@@ -1889,9 +2444,13 @@ fn strip_crlf(raw: &[u8]) -> &[u8] {
 }
 
 fn log_protected_event(reason: &str, post_commit_held: bool) {
+    log_protected_method_event(PROTECTED_SUBMIT_METHOD, reason, post_commit_held);
+}
+
+fn log_protected_method_event(method: &str, reason: &str, post_commit_held: bool) {
     let line = serde_json::json!({
         "event": "protected_denied",
-        "method": PROTECTED_SUBMIT_METHOD,
+        "method": method,
         "reason": reason,
         "post_commit_held": post_commit_held,
     });
