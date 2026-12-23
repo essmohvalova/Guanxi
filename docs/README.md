@@ -21,8 +21,8 @@
 - [Спецификация `crates/guanxi-contract` v1](architecture/contract-v1-spec.md) — 9 модулей + DLP/TOFU-шов, 3 POSIX-хелпера, `StructuredPanel` (`depth<=32/nodes<=512`), `&self` порты, JSON Schema/TS и `N-1`.
 - [OS, Tier-0 TCB, Cedar, 3-Mode Vault, DLP/TOFU и Governor](architecture/os-security-vault-governor.md) — безопасность, Keyed-`BLAKE3` EDM, Human TOFU, нативный SecUI, SLA `<50ms/<200ms/<=2s`, отказ от `05-ebpf-jev`.
 - [Оркестрация Gen-1, KV-Cache, Память Dendrem и UI](architecture/harness-memory-and-ui.md) — `BP1=1h+BP2=5m`, `guanxi cap run`, `Dendrem <=50K`, `A-MAC-Lite`/ACT-R, Tauri 2 (120/144 Гц чеклист + путь миграции Zed GPUI) и `StructuredPanel`.
-- [Сеть `iroh`, Placement, Групповые квоты, Sleep Handoff и Апгрейд](architecture/mesh-sync-and-upgrades.md) — `WSS 443`/`X25519`, квоты и отзыв `<500 мс`, `LocalSingleNode`/`FleetLinearizable`, `Staged Swap`.
 - [Обмен контекстом](architecture/context-sharing.md) и [группы агентов](architecture/agent-groups.md) — границы видимости, ответ дочернего агента и отзыв доступа (#88, #95, #96).
+- [Сеть `iroh`, Placement, Групповые квоты, Sleep Handoff и Апгрейд](architecture/mesh-sync-and-upgrades.md) — `WSS 443`/`X25519`, квоты и отзыв `<500 мс`, `LocalSingleNode`/`FleetLinearizable`, `Staged Swap`.
 - [Обзор и переиспользование (ранний baseline)](architecture/overview-and-reuse.md) — исходный документ принципов переиспользования.
 
 ### 3. RFC, ADR и реестр внешней документации

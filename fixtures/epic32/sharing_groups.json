@@ -15,6 +15,15 @@
     "concurrent_streams_same_order_per_task": true,
     "webhook_delivery_best_effort": true
   },
+  "scoped_stream_contract": {
+    "issue_35_dto": "separate_scoped_stream_dto_without_raw_seq",
+    "required_fields": ["opaque_cursor", "viewer_seq"],
+    "forbidden_fields": ["since_seq", "seq", "next_seq", "hidden_count"],
+    "reject_any_since_seq": true,
+    "rejected_since_seq_values": [0, 1, 10],
+    "error_code": -32001,
+    "owner_local_v090_stream_unchanged": true
+  },
   "conversation_forms": [
     {"form": "direct_message", "min_participants": 2, "history_from_membership": false},
     {"form": "channel_thread", "min_participants": 2, "history_from_membership": false},
@@ -22,6 +31,7 @@
   ],
   "group_delivery_scenario": {
     "group_id": "grp-96-review",
+    "owner_id": "owner-synthetic-a",
     "publisher": "author-a",
     "publisher_actor_kind": "orchestrator",
     "report_id": "rep-96-001",
@@ -102,7 +112,18 @@
   "dispatch_patterns": [
     {"pattern": "broadcast_all", "ack_unit": "per_recipient", "stops_on_first_reply": false},
     {"pattern": "single_executor", "ack_unit": "assigned_executor", "stops_on_first_reply": true},
-    {"pattern": "gather_multiple", "ack_unit": "per_invited_voter", "stops_on_first_reply": false}
+    {
+      "pattern": "gather_multiple",
+      "ack_unit": "per_invited_voter",
+      "eligible_voter_filter": "can_vote_and_not_removed_before_read",
+      "stops_on_first_reply": false,
+      "quorum": 2,
+      "deadline_ms": 30000,
+      "on_quorum": "finalize_quorum_result",
+      "on_deadline_before_quorum": "incomplete_result_with_explicit_refusals",
+      "on_silence": "pending_not_refused",
+      "vote_dedup": "per_verified_participant_identity_and_scoped_operation_key"
+    }
   ],
   "auto_reply_limits": {
     "max_consecutive_agent_turns": 2,
