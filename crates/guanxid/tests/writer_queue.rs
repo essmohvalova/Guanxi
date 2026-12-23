@@ -242,12 +242,28 @@ enum TestCmd {
     ReadLogOrder,
     ReadStopEpoch,
     TriggerPanic,
+    MetadataPanic {
+        kind: MetaPanic,
+        payload_len: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MetaPanic {
+    PayloadBytes,
+    ControlStopEpoch,
+    RecoverableBackground,
 }
 
 impl WriterCommand for TestCmd {
     fn payload_bytes(&self) -> usize {
         match self {
             Self::WriteOp { payload, .. } | Self::WriteBackground { payload, .. } => payload.len(),
+            Self::MetadataPanic {
+                kind: MetaPanic::PayloadBytes,
+                ..
+            } => panic!("synthetic panic reading command payload_bytes"),
+            Self::MetadataPanic { payload_len, .. } => *payload_len,
             Self::InitSchema
             | Self::PersistStop { .. }
             | Self::PanicPersistStop { .. }
@@ -262,6 +278,10 @@ impl WriterCommand for TestCmd {
     fn control_stop_epoch(&self) -> Option<u64> {
         match self {
             Self::PersistStop { epoch, .. } | Self::PanicPersistStop { epoch } => Some(*epoch),
+            Self::MetadataPanic {
+                kind: MetaPanic::ControlStopEpoch,
+                ..
+            } => panic!("synthetic panic reading command control_stop_epoch"),
             _ => None,
         }
     }
@@ -269,6 +289,10 @@ impl WriterCommand for TestCmd {
     fn is_recoverable_background(&self) -> bool {
         match self {
             Self::WriteBackground { recoverable, .. } => *recoverable,
+            Self::MetadataPanic {
+                kind: MetaPanic::RecoverableBackground,
+                ..
+            } => panic!("synthetic panic reading command is_recoverable_background"),
             _ => false,
         }
     }
@@ -466,6 +490,9 @@ impl ProfileTxHandler for TestHandler {
             TestCmd::TriggerPanic => {
                 panic!("synthetic writer panic for fault isolation test");
             }
+            TestCmd::MetadataPanic { .. } => {
+                panic!("metadata-panic command must never reach execution");
+            }
         }
     }
 }
@@ -540,6 +567,38 @@ fn init_schema(handle: &WriterHandle<TestCmd, TestOut>, pid: &ProfileId) {
         sh.wait_timeout(TEST_WAIT),
         SubmitOutcome::Committed { .. }
     ));
+}
+
+fn wait_for_pending_waiters(handle: &WriterHandle<TestCmd, TestOut>, expected: usize) {
+    let deadline = Instant::now() + TEST_WAIT;
+    while handle.metrics().pending_waiters != expected {
+        let pending = handle.metrics().pending_waiters;
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for pending_waiters={expected}, got {pending}"
+        );
+        thread::yield_now();
+    }
+}
+
+type WaiterBytesResult = Result<usize, QueueError>;
+
+fn spawn_reserve_waiter(
+    handle: &WriterHandle<TestCmd, TestOut>,
+    spec: WorkSpec,
+    timeout: Duration,
+) -> (thread::JoinHandle<()>, mpsc::Receiver<WaiterBytesResult>) {
+    let (tx, rx) = mpsc::channel();
+    let h = handle.clone();
+    let join = thread::spawn(move || {
+        let res = h.reserve_wait(spec, 0, timeout).map(|permit| {
+            let bytes = permit.reserved_bytes();
+            drop(permit);
+            bytes
+        });
+        let _ = tx.send(res);
+    });
+    (join, rx)
 }
 
 #[test]
@@ -1870,6 +1929,121 @@ fn writer_panic_marks_faulted_returns_uncertain_and_drains_queued() {
 }
 
 #[test]
+fn submit_reserved_metadata_panic_releases_quota_and_single_control_slot() {
+    let tmp = TempDirGuard::new("meta-panic");
+    let db = tmp.join("meta-panic.db");
+    let pid = ProfileId::new("prof-meta-panic").unwrap();
+    let cfg = WriterConfig {
+        control_reserve_commands: 1,
+        control_reserve_bytes: ENTRY_OVERHEAD_BYTES + 64,
+        per_source_control_max_commands: 1,
+        per_source_control_max_bytes: ENTRY_OVERHEAD_BYTES + 64,
+        max_single_command_bytes: 64,
+        ..WriterConfig::default()
+    };
+    cfg.validate().expect("metadata-panic cfg valid");
+    let (writer, _gate) = open_test_writer(
+        &db,
+        &pid,
+        OpenMode::CreateNew,
+        cfg,
+        StallGate::default(),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let handle = writer.handle();
+    init_schema(&handle, &pid);
+    let core = SourceId::trusted_core("core-meta").unwrap();
+    let payload_len = 24usize;
+
+    for (idx, (kind, expected_msg)) in [
+        (
+            MetaPanic::PayloadBytes,
+            "synthetic panic reading command payload_bytes",
+        ),
+        (
+            MetaPanic::ControlStopEpoch,
+            "synthetic panic reading command control_stop_epoch",
+        ),
+        (
+            MetaPanic::RecoverableBackground,
+            "synthetic panic reading command is_recoverable_background",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = handle.metrics();
+        let permit = handle
+            .try_reserve(
+                spec(
+                    &pid,
+                    core.clone(),
+                    WorkClass::Control,
+                    &format!("meta-{idx}"),
+                ),
+                payload_len,
+            )
+            .expect("sole Control slot must be reservable");
+        assert_eq!(permit.reserved_bytes(), ENTRY_OVERHEAD_BYTES + payload_len);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle.submit_reserved(permit, TestCmd::MetadataPanic { kind, payload_len })
+        }));
+        let payload = unwind
+            .err()
+            .expect("metadata panic must unwind out of submit_reserved");
+        let msg = payload.downcast_ref::<&str>().copied().unwrap_or_default();
+        assert_eq!(msg, expected_msg, "wrong panic site for {kind:?}");
+
+        let after = handle.metrics();
+        assert_eq!(after.profile_total_commands, 0);
+        assert_eq!(after.profile_total_bytes, 0);
+        assert_eq!(after.control_reserve_commands, 0);
+        assert_eq!(after.control_reserve_bytes, 0);
+        assert_eq!(after.pending_waiters, 0);
+        assert_eq!(after.waiter_bytes, 0);
+        assert_eq!(after.active_sources, 0);
+        assert_eq!(after.pre_admission_total, before.pre_admission_total);
+        let cm = after.class(WorkClass::Control);
+        assert_eq!(cm.depth, 0);
+        assert_eq!(cm.in_flight, 0);
+        assert_eq!(cm.reserved_commands, 0);
+        assert_eq!(cm.bytes, 0);
+        assert_eq!(
+            cm.admitted_total,
+            before.class(WorkClass::Control).admitted_total
+        );
+
+        // The single Control slot is reusable through the real writer path after each unwind.
+        let done = submit_ok(
+            &handle,
+            spec(
+                &pid,
+                core.clone(),
+                WorkClass::Control,
+                &format!("ctl-after-meta-{idx}"),
+            ),
+            TestCmd::ReadStopEpoch,
+        );
+        assert!(matches!(
+            done.wait_timeout(TEST_WAIT),
+            SubmitOutcome::Committed { .. }
+        ));
+        let settled = handle.metrics();
+        assert_eq!(settled.profile_total_commands, 0);
+        assert_eq!(settled.profile_total_bytes, 0);
+        assert_eq!(settled.control_reserve_commands, 0);
+        assert_eq!(settled.control_reserve_bytes, 0);
+        assert_eq!(settled.active_sources, 0);
+        let settled_cm = settled.class(WorkClass::Control);
+        assert_eq!(settled_cm.depth, 0);
+        assert_eq!(settled_cm.in_flight, 0);
+        assert_eq!(settled_cm.reserved_commands, 0);
+        assert_eq!(settled_cm.bytes, 0);
+    }
+    writer.shutdown_drain().unwrap();
+}
+
+#[test]
 fn stream_vs_burst_default_calibration_and_metrics_privacy() {
     let tmp = TempDirGuard::new("calib");
     let db_stream = tmp.join("stream.db");
@@ -2629,4 +2803,318 @@ fn source_quota_too_many_sources_reserve_caps_and_large_wait_timeout() {
         SubmitOutcome::Committed { .. }
     ));
     writer_s.shutdown_drain().unwrap();
+}
+
+#[test]
+fn waiter_source_and_pool_quotas_protect_trusted_pools_and_release_exactly_once() {
+    let tmp = TempDirGuard::new("waiter-quotas");
+    let db = tmp.join("waiters.db");
+    let pid = ProfileId::new("prof-waiters").unwrap();
+    let cfg = WriterConfig {
+        normal_max_commands: 2,
+        delivery_assign_max_commands: 2,
+        new_command_max_commands: 2,
+        background_max_commands: 2,
+        settlement_reserve_commands: 1,
+        control_reserve_commands: 1,
+        per_source_normal_max_commands: 2,
+        per_source_settlement_max_commands: 1,
+        per_source_control_max_commands: 1,
+        max_sources: 2,
+        max_pending_waiters: 4,
+        metrics_window_samples: 64,
+        ..WriterConfig::default()
+    };
+    cfg.validate().expect("waiter cfg valid");
+
+    let (writer, _gate) = open_test_writer(
+        &db,
+        &pid,
+        OpenMode::CreateNew,
+        cfg,
+        StallGate::default(),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let handle = writer.handle();
+    init_schema(&handle, &pid);
+
+    let peer_a = SourceId::peer("peer-a").unwrap();
+    let peer_b = SourceId::peer("peer-b").unwrap();
+    let holder = SourceId::peer("peer-holder").unwrap();
+    let core_hold = SourceId::trusted_core("core-hold").unwrap();
+    let core_ctl = SourceId::trusted_core("core-ctl").unwrap();
+    let core_settle = SourceId::trusted_core("core-settle").unwrap();
+
+    // Fill every pool with held permits so each waiter below really parks. Trusted carrier
+    // reserves must not consume Normal pool's max_sources accounting.
+    let hold_n1 = handle
+        .try_reserve(
+            spec(&pid, holder.clone(), WorkClass::NewCommand, "hold-n1"),
+            0,
+        )
+        .unwrap();
+    let hold_n2 = handle
+        .try_reserve(
+            spec(&pid, holder.clone(), WorkClass::NewCommand, "hold-n2"),
+            0,
+        )
+        .unwrap();
+    let hold_ctl = handle
+        .try_reserve(
+            spec(&pid, core_hold.clone(), WorkClass::Control, "hold-ctl"),
+            0,
+        )
+        .unwrap();
+    let hold_settle = handle
+        .try_reserve(
+            spec(&pid, core_hold, WorkClass::Settlement, "hold-settle"),
+            0,
+        )
+        .unwrap();
+    let held = handle.metrics();
+    assert_eq!(held.pending_waiters, 0);
+    assert_eq!(held.profile_total_commands, 4);
+    assert_eq!(held.profile_total_bytes, 4 * ENTRY_OVERHEAD_BYTES);
+
+    // Peer A parks its single Normal waiter (M=4 policy: Normal ceiling 2, 1 per source).
+    let (join_a, rx_a) = spawn_reserve_waiter(
+        &handle,
+        spec(&pid, peer_a.clone(), WorkClass::NewCommand, "wait-a1"),
+        TEST_WAIT,
+    );
+    wait_for_pending_waiters(&handle, 1);
+    assert!(matches!(rx_a.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    // Limit A + 1 is rejected immediately without parking or changing accounting.
+    assert_eq!(
+        handle
+            .reserve_wait(
+                spec(&pid, peer_a.clone(), WorkClass::NewCommand, "wait-a2"),
+                0,
+                Duration::from_millis(50),
+            )
+            .unwrap_err(),
+        QueueError::TooManyWaiters
+    );
+    assert_eq!(handle.metrics().pending_waiters, 1);
+
+    // Another confirmed peer can still wait in the Normal pool (reserved for other sources).
+    let (join_b, rx_b) = spawn_reserve_waiter(
+        &handle,
+        spec(&pid, peer_b.clone(), WorkClass::NewCommand, "wait-b1"),
+        TEST_WAIT,
+    );
+    wait_for_pending_waiters(&handle, 2);
+    assert!(matches!(rx_b.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    // Both trusted pools retain protected waiter access despite Normal waiters and max_sources.
+    let (join_ctl, rx_ctl) = spawn_reserve_waiter(
+        &handle,
+        spec(&pid, core_ctl, WorkClass::Control, "wait-ctl"),
+        TEST_WAIT,
+    );
+    wait_for_pending_waiters(&handle, 3);
+    let (join_settle, rx_settle) = spawn_reserve_waiter(
+        &handle,
+        spec(&pid, core_settle, WorkClass::Settlement, "wait-settle"),
+        TEST_WAIT,
+    );
+    wait_for_pending_waiters(&handle, 4);
+    assert!(matches!(rx_ctl.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert!(matches!(
+        rx_settle.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+
+    let parked = handle.metrics();
+    assert_eq!(parked.pending_waiters, 4);
+    assert_eq!(parked.waiter_bytes, 4 * WAITER_SLOT_BYTES);
+    assert_eq!(parked.profile_total_commands, 4);
+    assert_eq!(
+        parked.profile_total_bytes,
+        4 * ENTRY_OVERHEAD_BYTES + 4 * WAITER_SLOT_BYTES
+    );
+    assert_eq!(
+        parked.peak_total_bytes,
+        4 * ENTRY_OVERHEAD_BYTES + 4 * WAITER_SLOT_BYTES
+    );
+    assert_eq!(parked.peak_total_commands, 4);
+
+    // Releasing each held permit wakes exactly its waiter and returns waiter accounting.
+    drop(hold_ctl);
+    assert_eq!(
+        rx_ctl.recv_timeout(TEST_WAIT).unwrap(),
+        Ok(ENTRY_OVERHEAD_BYTES)
+    );
+    join_ctl.join().unwrap();
+    let after_ctl = handle.metrics();
+    assert_eq!(after_ctl.pending_waiters, 3);
+    assert_eq!(after_ctl.waiter_bytes, 3 * WAITER_SLOT_BYTES);
+    assert_eq!(after_ctl.profile_total_commands, 3);
+    assert_eq!(
+        after_ctl.profile_total_bytes,
+        3 * ENTRY_OVERHEAD_BYTES + 3 * WAITER_SLOT_BYTES
+    );
+
+    drop(hold_settle);
+    assert_eq!(
+        rx_settle.recv_timeout(TEST_WAIT).unwrap(),
+        Ok(ENTRY_OVERHEAD_BYTES)
+    );
+    join_settle.join().unwrap();
+    let after_settle = handle.metrics();
+    assert_eq!(after_settle.pending_waiters, 2);
+    assert_eq!(after_settle.waiter_bytes, 2 * WAITER_SLOT_BYTES);
+    assert_eq!(after_settle.profile_total_commands, 2);
+    assert_eq!(
+        after_settle.profile_total_bytes,
+        2 * ENTRY_OVERHEAD_BYTES + 2 * WAITER_SLOT_BYTES
+    );
+
+    drop(hold_n1);
+    drop(hold_n2);
+    let res_a = rx_a.recv_timeout(TEST_WAIT).unwrap();
+    let res_b = rx_b.recv_timeout(TEST_WAIT).unwrap();
+    assert_eq!(res_a, Ok(ENTRY_OVERHEAD_BYTES));
+    assert_eq!(res_b, Ok(ENTRY_OVERHEAD_BYTES));
+    join_a.join().unwrap();
+    join_b.join().unwrap();
+
+    let drained = handle.metrics();
+    assert_eq!(drained.pending_waiters, 0);
+    assert_eq!(drained.waiter_bytes, 0);
+    assert_eq!(drained.profile_total_commands, 0);
+    assert_eq!(drained.profile_total_bytes, 0);
+    assert_eq!(drained.active_sources, 0);
+    assert_eq!(drained.pre_admission_total.too_many_waiters, 1);
+
+    // Reuse: freed waiter slots/bytes and source entries accept a new wait cycle.
+    let reuse_n1 = handle
+        .try_reserve(
+            spec(&pid, holder.clone(), WorkClass::NewCommand, "reuse-n1"),
+            0,
+        )
+        .unwrap();
+    let reuse_n2 = handle
+        .try_reserve(
+            spec(&pid, holder.clone(), WorkClass::NewCommand, "reuse-n2"),
+            0,
+        )
+        .unwrap();
+    let (join_reuse, rx_reuse) = spawn_reserve_waiter(
+        &handle,
+        spec(&pid, peer_b.clone(), WorkClass::NewCommand, "wait-reuse"),
+        TEST_WAIT,
+    );
+    wait_for_pending_waiters(&handle, 1);
+    assert!(matches!(
+        rx_reuse.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    drop(reuse_n1);
+    drop(reuse_n2);
+    assert_eq!(
+        rx_reuse.recv_timeout(TEST_WAIT).unwrap(),
+        Ok(ENTRY_OVERHEAD_BYTES)
+    );
+    join_reuse.join().unwrap();
+    assert_eq!(handle.metrics().pending_waiters, 0);
+    assert_eq!(handle.metrics().waiter_bytes, 0);
+    assert_eq!(handle.metrics().profile_total_bytes, 0);
+
+    // Parking with pre-allocated extra_buffer_bytes is explicitly refused; an immediately
+    // available permit with extra_buffer_bytes still succeeds and charges it.
+    let buf_n1 = handle
+        .try_reserve(
+            spec(&pid, holder.clone(), WorkClass::NewCommand, "buf-n1"),
+            0,
+        )
+        .unwrap();
+    let buf_n2 = handle
+        .try_reserve(spec(&pid, holder, WorkClass::NewCommand, "buf-n2"), 0)
+        .unwrap();
+    let mut parked_extra = spec(&pid, peer_b.clone(), WorkClass::NewCommand, "wait-buf");
+    parked_extra.extra_buffer_bytes = 16;
+    assert!(matches!(
+        handle.reserve_wait(parked_extra, 0, Duration::from_millis(50)),
+        Err(QueueError::InvalidWorkSpec(_))
+    ));
+    let after_extra = handle.metrics();
+    assert_eq!(after_extra.pending_waiters, 0);
+    assert_eq!(after_extra.waiter_bytes, 0);
+    assert_eq!(after_extra.pre_admission_total.invalid_work_spec, 1);
+    drop(buf_n1);
+    drop(buf_n2);
+
+    let mut immediate_extra = spec(&pid, peer_b, WorkClass::NewCommand, "free-buf");
+    immediate_extra.extra_buffer_bytes = 16;
+    let immediate_extra_permit = handle
+        .reserve_wait(immediate_extra, 4, Duration::from_millis(50))
+        .expect("immediate permit with extra_buffer_bytes does not depend on waiter policy");
+    assert_eq!(
+        immediate_extra_permit.reserved_bytes(),
+        ENTRY_OVERHEAD_BYTES + 4 + 16
+    );
+    drop(immediate_extra_permit);
+    assert_eq!(handle.metrics().profile_total_bytes, 0);
+    assert_eq!(handle.metrics().pre_admission_total.total_rejected, 2);
+
+    writer.shutdown_drain().unwrap();
+
+    // max_pending_waiters = 0 disables parking but never blocks an immediately available permit.
+    let db0 = tmp.join("waiters-zero.db");
+    let pid0 = ProfileId::new("prof-waiters-zero").unwrap();
+    let cfg0 = WriterConfig {
+        normal_max_commands: 1,
+        delivery_assign_max_commands: 1,
+        new_command_max_commands: 1,
+        background_max_commands: 1,
+        per_source_normal_max_commands: 1,
+        max_pending_waiters: 0,
+        ..WriterConfig::default()
+    };
+    cfg0.validate().expect("zero waiter cfg valid");
+    let (writer0, _) = open_test_writer(
+        &db0,
+        &pid0,
+        OpenMode::CreateNew,
+        cfg0,
+        StallGate::default(),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let handle0 = writer0.handle();
+    init_schema(&handle0, &pid0);
+    let peer_zero = SourceId::peer("peer-zero").unwrap();
+    let free_zero = handle0
+        .reserve_wait(
+            spec(&pid0, peer_zero.clone(), WorkClass::NewCommand, "zero-free"),
+            0,
+            Duration::from_millis(50),
+        )
+        .expect("immediate permit works with max_pending_waiters = 0");
+    drop(free_zero);
+    let hold_zero = handle0
+        .try_reserve(
+            spec(&pid0, peer_zero, WorkClass::NewCommand, "zero-hold"),
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        handle0
+            .reserve_wait(
+                spec(
+                    &pid0,
+                    SourceId::peer("peer-zero-2").unwrap(),
+                    WorkClass::NewCommand,
+                    "zero-wait",
+                ),
+                0,
+                Duration::from_millis(50),
+            )
+            .unwrap_err(),
+        QueueError::TooManyWaiters
+    );
+    assert_eq!(handle0.metrics().pending_waiters, 0);
+    drop(hold_zero);
+    writer0.shutdown_drain().unwrap();
 }
