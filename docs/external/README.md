@@ -16,6 +16,6 @@
 | Tauri 2 + AG-UI (+ GPUI `v2+`) | MVP (`P0/P1`) | `Tauri v2` + React 19 (`gpui v0.3` `v2+`) | [tauri-ag-ui.md](tauri-ag-ui.md) | https://v2.tauri.app · https://docs.ag-ui.com · https://gpui.rs |
 | Inspect AI + Terminal-Bench | MVP (`P0`) | `TB 4.1` + `SWE-bench Live` | [inspect-ai-terminal-bench.md](inspect-ai-terminal-bench.md) | https://inspect.aisi.org.uk · https://www.tbench.ai |
 | DeepSeek + Anthropic Caching | MVP (`P0`) | `/anthropic/messages` | [deepseek-anthropic-caching.md](deepseek-anthropic-caching.md) | https://api-docs.deepseek.com |
-| Apple LocalAuthentication | MVP (`P1`) | macOS `LAContext` + `NSPanel` | [apple-local-authentication.md](apple-local-authentication.md) | https://developer.apple.com/documentation/localauthentication |
+| Apple LocalAuthentication | MVP (`P1`) | macOS `LAContext` + `NSPanel` + Data Protection Keychain (`#103`, не подключён до `#37`) | [apple-local-authentication.md](apple-local-authentication.md) | https://developer.apple.com/documentation/localauthentication · https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains |
 | Wasmtime / Loro / Kopia | Отложено (`v1.1/v2+`) | `Loro 1.21` / `Kopia` / `WIT` | [wasmtime-loro-kopia-deferred.md](wasmtime-loro-kopia-deferred.md) | https://loro.dev · https://kopia.io · https://wasmtime.dev |
 | `Swatinem/rust-cache` | MVP (`P0`, CI) | `v2.9.3` (SHA pinned) | [swatinem-rust-cache.md](swatinem-rust-cache.md) | https://github.com/Swatinem/rust-cache |
