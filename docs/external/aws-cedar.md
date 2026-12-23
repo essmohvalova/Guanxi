@@ -1,10 +1,19 @@
 # AWS Cedar (`cedar-policy`)
 
-- **Статус в Guanxi:** `MVP (P0)` · **Лицензия:** Apache-2.0
-- **Официальная документация:** https://www.cedarpolicy.com · https://docs.cedarpolicy.com
-- **Где используется:** `crates/guanxid/` (`policy` модуль — проверка `L0..L4`, `mint_subgrant`, групповой отзыв `<500 мс`).
+- **Статус в Guanxi:** `MVP (P0)` · **Версия:** `cedar-policy = "=4.16.0"` (зафиксировано в `Cargo.lock`) · **Лицензия:** Apache-2.0
+- **Официальная документация:**
+  - https://www.cedarpolicy.com
+  - https://docs.cedarpolicy.com/auth/authorization.html#algorithm
+  - https://docs.cedarpolicy.com/policies/validation.html
+- **Где используется:** `crates/guanxid/src/authorization/` (стейджинг, проверка целостности/происхождения, строгая валидация, неизменяемые поколения `PolicyStore`, монотонный `RevocationState`, обёртка `CedarAuthorizer`, аудит `AuditSink`), `crates/guanxid/tests/policy_authorization.rs`, `crates/guanxid/Cargo.toml`.
+- **Связанные решения:** [ADR-0002](../adrs/ADR-0002-tier0-tcb-cedar-and-drop-ebpf-ml.md), [ADR-0009](../adrs/ADR-0009-authority-and-profile-recovery.md), [заметки исследования #80](../research/cedar-policy-80-notes.md).
 
 ## Ключевые факты и грабли
-1. **Производительность:** in-process Rust-оценка по официальному бенчмарку OOPSLA 2024 — медиана **`4–11 мкс`** (`< 0.1 мс` p95).
-2. **`realpath` строго ДО `like`:** оператор `like` в Cedar трактует `*` как любой символ, включая `/`. Поэтому раскрытие симлинков и канонизацию путей обязательно выполнять в Rust до передачи в Cedar.
-3. **Динамические скоупы:** не мутировать `Entities` на каждом шаге роя — передавать временные параметры и саб-гранты через `Request::context`.
+1. **Производительность:** in-process Rust-оценка по официальному бенчмарку OOPSLA 2024 — медиана **`4–11 мкс`** (`< 0.1 мс` p95). Целевые профили задержек и очередей задаются в [ADR-0010](../adrs/ADR-0010-runtime-measurement-and-c7.md).
+2. **`Allow` с ошибкой диагностики (`diagnostics().errors()`):** при `permit` + `forbid when { context.taint }` на пустом контексте `cedar-policy 4.16.0` (без схемы) возвращает `Decision::Allow` вместе с 1 ошибкой диагностики. Вариант `when { context has taint && context.taint }` на пустом контексте возвращает `Decision::Allow` **без ошибок**. Поэтому обёртка `guanxid::authorization` обязана (а) проверять обязательные факты (`effective_taint()`, `taint_fact_present`, `required_context_fields`) **до** вызова `is_authorized` и (б) переводить любое непустое `diagnostics().errors()` в `PolicyOutcomeCode::EvaluationFault` (`allow_execution = false`).
+3. **Строгая валидация и ошибки времени выполнения:** `ValidationMode::Strict` ловит отсутствующие/опциональные атрибуты на этапе загрузки, но **не** предотвращает ошибки исполнения валидных правил — например, переполнение `Long` (`context.amount + context.bonus`) или отсутствие сущности (`Guanxi::Resource::"marker".restricted`). Все ошибки `is_authorized` классифицируются закрытым перечислением `PolicyErrorClass` без проброса сырых диагностических строк; ошибки `Context::from_json_value` разделяются по данным скомпилированной схемы (`SchemaFragment::to_json_value`).
+4. **Неизменяемая загрузка и откат без потери отзывов:** частичная публикация и автоматическое отбрасывание дефектного `forbid` запрещены. Откат `rollback_to_previous` создаёт новое монотонное поколение `generation`, сохраняя `RevocationState` (`revocation_epoch`, `min_bundle_sequence`, `min_sequence_bundle_sha256`, отозванные гранты/пиры/действия/области/бандлы).
+5. **`realpath` строго ДО `like`:** оператор `like` в Cedar трактует `*` как любой символ, включая `/`. Раскрытие симлинков и канонизацию путей обязательно выполнять в Rust до передачи в Cedar.
+6. **Динамические скоупы:** не мутировать `Entities` на каждом шаге роя — передавать временные параметры и саб-гранты через `Request::context`; защищённые ключи контекста (`effective_taint`, `taint`, `taint_level`, `web_tainted`, `full_access` и т. д.) не могут переопределяться из `extra_context`.
+7. **Граница криптографии и `#33`:** `bundle.rs` проверяет целостность бандла через `sha2 0.10.9` и подлинность происхождения через `hmac 0.12.1` (`hmac::Mac::verify_slice`). `store.rs` использует только неключевой `sha2` (`integrity_sha256`) для обнаружения случайного повреждения/усечения файла отзывов (незащищён от локального отката с пересчётом `reseal()` до `load()`). `hmac` в `store.rs` не используется; привязка к системному Keychain и асимметричная подпись Ed25519 вынесены в `#33`.
+8. **Совместимость `crates/guanxid/Cargo.toml` и оставшиеся проверки:** секция `[dependencies]` сохранена последней в файле (согласно `docs/external/tokio-libc.md` и `scripts/tests/test_arch_fitness.py`). Оставшиеся интеграционные проверки: подключение `CedarAuthorizer` к PolicyPort и проверка цели (#85), RPC (#109), расширение контракта (`#35`), доставка аудита/SecUI (`#37`), кросс-ОС проверки Linux/Windows (non-Unix `open_regular_nofollow`) и замеры по [ADR-0010](../adrs/ADR-0010-runtime-measurement-and-c7.md) (`#93`/`#110`).
