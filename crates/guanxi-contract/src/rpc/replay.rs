@@ -197,9 +197,17 @@ impl VersionCapabilitiesResponse {
             .any(|cap| cap == RPC_REPLAY_V1_CAPABILITY)
     }
 
-    /// Returns `true` iff a client may rely on server-side `operation_key` replay deduplication.
-    pub fn allows_idempotent_replay_send(&self) -> bool {
-        self.supports_rpc_replay_v1()
+    /// Returns `true` iff the client explicitly opted in, the server advertises the exact
+    /// [`RPC_REPLAY_V1_CAPABILITY`], and `method` is in the minimal mutating allowlist
+    /// ([`REPLAY_MINIMAL_MUTATING_METHODS`]: only `task.create` and `task.append_journal`).
+    ///
+    /// Strict deny for every other method, including unknown and near-miss names and the separate
+    /// read `operation.get_receipt`. Passing this gate never authorizes a blind retry after an
+    /// unknown outcome; first resolve the outcome via `operation.get_receipt`.
+    pub fn allows_idempotent_replay_send(&self, method: &str, client_opt_in: bool) -> bool {
+        client_opt_in
+            && self.supports_rpc_replay_v1()
+            && REPLAY_MINIMAL_MUTATING_METHODS.contains(&method)
     }
 }
 
@@ -1330,7 +1338,7 @@ mod tests {
             serde_json::from_value(old_wire).expect("old VersionResponse deserializes");
         assert!(old_parsed.capabilities.is_empty());
         assert!(!old_parsed.supports_rpc_replay_v1());
-        assert!(!old_parsed.allows_idempotent_replay_send());
+        assert!(!old_parsed.allows_idempotent_replay_send("task.create", true));
 
         let new_wire = json!({
             "crate_version": "0.9.0",
@@ -1342,13 +1350,68 @@ mod tests {
         let new_parsed: VersionCapabilitiesResponse =
             serde_json::from_value(new_wire.clone()).expect("new VersionCapabilitiesResponse");
         assert!(new_parsed.supports_rpc_replay_v1());
-        assert!(new_parsed.allows_idempotent_replay_send());
+        assert!(new_parsed.allows_idempotent_replay_send("task.create", true));
 
         // Reverse N-1: old v0.9.0 client ignores unknown `capabilities`.
         let legacy: VersionResponse =
             serde_json::from_value(new_wire).expect("old VersionResponse ignores capabilities");
         assert_eq!(legacy.contract_version, "0.9.0");
         assert!(!VersionCapabilitiesResponse::from(legacy).supports_rpc_replay_v1());
+    }
+
+    #[test]
+    fn replay_send_gate_requires_opt_in_capability_and_exact_allowlisted_method() {
+        let response_with = |capabilities: &[&str]| VersionCapabilitiesResponse {
+            crate_version: "0.9.0".to_owned(),
+            contract_version: "0.9.0".to_owned(),
+            schema_namespace: "guanxi.v1".to_owned(),
+            ports: Vec::new(),
+            capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
+        };
+        let with_capability = response_with(&[RPC_REPLAY_V1_CAPABILITY]);
+        let old_server = response_with(&[]);
+        let foreign_capability = response_with(&[
+            "rpc_replay_v2",
+            "RPC_REPLAY_V1",
+            "rpc_replay_v1_extra",
+            " rpc_replay_v1",
+        ]);
+
+        // Only both allowlisted methods pass, and only with opt-in plus the exact capability.
+        for method in REPLAY_MINIMAL_MUTATING_METHODS {
+            assert!(
+                with_capability.allows_idempotent_replay_send(method, true),
+                "expected allowlisted method {method:?} with opt-in and capability"
+            );
+            assert!(!old_server.allows_idempotent_replay_send(method, true));
+            assert!(!with_capability.allows_idempotent_replay_send(method, false));
+            assert!(!foreign_capability.allows_idempotent_replay_send(method, true));
+        }
+
+        // Unsupported mutations, unknown methods, near-misses, and the separate receipt read
+        // are strictly denied even with opt-in and the exact capability.
+        for denied_method in [
+            OPERATION_GET_RECEIPT_METHOD,
+            "task.create.extra",
+            "task.append_journal.extra",
+            "task.create_v2",
+            "task.create ",
+            " task.create",
+            "Task.Create",
+            "TASK.APPEND_JOURNAL",
+            "task..create",
+            "task.delete",
+            "governor.pause",
+            "vault.grant_domain_binding",
+            "system.version",
+            "unknown.method",
+            "",
+        ] {
+            assert!(
+                !with_capability.allows_idempotent_replay_send(denied_method, true),
+                "method {denied_method:?} must be strictly denied"
+            );
+        }
     }
 
     #[test]
@@ -2353,7 +2416,7 @@ mod tests {
             ports: Vec::new(),
             capabilities: Vec::new(),
         };
-        if old_server.allows_idempotent_replay_send() {
+        if old_server.allows_idempotent_replay_send("task.create", true) {
             permitted_extra_effects += 1;
         }
         for (state, delivery) in [
