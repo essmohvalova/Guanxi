@@ -266,7 +266,6 @@ fn make_policy_store() -> (Arc<PolicyStore>, PolicyBinding, SecretKey) {
 }
 
 struct TestEnv {
-    _dir: TempDir,
     profile_id: ProfileId,
     policy_store: Arc<PolicyStore>,
     policy: PolicyBinding,
@@ -276,6 +275,8 @@ struct TestEnv {
     binding_version: u64,
     binding_row_seq: u64,
     service: Option<FinalAdmissionService>,
+    // Drop last: FIFO drops `service` (joining writer and releasing OwnerGuard) first.
+    _dir: TempDir,
 }
 
 struct EnvOpts {
@@ -1260,7 +1261,10 @@ fn h3_concurrent_max_budget_race_allows_only_one_of_two() {
         s2.admit_and_dispatch(req2, f2, e2.as_ref())
     });
 
-    let outcomes = [t1.join().unwrap(), t2.join().unwrap()];
+    // Join both threads before unwrapping so a panic in `t1` cannot detach `t2` past `_dir` drop.
+    let r1 = t1.join();
+    let r2 = t2.join();
+    let outcomes = [r1.unwrap(), r2.unwrap()];
     let delivered = outcomes
         .iter()
         .filter(|o| matches!(o, FinalAdmissionOutcome::Delivered { .. }))
@@ -1536,27 +1540,31 @@ fn h3_post_commit_control_revoke_grant_blocks_child_dispatch() {
     req.channel.actor = actor_binding(env.profile_id.as_str(), "exec-child-a");
     let freshness = env.freshness();
 
-    let s1 = Arc::clone(&service);
-    let e1 = Arc::clone(&exec);
-    let t1 = thread::spawn(move || s1.admit_and_dispatch(req, freshness, e1.as_ref()));
+    let outcome = thread::scope(|scope| {
+        // Move release_tx here so an unwind unblocks t1 before scope joins it.
+        let release = release_tx;
+        let t1 = scope.spawn(|| service.admit_and_dispatch(req, freshness, exec.as_ref()));
 
-    committed_rx.recv().expect("admit committed");
-    service
-        .submit_control_revoke_grant(
-            TrustedAuthority::bind(env.profile_id.as_str()).unwrap(),
-            RevokeGrantRequest {
-                grant_id: ROOT_GRANT_ID.to_owned(),
-                expected_version: 1,
-                kind: RevocationKind::Revoked,
-                reason_code: "USER_REVOKED".to_owned(),
-            },
-            env.policy.clone(),
-            T0 + 5,
-        )
-        .expect("control revoke root grant");
-    release_tx.send(()).expect("release post-commit check");
+        committed_rx.recv().expect("admit committed");
+        service
+            .submit_control_revoke_grant(
+                TrustedAuthority::bind(env.profile_id.as_str()).unwrap(),
+                RevokeGrantRequest {
+                    grant_id: ROOT_GRANT_ID.to_owned(),
+                    expected_version: 1,
+                    kind: RevocationKind::Revoked,
+                    reason_code: "USER_REVOKED".to_owned(),
+                },
+                env.policy.clone(),
+                T0 + 5,
+            )
+            .expect("control revoke root grant");
+        release.send(()).expect("release post-commit check");
 
-    match t1.join().expect("join admit thread") {
+        t1.join().expect("join admit thread")
+    });
+
+    match outcome {
         FinalAdmissionOutcome::Denied {
             code: FinalDenyCode::Revoked,
             post_commit_held: true,
@@ -1621,29 +1629,33 @@ fn h3_post_commit_control_revoke_binding_blocks_dispatch() {
     let req = env.base_request("op-rev-post-ctrl-b", "GET", "/reports", 2);
     let freshness = env.freshness();
 
-    let s1 = Arc::clone(&service);
-    let e1 = Arc::clone(&exec);
-    let t1 = thread::spawn(move || s1.admit_and_dispatch(req, freshness, e1.as_ref()));
+    let outcome = thread::scope(|scope| {
+        // Move release_tx here so an unwind unblocks t1 before scope joins it.
+        let release = release_tx;
+        let t1 = scope.spawn(|| service.admit_and_dispatch(req, freshness, exec.as_ref()));
 
-    committed_rx.recv().expect("admit committed");
-    service
-        .submit_control_revoke_binding(
-            crate::storage::atomic::TrustedContext::new(
-                OWNER_USER.to_owned(),
-                env.profile_id.clone(),
-                1,
+        committed_rx.recv().expect("admit committed");
+        service
+            .submit_control_revoke_binding(
+                crate::storage::atomic::TrustedContext::new(
+                    OWNER_USER.to_owned(),
+                    env.profile_id.clone(),
+                    1,
+                )
+                .unwrap(),
+                owner_ctx(env.profile_id.as_str()),
+                OperationKey::new("op-ctrl-revoke-bnd").unwrap(),
+                BINDING_ID.to_owned(),
+                env.binding_version,
+                T0 + 5,
             )
-            .unwrap(),
-            owner_ctx(env.profile_id.as_str()),
-            OperationKey::new("op-ctrl-revoke-bnd").unwrap(),
-            BINDING_ID.to_owned(),
-            env.binding_version,
-            T0 + 5,
-        )
-        .expect("control revoke binding");
-    release_tx.send(()).expect("release post-commit check");
+            .expect("control revoke binding");
+        release.send(()).expect("release post-commit check");
 
-    match t1.join().expect("join admit thread") {
+        t1.join().expect("join admit thread")
+    });
+
+    match outcome {
         FinalAdmissionOutcome::Denied {
             code: FinalDenyCode::Revoked,
             post_commit_held: true,

@@ -2143,25 +2143,54 @@ async fn broken_local_channel_after_commit_replays_saved_receipt() {
     };
     let request_bytes =
         append_frame(json!(10), OP_KEY, &entry_file(TASK_ID, "j-1", 1), Some(1)).into_bytes();
-    // Local in-memory pair created before dispatch; the request frame is sent and read back.
+    // Local pair: client (`local_reader`) sends the request and server (`local_writer`) replies.
     #[cfg(unix)]
     let (mut local_writer, mut local_reader) =
         tokio::net::UnixStream::pair().expect("unix stream pair");
     #[cfg(not(unix))]
     let (mut local_writer, mut local_reader) = duplex(request_bytes.len() + 64);
-    local_writer
+    local_reader
         .write_all(&request_bytes)
         .await
         .expect("send request frame");
     let mut received = vec![0u8; request_bytes.len()];
-    local_reader
+    local_writer
         .read_exact(&mut received)
         .await
         .expect("read request frame");
     assert_eq!(received, request_bytes);
     let (response, response_bytes) = stage_and_dispatch_bytes(&executor, &pid, &received);
     assert_eq!(response["result"]["task_id"], TASK_ID);
-    // Local in-memory pair only: peer is closed after COMMIT before the reply is sent.
+    assert!(!response_bytes.is_empty());
+    // Model a completely torn-down local channel after COMMIT and before sending the reply:
+    // confirm no reply bytes were queued, close the client side, and shut down the server
+    // write half so the non-empty reply write fails deterministically (this test checks
+    // post-COMMIT reply loss, not OS peer-shutdown propagation).
+    #[cfg(unix)]
+    {
+        let mut pending = [0u8; 1];
+        let pending_read = local_reader.try_read(&mut pending);
+        assert!(
+            matches!(pending_read, Err(err) if err.kind() == std::io::ErrorKind::WouldBlock),
+            "expected no pending server bytes before channel teardown"
+        );
+        let std_reader: std::os::unix::net::UnixStream = local_reader
+            .into_std()
+            .expect("convert client unix stream to std");
+        std_reader
+            .shutdown(std::net::Shutdown::Both)
+            .expect("shutdown client unix stream");
+        drop(std_reader);
+        // On macOS/BSD, peer close can already disconnect the socket (ENOTCONN).
+        if let Err(err) = AsyncWriteExt::shutdown(&mut local_writer).await {
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::NotConnected,
+                "shutdown server unix writer: {err}"
+            );
+        }
+    }
+    #[cfg(not(unix))]
     drop(local_reader);
     assert!(local_writer.write_all(&response_bytes).await.is_err());
     drop(local_writer);
