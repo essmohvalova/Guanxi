@@ -59,7 +59,7 @@ const MAX_ID_LEN: usize = 128;
 pub(super) const MAX_GRANT_ID_LEN: usize = 256;
 const MAX_REASON_CODE_LEN: usize = 64;
 const MAX_PATH_LIST_LEN: usize = 1024;
-const MAX_CHAIN_DEPTH: usize = 64;
+pub(crate) const MAX_CHAIN_DEPTH: usize = 32;
 
 const GRANTS_TABLE: &str = "guanxi_grants";
 const REVOCATIONS_TABLE: &str = "guanxi_grant_revocations";
@@ -357,6 +357,19 @@ pub(crate) struct GrantChainLimit {
     pub expires_at_ms: Option<u64>,
 }
 
+/// Verified domain-binding snapshot captured during `admit_grant_action_with_domain` for
+/// internal consumption by `#105` (`bind_admitted_grant`).
+///
+/// `DestinationTrustStore` persistence and `binding_version` remain owned by `#106`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdmittedDomainBinding {
+    pub binding_id: String,
+    pub max_budget: BudgetEnvelope,
+    pub verified_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub request_budget: BudgetEnvelope,
+}
+
 /// Non-reproducible admission result: private fields, no `Clone`, and at most one sealed
 /// single-use [`VerifiedTarget`] handle for file actions. It is not a standalone effect permit:
 /// `#106` must recheck revocation/cancellation immediately before the effect. Admission may only
@@ -376,6 +389,8 @@ pub struct AdmittedGrant {
     verified_target: Option<VerifiedTarget>,
     chain_limits: Vec<GrantChainLimit>,
     chain_sha256: [u8; 32],
+    requested_budget: Option<BudgetEnvelope>,
+    domain_binding: Option<AdmittedDomainBinding>,
 }
 
 impl AdmittedGrant {
@@ -433,6 +448,16 @@ impl AdmittedGrant {
     /// Deterministic domain-separated SHA-256 of the verified chain captured at admission.
     pub(crate) fn chain_sha256(&self) -> [u8; 32] {
         self.chain_sha256
+    }
+
+    /// Verified requested budget captured at admission time, if supplied by the action.
+    pub(crate) const fn requested_budget(&self) -> Option<BudgetEnvelope> {
+        self.requested_budget
+    }
+
+    /// Verified domain-binding snapshot captured at admission time (`ExternalWrite` only).
+    pub(crate) fn domain_binding(&self) -> Option<&AdmittedDomainBinding> {
+        self.domain_binding.as_ref()
     }
 }
 
@@ -547,6 +572,9 @@ pub fn mint_child_grant(
         return Err(deny("GRANT_DELEGATION_NOT_ALLOWED"));
     }
     let chain_ids = verify_chain(tx, &caller.profile_id, &parent, policy, now_ms)?;
+    if chain_ids.grant_ids.len() >= MAX_CHAIN_DEPTH {
+        return Err(deny("GRANT_CHAIN_TOO_DEEP"));
+    }
     let checked_ids = chain_ids
         .grant_ids
         .iter()
@@ -975,6 +1003,43 @@ pub(crate) fn admit_grant_action_with_domain(
         None
     };
 
+    let admitted_domain_binding = match domain {
+        Some((binding_rec, dispatch)) => {
+            let max_budget = binding_rec
+                .binding
+                .max_budget
+                .ok_or_else(|| deny("GRANT_DOMAIN_BUDGET_MISMATCH"))?;
+            let expires_at_ms = binding_rec
+                .binding
+                .expires_at_ms
+                .ok_or_else(|| deny("GRANT_DOMAIN_TTL_DENIED"))?;
+            if !is_clean_identifier(&binding_rec.binding.binding_id, MAX_GRANT_ID_LEN)
+                || binding_rec.binding.revoked
+                || action.requested_budget != Some(dispatch.request_budget)
+                || !max_budget.is_js_safe()
+                || !dispatch.request_budget.is_js_safe()
+                || !is_js_safe_u64(binding_rec.binding.verified_at_ms)
+                || !is_js_safe_u64(expires_at_ms)
+                || expires_at_ms <= binding_rec.binding.verified_at_ms
+                || now_ms < binding_rec.binding.verified_at_ms
+                || now_ms >= expires_at_ms
+            {
+                return Err(deny("GRANT_DOMAIN_BINDING_INCONSISTENT"));
+            }
+            Some(AdmittedDomainBinding {
+                binding_id: binding_rec.binding.binding_id.clone(),
+                max_budget,
+                verified_at_ms: binding_rec.binding.verified_at_ms,
+                expires_at_ms,
+                request_budget: dispatch.request_budget,
+            })
+        }
+        None if action.action_class == ActionClass::ExternalWrite => {
+            return Err(deny("GRANT_DOMAIN_BINDING_REQUIRED"));
+        }
+        None => None,
+    };
+
     let target_digest = field_digest("guanxi.grant.target.v1", &[&action.target_resource]);
     let action_digest = field_digest(
         "guanxi.grant.action.v1",
@@ -1013,6 +1078,8 @@ pub(crate) fn admit_grant_action_with_domain(
         verified_target,
         chain_limits,
         chain_sha256,
+        requested_budget: action.requested_budget,
+        domain_binding: admitted_domain_binding,
     };
     validate_admitted_chain_facts(&admitted, chain_sha256, now_ms)?;
     Ok(admitted)
@@ -1878,6 +1945,32 @@ fn validate_admitted_chain_facts(
         || admitted.chain_sha256() != expected_chain_sha256
     {
         return Err(corrupt());
+    }
+    if let Some(requested_budget) = admitted.requested_budget() {
+        validate_budget(&requested_budget)?;
+        if !requested_budget.is_narrower_or_equal(&leaf.limit) {
+            return Err(corrupt());
+        }
+    }
+    if let Some(domain) = admitted.domain_binding() {
+        if !is_clean_identifier(&domain.binding_id, MAX_GRANT_ID_LEN)
+            || !is_js_safe_u64(domain.verified_at_ms)
+            || !is_js_safe_u64(domain.expires_at_ms)
+            || domain.expires_at_ms <= domain.verified_at_ms
+            || now_ms < domain.verified_at_ms
+            || now_ms >= domain.expires_at_ms
+            || admitted.requested_budget() != Some(domain.request_budget)
+        {
+            return Err(corrupt());
+        }
+        validate_budget(&domain.max_budget)?;
+        validate_budget(&domain.request_budget)?;
+        if !domain
+            .request_budget
+            .is_narrower_or_equal(&domain.max_budget)
+        {
+            return Err(corrupt());
+        }
     }
     Ok(())
 }
@@ -3263,6 +3356,24 @@ mod tests {
             budget(2_000_000, 200_000, 600_000, 100)
         );
         assert_ne!(admitted.chain_sha256(), [0u8; 32]);
+        assert_eq!(admitted.requested_budget(), Some(dispatch.request_budget));
+        let admitted_binding = admitted
+            .domain_binding()
+            .expect("domain admission must retain verified binding snapshot");
+        assert_eq!(admitted_binding.binding_id, binding.binding.binding_id);
+        assert_eq!(
+            Some(admitted_binding.max_budget),
+            binding.binding.max_budget
+        );
+        assert_eq!(
+            admitted_binding.verified_at_ms,
+            binding.binding.verified_at_ms
+        );
+        assert_eq!(
+            Some(admitted_binding.expires_at_ms),
+            binding.binding.expires_at_ms
+        );
+        assert_eq!(admitted_binding.request_budget, dispatch.request_budget);
 
         let mut bad_binding = binding.clone();
         bad_binding.owner_user_id = "user-other".to_owned();

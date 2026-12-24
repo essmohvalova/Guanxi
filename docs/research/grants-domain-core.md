@@ -108,7 +108,14 @@
   права, и `chain_sha256(&self) -> [u8; 32]` — доменно-разделённый
   (`guanxi.grant.chain.v1\0`) канонический digest профиля, длины цепи и для каждого
   узла `grant_id`, версии и проверенного `record_sha256` (он покрывает права,
-  привязки, ограничения, бюджеты, сроки и parent/version). Снимок строится только
+  привязки, ограничения, бюджеты, сроки и parent/version). Дополнительно
+  `AdmittedGrant` сохраняет `requested_budget() -> Option<BudgetEnvelope>` и
+  `domain_binding() -> Option<&AdmittedDomainBinding>` (`binding_id`, `max_budget`,
+  `verified_at_ms`, `expires_at_ms`, `request_budget`) для сверки в
+  `budgets::bind_admitted_grant` (`DestinationTrustStore` и `binding_version`
+  остаются за `#106`). Предел глубины цепи унифицирован на `MAX_CHAIN_DEPTH = 32`
+  (проверяется и в `mint_child_grant` до вставки, и в `verify_chain`, совпадая с
+  `MAX_BUDGET_CHAIN_DEPTH = 32`). Снимок строится только
   из проверенной в текущей транзакции цепи; клиентский список не принимается,
   повторное чтение из БД после допуска не выполняется. Локальные тесты проверяют
   стабильность после перезапуска, изменение digest при изменении реальных данных
