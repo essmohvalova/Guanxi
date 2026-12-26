@@ -410,7 +410,7 @@ impl ArtifactWriter {
         })
     }
 
-    pub fn write_sample(&mut self, row: &SampleRow) -> Result<(), String> {
+    pub fn write_sample(&mut self, row: &impl Serialize) -> Result<(), String> {
         serde_json::to_writer(&mut self.samples_writer, row)
             .map_err(|e| format!("serialize sample row: {e}"))?;
         self.samples_writer

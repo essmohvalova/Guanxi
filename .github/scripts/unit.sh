@@ -35,6 +35,7 @@ python3 scripts/new_rfc.py smoke-check "Smoke Check" --dry-run
 
 echo "=== 4. Bench Python unit & golden fixture tests ==="
 python3 -m unittest discover -s bench/tests -v
+python3 -m unittest bench/cedar_verify_test.py -v
 
 echo "=== 5. TypeScript contract-ts & golden schema tests ==="
 node --test packages/contract-ts/test/*.mjs
@@ -68,6 +69,7 @@ print(os.path.abspath(exe))
 test -x "${GUANXID_BIN}"
 export GUANXID_BIN
 cargo test --workspace
+cargo test --locked -p guanxid --example cedar_bench
 
 echo "=== 7. Contract 0-drift check (JSON Schema + contract-ts) ==="
 cargo run -p guanxi-contract --bin generate_contract -- --check
