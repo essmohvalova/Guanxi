@@ -2795,7 +2795,10 @@ fn stage3_real_cedar_fault_distinct_from_revocation_and_keeps_late_ack() {
         "forbid_overflow_probe",
         "integer overflow while",
     ] {
-        assert!(!stderr.contains(forbidden), "stderr leaked: {forbidden}");
+        assert!(
+            !stderr.contains(forbidden),
+            "sensitive field in test daemon diagnostics"
+        );
     }
     let counts = inspect_protected_counts(&profile);
     assert_eq!(counts.grant_revocations, 0);
@@ -3072,7 +3075,10 @@ fn stage3_rejects_missing_partial_ambiguous_insecure_and_mismatched_receiver_rec
         OP_PROTECTED_1,
         conf_id.as_str(),
     ] {
-        assert!(!stderr.contains(forbidden), "stderr leaked: {forbidden}");
+        assert!(
+            !stderr.contains(forbidden),
+            "sensitive field in test daemon diagnostics"
+        );
     }
     assert_eq!(inspect_protected_counts(&profile).dispatch_settlements, 1);
     assert_eq!(
@@ -3573,7 +3579,7 @@ fn stage3_key_collision_under_stale_anchor_preserves_replay_after_recovery() {
     assert_eq!(counts_a.reservations, 1);
     assert_eq!(counts_a.dispatch_events, 1);
     assert_eq!(counts_a.dispatch_settlements, 1);
-    assert_eq!(counts_a.receipts, 2);
+    assert_eq!(counts_a.receipts, 3); // initial binding + submit + create
 
     // Case B: submit(K) + stale-anchor task.append_journal(K, ...), then normal restart.
     let profile_b = TestProfile::new("s3col2");
@@ -3714,5 +3720,255 @@ fn stage3_key_collision_under_stale_anchor_preserves_replay_after_recovery() {
     assert_eq!(counts_b.reservations, 1);
     assert_eq!(counts_b.dispatch_events, 1);
     assert_eq!(counts_b.dispatch_settlements, 1);
-    assert_eq!(counts_b.receipts, 4);
+    assert_eq!(counts_b.receipts, 5); // initial binding + create + submit + two appends
+}
+
+mod legacy_receiver_compat {
+    use super::*;
+
+    fn to_legacy_e23d462_record(record: &Value) -> Value {
+        json!({
+            "operation_key": record["operation_key"],
+            "origin": record["origin"],
+            "method": record["method"],
+            "path": record["path"],
+            "intent": record["intent"],
+            "body_sha256": record["body_sha256"],
+            "grant_id": record["grant_id"],
+            "grant_version": record["grant_version"],
+            "binding_id": record["binding_id"],
+            "binding_version": record["binding_version"],
+            "usd_micros": record["usd_micros"],
+            "tokens": record["tokens"],
+            "steps": record["steps"],
+            "policy_generation": record["policy_generation"],
+            "revocation_epoch": record["revocation_epoch"],
+            "confirmation_id": record["confirmation_id"],
+        })
+    }
+
+    fn simulate_e23d462_schema(profile: &TestProfile) {
+        let mut storage = open_profile_db(profile);
+        storage
+            .with_transaction(|tx| {
+                tx.execute("DROP TABLE local_test_policy_revocations;", &[])?;
+                tx.execute("DROP TABLE local_test_protected_schema;", &[])?;
+                tx.execute(
+                    "DELETE FROM atomic_authority WHERE method = 'grant.revoke';",
+                    &[],
+                )?;
+                Ok(())
+            })
+            .expect("simulate e23d462 schema");
+        storage.close().expect("close DB");
+    }
+
+    #[test]
+    fn stage3_mixed_legacy_e23d462_and_current_receiver_log() {
+        // A. Settled e23d462 submit -> upgrade -> new submit with distinct key gets ACK and
+        // preserves old spend.
+        let settled = TestProfile::new("s3mixa");
+        let settled_hmac = hmac_key_for(&settled, "hmac-s3mixa");
+        let (mut d1, _ready) =
+            spawn_v3_ready(&settled, &settled_hmac, V3Opts::create_new(Some(SUBJECT)));
+        let first = send_rpc_value(
+            &mut d1,
+            &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+        );
+        assert_eq!(first["result"]["status"], "delivered");
+        assert_eq!(first["result"]["settlement_status"], "settled");
+        shutdown_authorized(d1.client(), 2);
+        assert!(d1.wait_exit(EXIT_TIMEOUT).success());
+
+        let orig = read_receiver_records(&settled);
+        assert_eq!(orig.len(), 1);
+        let legacy_line = to_legacy_e23d462_record(&orig[0]);
+        rewrite_receiver_records(&settled, &[legacy_line.clone()]);
+        simulate_e23d462_schema(&settled);
+
+        let (mut d2, _ready) = spawn_v3_ready(
+            &settled,
+            &settled_hmac,
+            V3Opts::open_existing(Some(SUBJECT)),
+        );
+        let second = send_rpc_value(
+            &mut d2,
+            &submit_req(json!(1), OP_PROTECTED_2, valid_params()),
+        );
+        assert!(
+            second.get("error").is_none(),
+            "second submit failed: {second}"
+        );
+        assert_eq!(second["result"]["status"], "delivered");
+        assert_eq!(second["result"]["settlement_status"], "settled");
+        assert_eq!(second["result"]["replayed"], false);
+        shutdown_authorized(d2.client(), 2);
+        assert!(d2.wait_exit(EXIT_TIMEOUT).success());
+
+        let mixed = read_receiver_records(&settled);
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(mixed[0], legacy_line);
+        assert_eq!(mixed[0].as_object().expect("legacy obj").len(), 16);
+        assert_eq!(mixed[1]["operation_key"], OP_PROTECTED_2);
+        assert!(mixed[1].get("attempt_id").is_some());
+        assert_eq!(
+            inspect_binding_spend(&settled),
+            (
+                (2 * REQ_USD_MICROS) as i64,
+                (2 * REQ_TOKENS) as i64,
+                (2 * REQ_STEPS) as i64,
+                0
+            )
+        );
+        let counts = inspect_protected_counts(&settled);
+        assert_eq!(counts.dispatch_events, 2);
+        assert_eq!(counts.dispatch_settlements, 2);
+        assert_eq!(counts.reservations, 2);
+
+        // B. Legacy unknown outcome + current lost-ACK record:
+        // - extra unknown field in legacy line blocks even the valid current ACK;
+        // - strict legacy line is refused for automatic settle_ack (manual reconciliation, reserve
+        //   remains held);
+        // - valid current record still settles once.
+        let mixed_unknown = TestProfile::new("s3mixb");
+        let mixed_hmac = hmac_key_for(&mixed_unknown, "hmac-s3mixb");
+        let mut lost_opts = V3Opts::create_new(Some(SUBJECT));
+        lost_opts.fault_code = FAULT_LOSE_ACK_AFTER_WRITE;
+        let (mut d3, _ready) = spawn_v3_ready(&mixed_unknown, &mixed_hmac, lost_opts);
+        assert_error(
+            &send_rpc_value(
+                &mut d3,
+                &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+            ),
+            1,
+            RpcErrorCode::INTERNAL_ERROR,
+        );
+        assert_error(
+            &send_rpc_value(
+                &mut d3,
+                &submit_req(json!(2), OP_PROTECTED_2, valid_params()),
+            ),
+            2,
+            RpcErrorCode::INTERNAL_ERROR,
+        );
+        shutdown_authorized(d3.client(), 3);
+        assert!(d3.wait_exit(EXIT_TIMEOUT).success());
+
+        let recs = read_receiver_records(&mixed_unknown);
+        assert_eq!(recs.len(), 2);
+        let legacy_op1 = to_legacy_e23d462_record(&recs[0]);
+        let current_op2 = recs[1].clone();
+        let conf_op1 = recs[0]["confirmation_id"]
+            .as_str()
+            .expect("conf_op1")
+            .to_owned();
+        let conf_op2 = recs[1]["confirmation_id"]
+            .as_str()
+            .expect("conf_op2")
+            .to_owned();
+
+        let mut legacy_with_extra = legacy_op1.clone();
+        legacy_with_extra["unknown_extra"] = json!(1);
+        rewrite_receiver_records(&mixed_unknown, &[legacy_with_extra, current_op2.clone()]);
+
+        let (mut d4, _ready) = spawn_v3_ready(
+            &mixed_unknown,
+            &mixed_hmac,
+            V3Opts::open_existing(Some(SUBJECT)),
+        );
+        let blocked_by_corrupt = send_rpc_value(
+            &mut d4,
+            &settle_ack_req(json!(1), OP_PROTECTED_2, &conf_op2, REQ_USD_MICROS),
+        );
+        assert_error(&blocked_by_corrupt, 1, RpcErrorCode::FENCING_CONFLICT);
+        shutdown_authorized(d4.client(), 2);
+        assert!(d4.wait_exit(EXIT_TIMEOUT).success());
+        let first_log = d4.stderr_text();
+        assert_eq!(
+            inspect_protected_counts(&mixed_unknown).dispatch_settlements,
+            0
+        );
+
+        rewrite_receiver_records(&mixed_unknown, &[legacy_op1, current_op2]);
+        let (mut d4, _ready) = spawn_v3_ready(
+            &mixed_unknown,
+            &mixed_hmac,
+            V3Opts::open_existing(Some(SUBJECT)),
+        );
+        let legacy_refused = send_rpc_value(
+            &mut d4,
+            &settle_ack_req(json!(2), OP_PROTECTED_1, &conf_op1, REQ_USD_MICROS),
+        );
+        assert_error(&legacy_refused, 2, RpcErrorCode::FENCING_CONFLICT);
+        assert!(legacy_refused.get("result").is_none());
+        assert!(legacy_refused["error"].get("data").is_none());
+
+        let current_settled = send_rpc_value(
+            &mut d4,
+            &settle_ack_req(json!(3), OP_PROTECTED_2, &conf_op2, REQ_USD_MICROS),
+        );
+        assert_eq!(current_settled["result"]["status"], "settled");
+        shutdown_authorized(d4.client(), 4);
+        assert!(d4.wait_exit(EXIT_TIMEOUT).success());
+
+        let stderr = format!("{first_log}\n{}", d4.stderr_text());
+        assert!(has_settle_event_reason(
+            &stderr,
+            "receiver_log_corrupt",
+            true
+        ));
+        assert!(has_settle_event_reason(
+            &stderr,
+            "receiver_receipt_legacy_manual_reconcile",
+            true
+        ));
+        let key_hex = to_lower_hex(&mixed_unknown.key);
+        let hmac_hex = to_lower_hex(&mixed_hmac);
+        for forbidden in [
+            key_hex.as_str(),
+            hmac_hex.as_str(),
+            OP_PROTECTED_1,
+            OP_PROTECTED_2,
+            conf_op1.as_str(),
+            conf_op2.as_str(),
+        ] {
+            assert!(
+                !stderr.contains(forbidden),
+                "sensitive field in test daemon diagnostics"
+            );
+        }
+        assert_eq!(
+            inspect_dispatch_state(&mixed_unknown, OP_PROTECTED_1),
+            (
+                "unknown".to_owned(),
+                "held".to_owned(),
+                "unknown".to_owned(),
+            )
+        );
+        assert_eq!(
+            inspect_reservation_state(&mixed_unknown, OP_PROTECTED_1).0,
+            "possible_send"
+        );
+        assert_eq!(
+            inspect_dispatch_state(&mixed_unknown, OP_PROTECTED_2),
+            (
+                "acknowledged".to_owned(),
+                "settled".to_owned(),
+                "acknowledged".to_owned(),
+            )
+        );
+        assert_eq!(
+            inspect_protected_counts(&mixed_unknown).dispatch_settlements,
+            1
+        );
+        assert_eq!(
+            inspect_binding_spend(&mixed_unknown),
+            (
+                REQ_USD_MICROS as i64,
+                REQ_TOKENS as i64,
+                REQ_STEPS as i64,
+                0
+            )
+        );
+    }
 }

@@ -9,11 +9,9 @@
 //!
 //! Does **not** touch `v1`, `v2`, CLI flags, `guanxi-contract`, or `--mock` Gate 1.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,7 +26,7 @@ use guanxi_contract::rpc::{
 use guanxi_contract::task_handoff::TaskId;
 use guanxi_contract::vault_ipc::{DataSensitivityClass, DomainTrustBinding, PeerTrustScope};
 use guanxi_contract::{is_clean_identifier, is_js_safe_u64, parse_json_unique, CONTRACT_VERSION};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::authorization::{
@@ -48,8 +46,8 @@ use crate::storage::atomic::{
     AtomicLimits, TrustedContext, ATOMIC_METHOD_APPEND_JOURNAL, ATOMIC_METHOD_CREATE,
     ATOMIC_METHOD_GET_HANDOFF,
 };
-use crate::storage::budgets::{self, BudgetUsage, TrustedSource, TrustedTariff};
-use crate::storage::dispatch::{self, AttemptView};
+use crate::storage::budgets::{self, TrustedSource, TrustedTariff};
+use crate::storage::dispatch;
 use crate::storage::finalgate::{
     DispatchTargetKind, ExpectedOperationFacts, FinalAdmissionRequest, FinalDenyCode,
     PreparedExecutorRequest, TrustedChannelFacts,
@@ -75,10 +73,16 @@ use super::imp::{
     now_unix_ms, LocalPolicy, ProfileResult, LOCAL_TEST_POLICY_VERSION, POLICY_ISSUER,
     POLICY_KEY_ID, PROFILE_ID_PREFIX,
 };
+mod receiver;
+
+pub(super) use self::receiver::VerifiedReceiverReceipt;
+use self::receiver::{
+    parse_lower_sha256_hex, LocalFileReceiver, ReceiverAckClaim, RECEIVER_FILE_NAME,
+};
 use super::protected_dispatch::{
     parse_get_receipt, protected_method_is_supported, BindingAnchor, CedarFaultReport,
-    ProtectedDispatchService, ProtectedReceiptAccess, ReceiverDelivery, SettleOutcomeKind,
-    SubmitInput, SubmitOutcomeKind,
+    ProtectedDispatchService, ProtectedReceiptAccess, SettleOutcomeKind, SubmitInput,
+    SubmitOutcomeKind,
 };
 
 /// Internal test-only RPC methods accepted strictly under `bootstrap v3`.
@@ -113,9 +117,6 @@ const PROTECTED_SCHEMA_TABLE: &str = "local_test_protected_schema";
 const PROTECTED_POLICY_REVOCATIONS_TABLE: &str = "local_test_policy_revocations";
 const PROTECTED_SCHEMA_VERSION_V2: i64 = 2;
 const PROTECTED_REVOKED_ACTION: &str = "domain.send";
-const RECEIVER_FILE_NAME: &str = "receiver.jsonl";
-const MAX_RECEIVER_LOG_BYTES: u64 = 256 * 1024;
-const MAX_RECEIVER_RECORDS: usize = 1024;
 
 const PROTECTED_BINDING_ID: &str = "local-test-domain-binding-1";
 const PROTECTED_ROOT_GRANT_ID: &str = "local-test-root-grant-1";
@@ -386,476 +387,6 @@ impl DestinationTrustHmacKeyResolver for FixedHmacResolver {
         let result = DestinationTrustHmacKey::from_raw_bytes(raw);
         raw.zeroize();
         result
-    }
-}
-
-struct LocalFileReceiver {
-    path: PathBuf,
-    dir: PathBuf,
-    exit_after_write: bool,
-    lose_ack_after_write: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReceiverRecord {
-    owner_id: String,
-    profile_id: String,
-    rpc_method: String,
-    operation_key: String,
-    event_id: String,
-    attempt_id: String,
-    attempt_no: u64,
-    executor_id: String,
-    fencing_epoch: u64,
-    reservation_id: String,
-    recipient: String,
-    action_sha256: String,
-    effect_key: String,
-    billing_key: String,
-    origin: String,
-    method: String,
-    path: String,
-    intent: String,
-    body_sha256: String,
-    grant_id: String,
-    grant_version: u64,
-    binding_id: String,
-    binding_version: u64,
-    usd_micros: u64,
-    tokens: u64,
-    wall_time_ms: u64,
-    steps: u32,
-    policy_generation: u64,
-    revocation_epoch: u64,
-    confirmation_id: String,
-}
-
-struct ReceiverAckClaim<'a> {
-    owner_id: &'a str,
-    profile_id: &'a str,
-    operation_key: &'a str,
-    confirmation_id: &'a str,
-    actual_usd_micros: u64,
-    actual_tokens: u64,
-    actual_steps: u64,
-}
-
-/// Verified receipt loaded from the controlled local receiver log outside any SQLCipher
-/// transaction. Private fields prevent constructing a receipt directly from RPC client input.
-pub(super) struct VerifiedReceiverReceipt {
-    owner_id: String,
-    profile_id: String,
-    rpc_method: String,
-    operation_key: String,
-    event_id: String,
-    attempt_id: String,
-    attempt_no: u64,
-    executor_id: String,
-    fencing_epoch: u64,
-    reservation_id: String,
-    recipient: String,
-    action_sha256: [u8; 32],
-    effect_key: String,
-    billing_key: String,
-    grant_id: String,
-    grant_version: u64,
-    binding_id: String,
-    binding_version: u64,
-    policy_generation: u64,
-    confirmation_id: String,
-    actual: BudgetUsage,
-}
-
-impl VerifiedReceiverReceipt {
-    pub(super) fn retained_bytes(&self) -> Option<usize> {
-        [
-            &self.owner_id,
-            &self.profile_id,
-            &self.rpc_method,
-            &self.operation_key,
-            &self.event_id,
-            &self.attempt_id,
-            &self.executor_id,
-            &self.reservation_id,
-            &self.recipient,
-            &self.effect_key,
-            &self.billing_key,
-            &self.grant_id,
-            &self.binding_id,
-            &self.confirmation_id,
-        ]
-        .into_iter()
-        .try_fold(std::mem::size_of::<Self>(), |n, s| {
-            n.checked_add(s.capacity())
-        })
-    }
-
-    pub(super) fn owner_id(&self) -> &str {
-        &self.owner_id
-    }
-
-    pub(super) fn profile_id(&self) -> &str {
-        &self.profile_id
-    }
-
-    pub(super) fn rpc_method(&self) -> &str {
-        &self.rpc_method
-    }
-
-    pub(super) fn operation_key(&self) -> &str {
-        &self.operation_key
-    }
-
-    pub(super) fn event_id(&self) -> &str {
-        &self.event_id
-    }
-
-    pub(super) fn attempt_id(&self) -> &str {
-        &self.attempt_id
-    }
-
-    pub(super) fn attempt_no(&self) -> u64 {
-        self.attempt_no
-    }
-
-    pub(super) fn executor_id(&self) -> &str {
-        &self.executor_id
-    }
-
-    pub(super) fn fencing_epoch(&self) -> u64 {
-        self.fencing_epoch
-    }
-
-    pub(super) fn reservation_id(&self) -> &str {
-        &self.reservation_id
-    }
-
-    pub(super) fn recipient(&self) -> &str {
-        &self.recipient
-    }
-
-    pub(super) fn action_sha256(&self) -> [u8; 32] {
-        self.action_sha256
-    }
-
-    pub(super) fn effect_key(&self) -> &str {
-        &self.effect_key
-    }
-
-    pub(super) fn billing_key(&self) -> &str {
-        &self.billing_key
-    }
-
-    pub(super) fn grant_id(&self) -> &str {
-        &self.grant_id
-    }
-
-    pub(super) fn grant_version(&self) -> u64 {
-        self.grant_version
-    }
-
-    pub(super) fn binding_id(&self) -> &str {
-        &self.binding_id
-    }
-
-    pub(super) fn binding_version(&self) -> u64 {
-        self.binding_version
-    }
-
-    pub(super) fn policy_generation(&self) -> u64 {
-        self.policy_generation
-    }
-
-    pub(super) fn confirmation_id(&self) -> &str {
-        &self.confirmation_id
-    }
-
-    pub(super) fn actual(&self) -> BudgetUsage {
-        self.actual
-    }
-}
-
-fn expected_confirmation_id(action_hex: &str) -> String {
-    format!("local-rx-{}", &action_hex[..16])
-}
-
-fn from_lower_hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
-}
-
-fn parse_lower_sha256_hex(value: &str) -> Option<[u8; 32]> {
-    if value.len() != 64 {
-        return None;
-    }
-    let bytes = value.as_bytes();
-    let mut out = [0u8; 32];
-    for (idx, slot) in out.iter_mut().enumerate() {
-        let hi = from_lower_hex_nibble(bytes[idx * 2])?;
-        let lo = from_lower_hex_nibble(bytes[idx * 2 + 1])?;
-        *slot = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
-fn check_receiver_file_metadata(file: &File) -> Result<u64, &'static str> {
-    let meta = file.metadata().map_err(|_| "receiver_log_invalid")?;
-    // SAFETY: `geteuid()` takes no pointers and cannot fail.
-    let euid = unsafe { libc::geteuid() };
-    if !meta.file_type().is_file()
-        || meta.nlink() != 1
-        || meta.uid() != euid
-        || (meta.mode() & 0o077) != 0
-    {
-        return Err("receiver_log_invalid");
-    }
-    Ok(meta.len())
-}
-
-impl ReceiverRecord {
-    fn validate(&self) -> Result<[u8; 32], &'static str> {
-        let valid_ids = is_clean_identifier(&self.owner_id, 256)
-            && is_clean_identifier(&self.profile_id, 256)
-            && is_clean_identifier(&self.rpc_method, 128)
-            && is_clean_identifier(&self.operation_key, 128)
-            && is_clean_identifier(&self.event_id, 256)
-            && is_clean_identifier(&self.attempt_id, 256)
-            && is_clean_identifier(&self.executor_id, 256)
-            && is_clean_identifier(&self.reservation_id, 256)
-            && is_clean_identifier(&self.recipient, 256)
-            && is_clean_identifier(&self.effect_key, 256)
-            && is_clean_identifier(&self.billing_key, 256)
-            && is_clean_identifier(&self.grant_id, 256)
-            && is_clean_identifier(&self.binding_id, 256)
-            && is_clean_identifier(&self.confirmation_id, 256);
-        if !valid_ids
-            || self.rpc_method != TRUST_METHOD_USE
-            || self.attempt_no == 0
-            || self.fencing_epoch == 0
-            || self.grant_version == 0
-            || self.binding_version == 0
-            || self.policy_generation == 0
-            || !is_js_safe_u64(self.usd_micros)
-            || !is_js_safe_u64(self.tokens)
-            || !is_js_safe_u64(self.wall_time_ms)
-            || self.origin.is_empty()
-            || self.method.is_empty()
-            || !self.path.starts_with('/')
-            || self.intent.is_empty()
-            || parse_lower_sha256_hex(&self.body_sha256).is_none()
-        {
-            return Err("receiver_log_corrupt");
-        }
-        let action_sha256 =
-            parse_lower_sha256_hex(&self.action_sha256).ok_or("receiver_log_corrupt")?;
-        if self.confirmation_id != expected_confirmation_id(&self.action_sha256)
-            || self.recipient != format!("{}{}", self.origin, self.path)
-        {
-            return Err("receiver_log_corrupt");
-        }
-        Ok(action_sha256)
-    }
-}
-
-impl LocalFileReceiver {
-    fn deliver(
-        &self,
-        view: &AttemptView<'_>,
-        request: &FinalAdmissionRequest,
-        binding_version: u64,
-        revocation_epoch: u64,
-    ) -> ReceiverDelivery {
-        let action_hex = to_lower_hex(&view.action_sha256);
-        let confirmation_id = expected_confirmation_id(&action_hex);
-        let record = ReceiverRecord {
-            owner_id: request.channel.owner.user_id.clone(),
-            profile_id: request.channel.profile_id.as_str().to_owned(),
-            rpc_method: TRUST_METHOD_USE.to_owned(),
-            operation_key: request.operation_key.as_str().to_owned(),
-            event_id: view.event_id.to_owned(),
-            attempt_id: view.attempt_id.to_owned(),
-            attempt_no: view.attempt_no,
-            executor_id: view.executor_id.to_owned(),
-            fencing_epoch: view.fencing_epoch,
-            reservation_id: view.reservation_id.to_owned(),
-            recipient: view.recipient.to_owned(),
-            action_sha256: action_hex,
-            effect_key: view.effect_key.to_owned(),
-            billing_key: view.billing_key.to_owned(),
-            origin: request.prepared.origin.clone(),
-            method: request.prepared.method.clone(),
-            path: request.prepared.path.clone(),
-            intent: request.prepared.operation_intent.clone(),
-            body_sha256: request.prepared.body_sha256.clone(),
-            grant_id: request.grant_id.clone(),
-            grant_version: request.expected_grant_version,
-            binding_id: request.binding_id.clone(),
-            binding_version,
-            usd_micros: request.request_budget.max_usd_micros,
-            tokens: request.request_budget.max_tokens,
-            wall_time_ms: 100,
-            steps: request.request_budget.max_steps,
-            policy_generation: request.expected_policy.generation,
-            revocation_epoch,
-            confirmation_id: confirmation_id.clone(),
-        };
-        let Ok(mut line) = serde_json::to_vec(&record) else {
-            return ReceiverDelivery::ResponseLost;
-        };
-        line.push(b'\n');
-
-        let open_res = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&self.path);
-        let Ok(mut file) = open_res else {
-            return ReceiverDelivery::ResponseLost;
-        };
-        let Ok(file_len) = check_receiver_file_metadata(&file) else {
-            return ReceiverDelivery::ResponseLost;
-        };
-        if file_len.saturating_add(line.len() as u64) > MAX_RECEIVER_LOG_BYTES {
-            return ReceiverDelivery::ResponseLost;
-        }
-        if file.write_all(&line).is_err() || file.sync_all().is_err() {
-            return ReceiverDelivery::ResponseLost;
-        }
-        if let Ok(dir_file) = File::open(&self.dir) {
-            let _ = dir_file.sync_all();
-        }
-        if self.exit_after_write {
-            std::process::exit(86);
-        }
-        if self.lose_ack_after_write {
-            return ReceiverDelivery::ResponseLost;
-        }
-        let claim = ReceiverAckClaim {
-            owner_id: &record.owner_id,
-            profile_id: &record.profile_id,
-            operation_key: &record.operation_key,
-            confirmation_id: &confirmation_id,
-            actual_usd_micros: record.usd_micros,
-            actual_tokens: record.tokens,
-            actual_steps: u64::from(record.steps),
-        };
-        match self.verify_receipt(&claim) {
-            Ok(receipt) => ReceiverDelivery::Delivered { receipt },
-            Err(_) => ReceiverDelivery::ResponseLost,
-        }
-    }
-
-    fn verify_receipt(
-        &self,
-        claim: &ReceiverAckClaim<'_>,
-    ) -> Result<VerifiedReceiverReceipt, &'static str> {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.path)
-        {
-            Ok(file) => file,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return Err("receiver_receipt_missing");
-            }
-            Err(_) => return Err("receiver_log_invalid"),
-        };
-        let file_len = check_receiver_file_metadata(&file)?;
-        if file_len == 0 {
-            return Err("receiver_receipt_missing");
-        }
-        if file_len > MAX_RECEIVER_LOG_BYTES {
-            return Err("receiver_log_too_large");
-        }
-        let mut buf = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
-        file.take(MAX_RECEIVER_LOG_BYTES.saturating_add(1))
-            .read_to_end(&mut buf)
-            .map_err(|_| "receiver_log_invalid")?;
-        if buf.is_empty() {
-            return Err("receiver_receipt_missing");
-        }
-        if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_RECEIVER_LOG_BYTES {
-            return Err("receiver_log_too_large");
-        }
-        if !buf.ends_with(b"\n") || buf.contains(&0) {
-            return Err("receiver_log_corrupt");
-        }
-        let text = std::str::from_utf8(&buf).map_err(|_| "receiver_log_corrupt")?;
-        let body = text.strip_suffix('\n').ok_or("receiver_log_corrupt")?;
-        let mut seen_op_keys = BTreeSet::new();
-        let mut seen_conf_ids = BTreeSet::new();
-        let mut seen_event_ids = BTreeSet::new();
-        let mut seen_attempt_ids = BTreeSet::new();
-        let mut matched: Option<(ReceiverRecord, [u8; 32])> = None;
-        let mut line_count = 0usize;
-        for line in body.split('\n') {
-            line_count += 1;
-            if line_count > MAX_RECEIVER_RECORDS {
-                return Err("receiver_log_too_large");
-            }
-            if line.is_empty() || line.contains('\r') {
-                return Err("receiver_log_corrupt");
-            }
-            let value = parse_json_unique(line).map_err(|_| "receiver_log_corrupt")?;
-            let record: ReceiverRecord =
-                serde_json::from_value(value).map_err(|_| "receiver_log_corrupt")?;
-            let action_sha256 = record.validate()?;
-            if !seen_op_keys.insert(record.operation_key.clone())
-                || !seen_conf_ids.insert(record.confirmation_id.clone())
-                || !seen_event_ids.insert(record.event_id.clone())
-                || !seen_attempt_ids.insert(record.attempt_id.clone())
-            {
-                return Err("receiver_log_ambiguous");
-            }
-            if record.operation_key == claim.operation_key {
-                matched = Some((record, action_sha256));
-            }
-        }
-        let Some((record, action_sha256)) = matched else {
-            return Err("receiver_receipt_missing");
-        };
-        if record.owner_id != claim.owner_id
-            || record.profile_id != claim.profile_id
-            || record.confirmation_id != claim.confirmation_id
-            || record.usd_micros != claim.actual_usd_micros
-            || record.tokens != claim.actual_tokens
-            || u64::from(record.steps) != claim.actual_steps
-        {
-            return Err("receiver_receipt_mismatch");
-        }
-        Ok(VerifiedReceiverReceipt {
-            owner_id: record.owner_id,
-            profile_id: record.profile_id,
-            rpc_method: record.rpc_method,
-            operation_key: record.operation_key,
-            event_id: record.event_id,
-            attempt_id: record.attempt_id,
-            attempt_no: record.attempt_no,
-            executor_id: record.executor_id,
-            fencing_epoch: record.fencing_epoch,
-            reservation_id: record.reservation_id,
-            recipient: record.recipient,
-            action_sha256,
-            effect_key: record.effect_key,
-            billing_key: record.billing_key,
-            grant_id: record.grant_id,
-            grant_version: record.grant_version,
-            binding_id: record.binding_id,
-            binding_version: record.binding_version,
-            policy_generation: record.policy_generation,
-            confirmation_id: record.confirmation_id,
-            actual: BudgetUsage {
-                usd_micros: record.usd_micros,
-                tokens: record.tokens,
-                wall_time_ms: record.wall_time_ms,
-                steps: u64::from(record.steps),
-            },
-        })
     }
 }
 
@@ -2169,12 +1700,12 @@ impl ProtectedSession {
         options: ProtectedBootstrapOptions,
     ) -> ProfileResult<(Self, Option<LocalPolicy>, ProtectedReadyInfo)> {
         let db_schema_version = storage.build_info().schema_version;
-        let receiver = LocalFileReceiver {
-            path: profile_dir.join(RECEIVER_FILE_NAME),
-            dir: profile_dir.to_path_buf(),
-            exit_after_write: options.fault_code == FAULT_EXIT_AFTER_DISPATCH_WRITE,
-            lose_ack_after_write: options.fault_code == FAULT_LOSE_ACK_AFTER_WRITE,
-        };
+        let receiver = LocalFileReceiver::new(
+            profile_dir.join(RECEIVER_FILE_NAME),
+            profile_dir.to_path_buf(),
+            options.fault_code == FAULT_EXIT_AFTER_DISPATCH_WRITE,
+            options.fault_code == FAULT_LOSE_ACK_AFTER_WRITE,
+        );
         let exit_after_commit_before_first_byte =
             options.fault_code == FAULT_EXIT_AFTER_COMMIT_BEFORE_FIRST_BYTE;
         let exit_after_settle_before_reply =
@@ -3895,6 +3426,7 @@ fn log_protected_cedar_fault(method: &str, error_class: &str, raw_allow_suppress
 mod tests {
     use super::*;
     use crate::storage::{ProfileResolver, ResolvedProfile, StorageConfig, StorageKey};
+    use std::path::PathBuf;
 
     struct TestProfileDir(PathBuf);
 
@@ -4549,12 +4081,8 @@ mod tests {
             deadline_ms: aged_t0_ms.saturating_add(DEADLINE_WINDOW_MS),
         };
         let req_for_rx = req.clone();
-        let receiver = LocalFileReceiver {
-            path: dir.0.join(RECEIVER_FILE_NAME),
-            dir: dir.0.clone(),
-            exit_after_write: false,
-            lose_ack_after_write: true,
-        };
+        let receiver =
+            LocalFileReceiver::new(dir.0.join(RECEIVER_FILE_NAME), dir.0.clone(), false, true);
         let input = SubmitInput {
             ctx: trust_ctx.clone(),
             canonical_payload: canonical.into_bytes(),
