@@ -1090,6 +1090,18 @@ impl SizeAcc {
         self.add_str(&anchor.binding_id);
     }
 
+    fn add_access(&mut self, access: Option<&ResolvedProtectedAccess>) {
+        if let Some(access) = access {
+            self.add(std::mem::size_of::<ResolvedProtectedAccess>());
+            self.add_owner(&access.owner);
+            self.add_str(&access.grant_id);
+            self.add_str(&access.binding_id);
+            self.add_str(&access.expected_policy.bundle_sha256);
+            self.add_str(&access.action_id);
+            self.add_anchor(&access.anchor);
+        }
+    }
+
     fn finish(self) -> Option<usize> {
         self.0
     }
@@ -1200,25 +1212,23 @@ impl ProtectedCommand {
                 acc.add_str(attempt_id);
                 acc.add_str(code);
             }
-            Self::SettleAck {
-                ctx,
-                operation_key,
-                confirmation_id,
-                ..
-            } => {
+            Self::SettleAck { ctx, receipt, .. } => {
                 acc.add_ctx(ctx);
-                acc.add_str(operation_key);
-                acc.add_str(confirmation_id);
+                acc.add(receipt.retained_bytes()?);
             }
             Self::Recover { ctx, .. } => {
                 acc.add_ctx(ctx);
             }
             Self::RevokeGrant {
+                ctx,
+                operation_key,
                 authority,
                 request,
                 policy,
                 ..
             } => {
+                acc.add_ctx(ctx);
+                acc.add_str(operation_key.as_str());
                 acc.add_str(authority.profile_id());
                 acc.add_str(&request.grant_id);
                 acc.add_str(&request.reason_code);
@@ -1239,16 +1249,20 @@ impl ProtectedCommand {
             Self::TaskCreate {
                 prepared,
                 expected_generation_id,
+                protected_access,
                 ..
             } => {
+                acc.add_access(protected_access.as_deref());
                 acc.add(prepared.declared_payload_bytes());
                 acc.add_str(expected_generation_id);
             }
             Self::TaskAppend {
                 prepared,
                 expected_generation_id,
+                protected_access,
                 ..
             } => {
+                acc.add_access(protected_access.as_deref());
                 acc.add(prepared.declared_payload_bytes());
                 acc.add_str(expected_generation_id);
             }
@@ -1264,14 +1278,7 @@ impl ProtectedCommand {
                 acc.add_ctx(ctx);
                 acc.add_str(&request.method);
                 acc.add_str(request.operation_key.as_str());
-                if let Some(access) = protected_access {
-                    acc.add_owner(&access.owner);
-                    acc.add_str(&access.grant_id);
-                    acc.add_str(&access.binding_id);
-                    acc.add_str(&access.expected_policy.bundle_sha256);
-                    acc.add_str(&access.action_id);
-                    acc.add_anchor(&access.anchor);
-                }
+                acc.add_access(protected_access.as_deref());
             }
         }
         acc.finish()
@@ -3758,6 +3765,7 @@ mod tests {
             prepared: Box::new(c_ok),
             expected_generation_id: GEN_1.to_owned(),
             expected_generation_epoch: 1,
+            protected_access: None,
         };
         assert_eq!(c_ok_cmd.payload_bytes(), limit);
         assert!(matches!(
@@ -3776,6 +3784,7 @@ mod tests {
             prepared: Box::new(c_over),
             expected_generation_id: GEN_1.to_owned(),
             expected_generation_epoch: 1,
+            protected_access: None,
         };
         assert_eq!(c_over_cmd.payload_bytes(), limit + 1);
         assert!(matches!(
@@ -3790,7 +3799,7 @@ mod tests {
         )
         .expect("prepare small create");
         service
-            .task_create(small_create, GEN_1.to_owned(), 1)
+            .task_create(small_create, GEN_1.to_owned(), 1, None)
             .expect("create append target");
 
         let append_base_op = "opk-pd-append-size-0001";
@@ -3817,6 +3826,7 @@ mod tests {
             prepared: Box::new(a_ok),
             expected_generation_id: GEN_1.to_owned(),
             expected_generation_epoch: 1,
+            protected_access: None,
         };
         assert_eq!(a_ok_cmd.payload_bytes(), limit);
         assert!(matches!(
@@ -3834,6 +3844,7 @@ mod tests {
             prepared: Box::new(a_over),
             expected_generation_id: GEN_1.to_owned(),
             expected_generation_epoch: 1,
+            protected_access: None,
         };
         assert_eq!(a_over_cmd.payload_bytes(), limit + 1);
         assert!(matches!(

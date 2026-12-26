@@ -467,6 +467,29 @@ pub(super) struct VerifiedReceiverReceipt {
 }
 
 impl VerifiedReceiverReceipt {
+    pub(super) fn retained_bytes(&self) -> Option<usize> {
+        [
+            &self.owner_id,
+            &self.profile_id,
+            &self.rpc_method,
+            &self.operation_key,
+            &self.event_id,
+            &self.attempt_id,
+            &self.executor_id,
+            &self.reservation_id,
+            &self.recipient,
+            &self.effect_key,
+            &self.billing_key,
+            &self.grant_id,
+            &self.binding_id,
+            &self.confirmation_id,
+        ]
+        .into_iter()
+        .try_fold(std::mem::size_of::<Self>(), |n, s| {
+            n.checked_add(s.capacity())
+        })
+    }
+
     pub(super) fn owner_id(&self) -> &str {
         &self.owner_id
     }

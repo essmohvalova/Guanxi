@@ -3834,7 +3834,8 @@ mod protected_seam_tests {
     };
 
     use super::{
-        append_journal_in_protected_tx, create_task_in_protected_tx, decode_refusal,
+        append_journal_in_protected_tx, append_journal_in_protected_tx_with_key_scope,
+        create_task_in_protected_tx, create_task_in_protected_tx_with_key_scope, decode_refusal,
         get_handoff_in_protected_tx, migrate, prepare_append_journal_frame,
         prepare_create_task_frame, prepare_get_handoff_frame, set_authority_tx, AtomicError,
         AtomicLimits, PreparedAppendJournal, PreparedCreateTask, TrustedContext,
