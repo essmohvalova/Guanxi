@@ -109,6 +109,9 @@ mod imp {
     const PROFILE_FILE_NAME: &str = "profile.db";
     const MARKER_TABLE: &str = "_guanxi_local_test_profile";
     const MARKER_VALUE: &str = "guanxi-local-test-profile-v1";
+    const PROTECTED_MARKER_VALUE: &str = "guanxi-local-test-profile-v3";
+    const PROTECTED_DOWNGRADE_ERROR: &str =
+        "protected profile cannot be opened in non-protected mode";
 
     const SYNTHETIC_TASK_ID: &str = "local-test-task-1";
     pub(super) const SYNTHETIC_GRANT_ID: &str = "local-test-grant-1";
@@ -1041,6 +1044,7 @@ mod imp {
         paths: &DerivedProfile,
         mode: OpenMode,
         nonce: &str,
+        expect_protected: bool,
     ) -> ProfileResult<ProfileStorage> {
         match mode {
             OpenMode::CreateNew => prepare_new_profile_dir(paths)?,
@@ -1065,20 +1069,72 @@ mod imp {
         drop(resolver);
         match mode {
             OpenMode::CreateNew => {
-                write_test_marker(&mut storage, &paths.profile_id, nonce)?;
+                write_test_marker(&mut storage, &paths.profile_id, nonce, expect_protected)?;
                 storage
                     .verify_integrity()
                     .map_err(|err| fail(format!("local test profile integrity failed: {err}")))?;
-                verify_test_marker(&mut storage, &paths.profile_id, nonce)?;
+                verify_test_marker(&mut storage, &paths.profile_id, nonce, expect_protected)?;
             }
             OpenMode::OpenExisting => {
-                storage
-                    .verify_integrity()
-                    .map_err(|err| fail(format!("local test profile integrity failed: {err}")))?;
-                verify_test_marker(&mut storage, &paths.profile_id, nonce)?;
+                if let Err(err) = storage.verify_integrity() {
+                    let _ = storage.close();
+                    return Err(fail(format!("local test profile integrity failed: {err}")));
+                }
+                if let Err(err) =
+                    verify_test_marker(&mut storage, &paths.profile_id, nonce, expect_protected)
+                {
+                    let _ = storage.close();
+                    return Err(err);
+                }
+                if !expect_protected {
+                    if let Err(err) = reject_protected_profile_tables(&mut storage) {
+                        let _ = storage.close();
+                        return Err(err);
+                    }
+                }
             }
         }
         Ok(storage)
+    }
+
+    pub(super) fn reject_protected_profile_tables(
+        storage: &mut ProfileStorage,
+    ) -> ProfileResult<()> {
+        let count = storage
+            .with_transaction(|tx| {
+                tx.query_row(
+                    "SELECT COUNT(*) FROM main.sqlite_schema
+                     WHERE type IN ('table', 'view') AND (
+                         name IN (
+                             'local_test_protected_meta',
+                             'local_test_protected_schema',
+                             'local_test_policy_revocations',
+                             'domain_trust_bindings',
+                             'domain_trust_journal',
+                             'domain_trust_consumed_consents',
+                             'guanxi_grants',
+                             'guanxi_grant_revocations',
+                             'guanxi_grant_audit',
+                             '_guanxi_budget_profile',
+                             '_guanxi_budget_accounts',
+                             '_guanxi_budget_reservations',
+                             '_guanxi_budget_reservation_accounts',
+                             '_guanxi_dispatch_meta',
+                             'dispatch_events',
+                             'dispatch_attempts',
+                             'dispatch_settlements'
+                         )
+                         OR name LIKE 'restore\\_%' ESCAPE '\\'
+                     );",
+                    &[],
+                )?
+                .get_i64(0)
+            })
+            .map_err(|_| fail("failed to inspect local test profile schema"))?;
+        if count != 0 {
+            return Err(fail(PROTECTED_DOWNGRADE_ERROR));
+        }
+        Ok(())
     }
 
     pub(super) fn now_unix_ms() -> i64 {
@@ -1092,7 +1148,13 @@ mod imp {
         storage: &mut ProfileStorage,
         profile_id: &ProfileId,
         nonce: &str,
+        expect_protected: bool,
     ) -> ProfileResult<()> {
+        let marker_value = if expect_protected {
+            PROTECTED_MARKER_VALUE
+        } else {
+            MARKER_VALUE
+        };
         let create_sql = format!(
             "CREATE TABLE {MARKER_TABLE} (
                 singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
@@ -1113,7 +1175,7 @@ mod imp {
                 tx.execute(
                     &insert_sql,
                     &[
-                        SqlValue::Text(MARKER_VALUE.to_owned()),
+                        SqlValue::Text(marker_value.to_owned()),
                         SqlValue::Text(profile_id.as_str().to_owned()),
                         SqlValue::Text(nonce.to_owned()),
                         SqlValue::Integer(now_unix_ms()),
@@ -1132,6 +1194,7 @@ mod imp {
         storage: &mut ProfileStorage,
         profile_id: &ProfileId,
         nonce: &str,
+        expect_protected: bool,
     ) -> ProfileResult<()> {
         let select_sql =
             format!("SELECT marker, profile_id, nonce FROM {MARKER_TABLE} WHERE singleton_id = 1;");
@@ -1150,8 +1213,16 @@ mod imp {
         let stored_nonce = row
             .get_text(2)
             .map_err(|_| fail("local test profile marker is invalid"))?;
-        if marker != MARKER_VALUE || stored_profile != profile_id.as_str() || stored_nonce != nonce
-        {
+        if stored_profile != profile_id.as_str() || stored_nonce != nonce {
+            return Err(fail("local test profile marker does not match"));
+        }
+        if expect_protected {
+            if marker != MARKER_VALUE && marker != PROTECTED_MARKER_VALUE {
+                return Err(fail("local test profile marker does not match"));
+            }
+        } else if marker == PROTECTED_MARKER_VALUE {
+            return Err(fail(PROTECTED_DOWNGRADE_ERROR));
+        } else if marker != MARKER_VALUE {
             return Err(fail("local test profile marker does not match"));
         }
         Ok(())
@@ -1411,7 +1482,7 @@ mod imp {
             protected,
         } = read_bootstrap()?;
         let paths = derive_profile_paths(&nonce)?;
-        let profile = open_profile(&key, &paths, mode, &nonce)?;
+        let profile = open_profile(&key, &paths, mode, &nonce, protected.is_some())?;
         drop(key);
         if let Some(protected_opts) = protected {
             let (protected_session, policy, ready_info) = ProtectedSession::start(

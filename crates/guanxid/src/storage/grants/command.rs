@@ -37,8 +37,8 @@ use crate::authorization::crypto::CanonicalWriter;
 use crate::authorization::{taint_rank, to_lower_hex, CedarAuthorizer};
 use crate::storage::atomic::{
     begin_command, commit_command_usage, plan_command_usage, plan_outbox_event,
-    write_command_receipt, write_outbox_event, CommandMeta, CommandRequest, CommandStart,
-    TrustedContext,
+    plan_revocation_usage, write_command_receipt, write_outbox_event, CommandMeta, CommandRequest,
+    CommandStart, TrustedContext,
 };
 use crate::storage::{OperationKey, StorageError, StorageTx};
 
@@ -676,7 +676,7 @@ fn persist_revoke_records(
             event_plan.payload_json.len(),
             revocation.grant_id.len(),
         )?;
-        let usage = plan_command_usage(meta, cost)?;
+        let usage = plan_revocation_usage(meta, cmd_req, cost)?;
         write_command_receipt(tx, cmd_req, &result_json, Some(&event_plan.event_id))?;
         write_outbox_event(tx, cmd_req.ctx, &event_plan)?;
         commit_command_usage(tx, meta, &usage, Some(&event_plan))
@@ -687,7 +687,7 @@ fn persist_revoke_records(
             0,
             revocation.grant_id.len(),
         )?;
-        let usage = plan_command_usage(meta, cost)?;
+        let usage = plan_revocation_usage(meta, cmd_req, cost)?;
         write_command_receipt(tx, cmd_req, &result_json, None)?;
         commit_command_usage(tx, meta, &usage, None)
     }

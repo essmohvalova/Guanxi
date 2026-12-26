@@ -49,8 +49,8 @@ use crate::authorization::{
 
 use super::atomic::{
     begin_command, commit_command_usage, plan_command_usage, plan_outbox_event,
-    verify_command_access, write_command_receipt, write_outbox_event, CommandRequest, CommandStart,
-    TrustedContext,
+    plan_revocation_usage, verify_command_access, write_command_receipt, write_outbox_event,
+    CommandRequest, CommandStart, TrustedContext,
 };
 use super::{OperationKey, ProfileId, SqlRow, SqlValue, StorageError, StorageTx};
 
@@ -2070,7 +2070,7 @@ pub fn revoke_domain_binding(
         event_payload.len(),
         &command,
     )?;
-    let usage = plan_command_usage(&meta, cost)?;
+    let usage = plan_revocation_usage(&meta, &command, cost)?;
     update_binding_row(tx, key, &record, old_version)?;
     let _journal_seq = append_domain_trust_journal(tx, &record, ACTION_REVOKE, now_ms)?;
     write_command_receipt(tx, &command, &result_json, Some(event.event_id.as_str()))?;

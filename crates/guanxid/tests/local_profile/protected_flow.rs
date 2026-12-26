@@ -4345,4 +4345,495 @@ mod legacy_receiver_compat {
             true
         ));
     }
+
+    fn read_profile_marker(profile: &TestProfile) -> String {
+        let mut storage = open_profile_db(profile);
+        let marker = storage
+            .with_transaction(|tx| {
+                tx.query_row(
+                    "SELECT marker FROM _guanxi_local_test_profile WHERE singleton_id = 1;",
+                    &[],
+                )?
+                .get_text(0)
+                .map(str::to_owned)
+            })
+            .expect("read profile marker");
+        storage.close().expect("close DB");
+        marker
+    }
+
+    fn set_profile_marker(profile: &TestProfile, marker: &str) {
+        let mut storage = open_profile_db(profile);
+        storage
+            .with_transaction(|tx| {
+                tx.execute(
+                    "UPDATE _guanxi_local_test_profile SET marker = ?1 WHERE singleton_id = 1;",
+                    &[guanxid::storage::SqlValue::Text(marker.to_owned())],
+                )?;
+                Ok(())
+            })
+            .expect("update profile marker");
+        storage.close().expect("close DB");
+    }
+
+    fn inspect_task_count(profile: &TestProfile) -> i64 {
+        let mut storage = open_profile_db(profile);
+        let count = storage
+            .with_transaction(|tx| {
+                tx.query_row("SELECT COUNT(*) FROM atomic_tasks;", &[])?
+                    .get_i64(0)
+            })
+            .expect("count atomic_tasks");
+        storage.close().expect("close DB");
+        count
+    }
+
+    fn assert_non_v3_open_rejected(profile: &TestProfile, label: &str) {
+        use super::super::atomic_common::spawn_v2;
+        use super::super::spawn_profile;
+
+        let expected = "protected profile cannot be opened in non-protected mode";
+        for subject in [Some(SUBJECT), None] {
+            let mut v2_atomic = spawn_v2(
+                profile,
+                &profile.key,
+                true,
+                subject,
+                FLAG_ATOMIC_ENABLE,
+                TARGET_NONE,
+                0,
+            );
+            assert_ready_failure(&mut v2_atomic, EXIT_TIMEOUT);
+            assert!(
+                v2_atomic.stderr_text().contains(expected),
+                "{label} v2-atomic subject={subject:?}: {}",
+                v2_atomic.stderr_text()
+            );
+
+            let mut v2_plain = spawn_v2(profile, &profile.key, true, subject, 0, TARGET_NONE, 0);
+            assert_ready_failure(&mut v2_plain, EXIT_TIMEOUT);
+            assert!(
+                v2_plain.stderr_text().contains(expected),
+                "{label} v2-no-opt-in subject={subject:?}: {}",
+                v2_plain.stderr_text()
+            );
+
+            let mut v1 = spawn_profile(profile, &profile.key, true, subject);
+            assert_ready_failure(&mut v1, EXIT_TIMEOUT);
+            assert!(
+                v1.stderr_text().contains(expected),
+                "{label} v1 subject={subject:?}: {}",
+                v1.stderr_text()
+            );
+        }
+    }
+
+    #[test]
+    fn stage3_downgrade_to_v1_v2_blocked_after_snapshot_restore_and_old_marker() {
+        let profile = TestProfile::new("s3dg");
+        let hmac = hmac_key_for(&profile, "hmac-s3dg");
+
+        // 1. Create v3 profile (writes v3 marker), shut down cleanly, and snapshot DB before K1.
+        let (mut init, _ready) = spawn_v3_ready(&profile, &hmac, V3Opts::create_new(Some(SUBJECT)));
+        shutdown_authorized(init.client(), 1);
+        assert!(init.wait_exit(EXIT_TIMEOUT).success());
+        assert_eq!(
+            read_profile_marker(&profile),
+            "guanxi-local-test-profile-v3"
+        );
+        let snap = fs::read(profile.db_path()).expect("read closed profile snapshot");
+
+        // 2. Execute K1 and keep independent receiver.jsonl.
+        let (mut first_run, _ready) =
+            spawn_v3_ready(&profile, &hmac, V3Opts::open_existing(Some(SUBJECT)));
+        let delivered = send_rpc_value(
+            &mut first_run,
+            &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+        );
+        assert_eq!(delivered["result"]["status"], "delivered");
+        shutdown_authorized(first_run.client(), 2);
+        assert!(first_run.wait_exit(EXIT_TIMEOUT).success());
+
+        let rx_path = profile.dir.join("receiver.jsonl");
+        let rx_before = fs::read(&rx_path).expect("read receiver.jsonl before restore");
+        assert_eq!(read_receiver_records(&profile).len(), 1);
+
+        // 3. Restore ONLY sender DB from pre-K1 snapshot; v3 blocks task.create.
+        restore_db_only_keep_receiver(&profile, &snap);
+        let (mut blocked_v3, ready) =
+            spawn_v3_ready(&profile, &hmac, V3Opts::open_existing(Some(SUBJECT)));
+        assert_eq!(ready["admission_blocked"], true);
+        assert_eq!(
+            ready["admission_block_reason"],
+            "receiver_snapshot_missing_operation"
+        );
+        assert_eq!(ready["execution_ready"], false);
+        let create_blocked = send_rpc_value(
+            &mut blocked_v3,
+            &create_req(json!(1), K_CREATE, "t-dg-blocked", "must not create"),
+        );
+        assert_error(&create_blocked, 1, RpcErrorCode::FENCING_CONFLICT);
+        shutdown_authorized(blocked_v3.client(), 2);
+        assert!(blocked_v3.wait_exit(EXIT_TIMEOUT).success());
+
+        // 4. Reopening the same protected profile via v2 (with/without opt-in) or v1 (with/without
+        //    subject) MUST fail before ready, migrations, or any writes.
+        let db_before_downgrade = file_bytes(&profile.db_path());
+        assert_non_v3_open_rejected(&profile, "v3-marker-snapshot");
+        assert_eq!(
+            file_bytes(&profile.db_path()),
+            db_before_downgrade,
+            "failed v1/v2 open must not alter profile.db"
+        );
+        assert_eq!(
+            fs::read(&rx_path).expect("read receiver.jsonl"),
+            rx_before,
+            "failed v1/v2 open must not alter receiver.jsonl"
+        );
+        assert_eq!(inspect_task_count(&profile), 0);
+
+        // 5. Even with legacy v1 marker (simulating pre-fix/e23d462 v3), protected tables still
+        //    block v1/v2 before ready while v3 stays readable and fenced.
+        set_profile_marker(&profile, "guanxi-local-test-profile-v1");
+        let db_old_marker = file_bytes(&profile.db_path());
+        assert_non_v3_open_rejected(&profile, "legacy-marker-snapshot");
+        assert_eq!(file_bytes(&profile.db_path()), db_old_marker);
+        assert_eq!(fs::read(&rx_path).expect("read receiver.jsonl"), rx_before);
+        assert_eq!(inspect_task_count(&profile), 0);
+
+        let (mut reopened_v3, ready_v3) =
+            spawn_v3_ready(&profile, &hmac, V3Opts::open_existing(Some(SUBJECT)));
+        assert_eq!(ready_v3["admission_blocked"], true);
+        assert_eq!(
+            ready_v3["admission_block_reason"],
+            "receiver_snapshot_missing_operation"
+        );
+        assert_error(
+            &send_rpc_value(
+                &mut reopened_v3,
+                &create_req(json!(1), K_CREATE, "t-dg-blocked-2", "still blocked"),
+            ),
+            1,
+            RpcErrorCode::FENCING_CONFLICT,
+        );
+        shutdown_authorized(reopened_v3.client(), 2);
+        assert!(reopened_v3.wait_exit(EXIT_TIMEOUT).success());
+        assert_eq!(inspect_task_count(&profile), 0);
+        assert_eq!(fs::read(&rx_path).expect("read receiver.jsonl"), rx_before);
+
+        // 6. Dropping only local_test_protected_meta while leaving other protected tables and the
+        //    old v1 marker must still refuse v1/v2 downgrade before ready.
+        {
+            let mut storage = open_profile_db(&profile);
+            storage
+                .with_transaction(|tx| {
+                    tx.execute("DROP TABLE local_test_protected_meta;", &[])?;
+                    Ok(())
+                })
+                .expect("drop local_test_protected_meta");
+            storage.close().expect("close DB");
+        }
+        let db_partial = file_bytes(&profile.db_path());
+        assert_non_v3_open_rejected(&profile, "partial-protected-tables");
+        assert_eq!(file_bytes(&profile.db_path()), db_partial);
+        assert_eq!(inspect_task_count(&profile), 0);
+    }
+
+    #[test]
+    fn stage3_downgrade_to_v1_v2_blocked_on_expired_protected_profile() {
+        let profile = TestProfile::new("s3dgx");
+        let hmac = hmac_key_for(&profile, "hmac-s3dgx");
+        let (mut init, _ready) = spawn_v3_ready(&profile, &hmac, V3Opts::create_new(Some(SUBJECT)));
+        shutdown_authorized(init.client(), 1);
+        assert!(init.wait_exit(EXIT_TIMEOUT).success());
+
+        // Age protected metadata past the 24h policy window (as in reconcile_only/expired check).
+        {
+            let mut storage = open_profile_db(&profile);
+            storage
+                .with_transaction(|tx| {
+                    let t0 = tx
+                        .query_row(
+                            "SELECT fixture_t0_ms FROM local_test_protected_meta WHERE singleton_id = 1;",
+                            &[],
+                        )?
+                        .get_i64(0)?;
+                    let aged_t0 = t0.saturating_sub(25 * 3_600_000).max(60_001);
+                    tx.execute(
+                        "UPDATE local_test_protected_meta SET fixture_t0_ms = ?1 WHERE singleton_id = 1;",
+                        &[guanxid::storage::SqlValue::Integer(aged_t0)],
+                    )?;
+                    Ok(())
+                })
+                .expect("age protected meta");
+            storage.close().expect("close DB");
+        }
+
+        let mut v3_expired = spawn_v3(&profile, &hmac, V3Opts::open_existing(Some(SUBJECT)));
+        assert_ready_failure(&mut v3_expired, EXIT_TIMEOUT);
+        assert!(
+            !v3_expired
+                .stderr_text()
+                .contains("\"status\":\"reconcile_only\""),
+            "unexpected reconcile_only: {}",
+            v3_expired.stderr_text()
+        );
+
+        let db_before = file_bytes(&profile.db_path());
+        assert_non_v3_open_rejected(&profile, "expired-v3-marker");
+        assert_eq!(file_bytes(&profile.db_path()), db_before);
+        assert_eq!(inspect_task_count(&profile), 0);
+
+        // Old v1 marker on an expired protected profile must also be rejected for v1/v2.
+        set_profile_marker(&profile, "guanxi-local-test-profile-v1");
+        let db_old = file_bytes(&profile.db_path());
+        assert_non_v3_open_rejected(&profile, "expired-legacy-marker");
+        assert_eq!(file_bytes(&profile.db_path()), db_old);
+        assert_eq!(inspect_task_count(&profile), 0);
+    }
+
+    #[test]
+    fn stage3_valid_v1_and_v2_remain_usable_and_blocked_from_v3() {
+        use super::super::atomic_common::spawn_v2;
+        use super::super::spawn_profile;
+
+        // Valid v1 keeps v1 marker, reopens under v1 and v2 without opt-in, and fails under v3.
+        let v1_profile = TestProfile::new("s3ok1");
+        let (mut v1_init, _ready) = spawn_ready(&v1_profile, false, Some(SUBJECT));
+        shutdown_authorized(v1_init.client(), 1);
+        assert!(v1_init.wait_exit(EXIT_TIMEOUT).success());
+        assert_eq!(
+            read_profile_marker(&v1_profile),
+            "guanxi-local-test-profile-v1"
+        );
+        let (mut v1_reopen, _ready) = spawn_ready(&v1_profile, true, Some(SUBJECT));
+        assert_health(v1_reopen.client(), 1);
+        shutdown_authorized(v1_reopen.client(), 2);
+        assert!(v1_reopen.wait_exit(EXIT_TIMEOUT).success());
+        let mut v2_no_opt = spawn_v2(
+            &v1_profile,
+            &v1_profile.key,
+            true,
+            Some(SUBJECT),
+            0,
+            TARGET_NONE,
+            0,
+        );
+        let v2_no_opt_ready = v2_no_opt.expect_ready(READY_TIMEOUT);
+        assert_eq!(v2_no_opt_ready["status"], "ready");
+        assert!(v2_no_opt_ready.get("atomic_enabled").is_none());
+        shutdown_authorized(v2_no_opt.client(), 1);
+        assert!(v2_no_opt.wait_exit(EXIT_TIMEOUT).success());
+        let v1_hmac = hmac_key_for(&v1_profile, "hmac-s3ok1");
+        assert_ready_failure(
+            &mut spawn_v3(&v1_profile, &v1_hmac, V3Opts::open_existing(Some(SUBJECT))),
+            EXIT_TIMEOUT,
+        );
+
+        // Valid v2 keeps v1 marker, reopens under v2 with atomic opt-in, and fails under v3.
+        let v2_profile = TestProfile::new("s3ok2");
+        let (mut v2_init, _ready) = spawn_v2_ready(
+            &v2_profile,
+            false,
+            Some(SUBJECT),
+            FLAG_ATOMIC_ENABLE,
+            TARGET_NONE,
+            0,
+        );
+        let created = send_rpc_value(
+            &mut v2_init,
+            &create_req(json!(1), K_CREATE, "v2-compat-task", "compat"),
+        );
+        assert!(
+            created.get("error").is_none(),
+            "v2 create failed: {created}"
+        );
+        shutdown_authorized(v2_init.client(), 2);
+        assert!(v2_init.wait_exit(EXIT_TIMEOUT).success());
+        assert_eq!(
+            read_profile_marker(&v2_profile),
+            "guanxi-local-test-profile-v1"
+        );
+        let (mut v2_reopen, _ready) = spawn_v2_ready(
+            &v2_profile,
+            true,
+            Some(SUBJECT),
+            FLAG_ATOMIC_ENABLE,
+            TARGET_NONE,
+            0,
+        );
+        let handoff = send_rpc_value(&mut v2_reopen, &handoff_req(json!(1), "v2-compat-task"));
+        assert!(
+            handoff.get("error").is_none(),
+            "v2 handoff failed: {handoff}"
+        );
+        shutdown_authorized(v2_reopen.client(), 2);
+        assert!(v2_reopen.wait_exit(EXIT_TIMEOUT).success());
+        let v2_hmac = hmac_key_for(&v2_profile, "hmac-s3ok2");
+        assert_ready_failure(
+            &mut spawn_v3(&v2_profile, &v2_hmac, V3Opts::open_existing(Some(SUBJECT))),
+            EXIT_TIMEOUT,
+        );
+
+        // v1 without subject still works on valid v1 profile.
+        let mut v1_no_subj = spawn_profile(&v1_profile, &v1_profile.key, true, None);
+        let v1_no_subj_ready = v1_no_subj.expect_ready(READY_TIMEOUT);
+        assert_eq!(v1_no_subj_ready["subject_confirmed"], false);
+        v1_no_subj.close_client();
+        assert!(v1_no_subj.wait_exit(EXIT_TIMEOUT).success());
+    }
+}
+
+fn read_atomic_quota(profile: &TestProfile) -> (i64, i64, i64) {
+    let mut storage = open_profile_db(profile);
+    let row = storage
+        .with_transaction(|tx| {
+            let r = tx.query_row(
+                "SELECT logical_max_bytes, completion_reserve_logical_bytes, used_bytes
+                 FROM _guanxi_atomic_meta WHERE singleton_id = 1;",
+                &[],
+            )?;
+            Ok((r.get_i64(0)?, r.get_i64(1)?, r.get_i64(2)?))
+        })
+        .expect("read atomic quota");
+    storage.close().expect("close DB");
+    row
+}
+
+fn update_atomic_quota(profile: &TestProfile, logical_max_bytes: i64, used_bytes: i64) {
+    let mut storage = open_profile_db(profile);
+    storage
+        .with_transaction(|tx| {
+            let updated = tx.execute(
+                "UPDATE _guanxi_atomic_meta
+                 SET logical_max_bytes = ?1, used_bytes = ?2
+                 WHERE singleton_id = 1;",
+                &[
+                    guanxid::storage::SqlValue::Integer(logical_max_bytes),
+                    guanxid::storage::SqlValue::Integer(used_bytes),
+                ],
+            )?;
+            assert_eq!(updated, 1);
+            Ok(())
+        })
+        .expect("update atomic quota");
+    storage.close().expect("close DB");
+}
+
+#[test]
+fn stage3_revocation_uses_completion_reserve_and_fails_closed_when_exhausted() {
+    // 1. Both grant revoke and binding revoke succeed inside the 1 MiB completion reserve while
+    //    ordinary commands are refused with CAPACITY_LIMIT_EXCEEDED.
+    for (tag, flag, is_grant) in [
+        ("rgr", FLAG_REVOKE_GRANT, true),
+        ("rbr", FLAG_REVOKE_BINDING, false),
+    ] {
+        let profile = TestProfile::new(tag);
+        let hmac = hmac_key_for(&profile, &format!("hmac-{tag}"));
+        let (mut init, _ready) = spawn_v3_ready(&profile, &hmac, V3Opts::create_new(Some(SUBJECT)));
+        shutdown_authorized(init.client(), 1);
+        assert!(init.wait_exit(EXIT_TIMEOUT).success());
+
+        let (_, reserve, used_before) = read_atomic_quota(&profile);
+        assert!(reserve > 0);
+        let max_with_reserve_only = used_before + reserve;
+        update_atomic_quota(&profile, max_with_reserve_only, used_before);
+        let counts_before = inspect_protected_counts(&profile);
+
+        // Ordinary command cannot consume the completion reserve.
+        let (mut normal, _ready) =
+            spawn_v3_ready(&profile, &hmac, V3Opts::open_existing(Some(SUBJECT)));
+        let denied = send_rpc_value(
+            &mut normal,
+            &create_req(json!(1), K_CREATE, TASK_ID, "blocked"),
+        );
+        assert_error(&denied, 1, RpcErrorCode::CAPACITY_LIMIT_EXCEEDED);
+        shutdown_authorized(normal.client(), 2);
+        assert!(normal.wait_exit(EXIT_TIMEOUT).success());
+
+        let counts_after_normal = inspect_protected_counts(&profile);
+        assert_eq!(counts_after_normal.receipts, counts_before.receipts);
+        assert_eq!(counts_after_normal.outbox, counts_before.outbox);
+        assert_eq!(read_atomic_quota(&profile).2, used_before);
+
+        // Revocation succeeds using the completion reserve up to logical_max_bytes.
+        let mut rev_opts = V3Opts::open_existing(Some(SUBJECT));
+        rev_opts.flags |= flag;
+        let (mut revoked, _ready) = spawn_v3_ready(&profile, &hmac, rev_opts);
+        shutdown_authorized(revoked.client(), 1);
+        assert!(revoked.wait_exit(EXIT_TIMEOUT).success());
+
+        let (_, _, used_after) = read_atomic_quota(&profile);
+        assert!(used_after > used_before);
+        assert!(used_after <= max_with_reserve_only);
+        if is_grant {
+            assert_eq!(
+                inspect_grant_revocation(&profile),
+                (1, "revoked".to_owned(), "LOCAL_TEST_REVOKED".to_owned())
+            );
+        } else {
+            assert_eq!(inspect_binding_state(&profile), (2, 2, 1, 1));
+        }
+        let counts_after_rev = inspect_protected_counts(&profile);
+        assert_eq!(counts_after_rev.receipts, counts_before.receipts + 1);
+        assert_eq!(counts_after_rev.outbox, counts_before.outbox + 1);
+
+        // Reopen without revocation flags. Authorization must still deny before charging,
+        // even though normal quota has run out.
+        let (mut reopened, _) =
+            spawn_v3_ready(&profile, &hmac, V3Opts::open_existing(Some(SUBJECT)));
+        assert_error(
+            &send_rpc_value(
+                &mut reopened,
+                &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+            ),
+            1,
+            RpcErrorCode::POLICY_DENIED,
+        );
+        shutdown_authorized(reopened.client(), 2);
+        assert!(reopened.wait_exit(EXIT_TIMEOUT).success());
+        let after_restart = inspect_protected_counts(&profile);
+        assert_eq!(after_restart.receipts, counts_after_rev.receipts);
+        assert_eq!(after_restart.outbox, counts_after_rev.outbox);
+        assert_eq!(read_atomic_quota(&profile).2, used_after);
+    }
+
+    // 2. Full exhaustion (used_bytes == logical_max_bytes) fails startup closed with zero
+    //    false-success revocation rows, receipts, or outbox events.
+    for (tag, flag, is_grant) in [
+        ("rgf", FLAG_REVOKE_GRANT, true),
+        ("rbf", FLAG_REVOKE_BINDING, false),
+    ] {
+        let profile = TestProfile::new(tag);
+        let hmac = hmac_key_for(&profile, &format!("hmac-{tag}"));
+        let (mut init, _ready) = spawn_v3_ready(&profile, &hmac, V3Opts::create_new(Some(SUBJECT)));
+        shutdown_authorized(init.client(), 1);
+        assert!(init.wait_exit(EXIT_TIMEOUT).success());
+
+        let (_, reserve, used_before) = read_atomic_quota(&profile);
+        let exhausted_max = used_before + reserve;
+        update_atomic_quota(&profile, exhausted_max, exhausted_max);
+        let counts_before = inspect_protected_counts(&profile);
+
+        let mut rev_opts = V3Opts::open_existing(Some(SUBJECT));
+        rev_opts.flags |= flag;
+        let mut failed = spawn_v3(&profile, &hmac, rev_opts);
+        assert_ready_failure(&mut failed, EXIT_TIMEOUT);
+        assert!(
+            failed
+                .stderr_text()
+                .contains("atomic-refusal:capacity_limit"),
+            "unexpected stderr for {tag}: {}",
+            failed.stderr_text()
+        );
+
+        let counts_after = inspect_protected_counts(&profile);
+        assert_eq!(counts_after.grant_revocations, 0);
+        assert_eq!(counts_after.receipts, counts_before.receipts);
+        assert_eq!(counts_after.outbox, counts_before.outbox);
+        assert_eq!(read_atomic_quota(&profile).2, exhausted_max);
+        if !is_grant {
+            assert_eq!(inspect_binding_state(&profile), (1, 1, 0, 0));
+        }
+    }
 }

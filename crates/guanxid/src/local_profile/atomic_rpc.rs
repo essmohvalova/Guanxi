@@ -35,7 +35,8 @@ use crate::storage::{
 
 use super::imp::{
     build_evaluator_with_facts, fail, fixed_synthetic_envelope, is_forbidden_context_key,
-    now_unix_ms, LocalPolicy, ProfileResult, SYNTHETIC_GRANT_ID, SYNTHETIC_PROJECT_ID,
+    now_unix_ms, reject_protected_profile_tables, LocalPolicy, ProfileResult, SYNTHETIC_GRANT_ID,
+    SYNTHETIC_PROJECT_ID,
 };
 
 const FLAG_ATOMIC_ENABLE: u8 = 0x01;
@@ -260,6 +261,7 @@ impl AtomicSession {
                     .map_err(|err| fail(format!("failed to migrate local atomic schema: {err}")))?;
             }
             OpenMode::OpenExisting => {
+                reject_protected_profile_tables(&mut storage)?;
                 verify_migrated_for_local_test(&mut storage)
                     .map_err(|err| fail(format!("local atomic schema check failed: {err}")))?;
             }

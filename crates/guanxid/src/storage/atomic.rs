@@ -17,9 +17,10 @@
 //!
 //! Reusable intra-crate command primitives ([`CommandRequest`], [`begin_command`],
 //! [`write_command_receipt`], [`plan_outbox_event`], [`write_outbox_event`],
-//! [`plan_command_usage`], [`commit_command_usage`]) are exposed to neighboring `storage/*.rs`
-//! modules. They take an open [`StorageTx`] and never open/commit transactions, create a second
-//! queue, use dynamic SQL, or accept closures from callers. They are not bound to `TaskId`.
+//! [`plan_command_usage`], [`plan_revocation_usage`], [`commit_command_usage`]) are exposed to
+//! neighboring `storage/*.rs` modules. They take an open [`StorageTx`] and never open/commit
+//! transactions, create a second queue, use dynamic SQL, or accept closures from callers. They are
+//! not bound to `TaskId`.
 //!
 //! `expected_task_version` is an internal precondition of this test slice, not part of the
 //! accepted `#97` schema and not a public RPC contract.
@@ -50,8 +51,10 @@ use guanxi_contract::{is_clean_identifier, is_js_safe_u64, parse_json_unique, MA
 use serde::Serialize;
 
 use crate::rpc::{fits_result_budget_with, ok_result_byte_budget};
+use crate::storage::grants::GRANT_METHOD_REVOKE;
 #[cfg(unix)]
 use crate::storage::restore::{verify_admission_epoch_tx, ExpectedGeneration};
+use crate::storage::trust::TRUST_METHOD_REVOKE;
 #[cfg(unix)]
 use crate::storage::trust::TRUST_METHOD_USE;
 use crate::storage::{
@@ -1163,6 +1166,7 @@ pub(crate) struct OutboxEventPlan<'a> {
 }
 
 /// Planned logical volume charge for one command.
+#[cfg_attr(test, derive(Debug))]
 pub(crate) struct CommandUsage {
     new_used_bytes: i64,
 }
@@ -1341,10 +1345,16 @@ pub(crate) fn write_outbox_event(
     Ok(())
 }
 
-/// Checks the logical profile volume limit (with completion reserve) before staging a command.
-pub(crate) fn plan_command_usage(
+#[derive(Clone, Copy)]
+enum UsageLimitKind {
+    NormalWithCompletionReserve,
+    RevocationCompletionReserve,
+}
+
+fn plan_usage_with_limit(
     meta: &CommandMeta,
     cost_bytes: usize,
+    limit_kind: UsageLimitKind,
 ) -> Result<CommandUsage, StorageError> {
     if meta.logical_max_bytes <= 0
         || meta.completion_reserve_logical_bytes < 0
@@ -1356,12 +1366,19 @@ pub(crate) fn plan_command_usage(
             detail: "invalid atomic limits or metadata".to_owned(),
         });
     }
-    let allowed = meta
-        .logical_max_bytes
-        .checked_sub(meta.completion_reserve_logical_bytes)
-        .ok_or_else(|| StorageError::IntegrityCheckFailed {
-            detail: "invalid atomic limits".to_owned(),
-        })?;
+    let (allowed, exhausted_msg) = match limit_kind {
+        UsageLimitKind::NormalWithCompletionReserve => (
+            meta.logical_max_bytes
+                .checked_sub(meta.completion_reserve_logical_bytes)
+                .ok_or_else(|| StorageError::IntegrityCheckFailed {
+                    detail: "invalid atomic limits".to_owned(),
+                })?,
+            "logical profile volume or completion reserve exhausted",
+        ),
+        UsageLimitKind::RevocationCompletionReserve => {
+            (meta.logical_max_bytes, "logical profile volume exhausted")
+        }
+    };
     let cost = u64_i64(
         u64::try_from(cost_bytes)
             .map_err(|_| StorageError::TransactionFailed("operation size overflow".to_owned()))?,
@@ -1373,13 +1390,44 @@ pub(crate) fn plan_command_usage(
                 detail: "used_bytes overflow".to_owned(),
             })?;
     if next_used > allowed {
-        return Err(refuse(AtomicError::CapacityLimitExceeded(
-            "logical profile volume or completion reserve exhausted",
-        )));
+        return Err(refuse(AtomicError::CapacityLimitExceeded(exhausted_msg)));
     }
     Ok(CommandUsage {
         new_used_bytes: next_used,
     })
+}
+
+/// Checks the logical profile volume limit (with completion reserve) before staging a command.
+pub(crate) fn plan_command_usage(
+    meta: &CommandMeta,
+    cost_bytes: usize,
+) -> Result<CommandUsage, StorageError> {
+    plan_usage_with_limit(
+        meta,
+        cost_bytes,
+        UsageLimitKind::NormalWithCompletionReserve,
+    )
+}
+
+/// Checks the logical profile volume limit for a TCB-pinned revocation command, allowing use of
+/// the completion reserve up to `logical_max_bytes` while never exceeding it.
+///
+/// Rejects any method outside [`GRANT_METHOD_REVOKE`] and [`TRUST_METHOD_REVOKE`] with
+/// `PolicyDenied` so non-revocation commands cannot consume the completion reserve even from
+/// inside the crate.
+pub(crate) fn plan_revocation_usage(
+    meta: &CommandMeta,
+    request: &CommandRequest<'_>,
+    cost_bytes: usize,
+) -> Result<CommandUsage, StorageError> {
+    if !matches!(request.method, GRANT_METHOD_REVOKE | TRUST_METHOD_REVOKE) {
+        return Err(refuse(AtomicError::PolicyDenied));
+    }
+    plan_usage_with_limit(
+        meta,
+        cost_bytes,
+        UsageLimitKind::RevocationCompletionReserve,
+    )
 }
 
 /// Updates metadata (`used_bytes`, optional monotonic `next_event_seq`) in the current
