@@ -11,9 +11,10 @@
 //! - [`list_domain_bindings`], [`get_domain_binding`], and [`verify_domain_binding_record`] require
 //!   pinned `verify_command_access` authorization after owner/profile/trusted-context checks.
 //!   Legacy stage-1 low-level helpers are private test-only compatibility wrappers in this module.
-//! - [`migrate_domain_trust_bindings`] creates only `domain_trust_bindings` and
-//!   `domain_trust_journal` with `CREATE TABLE IF NOT EXISTS ... STRICT` inside the passed
-//!   transaction; no indexes, `ALTER`, or `_guanxi_storage_meta` changes.
+//! - [`migrate_domain_trust_bindings`] creates only `domain_trust_bindings`,
+//!   `domain_trust_journal`, and `domain_trust_consumed_consents` with
+//!   `CREATE TABLE IF NOT EXISTS ... STRICT` inside the passed transaction; no indexes, `ALTER`,
+//!   or `_guanxi_storage_meta` changes.
 //! - Every row is authenticated with HMAC-SHA256 using a separate host key resolved outside the
 //!   write transaction by a [`DestinationTrustHmacKeyResolver`] (never the SQLCipher key). No OS
 //!   Keychain adapter is implemented here; an unavailable key stays closed and fails before tx.
@@ -23,8 +24,11 @@
 //!   reservation, cancel/revoke last-point race, and delivery remain outside `#103`.
 //! - Restored database copies keep a valid HMAC; issuance therefore also requires per-binding
 //!   freshness evidence from an independent source outside this DB copy, or an L4 recovery
-//!   confirmation bound to that specific recovery attempt ([`TrustFreshness`]). `recovery_id`
-//!   one-shot consumption is not tracked by this store and requires trusted runtime tracking.
+//!   confirmation bound to that specific recovery attempt ([`TrustFreshness`]). Used
+//!   `recovery_id` and `approval_id` values from `TrustFreshness::NewConsent` are recorded
+//!   uniquely and atomically per `(owner_id, profile_id)` in `domain_trust_consumed_consents`
+//!   only after every check passes; this local table protects one live DB file across restarts,
+//!   not against full-DB rollback.
 
 use std::fmt;
 
@@ -52,6 +56,7 @@ use super::{OperationKey, ProfileId, SqlRow, SqlValue, StorageError, StorageTx};
 
 #[cfg(target_os = "macos")]
 pub mod macos;
+mod recovery;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -488,6 +493,10 @@ pub enum TrustFreshness {
     Independent(IndependentTrustFreshness),
     /// Fresh L4 re-confirmation bound to one specific recovery context (`recovery_id`) and a new
     /// `approval_id`; a consent from any earlier check does not match a later recovery context.
+    ///
+    /// Both identifiers are recorded uniquely and atomically per `(owner_id, profile_id)` in
+    /// `domain_trust_consumed_consents` after all checks pass (never on rejection or rollback).
+    /// This protects one live DB file across restarts; on full-DB rollback both tables revert.
     NewConsent {
         consent: L4GrantConsent,
         recovery_id: String,
@@ -1649,7 +1658,7 @@ fn authorize_binding_record(
     let Some(record) = fetch_existing_binding(tx, verified, &request.binding_id, key)? else {
         return Err(trust_err("domain trust binding not found"));
     };
-    match freshness {
+    let pending_consumption = match freshness {
         TrustFreshness::Unverified => {
             return Err(trust_err("domain trust binding freshness unverified"));
         }
@@ -1664,6 +1673,7 @@ fn authorize_binding_record(
             {
                 return Err(trust_err("domain trust binding freshness mismatch"));
             }
+            None
         }
         TrustFreshness::NewConsent {
             consent,
@@ -1686,8 +1696,9 @@ fn authorize_binding_record(
             if consent.decided_at_ms < record.binding.verified_at_ms {
                 return Err(trust_err("domain trust freshness consent predates binding"));
             }
+            Some((recovery_id, consent.approval_id))
         }
-    }
+    };
     if record.version != request.expected_version {
         return Err(trust_err("domain trust binding version conflict"));
     }
@@ -1706,15 +1717,29 @@ fn authorize_binding_record(
         request.now_ms,
     )
     .map_err(deny_to_storage_error)?;
+    if let Some((recovery_id, approval_id)) = pending_consumption {
+        let entry = recovery::RecoveryConsumption {
+            owner_id: &record.owner_id,
+            profile_id: &record.profile_id,
+            binding_id: &record.binding.binding_id,
+            binding_version: record.version,
+            recovery_id: &recovery_id,
+            approval_id: &approval_id,
+            consumed_at_ms: request.now_ms,
+        };
+        recovery::consume_recovery_consent(tx, &entry)?;
+    }
     Ok(record)
 }
 
-/// Creates `domain_trust_bindings` and `domain_trust_journal` inside the caller-owned transaction.
+/// Creates `domain_trust_bindings`, `domain_trust_journal`, and `domain_trust_consumed_consents`
+/// inside the caller-owned transaction.
 ///
 /// Uses only `CREATE TABLE IF NOT EXISTS ... STRICT`; no indexes, `ALTER`, or metadata changes.
 pub fn migrate_domain_trust_bindings(tx: &mut StorageTx<'_>) -> Result<(), StorageError> {
     tx.execute(MIGRATION_SQL, &[])?;
     tx.execute(JOURNAL_MIGRATION_SQL, &[])?;
+    recovery::migrate_consumed_consents(tx)?;
     Ok(())
 }
 
@@ -1739,6 +1764,12 @@ fn grant_domain_trust_binding(
         now_ms,
     )?;
     migrate_domain_trust_bindings(tx)?;
+    recovery::ensure_approval_not_consumed(
+        tx,
+        verified.owner_id,
+        verified.profile_id,
+        consent.approval_id.as_str(),
+    )?;
     let (record, placement) =
         plan_grant_record(tx, &verified, key, request, consent.approval_id.as_str())?;
     apply_grant_mutation(tx, key, &record, placement)?;
@@ -1821,6 +1852,7 @@ fn authorize_destination_trust(
 ) -> Result<TrustAuthorizationDecision, StorageError> {
     let verified = verify_local_owner(owner, profile_id)?;
     verify_profile_binding(tx, profile_id)?;
+    migrate_domain_trust_bindings(tx)?;
     let record = authorize_binding_record(tx, owner, &verified, key, request, freshness)?;
     Ok(TrustAuthorizationDecision {
         binding_id: record.binding.binding_id.clone(),
@@ -1868,6 +1900,12 @@ pub fn grant_domain_binding(
         now_ms,
     )?;
     migrate_domain_trust_bindings(tx)?;
+    recovery::ensure_approval_not_consumed(
+        tx,
+        verified.owner_id,
+        verified.profile_id,
+        consent.approval_id.as_str(),
+    )?;
     let (record, placement) =
         plan_grant_record(tx, &verified, key, request, consent.approval_id.as_str())?;
     let result_json = build_trust_result_json(ACTION_GRANT, &record)?;
@@ -5301,5 +5339,1016 @@ mod tests {
             plan_size < record_size,
             "RevokePlan ({plan_size}) must stay smaller than record ({record_size})"
         );
+    }
+
+    fn consumed_consent_count(store: &mut ProfileStorage) -> i64 {
+        store
+            .with_transaction(|tx| {
+                tx.query_row("SELECT COUNT(*) FROM domain_trust_consumed_consents;", &[])?
+                    .get_i64(0)
+            })
+            .expect("count consumed consents")
+    }
+
+    #[test]
+    fn new_consent_consumes_recovery_and_approval_ids_atomically_across_restart_and_rollback() {
+        init_zeroizing_allocator().expect("install zeroizing allocator");
+        let tmp = TempDir::new("new-consent-once");
+        let pid = ProfileId::new("prof-trust-consent-once").expect("profile id");
+        let owner = owner_context(pid.as_str());
+        let ctx = trusted_ctx(&pid);
+        let key = resolve_key(&pid, Some(HMAC_KEY_SEED)).expect("resolve key before tx");
+        let (db_path, mut store) =
+            create_stage2_profile(&tmp, "profile.db", &pid, AtomicLimits::default());
+
+        let binding1 = sample_binding("bind-once-1");
+        let mut binding2 = sample_binding("bind-once-2");
+        binding2.origin = "https://other.example.com".to_owned();
+        let grant_key_1 = OperationKey::new("opk-once-grant-00000001").expect("op key");
+        store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &grant_key_1);
+                grant_domain_binding(
+                    tx,
+                    &envelope,
+                    &key,
+                    &v1_grant_request(&binding1),
+                    &consent_for(&owner, 1, &binding1, "appr-grant-v1", T0),
+                    T0,
+                )
+            })
+            .expect("grant bind-once-1 v1");
+
+        let mut binding1_v2 = binding1.clone();
+        binding1_v2.path_prefixes = vec!["/checkout".to_owned(), "/orders".to_owned()];
+        let extend_key_1 = OperationKey::new("opk-once-extend-0000001").expect("op key");
+        store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &extend_key_1);
+                grant_domain_binding(
+                    tx,
+                    &envelope,
+                    &key,
+                    &GrantDomainTrustBindingRequest {
+                        expected_version: 1,
+                        new_version: 2,
+                        binding: binding1_v2.clone(),
+                    },
+                    &consent_for(&owner, 2, &binding1_v2, "appr-grant-v2", T0),
+                    T0 + 10,
+                )
+            })
+            .expect("extend bind-once-1 to v2");
+
+        let grant_key_2 = OperationKey::new("opk-once-grant-00000002").expect("op key");
+        store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &grant_key_2);
+                grant_domain_binding(
+                    tx,
+                    &envelope,
+                    &key,
+                    &v1_grant_request(&binding2),
+                    &consent_for(&owner, 1, &binding2, "appr-grant-b2", T0),
+                    T0 + 20,
+                )
+            })
+            .expect("grant bind-once-2 v1");
+
+        let now = T0 + 100;
+        let dispatch1 = sample_dispatch(&binding1_v2);
+        let dispatch2 = sample_dispatch(&binding2);
+        let valid_req1 = access_request("bind-once-1", 2, dispatch1.clone(), now);
+        let valid_req2 = access_request("bind-once-2", 1, dispatch2, now);
+
+        // 1. Rejections must never consume either recovery_id or approval_id.
+        let version_err = adapter_result(
+            &mut store,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &access_request("bind-once-1", 1, dispatch1.clone(), now),
+            TrustFreshness::NewConsent {
+                consent: recovery_consent_for(
+                    &owner,
+                    2,
+                    &binding1_v2,
+                    "rec-reject-ok",
+                    "appr-reject-ok",
+                    T0 + 50,
+                ),
+                recovery_id: "rec-reject-ok".to_owned(),
+            },
+        )
+        .expect_err("version mismatch must fail");
+        assert!(version_err.to_string().contains("version conflict"));
+
+        let mut tainted_req = access_request("bind-once-1", 2, dispatch1.clone(), now);
+        tainted_req.effective_taint = TaintLevel::UntrustedWeb;
+        let taint_err = adapter_result(
+            &mut store,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &tainted_req,
+            TrustFreshness::NewConsent {
+                consent: recovery_consent_for(
+                    &owner,
+                    2,
+                    &binding1_v2,
+                    "rec-reject-ok",
+                    "appr-reject-ok",
+                    T0 + 50,
+                ),
+                recovery_id: "rec-reject-ok".to_owned(),
+            },
+        )
+        .expect_err("tainted dispatch must fail");
+        assert!(taint_err.to_string().contains("taint denied"));
+
+        let mut bad_policy_req = access_request("bind-once-1", 2, dispatch1.clone(), now);
+        bad_policy_req.active_policy_sha256 = "f".repeat(64);
+        assert!(adapter_result(
+            &mut store,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &bad_policy_req,
+            TrustFreshness::NewConsent {
+                consent: recovery_consent_for(
+                    &owner,
+                    2,
+                    &binding1_v2,
+                    "rec-reject-ok",
+                    "appr-reject-ok",
+                    T0 + 50,
+                ),
+                recovery_id: "rec-reject-ok".to_owned(),
+            },
+        )
+        .is_err());
+
+        let mut bad_method = dispatch1.clone();
+        bad_method.method = "GET".to_owned();
+        assert!(adapter_result(
+            &mut store,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &access_request("bind-once-1", 2, bad_method, now),
+            TrustFreshness::NewConsent {
+                consent: recovery_consent_for(
+                    &owner,
+                    2,
+                    &binding1_v2,
+                    "rec-reject-ok",
+                    "appr-reject-ok",
+                    T0 + 50,
+                ),
+                recovery_id: "rec-reject-ok".to_owned(),
+            },
+        )
+        .is_err());
+
+        let mut bad_path = dispatch1.clone();
+        bad_path.path = "/forbidden".to_owned();
+        assert!(adapter_result(
+            &mut store,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &access_request("bind-once-1", 2, bad_path, now),
+            TrustFreshness::NewConsent {
+                consent: recovery_consent_for(
+                    &owner,
+                    2,
+                    &binding1_v2,
+                    "rec-reject-ok",
+                    "appr-reject-ok",
+                    T0 + 50,
+                ),
+                recovery_id: "rec-reject-ok".to_owned(),
+            },
+        )
+        .is_err());
+
+        assert!(adapter_result(
+            &mut store,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &access_request("bind-once-1", 2, dispatch1.clone(), T0 + 60_000),
+            TrustFreshness::NewConsent {
+                consent: recovery_consent_for(
+                    &owner,
+                    2,
+                    &binding1_v2,
+                    "rec-reject-ok",
+                    "appr-reject-ok",
+                    T0 + 50,
+                ),
+                recovery_id: "rec-reject-ok".to_owned(),
+            },
+        )
+        .is_err());
+        assert_eq!(consumed_consent_count(&mut store), 0);
+
+        // Historical grant approval_id (from v1 before extension, or sibling binding) is rejected.
+        for historical_approval in ["appr-grant-v1", "appr-grant-b2"] {
+            let err = adapter_result(
+                &mut store,
+                &ctx,
+                &owner,
+                &pid,
+                &key,
+                &valid_req1,
+                TrustFreshness::NewConsent {
+                    consent: recovery_consent_for(
+                        &owner,
+                        2,
+                        &binding1_v2,
+                        "rec-hist-check",
+                        historical_approval,
+                        T0 + 50,
+                    ),
+                    recovery_id: "rec-hist-check".to_owned(),
+                },
+            )
+            .expect_err("historical grant approval_id must be rejected");
+            let msg = err.to_string();
+            assert!(msg.contains("approval id already consumed"));
+            assert!(!msg.contains(historical_approval));
+            assert!(!msg.contains("rec-hist-check"));
+        }
+        assert_eq!(consumed_consent_count(&mut store), 0);
+
+        // 2. Rollback after a valid NewConsent check leaves both ids unconsumed.
+        let rolled_back = store
+            .with_transaction(|tx| -> Result<(), StorageError> {
+                let access = access_ctx(&ctx, &owner, &pid);
+                let _rec = verify_domain_binding_record(
+                    tx,
+                    &access,
+                    &key,
+                    &valid_req1,
+                    TrustFreshness::NewConsent {
+                        consent: recovery_consent_for(
+                            &owner,
+                            2,
+                            &binding1_v2,
+                            "rec-rollback",
+                            "appr-rollback",
+                            T0 + 50,
+                        ),
+                        recovery_id: "rec-rollback".to_owned(),
+                    },
+                )?;
+                Err(trust_err("simulated rollback after new consent"))
+            })
+            .expect_err("forced rollback must abort transaction");
+        assert!(rolled_back.to_string().contains("simulated rollback"));
+        assert_eq!(consumed_consent_count(&mut store), 0);
+
+        // Previously rejected and rolled-back ids both succeed once in a committing transaction.
+        adapter_result(
+            &mut store,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &valid_req1,
+            TrustFreshness::NewConsent {
+                consent: recovery_consent_for(
+                    &owner,
+                    2,
+                    &binding1_v2,
+                    "rec-rollback",
+                    "appr-rollback",
+                    T0 + 50,
+                ),
+                recovery_id: "rec-rollback".to_owned(),
+            },
+        )
+        .expect("rolled-back ids remain usable until commit");
+        assert_eq!(consumed_consent_count(&mut store), 2);
+
+        // 3. Replaying recovery_id or approval_id fails on same binding and sibling binding.
+        for (req, ver, b, rec_id, appr_id, expected_substr) in [
+            (
+                &valid_req1,
+                2,
+                &binding1_v2,
+                "rec-rollback",
+                "appr-brand-new",
+                "recovery id already consumed",
+            ),
+            (
+                &valid_req2,
+                1,
+                &binding2,
+                "rec-rollback",
+                "appr-brand-new-b2",
+                "recovery id already consumed",
+            ),
+            (
+                &valid_req1,
+                2,
+                &binding1_v2,
+                "rec-brand-new",
+                "appr-rollback",
+                "approval id already consumed",
+            ),
+            (
+                &valid_req2,
+                1,
+                &binding2,
+                "rec-brand-new-b2",
+                "appr-rollback",
+                "approval id already consumed",
+            ),
+        ] {
+            let err = adapter_result(
+                &mut store,
+                &ctx,
+                &owner,
+                &pid,
+                &key,
+                req,
+                TrustFreshness::NewConsent {
+                    consent: recovery_consent_for(&owner, ver, b, rec_id, appr_id, T0 + 60),
+                    recovery_id: rec_id.to_owned(),
+                },
+            )
+            .expect_err("reused identifier must be rejected");
+            let msg = err.to_string();
+            assert!(msg.contains(expected_substr), "unexpected msg: {msg}");
+            assert!(!msg.contains(rec_id));
+            assert!(!msg.contains(appr_id));
+            assert!(!msg.contains("bind-once-"));
+            assert!(!msg.contains("shop.example.com"));
+        }
+        assert_eq!(consumed_consent_count(&mut store), 2);
+
+        // 4. Double use inside the same transaction fails on the second call.
+        let same_tx_err = store
+            .with_transaction(|tx| -> Result<(), StorageError> {
+                let access = access_ctx(&ctx, &owner, &pid);
+                let _first = verify_domain_binding_record(
+                    tx,
+                    &access,
+                    &key,
+                    &valid_req1,
+                    TrustFreshness::NewConsent {
+                        consent: recovery_consent_for(
+                            &owner,
+                            2,
+                            &binding1_v2,
+                            "rec-same-tx",
+                            "appr-same-tx-1",
+                            T0 + 60,
+                        ),
+                        recovery_id: "rec-same-tx".to_owned(),
+                    },
+                )?;
+                let _second = verify_domain_binding_record(
+                    tx,
+                    &access,
+                    &key,
+                    &valid_req2,
+                    TrustFreshness::NewConsent {
+                        consent: recovery_consent_for(
+                            &owner,
+                            1,
+                            &binding2,
+                            "rec-same-tx",
+                            "appr-same-tx-2",
+                            T0 + 60,
+                        ),
+                        recovery_id: "rec-same-tx".to_owned(),
+                    },
+                )?;
+                Ok(())
+            })
+            .expect_err("second call with same recovery_id in one tx must fail");
+        assert!(same_tx_err
+            .to_string()
+            .contains("recovery id already consumed"));
+        assert_eq!(consumed_consent_count(&mut store), 2);
+
+        // 5. Spent recovery approval_id cannot be reused in a fresh grant_domain_binding.
+        let mut binding3 = sample_binding("bind-once-3");
+        binding3.origin = "https://third.example.com".to_owned();
+        let grant_key_3 = OperationKey::new("opk-once-grant-00000003").expect("op key");
+        let reused_grant_err = store
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &grant_key_3);
+                grant_domain_binding(
+                    tx,
+                    &envelope,
+                    &key,
+                    &v1_grant_request(&binding3),
+                    &consent_for(&owner, 1, &binding3, "appr-rollback", T0),
+                    T0 + 70,
+                )
+            })
+            .expect_err("grant reusing consumed recovery approval_id must fail");
+        assert!(reused_grant_err
+            .to_string()
+            .contains("approval id already consumed"));
+
+        // 6. Direct SQLite duplicate insert violates STRICT table PRIMARY KEY.
+        for (kind, ident) in [("recovery", "rec-rollback"), ("approval", "appr-rollback")] {
+            let dup_err = store
+                .with_transaction(|tx| {
+                    tx.execute(
+                        "INSERT INTO domain_trust_consumed_consents \
+                         (owner_id, profile_id, kind, identifier, binding_id, binding_version, \
+                          consumed_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6);",
+                        &[
+                            SqlValue::Text(owner.user_id.clone()),
+                            SqlValue::Text(owner.profile_id.clone()),
+                            SqlValue::Text(kind.to_owned()),
+                            SqlValue::Text(ident.to_owned()),
+                            SqlValue::Text("bind-once-1".to_owned()),
+                            SqlValue::Integer(to_i64(now).expect("now i64")),
+                        ],
+                    )?;
+                    Ok(())
+                })
+                .expect_err("PRIMARY KEY must reject duplicate consumed identifier");
+            assert!(matches!(
+                dup_err,
+                StorageError::Database {
+                    message: "constraint violation",
+                    ..
+                }
+            ));
+        }
+
+        // 7. Consumption persists across DB close/reopen; fresh ids still succeed.
+        store.close().expect("close before restart");
+        let mut reopened = open_profile(&db_path, &pid, SQLCIPHER_KEY_BYTE, OpenMode::OpenExisting);
+        assert_eq!(consumed_consent_count(&mut reopened), 2);
+        let replay_rec_after = adapter_result(
+            &mut reopened,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &valid_req1,
+            TrustFreshness::NewConsent {
+                consent: recovery_consent_for(
+                    &owner,
+                    2,
+                    &binding1_v2,
+                    "rec-rollback",
+                    "appr-after-restart",
+                    T0 + 70,
+                ),
+                recovery_id: "rec-rollback".to_owned(),
+            },
+        )
+        .expect_err("recovery_id replay after restart must fail");
+        assert!(replay_rec_after
+            .to_string()
+            .contains("recovery id already consumed"));
+        let replay_appr_after = adapter_result(
+            &mut reopened,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &valid_req1,
+            TrustFreshness::NewConsent {
+                consent: recovery_consent_for(
+                    &owner,
+                    2,
+                    &binding1_v2,
+                    "rec-after-restart",
+                    "appr-rollback",
+                    T0 + 70,
+                ),
+                recovery_id: "rec-after-restart".to_owned(),
+            },
+        )
+        .expect_err("approval_id replay after restart must fail");
+        assert!(replay_appr_after
+            .to_string()
+            .contains("approval id already consumed"));
+        adapter_result(
+            &mut reopened,
+            &ctx,
+            &owner,
+            &pid,
+            &key,
+            &valid_req1,
+            TrustFreshness::NewConsent {
+                consent: recovery_consent_for(
+                    &owner,
+                    2,
+                    &binding1_v2,
+                    "rec-reject-ok",
+                    "appr-reject-ok",
+                    T0 + 70,
+                ),
+                recovery_id: "rec-reject-ok".to_owned(),
+            },
+        )
+        .expect("fresh unused ids succeed after restart");
+        assert_eq!(consumed_consent_count(&mut reopened), 4);
+        reopened.close().expect("close reopened");
+
+        // 8. Different (owner_id, profile_id) namespace is isolated.
+        let other_pid = ProfileId::new("prof-trust-consent-other").expect("other profile id");
+        let other_owner = owner_context(other_pid.as_str());
+        let other_ctx = trusted_ctx(&other_pid);
+        let other_key = resolve_key(&other_pid, Some(HMAC_KEY_SEED)).expect("resolve other key");
+        let (_other_db, mut other_store) =
+            create_stage2_profile(&tmp, "other.db", &other_pid, AtomicLimits::default());
+        let other_binding = sample_binding("bind-once-1");
+        let other_grant_key = OperationKey::new("opk-once-other-grant-01").expect("op key");
+        other_store
+            .with_transaction(|tx| {
+                let envelope = command_env(&other_ctx, &other_owner, &other_pid, &other_grant_key);
+                grant_domain_binding(
+                    tx,
+                    &envelope,
+                    &other_key,
+                    &v1_grant_request(&other_binding),
+                    &consent_for(&other_owner, 1, &other_binding, "appr-other-init", T0),
+                    T0,
+                )
+            })
+            .expect("grant on other profile");
+        adapter_result(
+            &mut other_store,
+            &other_ctx,
+            &other_owner,
+            &other_pid,
+            &other_key,
+            &access_request("bind-once-1", 1, sample_dispatch(&other_binding), now),
+            TrustFreshness::NewConsent {
+                consent: recovery_consent_for(
+                    &other_owner,
+                    1,
+                    &other_binding,
+                    "rec-rollback",
+                    "appr-rollback",
+                    T0 + 50,
+                ),
+                recovery_id: "rec-rollback".to_owned(),
+            },
+        )
+        .expect("same identifier strings on another profile are isolated");
+        assert_eq!(consumed_consent_count(&mut other_store), 2);
+        other_store.close().expect("close other store");
+
+        // 9. Additive upgrade from legacy 2-table schema preserves existing bindings.
+        let legacy_pid = ProfileId::new("prof-trust-legacy-mig").expect("legacy profile id");
+        let legacy_owner = owner_context(legacy_pid.as_str());
+        let legacy_ctx = trusted_ctx(&legacy_pid);
+        let legacy_key = resolve_key(&legacy_pid, Some(HMAC_KEY_SEED)).expect("resolve key");
+        let legacy_db = tmp.join("legacy-two-tables.db");
+        let mut legacy_store = open_profile(
+            &legacy_db,
+            &legacy_pid,
+            SQLCIPHER_KEY_BYTE,
+            OpenMode::CreateNew,
+        );
+        migrate_atomic(&mut legacy_store, AtomicLimits::default()).expect("migrate atomic");
+        legacy_store
+            .with_transaction(|tx| {
+                tx.execute(MIGRATION_SQL, &[])?;
+                tx.execute(JOURNAL_MIGRATION_SQL, &[])?;
+                for method in [
+                    TRUST_METHOD_GRANT,
+                    TRUST_METHOD_REVOKE,
+                    TRUST_METHOD_LIST,
+                    TRUST_METHOD_USE,
+                ] {
+                    set_authority_tx(tx, "owner-local", &legacy_pid, method, 1, false)?;
+                }
+                let rec = StoredDomainTrustBinding {
+                    owner_id: legacy_owner.user_id.clone(),
+                    profile_id: legacy_owner.profile_id.clone(),
+                    version: 1,
+                    row_sequence: 1,
+                    approval_id: "appr-pre-upgrade".to_owned(),
+                    binding: sample_binding("bind-legacy-mig"),
+                    revoked_at_ms: None,
+                };
+                insert_binding_row(tx, &legacy_key, &rec)?;
+                Ok(())
+            })
+            .expect("create legacy 2-table db");
+        let upgraded_binding = sample_binding("bind-legacy-mig");
+        let upgraded_req = access_request(
+            "bind-legacy-mig",
+            1,
+            sample_dispatch(&upgraded_binding),
+            now,
+        );
+        adapter_result(
+            &mut legacy_store,
+            &legacy_ctx,
+            &legacy_owner,
+            &legacy_pid,
+            &legacy_key,
+            &upgraded_req,
+            TrustFreshness::NewConsent {
+                consent: recovery_consent_for(
+                    &legacy_owner,
+                    1,
+                    &upgraded_binding,
+                    "rec-after-upgrade",
+                    "appr-after-upgrade",
+                    T0 + 50,
+                ),
+                recovery_id: "rec-after-upgrade".to_owned(),
+            },
+        )
+        .expect("upgrade migrates consumed table and accepts fresh consent");
+        assert_eq!(consumed_consent_count(&mut legacy_store), 2);
+        legacy_store.close().expect("close legacy store");
+    }
+
+    #[test]
+    fn stage2_revoke_failure_before_and_after_commit_preserves_consistency() {
+        init_zeroizing_allocator().expect("install zeroizing allocator");
+        let tmp = TempDir::new("stage2-revoke-fail");
+        let pid = ProfileId::new("prof-trust-rev-fail").expect("profile id");
+        let owner = owner_context(pid.as_str());
+        let ctx = trusted_ctx(&pid);
+        let binding = sample_binding("bind-rev-fail");
+        let (db_path, store) =
+            create_stage2_profile(&tmp, "profile.db", &pid, AtomicLimits::default());
+        let key = resolve_key(&pid, Some(HMAC_KEY_SEED)).expect("resolve key before tx");
+        let writer: ProfileWriter<TrustWriterCommand, DomainTrustCommandOutcome> =
+            ProfileWriter::spawn(
+                store,
+                TrustWriterHandler { key },
+                AdmissionGate::new(),
+                WriterConfig::default(),
+            )
+            .expect("spawn profile writer");
+
+        let grant_key = OperationKey::new("opk-rev-fail-grant-0001").expect("op key");
+        let granted = submit_trust_writer_command(
+            &writer,
+            &pid,
+            &grant_key,
+            TrustWriterCommand::Grant {
+                ctx: ctx.clone(),
+                owner: owner.clone(),
+                profile_id: pid.clone(),
+                operation_key: grant_key.clone(),
+                params_schema_version: 1,
+                request: Box::new(v1_grant_request(&binding)),
+                consent: Box::new(consent_for(&owner, 1, &binding, "appr-rev-fail", T0)),
+                now_ms: T0,
+                fail_after_mutation: false,
+            },
+        );
+        assert!(matches!(granted, SubmitOutcome::Committed { .. }));
+
+        // Failure strictly before COMMIT rolls back revoke and keeps v1 active and consistent.
+        let revoke_key = OperationKey::new("opk-rev-fail-revoke-001").expect("op key");
+        let pre_commit_fail = submit_trust_writer_command(
+            &writer,
+            &pid,
+            &revoke_key,
+            TrustWriterCommand::Revoke {
+                ctx: ctx.clone(),
+                owner: owner.clone(),
+                profile_id: pid.clone(),
+                operation_key: revoke_key.clone(),
+                params_schema_version: 1,
+                binding_id: "bind-rev-fail".to_owned(),
+                expected_version: 1,
+                now_ms: T0 + 1_000,
+                fail_after_mutation: true,
+            },
+        );
+        assert!(matches!(
+            pre_commit_fail,
+            SubmitOutcome::RolledBackBeforeCommit { .. }
+        ));
+        writer
+            .shutdown_drain()
+            .expect("shutdown after pre-commit fail");
+
+        let mut check_store =
+            open_profile(&db_path, &pid, SQLCIPHER_KEY_BYTE, OpenMode::OpenExisting);
+        let key_check = resolve_key(&pid, Some(HMAC_KEY_SEED)).expect("resolve key");
+        let counts_pre = stage2_counts(&mut check_store);
+        assert_eq!(
+            (
+                counts_pre.bindings,
+                counts_pre.journal,
+                counts_pre.receipts,
+                counts_pre.outbox
+            ),
+            (1, 1, 1, 1)
+        );
+        let row_pre = check_store
+            .with_transaction(|tx| {
+                let access = access_ctx(&ctx, &owner, &pid);
+                get_domain_binding(tx, &access, &key_check, "bind-rev-fail")
+            })
+            .expect("get v1 after rolled-back revoke");
+        assert_eq!(row_pre.version, 1);
+        assert!(!row_pre.binding.revoked);
+        adapter_result(
+            &mut check_store,
+            &ctx,
+            &owner,
+            &pid,
+            &key_check,
+            &access_request("bind-rev-fail", 1, sample_dispatch(&binding), T0 + 500),
+            independent(&row_pre),
+        )
+        .expect("v1 remains valid after pre-COMMIT revoke rollback");
+        check_store.close().expect("close check store");
+
+        // Re-open writer, commit revoke, then simulate caller-side failure strictly after COMMIT.
+        let store2 = open_profile(&db_path, &pid, SQLCIPHER_KEY_BYTE, OpenMode::OpenExisting);
+        let key2 = resolve_key(&pid, Some(HMAC_KEY_SEED)).expect("resolve key");
+        let writer2: ProfileWriter<TrustWriterCommand, DomainTrustCommandOutcome> =
+            ProfileWriter::spawn(
+                store2,
+                TrustWriterHandler { key: key2 },
+                AdmissionGate::new(),
+                WriterConfig::default(),
+            )
+            .expect("respawn profile writer");
+        let post_commit_sim: Result<DomainTrustCommandOutcome, StorageError> =
+            match submit_trust_writer_command(
+                &writer2,
+                &pid,
+                &revoke_key,
+                TrustWriterCommand::Revoke {
+                    ctx: ctx.clone(),
+                    owner: owner.clone(),
+                    profile_id: pid.clone(),
+                    operation_key: revoke_key.clone(),
+                    params_schema_version: 1,
+                    binding_id: "bind-rev-fail".to_owned(),
+                    expected_version: 1,
+                    now_ms: T0 + 1_000,
+                    fail_after_mutation: false,
+                },
+            ) {
+                SubmitOutcome::Committed { value, .. } => {
+                    assert_eq!(
+                        (value.action, value.version, value.replayed),
+                        (DomainTrustCommandAction::Revoke, 2, false)
+                    );
+                    Err(trust_err("simulated transport failure after commit"))
+                }
+                other => panic!("expected committed revoke before post-commit fail, got {other:?}"),
+            };
+        assert!(post_commit_sim.is_err());
+        writer2
+            .shutdown_drain()
+            .expect("shutdown after post-commit fail");
+
+        let mut reopened = open_profile(&db_path, &pid, SQLCIPHER_KEY_BYTE, OpenMode::OpenExisting);
+        let key_after = resolve_key(&pid, Some(HMAC_KEY_SEED)).expect("resolve key");
+        let counts_post = stage2_counts(&mut reopened);
+        assert_eq!(
+            (
+                counts_post.bindings,
+                counts_post.journal,
+                counts_post.receipts,
+                counts_post.outbox
+            ),
+            (1, 2, 2, 2)
+        );
+        let row_post = reopened
+            .with_transaction(|tx| {
+                let access = access_ctx(&ctx, &owner, &pid);
+                get_domain_binding(tx, &access, &key_after, "bind-rev-fail")
+            })
+            .expect("get revoked v2 after post-COMMIT failure");
+        assert_eq!(row_post.version, 2);
+        assert!(row_post.binding.revoked);
+        assert!(adapter_result(
+            &mut reopened,
+            &ctx,
+            &owner,
+            &pid,
+            &key_after,
+            &access_request("bind-rev-fail", 1, sample_dispatch(&binding), T0 + 2_000),
+            independent(&row_pre),
+        )
+        .is_err());
+        assert!(adapter_result(
+            &mut reopened,
+            &ctx,
+            &owner,
+            &pid,
+            &key_after,
+            &access_request("bind-rev-fail", 2, sample_dispatch(&binding), T0 + 2_000),
+            independent(&row_post),
+        )
+        .is_err());
+
+        let revoke_replay = reopened
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &revoke_key);
+                revoke_domain_binding(tx, &envelope, &key_after, "bind-rev-fail", 1, T0 + 3_000)
+            })
+            .expect("replay committed revoke returns historical status");
+        assert_eq!(
+            (
+                revoke_replay.action,
+                revoke_replay.version,
+                revoke_replay.replayed
+            ),
+            (DomainTrustCommandAction::Revoke, 2, true)
+        );
+        let grant_replay = reopened
+            .with_transaction(|tx| {
+                let envelope = command_env(&ctx, &owner, &pid, &grant_key);
+                grant_domain_binding(
+                    tx,
+                    &envelope,
+                    &key_after,
+                    &v1_grant_request(&binding),
+                    &consent_for(&owner, 1, &binding, "appr-rev-fail", T0),
+                    T0 + 3_500,
+                )
+            })
+            .expect("late grant replay stays historical without reviving rights");
+        assert_eq!(
+            (
+                grant_replay.action,
+                grant_replay.version,
+                grant_replay.replayed
+            ),
+            (DomainTrustCommandAction::Grant, 1, true)
+        );
+        assert_eq!(stage2_counts(&mut reopened), counts_post);
+        reopened.close().expect("close reopened");
+    }
+
+    #[test]
+    fn stage2_empty_methods_and_paths_fail_closed_without_consuming_consent() {
+        init_zeroizing_allocator().expect("install zeroizing allocator");
+        let tmp = TempDir::new("stage2-empty");
+        let pid = ProfileId::new("prof-trust-empty").expect("profile id");
+        let owner = owner_context(pid.as_str());
+        let ctx = trusted_ctx(&pid);
+        let key = resolve_key(&pid, Some(HMAC_KEY_SEED)).expect("resolve key before tx");
+        let (_db_path, mut store) =
+            create_stage2_profile(&tmp, "profile.db", &pid, AtomicLimits::default());
+        let base = sample_binding("bind-empty");
+
+        let mut empty_methods = base.clone();
+        empty_methods.binding_id = "grant-no-methods".to_owned();
+        empty_methods.allowed_methods.clear();
+        let mut empty_paths = base.clone();
+        empty_paths.binding_id = "grant-no-paths".to_owned();
+        empty_paths.path_prefixes.clear();
+
+        for (op_name, bad_binding) in [
+            ("opk-empty-methods-00001", &empty_methods),
+            ("opk-empty-paths-0000001", &empty_paths),
+        ] {
+            let op_key = OperationKey::new(op_name).expect("op key");
+            let err = store
+                .with_transaction(|tx| {
+                    let envelope = command_env(&ctx, &owner, &pid, &op_key);
+                    grant_domain_binding(
+                        tx,
+                        &envelope,
+                        &key,
+                        &v1_grant_request(bad_binding),
+                        &consent_for(&owner, 1, bad_binding, "appr-empty", T0),
+                        T0,
+                    )
+                })
+                .expect_err("stage-2 grant must reject empty methods or paths");
+            assert!(matches!(err, StorageError::TransactionFailed(_)));
+        }
+        let empty_counts = stage2_counts(&mut store);
+        assert_eq!(
+            (
+                empty_counts.bindings,
+                empty_counts.journal,
+                empty_counts.receipts,
+                empty_counts.outbox
+            ),
+            (0, 0, 0, 0)
+        );
+
+        let legacy_no_methods = StoredDomainTrustBinding {
+            owner_id: owner.user_id.clone(),
+            profile_id: owner.profile_id.clone(),
+            version: 1,
+            row_sequence: 1,
+            approval_id: "appr-legacy-methods".to_owned(),
+            binding: {
+                let mut b = base.clone();
+                b.binding_id = "legacy-no-methods".to_owned();
+                b.allowed_methods.clear();
+                b
+            },
+            revoked_at_ms: None,
+        };
+        let legacy_no_paths = StoredDomainTrustBinding {
+            owner_id: owner.user_id.clone(),
+            profile_id: owner.profile_id.clone(),
+            version: 1,
+            row_sequence: 2,
+            approval_id: "appr-legacy-paths".to_owned(),
+            binding: {
+                let mut b = base.clone();
+                b.binding_id = "legacy-no-paths".to_owned();
+                b.path_prefixes.clear();
+                b
+            },
+            revoked_at_ms: None,
+        };
+        store
+            .with_transaction(|tx| {
+                insert_binding_row(tx, &key, &legacy_no_methods)?;
+                insert_binding_row(tx, &key, &legacy_no_paths)?;
+                Ok(())
+            })
+            .expect("insert hmac-valid legacy rows");
+
+        let now = T0 + 100;
+        for (record, rec_id, appr_id, expected_substr) in [
+            (
+                &legacy_no_methods,
+                "rec-empty-methods",
+                "appr-empty-methods",
+                "method denied",
+            ),
+            (
+                &legacy_no_paths,
+                "rec-empty-paths",
+                "appr-empty-paths",
+                "path denied",
+            ),
+        ] {
+            let loaded = store
+                .with_transaction(|tx| {
+                    let access = access_ctx(&ctx, &owner, &pid);
+                    get_domain_binding(tx, &access, &key, &record.binding.binding_id)
+                })
+                .expect("legacy row remains readable as data");
+            assert_eq!(loaded.binding.binding_id, record.binding.binding_id);
+
+            let req = access_request(&record.binding.binding_id, 1, sample_dispatch(&base), now);
+            let ind_err = adapter_result(
+                &mut store,
+                &ctx,
+                &owner,
+                &pid,
+                &key,
+                &req,
+                independent(record),
+            )
+            .expect_err("empty list must never allow wildcard with Independent");
+            assert!(
+                ind_err.to_string().contains(expected_substr),
+                "unexpected independent error: {ind_err}"
+            );
+
+            let new_consent_err = adapter_result(
+                &mut store,
+                &ctx,
+                &owner,
+                &pid,
+                &key,
+                &req,
+                TrustFreshness::NewConsent {
+                    consent: recovery_consent_for(
+                        &owner,
+                        1,
+                        &record.binding,
+                        rec_id,
+                        appr_id,
+                        T0 + 50,
+                    ),
+                    recovery_id: rec_id.to_owned(),
+                },
+            )
+            .expect_err("empty list must never allow wildcard with NewConsent");
+            assert!(
+                new_consent_err.to_string().contains(expected_substr),
+                "unexpected new-consent error: {new_consent_err}"
+            );
+        }
+        assert_eq!(consumed_consent_count(&mut store), 0);
+        store.close().expect("close");
     }
 }
