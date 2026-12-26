@@ -2744,3 +2744,87 @@ fn h3_bind_admitted_grant_integration_and_substitutions() {
     assert!(no_reserve.is_none());
     assert_eq!(exec.count(), 1);
 }
+
+#[test]
+fn new_consent_replay_denies_as_hmac_or_binding_invalid_without_reserve_or_send() {
+    let mut env = TestEnv::new("consent-replay", EnvOpts::default());
+    let exec = RecordingExecutor::new();
+    let binding = DomainTrustBinding {
+        binding_id: BINDING_ID.to_owned(),
+        origin: "https://shop.example.com".to_owned(),
+        peer_scope: PeerTrustScope::OwnerLocalOnly,
+        allowed_classes: vec![DataSensitivityClass::PersonalPii],
+        allowed_methods: vec!["GET".to_owned()],
+        path_prefixes: vec!["/reports".to_owned()],
+        max_budget: Some(budget(10, 100, 60_000, 10)),
+        approved_by: "touch_id".to_owned(),
+        verified_at_ms: T0,
+        expires_at_ms: Some(T0 + HOUR_MS),
+        policy_sha256: Some(env.policy.bundle_sha256.clone()),
+        revoked: false,
+    };
+    let make_freshness = |recovery_id: &str, approval_id: &str| TrustFreshness::NewConsent {
+        consent: L4GrantConsent::synthetic_recovery_for_test(
+            OWNER_USER,
+            env.profile_id.as_str(),
+            env.binding_version,
+            &binding,
+            recovery_id,
+            approval_id,
+            T0,
+        )
+        .expect("synthetic recovery consent"),
+        recovery_id: recovery_id.to_owned(),
+    };
+
+    assert!(matches!(
+        env.service().admit_and_dispatch(
+            env.base_request("op-consent-fresh", "GET", "/reports", 2),
+            make_freshness("rec-fg-1", "appr-fg-1"),
+            &exec,
+        ),
+        FinalAdmissionOutcome::Delivered { .. }
+    ));
+    assert_eq!(exec.count(), 1);
+
+    for (op_key, recovery_id, approval_id) in [
+        ("op-consent-reuse-rec", "rec-fg-1", "appr-fg-2"),
+        ("op-consent-reuse-appr", "rec-fg-2", "appr-fg-1"),
+    ] {
+        assert_denied(
+            env.service().admit_and_dispatch(
+                env.base_request(op_key, "GET", "/reports", 2),
+                make_freshness(recovery_id, approval_id),
+                &exec,
+            ),
+            FinalDenyCode::HmacOrBindingInvalid,
+        );
+    }
+    assert_eq!(exec.count(), 1);
+
+    let mut storage = env.shutdown_and_reopen();
+    let consumed_count = storage
+        .with_transaction(|tx| {
+            let row = tx.query_row("SELECT COUNT(*) FROM domain_trust_consumed_consents;", &[])?;
+            row.get_i64(0)
+        })
+        .expect("count consumed consents");
+    assert_eq!(consumed_count, 2);
+
+    for op_key in ["op-consent-reuse-rec", "op-consent-reuse-appr"] {
+        let status = storage
+            .with_transaction(|tx| {
+                budgets::reservation_status(
+                    tx,
+                    &OperationLookup {
+                        owner_id: OWNER_USER.to_owned(),
+                        profile_id: env.profile_id.as_str().to_owned(),
+                        method: TRUST_METHOD_USE.to_owned(),
+                        operation_key: op_key.to_owned(),
+                    },
+                )
+            })
+            .expect("lookup reservation status");
+        assert!(status.is_none(), "unexpected reservation for {op_key}");
+    }
+}

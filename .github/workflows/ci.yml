@@ -94,6 +94,9 @@ jobs:
             echo "ERROR: Python >= 3.11 not found on runner" >&2
             exit 1
           fi
+          if [[ "${{ matrix.os }}" == "macos-latest" ]]; then
+            PYTHONDONTWRITEBYTECODE=1 "$PY" bench/check_storage_probe.py
+          fi
           PYTHONDONTWRITEBYTECODE=1 "$PY" -m unittest discover -s scripts/tests -v
 
   e2e:
