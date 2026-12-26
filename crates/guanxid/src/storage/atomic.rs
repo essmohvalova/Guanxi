@@ -459,7 +459,7 @@ impl PreparedCreateTask {
         &self.ctx
     }
 
-    fn declared_payload_bytes(&self) -> usize {
+    pub(crate) fn declared_payload_bytes(&self) -> usize {
         self.payload_bytes
     }
 }
@@ -484,7 +484,7 @@ pub struct PreparedGetHandoff {
 }
 
 impl PreparedGetHandoff {
-    fn declared_payload_bytes(&self) -> usize {
+    pub(crate) fn declared_payload_bytes(&self) -> usize {
         self.payload_bytes
     }
 }
@@ -531,7 +531,7 @@ impl PreparedAppendJournal {
         &self.ctx
     }
 
-    fn declared_payload_bytes(&self) -> usize {
+    pub(crate) fn declared_payload_bytes(&self) -> usize {
         self.payload_bytes
     }
 }
@@ -695,13 +695,35 @@ pub fn prepare_create_task_frame(
     let spec: TaskSpec = serde_json::from_value(params.clone())
         .map_err(|_| AtomicError::InvalidParams("invalid TaskSpec"))?;
     validate_task_spec(&spec)?;
-    let payload_bytes = canonical
+    let mut payload_bytes = canonical
         .len()
         .checked_add(spec.task_id.as_str().len())
+        .and_then(|value| {
+            value.checked_add(
+                spec.parent_task_id
+                    .as_ref()
+                    .map_or(0, |parent| parent.as_str().len()),
+            )
+        })
+        .and_then(|value| value.checked_add(spec.goal.len()))
         .and_then(|value| value.checked_add(operation_key.as_str().len()))
         .and_then(|value| value.checked_add(ctx.owner_id.len()))
         .and_then(|value| value.checked_add(ctx.profile_id.as_str().len()))
         .ok_or(AtomicError::InvalidParams("command payload size overflow"))?;
+    // Empty strings still occupy String slots in the two retained Vecs.
+    let overflow = || AtomicError::InvalidParams("command payload size overflow");
+    for entries in [&spec.acceptance_criteria, &spec.constraints] {
+        let slots = entries
+            .capacity()
+            .checked_mul(size_of::<String>())
+            .ok_or_else(overflow)?;
+        payload_bytes = payload_bytes.checked_add(slots).ok_or_else(overflow)?;
+        for item in entries {
+            payload_bytes = payload_bytes
+                .checked_add(item.capacity())
+                .ok_or_else(overflow)?;
+        }
+    }
     Ok(PreparedCreateTask {
         ctx,
         operation_key,
@@ -815,6 +837,8 @@ pub fn prepare_append_journal_frame(
         .as_ref()
         .filter(|value| value.is_object())
         .ok_or(AtomicError::InvalidParams("params must be an object"))?;
+    validate_method_params_shape(RpcMethod::TaskAppendJournal, Some(params))
+        .map_err(|_| AtomicError::InvalidParams("invalid TaskJournalEntry shape"))?;
     let canonical =
         canonicalize_replay_request_payload(&request.method, params_schema_version, params)
             .map_err(replay_error)?;
@@ -2011,20 +2035,23 @@ impl WriterCommand for AtomicCommand {
             Self::RevokeAuthorityForLocalTest { ctx, method } => ctx
                 .owner_id()
                 .len()
-                .saturating_add(ctx.profile_id().as_str().len())
-                .saturating_add(method.len()),
+                .checked_add(ctx.profile_id().as_str().len())
+                .and_then(|value| value.checked_add(method.len()))
+                .unwrap_or(usize::MAX),
             #[cfg(unix)]
             Self::BumpTaskVersionForLocalTest { ctx, task_id } => ctx
                 .owner_id()
                 .len()
-                .saturating_add(ctx.profile_id().as_str().len())
-                .saturating_add(task_id.as_str().len()),
+                .checked_add(ctx.profile_id().as_str().len())
+                .and_then(|value| value.checked_add(task_id.as_str().len()))
+                .unwrap_or(usize::MAX),
             #[cfg(test)]
             Self::AckOutbox { ctx, event_id } => ctx
                 .owner_id()
                 .len()
-                .saturating_add(ctx.profile_id().as_str().len())
-                .saturating_add(event_id.len()),
+                .checked_add(ctx.profile_id().as_str().len())
+                .and_then(|value| value.checked_add(event_id.len()))
+                .unwrap_or(usize::MAX),
             Self::CleanupOutbox { ctx, .. } => ctx
                 .owner_id()
                 .len()
@@ -2977,6 +3004,13 @@ fn exec_ack_outbox(
     Ok(())
 }
 
+/// Deletes only acknowledged `task.journal.appended` outbox rows owned by `ctx` and preserves
+/// `atomic_receipts` (including `canonical_payload`).
+///
+/// Other domain queues sharing `atomic_outbox` (for example `domain_trust.binding_changed` and
+/// `domain_trust.dispatch_requested`) enforce their own authorization, settlement, and retention
+/// invariants. Because this path verifies only `task.append_journal` authority, cleanup stays
+/// restricted to `task.journal.appended` until cross-domain deletion safety is proven.
 fn exec_cleanup_outbox(
     tx: &mut StorageTx<'_>,
     ctx: &TrustedContext,
@@ -4271,6 +4305,84 @@ mod protected_seam_tests {
             .with_transaction(|tx| create_task_in_protected_tx(tx, &other_pid, wrong_ctx, gen1))
             .expect_err("mismatched writer profile must fail");
         assert_eq!(decode_refusal(&err), AtomicError::ProfileMismatch);
+
+        assert_eq!(counts(&mut storage), before);
+        storage.close().expect("close");
+    }
+
+    #[test]
+    fn append_journal_rejects_malformed_enum_and_verdict_shape_without_effects() {
+        let (_tmp, db, pid, _pin1) = setup_db("bad-shape", 10);
+        let mut storage = open_storage(&db, &pid, OpenMode::OpenExisting);
+        let good_ctx = ctx(&pid);
+        let gen1 = ExpectedGeneration {
+            generation_id: GEN_1,
+            generation_epoch: 1,
+        };
+
+        let create_req = prepare_create_task_frame(
+            &create_frame(json!(1), OP_CREATE, 1, "goal-a"),
+            good_ctx.clone(),
+            CREATED_AT_MS,
+        )
+        .expect("prepare create");
+        storage
+            .with_transaction(|tx| create_task_in_protected_tx(tx, &pid, create_req, gen1))
+            .expect("create task");
+        let before = counts(&mut storage);
+
+        let bad_cases = [
+            (
+                "opk-seam-bad-role-obj-0001",
+                json!({ "executor": null }),
+                Value::Null,
+            ),
+            (
+                "opk-seam-bad-role-arr-0001",
+                json!(["executor"]),
+                Value::Null,
+            ),
+            (
+                "opk-seam-bad-verdict-00001",
+                json!("executor"),
+                json!({ "outcome": { "pass": null }, "reason": "ok" }),
+            ),
+            (
+                "opk-seam-bad-verdict-00002",
+                json!("executor"),
+                json!(["pass"]),
+            ),
+        ];
+        for (op_key, actor_role, verdict) in bad_cases {
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": ATOMIC_METHOD_APPEND_JOURNAL,
+                "params": {
+                    "entry_id": "e-bad-shape",
+                    "task_id": TASK_ID,
+                    "step_index": 1,
+                    "fencing_epoch": 1,
+                    "actor_role": actor_role,
+                    "summary": "synthetic seam step",
+                    "verdict": verdict,
+                    "timestamp_ms": CREATED_AT_MS,
+                    "expected_task_version": 1
+                },
+                "operation_key": op_key,
+                "params_schema_version": 1
+            })
+            .to_string()
+            .into_bytes();
+            // `PreparedAppendJournal` is constructed only here, so this gates both the normal
+            // writer path and `append_journal_in_protected_tx`.
+            let err = prepare_append_journal_frame(&frame, good_ctx.clone())
+                .expect_err("malformed TaskJournalEntry shape must fail");
+            assert_eq!(
+                err,
+                AtomicError::InvalidParams("invalid TaskJournalEntry shape")
+            );
+        }
 
         assert_eq!(counts(&mut storage), before);
         storage.close().expect("close");

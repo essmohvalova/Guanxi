@@ -67,8 +67,13 @@ pub const DEFAULT_CONTROL_RESERVE_COMMANDS: usize = 16;
 /// Default dedicated `Control` reserve (`256 KiB`).
 pub const DEFAULT_CONTROL_RESERVE_BYTES: usize = 256 * 1024;
 /// Default per-source normal pool caps.
-pub const DEFAULT_PER_SOURCE_NORMAL_MAX_COMMANDS: usize = 64;
-pub const DEFAULT_PER_SOURCE_NORMAL_MAX_BYTES: usize = 2 * 1024 * 1024;
+///
+/// Kept strictly below every normal class cap (`DeliveryAssign`: `64` / `2 MiB`,
+/// `NewCommand`: `192` / `6 MiB`, `Background`: `64` / `1 MiB`) so a single source cannot
+/// capture 100% of any normal class budget by count or bytes. Single commands larger than
+/// `512 KiB` (up to `max_single_command_bytes`) require an explicit custom [`WriterConfig`].
+pub const DEFAULT_PER_SOURCE_NORMAL_MAX_COMMANDS: usize = 32;
+pub const DEFAULT_PER_SOURCE_NORMAL_MAX_BYTES: usize = 512 * 1024;
 /// Default per-source `Settlement` reserve caps.
 pub const DEFAULT_PER_SOURCE_SETTLEMENT_MAX_COMMANDS: usize = 32;
 pub const DEFAULT_PER_SOURCE_SETTLEMENT_MAX_BYTES: usize = 1024 * 1024;
@@ -799,6 +804,29 @@ impl AdmissionGate {
         }
     }
 
+    /// Creates a closed gate initialized from a durably persisted stop epoch so callers restore
+    /// fail-closed admission state before spawning [`ProfileWriter`] or admitting any work.
+    pub fn closed_persisted(persisted_stop_epoch: u64) -> Result<Self, QueueError> {
+        if persisted_stop_epoch == 0 {
+            return Err(QueueError::InvalidWorkSpec(
+                "persisted stop epoch must be >= 1",
+            ));
+        }
+        Ok(Self {
+            inner: Arc::new(AdmissionGateInner {
+                open: AtomicBool::new(false),
+                detail: Mutex::new(GateDetail {
+                    phase: GatePhase::ClosedPersisted,
+                    stop_epoch: persisted_stop_epoch,
+                    persisted_stop_epoch,
+                    failed_stop_epoch: None,
+                    stop_requests: 0,
+                }),
+                waiter_cvs: Mutex::new(Vec::new()),
+            }),
+        })
+    }
+
     fn register_waiter_cv(&self, cv: &Arc<Condvar>) {
         let mut cvs = self
             .inner
@@ -886,6 +914,13 @@ impl AdmissionGate {
         drop(detail);
         self.notify_waiter_cvs();
         Ok(snap)
+    }
+
+    /// Returns `true` when `epoch` is zero or has already been covered by a durably persisted stop
+    /// epoch and must not execute against storage.
+    pub(crate) fn is_stop_epoch_stale(&self, epoch: u64) -> bool {
+        let detail = self.inner.detail.lock().unwrap_or_else(|e| e.into_inner());
+        epoch == 0 || epoch <= detail.persisted_stop_epoch
     }
 
     /// Marks `epoch` as durably persisted strictly after SQLCipher `COMMIT` succeeded.
@@ -3098,91 +3133,110 @@ fn writer_thread_main<H>(
         let work_class = item.spec.work_class;
         let op_key = item.spec.operation_key;
         let stop_epoch = item.stop_epoch;
-        let mut callback_completed = false;
 
-        let exec_res = catch_unwind(AssertUnwindSafe(|| {
-            storage.with_transaction(|tx| {
-                let val = handler.execute_tx(tx, item.command)?;
-                callback_completed = true;
-                Ok(val)
-            })
-        }));
-
-        let (outcome, committed_ok, rolled_back, uncertain_exec) = match exec_res {
-            Ok(Ok(value)) => {
-                if let Some(epoch) = stop_epoch {
-                    // Advance gate persistence strictly AFTER SQLCipher COMMIT returned Ok.
-                    shared.gate.mark_stop_persisted(epoch);
-                }
-                let hook_res = catch_unwind(AssertUnwindSafe(|| {
-                    handler.on_committed(&op_key, work_class);
-                }));
-                if hook_res.is_ok() {
-                    (
-                        SubmitOutcome::Committed {
-                            operation_key: op_key,
-                            value,
-                        },
-                        true,
-                        false,
-                        false,
-                    )
-                } else {
-                    faulted = true;
-                    (
-                        SubmitOutcome::UncertainOutcome {
-                            operation_key: op_key,
-                            reason: UncertaintyReason::WriterPanickedDuringExecution,
-                        },
-                        false,
-                        false,
-                        true,
-                    )
-                }
-            }
-            Ok(Err(err)) => {
-                if let Some(epoch) = stop_epoch {
-                    shared.gate.mark_stop_persist_failed(epoch);
-                }
-                if callback_completed {
-                    // Handler returned Ok; failure occurred during COMMIT inside with_transaction.
-                    (
-                        SubmitOutcome::UncertainOutcome {
-                            operation_key: op_key,
-                            reason: UncertaintyReason::FailedDuringCommit,
-                        },
-                        false,
-                        false,
-                        true,
-                    )
-                } else {
-                    (
-                        SubmitOutcome::RolledBackBeforeCommit {
-                            operation_key: op_key,
-                            error: err,
-                        },
-                        false,
-                        true,
-                        false,
-                    )
-                }
-            }
-            Err(_panic) => {
-                faulted = true;
-                if let Some(epoch) = stop_epoch {
-                    shared.gate.mark_stop_persist_failed(epoch);
-                }
+        let (outcome, committed_ok, rolled_back, cancelled_stale, uncertain_exec) =
+            if stop_epoch.is_some_and(|epoch| shared.gate.is_stop_epoch_stale(epoch)) {
                 (
-                    SubmitOutcome::UncertainOutcome {
+                    SubmitOutcome::CancelledBeforeStart {
                         operation_key: op_key,
-                        reason: UncertaintyReason::WriterPanickedDuringExecution,
+                        reason: CancelReason::CoalescedSuperseded,
                     },
                     false,
                     false,
                     true,
+                    false,
                 )
-            }
-        };
+            } else {
+                let mut callback_completed = false;
+                let exec_res = catch_unwind(AssertUnwindSafe(|| {
+                    storage.with_transaction(|tx| {
+                        let val = handler.execute_tx(tx, item.command)?;
+                        callback_completed = true;
+                        Ok(val)
+                    })
+                }));
+
+                match exec_res {
+                    Ok(Ok(value)) => {
+                        if let Some(epoch) = stop_epoch {
+                            // Advance gate persistence strictly AFTER SQLCipher COMMIT returned Ok.
+                            shared.gate.mark_stop_persisted(epoch);
+                        }
+                        let hook_res = catch_unwind(AssertUnwindSafe(|| {
+                            handler.on_committed(&op_key, work_class);
+                        }));
+                        if hook_res.is_ok() {
+                            (
+                                SubmitOutcome::Committed {
+                                    operation_key: op_key,
+                                    value,
+                                },
+                                true,
+                                false,
+                                false,
+                                false,
+                            )
+                        } else {
+                            faulted = true;
+                            (
+                                SubmitOutcome::UncertainOutcome {
+                                    operation_key: op_key,
+                                    reason: UncertaintyReason::WriterPanickedDuringExecution,
+                                },
+                                false,
+                                false,
+                                false,
+                                true,
+                            )
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        if let Some(epoch) = stop_epoch {
+                            shared.gate.mark_stop_persist_failed(epoch);
+                        }
+                        if callback_completed {
+                            // Handler returned Ok; failure occurred during COMMIT inside with_transaction.
+                            (
+                                SubmitOutcome::UncertainOutcome {
+                                    operation_key: op_key,
+                                    reason: UncertaintyReason::FailedDuringCommit,
+                                },
+                                false,
+                                false,
+                                false,
+                                true,
+                            )
+                        } else {
+                            (
+                                SubmitOutcome::RolledBackBeforeCommit {
+                                    operation_key: op_key,
+                                    error: err,
+                                },
+                                false,
+                                true,
+                                false,
+                                false,
+                            )
+                        }
+                    }
+                    Err(_panic) => {
+                        faulted = true;
+                        if let Some(epoch) = stop_epoch {
+                            shared.gate.mark_stop_persist_failed(epoch);
+                        }
+                        (
+                            SubmitOutcome::UncertainOutcome {
+                                operation_key: op_key,
+                                reason: UncertaintyReason::WriterPanickedDuringExecution,
+                            },
+                            false,
+                            false,
+                            false,
+                            true,
+                        )
+                    }
+                }
+            };
 
         {
             let mut inner = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -3206,6 +3260,8 @@ fn writer_thread_main<H>(
                 cm.completed_committed = cm.completed_committed.saturating_add(1);
             } else if rolled_back {
                 cm.rolled_back_before_commit = cm.rolled_back_before_commit.saturating_add(1);
+            } else if cancelled_stale {
+                cm.cancelled_before_start = cm.cancelled_before_start.saturating_add(1);
             }
             if detached {
                 cm.response_lost = cm.response_lost.saturating_add(1);
@@ -3584,5 +3640,235 @@ mod tests {
         assert!(gate.is_open());
         assert_eq!(gate.snapshot().phase, GatePhase::Open);
         assert!(gate.snapshot().durably_persisted);
+    }
+
+    #[test]
+    fn admission_gate_closed_persisted_blocks_until_reopen_and_detects_stale() {
+        let peer = SourceId::peer("p1").unwrap();
+        let core = SourceId::trusted_core("core").unwrap();
+
+        assert!(matches!(
+            AdmissionGate::closed_persisted(0),
+            Err(QueueError::InvalidWorkSpec(_))
+        ));
+
+        let gate = AdmissionGate::closed_persisted(2).unwrap();
+        let snap = gate.snapshot();
+        assert!(!gate.is_open());
+        assert!(!snap.is_open);
+        assert_eq!(snap.phase, GatePhase::ClosedPersisted);
+        assert_eq!(snap.stop_epoch, 2);
+        assert_eq!(snap.persisted_stop_epoch, 2);
+        assert!(snap.durably_persisted);
+        assert!(snap.already_closed);
+
+        assert!(gate.is_stop_epoch_stale(0));
+        assert!(gate.is_stop_epoch_stale(1));
+        assert!(gate.is_stop_epoch_stale(2));
+        assert!(!gate.is_stop_epoch_stale(3));
+
+        assert!(matches!(
+            gate.try_ensure_closed_for_epoch(1),
+            Err(QueueError::InvalidWorkSpec(_))
+        ));
+        assert!(matches!(
+            gate.try_ensure_closed_for_epoch(2),
+            Err(QueueError::InvalidWorkSpec(_))
+        ));
+        let repeated = gate.close_admissions();
+        assert!(!repeated.is_open);
+        assert!(repeated.already_closed);
+        assert!(repeated.already_persisted);
+        assert!(repeated.durably_persisted);
+        assert_eq!(repeated.stop_epoch, 2);
+
+        assert_eq!(
+            gate.reopen_if_persisted(&peer, 2),
+            Err(QueueError::UnauthorizedControl)
+        );
+        assert!(matches!(
+            gate.reopen_if_persisted(&core, 1),
+            Err(QueueError::InvalidWorkSpec(_))
+        ));
+        let reopened = gate.reopen_if_persisted(&core, 2).unwrap();
+        assert!(reopened.is_open);
+        assert_eq!(reopened.phase, GatePhase::Open);
+        assert_eq!(reopened.stop_epoch, 2);
+        assert_eq!(reopened.persisted_stop_epoch, 2);
+        assert!(reopened.durably_persisted);
+        assert!(gate.is_stop_epoch_stale(2));
+
+        let next = gate.try_ensure_closed_for_epoch(3).unwrap();
+        assert!(!next.is_open);
+        assert_eq!(next.phase, GatePhase::ClosedPendingPersist);
+        assert_eq!(next.stop_epoch, 3);
+        assert_eq!(next.persisted_stop_epoch, 2);
+        assert!(!next.durably_persisted);
+    }
+
+    #[test]
+    fn default_per_source_caps_leave_headroom_and_preserve_custom_contract() {
+        let cfg = WriterConfig::default();
+        let gate = AdmissionGate::new();
+        let pid = ProfileId::new("prof-default-cap").unwrap();
+        let peer_a = SourceId::peer("peer-a").unwrap();
+        let peer_b = SourceId::peer("peer-b").unwrap();
+
+        assert!(cfg.per_source_normal_max_commands < cfg.delivery_assign_max_commands);
+        assert!(cfg.per_source_normal_max_commands < cfg.background_max_commands);
+        assert!(cfg.per_source_normal_max_commands < cfg.new_command_max_commands);
+        assert!(cfg.per_source_normal_max_bytes < cfg.delivery_assign_max_bytes);
+        assert!(cfg.per_source_normal_max_bytes < cfg.background_max_bytes);
+        assert!(cfg.per_source_normal_max_bytes < cfg.new_command_max_bytes);
+
+        let release_reserved = |inner: &mut QueueInner<(), ()>,
+                                class: WorkClass,
+                                source_id: &SourceId,
+                                bytes: usize| {
+            let cm = &mut inner.class_metrics[class.index()];
+            assert!(cm.reserved_commands > 0);
+            cm.reserved_commands -= 1;
+            inner.release_charge(class, source_id, bytes);
+        };
+
+        for class in [WorkClass::DeliveryAssign, WorkClass::Background] {
+            let mut inner = QueueInner::<(), ()>::new(&cfg);
+            let spec_a = WorkSpec {
+                profile_id: pid.clone(),
+                source_id: peer_a.clone(),
+                work_class: class,
+                operation_key: OperationKey::new("a-op").unwrap(),
+                ordering_key: None,
+                coalesce: CoalescePolicy::None,
+                deadline: None,
+                extra_buffer_bytes: 0,
+            };
+            let spec_b = WorkSpec {
+                profile_id: pid.clone(),
+                source_id: peer_b.clone(),
+                work_class: class,
+                operation_key: OperationKey::new("b-op").unwrap(),
+                ordering_key: None,
+                coalesce: CoalescePolicy::None,
+                deadline: None,
+                extra_buffer_bytes: 0,
+            };
+
+            // 1. Count cap: peer-a hits SourceLimitExceeded at default cap + 1, leaving room.
+            for _ in 0..cfg.per_source_normal_max_commands {
+                let mut swept = false;
+                inner
+                    .try_reserve_accounting(&cfg, &gate, &pid, &spec_a, 0, &mut swept)
+                    .expect("peer-a slot within default per-source cap");
+            }
+            let mut swept = false;
+            assert_eq!(
+                inner.try_reserve_accounting(&cfg, &gate, &pid, &spec_a, 0, &mut swept),
+                Err(QueueError::SourceLimitExceeded)
+            );
+            for _ in 0..cfg.per_source_normal_max_commands {
+                let mut swept = false;
+                inner
+                    .try_reserve_accounting(&cfg, &gate, &pid, &spec_b, 0, &mut swept)
+                    .expect("peer-b slot reserved despite peer-a saturating its cap");
+            }
+            for _ in 0..cfg.per_source_normal_max_commands {
+                release_reserved(&mut inner, class, &peer_a, ENTRY_OVERHEAD_BYTES);
+                release_reserved(&mut inner, class, &peer_b, ENTRY_OVERHEAD_BYTES);
+            }
+            assert_eq!(inner.total_commands, 0);
+            assert_eq!(inner.total_bytes, 0);
+            assert_eq!(inner.normal_commands, 0);
+            assert_eq!(inner.normal_bytes, 0);
+            assert_eq!(inner.active_normal_sources, 0);
+            assert_eq!(inner.class_metrics[class.index()].reserved_commands, 0);
+            assert_eq!(inner.class_metrics[class.index()].bytes, 0);
+            assert!(inner.sources.is_empty());
+
+            // 2. Byte cap: peer-a hits SourceLimitExceeded at exact byte cap + 1, leaving room.
+            let max_payload = cfg.per_source_normal_max_bytes - ENTRY_OVERHEAD_BYTES;
+            let mut swept = false;
+            assert_eq!(
+                inner.try_reserve_accounting(&cfg, &gate, &pid, &spec_a, max_payload, &mut swept),
+                Ok(cfg.per_source_normal_max_bytes)
+            );
+            let mut swept = false;
+            assert_eq!(
+                inner.try_reserve_accounting(&cfg, &gate, &pid, &spec_a, 0, &mut swept),
+                Err(QueueError::SourceLimitExceeded)
+            );
+            let mut swept = false;
+            assert_eq!(
+                inner.try_reserve_accounting(&cfg, &gate, &pid, &spec_b, max_payload, &mut swept),
+                Ok(cfg.per_source_normal_max_bytes)
+            );
+            release_reserved(&mut inner, class, &peer_a, cfg.per_source_normal_max_bytes);
+            release_reserved(&mut inner, class, &peer_b, cfg.per_source_normal_max_bytes);
+            assert_eq!(inner.total_commands, 0);
+            assert_eq!(inner.total_bytes, 0);
+            assert_eq!(inner.normal_commands, 0);
+            assert_eq!(inner.normal_bytes, 0);
+            assert_eq!(inner.active_normal_sources, 0);
+            assert_eq!(inner.class_metrics[class.index()].reserved_commands, 0);
+            assert_eq!(inner.class_metrics[class.index()].bytes, 0);
+            assert!(inner.sources.is_empty());
+        }
+
+        // Custom config contract: explicit per_source == class cap still allows single source to
+        // occupy the exact configured class capacity and returns QueueFull on +1.
+        let slot_bytes = ENTRY_OVERHEAD_BYTES + 64;
+        let custom = WriterConfig {
+            normal_max_commands: 4,
+            normal_max_bytes: 4 * slot_bytes,
+            delivery_assign_max_commands: 2,
+            delivery_assign_max_bytes: 2 * slot_bytes,
+            new_command_max_commands: 2,
+            new_command_max_bytes: 2 * slot_bytes,
+            background_max_commands: 2,
+            background_max_bytes: 2 * slot_bytes,
+            per_source_normal_max_commands: 2,
+            per_source_normal_max_bytes: 2 * slot_bytes,
+            max_single_command_bytes: 64,
+            ..WriterConfig::default()
+        };
+        custom.validate().expect("custom cfg valid");
+        for class in [WorkClass::DeliveryAssign, WorkClass::Background] {
+            let mut inner = QueueInner::<(), ()>::new(&custom);
+            let spec_a = WorkSpec {
+                profile_id: pid.clone(),
+                source_id: peer_a.clone(),
+                work_class: class,
+                operation_key: OperationKey::new("custom-a").unwrap(),
+                ordering_key: None,
+                coalesce: CoalescePolicy::None,
+                deadline: None,
+                extra_buffer_bytes: 0,
+            };
+            let mut swept = false;
+            assert_eq!(
+                inner.try_reserve_accounting(&custom, &gate, &pid, &spec_a, 64, &mut swept),
+                Ok(slot_bytes)
+            );
+            let mut swept = false;
+            assert_eq!(
+                inner.try_reserve_accounting(&custom, &gate, &pid, &spec_a, 64, &mut swept),
+                Ok(slot_bytes)
+            );
+            let mut swept = false;
+            assert_eq!(
+                inner.try_reserve_accounting(&custom, &gate, &pid, &spec_a, 0, &mut swept),
+                Err(QueueError::QueueFull)
+            );
+            release_reserved(&mut inner, class, &peer_a, slot_bytes);
+            release_reserved(&mut inner, class, &peer_a, slot_bytes);
+            assert_eq!(inner.total_commands, 0);
+            assert_eq!(inner.total_bytes, 0);
+            assert_eq!(inner.normal_commands, 0);
+            assert_eq!(inner.normal_bytes, 0);
+            assert_eq!(inner.active_normal_sources, 0);
+            assert_eq!(inner.class_metrics[class.index()].reserved_commands, 0);
+            assert_eq!(inner.class_metrics[class.index()].bytes, 0);
+            assert!(inner.sources.is_empty());
+        }
     }
 }
