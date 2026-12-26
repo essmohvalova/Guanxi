@@ -57,8 +57,8 @@ use crate::storage::finalgate::{
 };
 use crate::storage::grants::{self, PolicyBinding, RevokeGrantRequest, TrustedAuthority};
 use crate::storage::restore::{
-    admit_with_epoch_in_tx, EpochCheckedDispatchGuard, ExpectedGeneration,
-    TrustedChannel as RestoreChannel,
+    admit_with_epoch_in_tx, verify_admission_epoch_tx, EpochCheckedDispatchGuard,
+    ExpectedGeneration, TrustedChannel as RestoreChannel,
 };
 use crate::storage::trust::{
     self, DestinationTrustHmacKey, DestinationTrustHmacKeyResolver, DomainTrustCommandAction,
@@ -936,6 +936,13 @@ pub(super) struct SubmitInput {
     pub expected_generation_epoch: u64,
 }
 
+pub(super) struct CedarFaultReport {
+    pub error_class: &'static str,
+    pub raw_allow_suppressed: bool,
+}
+
+pub(super) type CedarFaultHook = Arc<dyn Fn() -> Option<CedarFaultReport> + Send + Sync>;
+
 pub(super) enum SubmitOutcomeKind {
     Delivered {
         result: Value,
@@ -943,6 +950,10 @@ pub(super) enum SubmitOutcomeKind {
     Denied {
         code: FinalDenyCode,
         post_commit_held: bool,
+    },
+    CedarFault {
+        error_class: &'static str,
+        raw_allow_suppressed: bool,
     },
     UncertainAfterSend(&'static str),
     UncertainBeforeSend,
@@ -1005,6 +1016,8 @@ enum ProtectedCommand {
         now_ms: u64,
     },
     RevokeGrant {
+        ctx: TrustedContext,
+        operation_key: OperationKey,
         authority: TrustedAuthority,
         request: RevokeGrantRequest,
         policy: PolicyBinding,
@@ -1064,7 +1077,7 @@ enum ProtectedOutput {
     Outcome(OutcomeDecision),
     Settled(SettleOutcomeKind),
     Recovered(u32),
-    RevokedGrant,
+    RevokedGrant(grants::GrantCommandReceipt<grants::GrantRevocation>),
     RevokedBinding,
     TaskCreated {
         record: TaskRecord,
@@ -1212,6 +1225,38 @@ impl ProtectedHandler {
         now_ms: u64,
     ) -> Result<ProtectedOutput, StorageError> {
         let op_key_str = input.request.operation_key.as_str().to_owned();
+        // Verify live access (owner/profile, atomic_authority, grant chain, control/policy
+        // revocations, HMAC/binding/anchor) and live `#108` restore epoch strictly before
+        // `ensure_distinct_op_key` / `begin_command` so revoked or stale callers cannot probe
+        // existing keys via `IDEMPOTENCY_CONFLICT` or read settled replays.
+        let access = ProtectedAccessRef {
+            owner: &input.request.channel.owner,
+            grant_id: &input.request.grant_id,
+            grant_version: input.request.expected_grant_version,
+            binding_id: &input.request.binding_id,
+            expected_binding_version: input.request.expected_binding_version,
+            expected_policy: &input.request.expected_policy,
+            action_id: &input.request.action_id,
+            hmac_key: &hmac_key,
+            anchor: &input.binding_anchor,
+            now_ms,
+        };
+        if let AccessCheckOutcome::Denied(code) =
+            self.verify_protected_read_access(tx, &input.ctx, &access)?
+        {
+            return Ok(ProtectedOutput::ReplayDenied {
+                code,
+                post_commit_held: false,
+            });
+        }
+        verify_admission_epoch_tx(
+            tx,
+            &input.ctx,
+            Some(ExpectedGeneration {
+                generation_id: &input.expected_generation_id,
+                generation_epoch: input.expected_generation_epoch,
+            }),
+        )?;
         ensure_distinct_op_key(tx, &input.ctx, TRUST_METHOD_USE, &op_key_str)?;
         let meta = {
             let cmd_req = CommandRequest {
@@ -1223,7 +1268,7 @@ impl ProtectedHandler {
             };
             match begin_command(tx, &cmd_req)? {
                 CommandStart::Replay(stored) => {
-                    return self.exec_replay(tx, &input, &hmac_key, &stored.result_json, now_ms);
+                    return self.exec_replay(tx, &input, &stored.result_json, now_ms);
                 }
                 CommandStart::Fresh(meta) => meta,
             }
@@ -1398,34 +1443,12 @@ impl ProtectedHandler {
         &mut self,
         tx: &mut StorageTx<'_>,
         input: &SubmitInput,
-        hmac_key: &DestinationTrustHmacKey,
         stored_result_json: &str,
         now_ms: u64,
     ) -> Result<ProtectedOutput, StorageError> {
+        // Current access and live `#108` restore epoch were already verified in
+        // `exec_submit_and_mark` inside this same transaction before `begin_command`.
         let op_key_str = input.request.operation_key.as_str();
-        let access = ProtectedAccessRef {
-            owner: &input.request.channel.owner,
-            grant_id: &input.request.grant_id,
-            grant_version: input.request.expected_grant_version,
-            binding_id: &input.request.binding_id,
-            expected_binding_version: input.request.expected_binding_version,
-            expected_policy: &input.request.expected_policy,
-            action_id: &input.request.action_id,
-            hmac_key,
-            anchor: &input.binding_anchor,
-            now_ms,
-        };
-        if let AccessCheckOutcome::Denied(code) =
-            self.verify_protected_read_access(tx, &input.ctx, &access)?
-        {
-            let post_commit_held =
-                load_dispatch_event_ref(tx, &input.ctx, TRUST_METHOD_USE, op_key_str)?
-                    .is_some_and(|e| e.reservation_state == "held");
-            return Ok(ProtectedOutput::ReplayDenied {
-                code,
-                post_commit_held,
-            });
-        }
         let lookup = OperationLookup {
             owner_id: input.ctx.owner_id().to_owned(),
             profile_id: input.ctx.profile_id().as_str().to_owned(),
@@ -1956,14 +1979,24 @@ impl ProfileTxHandler for ProtectedHandler {
                 Ok(ProtectedOutput::Recovered(recovered))
             }
             ProtectedCommand::RevokeGrant {
+                ctx,
+                operation_key,
                 authority,
                 request,
                 policy,
                 now_ms,
             } => {
-                let rev = grants::revoke_grant(tx, &authority, &request, &policy, now_ms)?;
-                self.control_revocations.record_grant(&rev.grant_id);
-                Ok(ProtectedOutput::RevokedGrant)
+                let rev = grants::revoke_grant_with_context(
+                    tx,
+                    &ctx,
+                    &operation_key,
+                    &authority,
+                    &request,
+                    &policy,
+                    now_ms,
+                )?;
+                self.control_revocations.record_grant(&rev.value.grant_id);
+                Ok(ProtectedOutput::RevokedGrant(rev))
             }
             ProtectedCommand::RevokeBinding {
                 ctx,
@@ -2066,6 +2099,7 @@ pub(super) struct ProtectedDispatchService {
     admission_gate: AdmissionGate,
     hmac_resolver: Arc<dyn DestinationTrustHmacKeyResolver + Send + Sync>,
     clock: Arc<dyn PolicyClock>,
+    cedar_fault_hook: Mutex<Option<CedarFaultHook>>,
     cmd_seq: AtomicU64,
 }
 
@@ -2112,8 +2146,26 @@ impl ProtectedDispatchService {
             admission_gate,
             hmac_resolver,
             clock,
+            cedar_fault_hook: Mutex::new(None),
             cmd_seq: AtomicU64::new(1),
         })
+    }
+
+    pub(super) fn install_cedar_fault_hook(&self, hook: CedarFaultHook) {
+        let mut guard = self
+            .cedar_fault_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(hook);
+    }
+
+    fn check_cedar_fault(&self) -> Option<CedarFaultReport> {
+        let hook = self
+            .cedar_fault_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        hook()
     }
 
     fn submit(
@@ -2193,22 +2245,31 @@ impl ProtectedDispatchService {
 
     pub(super) fn revoke_grant(
         &self,
+        ctx: TrustedContext,
+        operation_key: OperationKey,
         authority: TrustedAuthority,
         request: RevokeGrantRequest,
         policy: PolicyBinding,
         now_ms: u64,
-    ) -> Result<(), StorageError> {
+    ) -> Result<grants::GrantCommandReceipt<grants::GrantRevocation>, StorageError> {
+        if ctx.profile_id() != &self.profile_id
+            || authority.profile_id() != self.profile_id.as_str()
+        {
+            return Err(StorageError::ProfileMismatch);
+        }
         match self.submit_tx(
             WorkClass::Control,
             "revoke-grant",
             ProtectedCommand::RevokeGrant {
+                ctx,
+                operation_key,
                 authority,
                 request,
                 policy,
                 now_ms,
             },
         )? {
-            ProtectedOutput::RevokedGrant => Ok(()),
+            ProtectedOutput::RevokedGrant(rev) => Ok(rev),
             _ => Err(StorageError::TransactionFailed(
                 "unexpected_output".to_owned(),
             )),
@@ -2299,6 +2360,12 @@ impl ProtectedDispatchService {
                 };
             }
         };
+        if let Some(report) = self.check_cedar_fault() {
+            return SubmitOutcomeKind::CedarFault {
+                error_class: report.error_class,
+                raw_allow_suppressed: report.raw_allow_suppressed,
+            };
+        }
         let hmac_key = match self.hmac_resolver.resolve_hmac_key(&self.profile_id) {
             Ok(k) => k,
             Err(_) => {
@@ -2729,4 +2796,46 @@ pub(super) fn protected_method_is_supported(method: &str) -> bool {
             | ATOMIC_METHOD_GET_HANDOFF
             | OPERATION_GET_RECEIPT_METHOD
     )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn submit_and_mark_direct_for_test(
+    storage: &mut ProfileStorage,
+    policy_store: Arc<PolicyStore>,
+    input: SubmitInput,
+    hmac_key: DestinationTrustHmacKey,
+    initial_bundle_version: String,
+    initial_revocation_epoch: u64,
+    now_ms: u64,
+) -> Result<&'static str, StorageError> {
+    let profile_id = storage.profile_id().clone();
+    let authorizer = Arc::new(CedarAuthorizer::new(
+        Arc::clone(&policy_store),
+        Arc::new(crate::authorization::InMemoryAuditSink::default()),
+    ));
+    let mut handler = ProtectedHandler {
+        profile_id,
+        policy_store,
+        control_revocations: Arc::new(ControlRevocationBarrier::default()),
+        leases: Arc::new(Mutex::new(LeaseState::default())),
+        authorizer,
+        admission_gate: AdmissionGate::new(),
+        clock: Arc::new(crate::authorization::SystemPolicyClock),
+    };
+    storage.with_transaction(|tx| {
+        match handler.exec_submit_and_mark(
+            tx,
+            input,
+            hmac_key,
+            initial_bundle_version,
+            initial_revocation_epoch,
+            now_ms,
+        )? {
+            ProtectedOutput::ReplaySettled(_) => Ok("replay_settled"),
+            ProtectedOutput::ReplayDenied { code, .. } => Ok(code.as_tag()),
+            ProtectedOutput::Marked { .. } => Ok("marked"),
+            _ => Ok("other"),
+        }
+    })
 }

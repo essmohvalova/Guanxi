@@ -835,6 +835,8 @@ enum FinalGateCommand {
         initial_revocation_epoch: u64,
     },
     RevokeGrant {
+        ctx: TrustedContext,
+        operation_key: OperationKey,
         authority: TrustedAuthority,
         request: RevokeGrantRequest,
         policy: PolicyBinding,
@@ -879,7 +881,7 @@ impl WriterCommand for FinalGateCommand {
 
 enum FinalGateOutput {
     Admitted(Box<CommittedAdmission>),
-    RevokedGrant(grants::GrantRevocation),
+    RevokedGrant(grants::GrantCommandReceipt<grants::GrantRevocation>),
     RevokedBinding(DomainTrustCommandOutcome),
 }
 
@@ -934,13 +936,23 @@ impl ProfileTxHandler for FinalGateTxHandler {
                 Ok(FinalGateOutput::Admitted(Box::new(committed)))
             }
             FinalGateCommand::RevokeGrant {
+                ctx,
+                operation_key,
                 authority,
                 request,
                 policy,
                 now_ms,
             } => {
-                let rev = grants::revoke_grant(tx, &authority, &request, &policy, now_ms)?;
-                self.control_revocations.record_grant(&rev.grant_id);
+                let rev = grants::revoke_grant_with_context(
+                    tx,
+                    &ctx,
+                    &operation_key,
+                    &authority,
+                    &request,
+                    &policy,
+                    now_ms,
+                )?;
+                self.control_revocations.record_grant(&rev.value.grant_id);
                 Ok(FinalGateOutput::RevokedGrant(rev))
             }
             FinalGateCommand::RevokeBinding {
@@ -1280,31 +1292,38 @@ impl FinalAdmissionService {
         }
     }
 
-    /// Submits a grant revocation on the dedicated `WorkClass::Control` reserve so revocations
-    /// remain ordered ahead of queued admissions.
+    /// Submits an atomic grant revocation on the dedicated `WorkClass::Control` reserve so
+    /// revocations remain ordered ahead of queued admissions and persist receipt/audit/outbox
+    /// together via [`grants::revoke_grant_with_context`].
     pub(crate) fn submit_control_revoke_grant(
         &self,
+        ctx: TrustedContext,
+        operation_key: OperationKey,
         authority: TrustedAuthority,
         request: RevokeGrantRequest,
         policy: PolicyBinding,
         now_ms: u64,
-    ) -> Result<grants::GrantRevocation, StorageError> {
+    ) -> Result<grants::GrantCommandReceipt<grants::GrantRevocation>, StorageError> {
+        if ctx.profile_id() != &self.profile_id
+            || authority.profile_id() != self.profile_id.as_str()
+        {
+            return Err(StorageError::ProfileMismatch);
+        }
         let source_id = SourceId::trusted_core("finalgate-control")
             .map_err(|_| StorageError::InvalidConfig("invalid control source"))?;
-        let key_digest = to_lower_hex(&sha256_bytes(request.grant_id.as_bytes()));
-        let op_key = OperationKey::new(format!("rvk-g-{}", &key_digest[..32]))
-            .map_err(|_| StorageError::InvalidConfig("invalid revoke operation key"))?;
         let spec = WorkSpec {
             profile_id: self.profile_id.clone(),
             source_id,
             work_class: WorkClass::Control,
-            operation_key: op_key,
+            operation_key: operation_key.clone(),
             ordering_key: None,
             coalesce: CoalescePolicy::None,
             deadline: None,
             extra_buffer_bytes: 0,
         };
         let cmd = FinalGateCommand::RevokeGrant {
+            ctx,
+            operation_key,
             authority,
             request,
             policy,

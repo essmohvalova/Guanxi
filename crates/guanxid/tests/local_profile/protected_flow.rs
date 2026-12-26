@@ -33,6 +33,7 @@ const FLAG_REVOKE_GRANT: u8 = 0x04;
 const FLAG_CEDAR_FAULT: u8 = 0x08;
 const FLAG_REVOKE_BUILD: u8 = 0x10;
 const FLAG_STALE_BINDING_ANCHOR: u8 = 0x20;
+const FLAG_REVOKE_POLICY_ACTION: u8 = 0x40;
 
 const FAULT_NONE: u8 = 0;
 const FAULT_EXIT_AFTER_DISPATCH_WRITE: u8 = 1;
@@ -467,6 +468,18 @@ fn has_denied_reason(stderr: &str, expected_reason: &str) -> bool {
         serde_json::from_str::<Value>(line).is_ok_and(|value| {
             value["event"] == "protected_denied"
                 && value["reason"] == expected_reason
+                && value["post_commit_held"] == false
+        })
+    })
+}
+
+fn has_cedar_fault_reason(stderr: &str, expected_error_class: &str) -> bool {
+    stderr.lines().any(|line| {
+        serde_json::from_str::<Value>(line).is_ok_and(|value| {
+            value["event"] == "protected_denied"
+                && value["reason"] == "cedar_evaluation_fault"
+                && value["error_class"] == expected_error_class
+                && value["raw_allow_suppressed"] == true
                 && value["post_commit_held"] == false
         })
     })
@@ -1228,7 +1241,33 @@ fn stage3_revocation_cedar_fault_absent_subject_and_isolation() {
         "hmac_or_binding_invalid"
     ));
 
-    // 4. Cedar/PolicyStore action revocation denied; unsupported method never falls back to mock.
+    // 4a. PolicyStore action revocation denied; unsupported method never falls back to mock.
+    let mut action_rev_opts = V3Opts::open_existing(Some(SUBJECT));
+    action_rev_opts.flags |= FLAG_REVOKE_POLICY_ACTION;
+    let (mut action_rev, _ready) = spawn_v3_ready(&profile, &hmac_key, action_rev_opts);
+    assert_error(
+        &send_rpc_value(
+            &mut action_rev,
+            &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+        ),
+        1,
+        RpcErrorCode::POLICY_DENIED,
+    );
+    assert_error(
+        &rpc_call(action_rev.client(), 2, "vault.resolve_ref", None),
+        2,
+        RpcErrorCode::METHOD_NOT_FOUND,
+    );
+    shutdown_authorized(action_rev.client(), 3);
+    assert!(action_rev.wait_exit(EXIT_TIMEOUT).success());
+    let action_rev_stderr = action_rev.stderr_text();
+    assert!(has_denied_reason(&action_rev_stderr, "revoked"));
+    assert!(!has_denied_reason(
+        &action_rev_stderr,
+        "cedar_evaluation_fault"
+    ));
+
+    // 4b. Real Cedar evaluation fault (IntegerOverflow suppressing raw Allow) is distinct from revocation.
     let mut cedar_opts = V3Opts::open_existing(Some(SUBJECT));
     cedar_opts.flags |= FLAG_CEDAR_FAULT;
     let (mut cedar, _ready) = spawn_v3_ready(&profile, &hmac_key, cedar_opts);
@@ -1247,7 +1286,9 @@ fn stage3_revocation_cedar_fault_absent_subject_and_isolation() {
     );
     shutdown_authorized(cedar.client(), 3);
     assert!(cedar.wait_exit(EXIT_TIMEOUT).success());
-    assert!(has_denied_reason(&cedar.stderr_text(), "revoked"));
+    let cedar_stderr = cedar.stderr_text();
+    assert!(has_cedar_fault_reason(&cedar_stderr, "integer_overflow"));
+    assert!(!has_denied_reason(&cedar_stderr, "revoked"));
 
     // 5. Revoked grant persists across restart with zero effects.
     let mut rev_grant_opts = V3Opts::open_existing(Some(SUBJECT));
@@ -1291,6 +1332,57 @@ fn stage3_revocation_cedar_fault_absent_subject_and_isolation() {
     assert_eq!(counts.dispatch_events, 0);
     assert_eq!(counts.dispatch_outbox, 0);
     assert!(read_receiver_records(&profile).is_empty());
+
+    let inspect_grant_revoke_rows = |p: &TestProfile| -> (i64, i64, i64, i64) {
+        let mut storage = open_profile_db(p);
+        let rows = storage
+            .with_transaction(|tx| {
+                let rev = tx
+                    .query_row("SELECT COUNT(*) FROM guanxi_grant_revocations;", &[])?
+                    .get_i64(0)?;
+                let audit = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM guanxi_grant_audit WHERE event_kind = 'revoke';",
+                        &[],
+                    )?
+                    .get_i64(0)?;
+                let receipt = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM atomic_receipts WHERE method = 'grant.revoke';",
+                        &[],
+                    )?
+                    .get_i64(0)?;
+                let outbox = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM atomic_outbox WHERE topic = 'grant.revoked';",
+                        &[],
+                    )?
+                    .get_i64(0)?;
+                Ok((rev, audit, receipt, outbox))
+            })
+            .expect("inspect grant revoke rows");
+        storage.close().expect("close DB");
+        rows
+    };
+    assert_eq!(inspect_grant_revoke_rows(&profile), (1, 1, 1, 1));
+
+    // Replaying FLAG_REVOKE_GRANT on restart is idempotent (no duplicate audit/outbox/receipt).
+    let (mut rev_grant_repeat, _ready) = spawn_v3_ready(&profile, &hmac_key, rev_grant_opts);
+    assert_error(
+        &send_rpc_value(
+            &mut rev_grant_repeat,
+            &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+        ),
+        1,
+        RpcErrorCode::POLICY_DENIED,
+    );
+    shutdown_authorized(rev_grant_repeat.client(), 2);
+    assert!(rev_grant_repeat.wait_exit(EXIT_TIMEOUT).success());
+    assert!(has_denied_reason(
+        &rev_grant_repeat.stderr_text(),
+        "revoked"
+    ));
+    assert_eq!(inspect_grant_revoke_rows(&profile), (1, 1, 1, 1));
 
     // 6. Revoked binding on isolated profile persists across restart with zero effects.
     let bind_profile = TestProfile::new("s3rvb");
@@ -2047,9 +2139,9 @@ fn stage3_revoked_grant_binding_and_anchor_hide_replay_and_receipt() {
         "hmac_or_binding_invalid"
     ));
 
-    let mut cedar_opts = V3Opts::open_existing(Some(SUBJECT));
-    cedar_opts.flags |= FLAG_CEDAR_FAULT;
-    let (mut f3, _ready) = spawn_v3_ready(&fresh_profile, &fresh_hmac, cedar_opts);
+    let mut action_rev_opts = V3Opts::open_existing(Some(SUBJECT));
+    action_rev_opts.flags |= FLAG_REVOKE_POLICY_ACTION;
+    let (mut f3, _ready) = spawn_v3_ready(&fresh_profile, &fresh_hmac, action_rev_opts);
     assert_hidden(
         &send_rpc_value(
             &mut f3,
@@ -2069,9 +2161,447 @@ fn stage3_revoked_grant_binding_and_anchor_hide_replay_and_receipt() {
     shutdown_authorized(f3.client(), 3);
     assert!(f3.wait_exit(EXIT_TIMEOUT).success());
     assert!(has_denied_reason(&f3.stderr_text(), "revoked"));
+
+    let mut cedar_opts = V3Opts::open_existing(Some(SUBJECT));
+    cedar_opts.flags |= FLAG_CEDAR_FAULT;
+    let (mut f4, _ready) = spawn_v3_ready(&fresh_profile, &fresh_hmac, cedar_opts);
+    assert_hidden(
+        &send_rpc_value(
+            &mut f4,
+            &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+        ),
+        1,
+        &fresh_conf,
+    );
+    assert_hidden(
+        &send_rpc_value(
+            &mut f4,
+            &receipt_req(json!(2), "vault.use_domain_binding", OP_PROTECTED_1),
+        ),
+        2,
+        &fresh_conf,
+    );
+    shutdown_authorized(f4.client(), 3);
+    assert!(f4.wait_exit(EXIT_TIMEOUT).success());
+    let f4_stderr = f4.stderr_text();
+    assert!(has_cedar_fault_reason(&f4_stderr, "integer_overflow"));
+    assert!(!has_denied_reason(&f4_stderr, "revoked"));
     assert_eq!(read_receiver_records(&fresh_profile).len(), 1);
     assert_eq!(
         inspect_protected_counts(&fresh_profile).dispatch_settlements,
         1
     );
+}
+
+#[test]
+fn stage3_no_idempotency_oracle_after_restart_with_revoked_grant_binding_or_foreign_profile() {
+    let assert_no_oracle = |resp: &Value, id: u64, conf_id: &str| {
+        assert_error(resp, id, RpcErrorCode::POLICY_DENIED);
+        assert!(resp.get("result").is_none(), "result leaked: {resp}");
+        assert!(
+            resp["error"].get("data").is_none(),
+            "error data leaked: {resp}"
+        );
+        assert!(
+            !resp.to_string().contains(conf_id),
+            "confirmation_id leaked: {resp}"
+        );
+    };
+
+    let run_matrix = |daemon: &mut Daemon, conf_id: &str| {
+        // 1. Matching replay of settled key.
+        assert_no_oracle(
+            &send_rpc_value(
+                daemon,
+                &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+            ),
+            1,
+            conf_id,
+        );
+        // 2. Mutated replay of settled key (must NOT return IDEMPOTENCY_CONFLICT).
+        let mut mutated = valid_params();
+        mutated["amount_usd_micros"] = json!(REQ_USD_MICROS + 1);
+        assert_no_oracle(
+            &send_rpc_value(daemon, &submit_req(json!(2), OP_PROTECTED_1, mutated)),
+            2,
+            conf_id,
+        );
+        // 3. Cross-method reuse of task.create key (must NOT return IDEMPOTENCY_CONFLICT).
+        assert_no_oracle(
+            &send_rpc_value(daemon, &submit_req(json!(3), K_CREATE, valid_params())),
+            3,
+            conf_id,
+        );
+        // 4. Unknown fresh key returns identical POLICY_DENIED.
+        assert_no_oracle(
+            &send_rpc_value(
+                daemon,
+                &submit_req(json!(4), OP_PROTECTED_2, valid_params()),
+            ),
+            4,
+            conf_id,
+        );
+        // 5. Foreign profile override in top-level and params rejected without leak.
+        let mut top_spoof = submit_req(json!(5), OP_PROTECTED_1, valid_params());
+        top_spoof["profile_id"] = json!("foreign-profile");
+        assert_error(
+            &send_rpc_value(daemon, &top_spoof),
+            5,
+            RpcErrorCode::INVALID_REQUEST,
+        );
+        let mut params_spoof = valid_params();
+        params_spoof["profile_id"] = json!("foreign-profile");
+        assert_error(
+            &send_rpc_value(daemon, &submit_req(json!(6), OP_PROTECTED_1, params_spoof)),
+            6,
+            RpcErrorCode::INVALID_PARAMS,
+        );
+    };
+
+    // A. Revoked grant persists across restart without oracle on matching/mutated/cross-method/unknown keys.
+    let grant_profile = TestProfile::new("s3orcg");
+    let grant_hmac = hmac_key_for(&grant_profile, "hmac-s3orcg");
+    let (mut g1, _ready) = spawn_v3_ready(
+        &grant_profile,
+        &grant_hmac,
+        V3Opts::create_new(Some(SUBJECT)),
+    );
+    assert!(send_rpc_value(
+        &mut g1,
+        &create_req(json!(1), K_CREATE, TASK_ID, "oracle task")
+    )
+    .get("error")
+    .is_none());
+    let g_del = send_rpc_value(
+        &mut g1,
+        &submit_req(json!(2), OP_PROTECTED_1, valid_params()),
+    );
+    let g_conf = g_del["result"]["confirmation_id"]
+        .as_str()
+        .expect("conf_id")
+        .to_owned();
+    shutdown_authorized(g1.client(), 3);
+    assert!(g1.wait_exit(EXIT_TIMEOUT).success());
+
+    let mut rev_g_opts = V3Opts::open_existing(Some(SUBJECT));
+    rev_g_opts.flags |= FLAG_REVOKE_GRANT;
+    let (mut g2, _ready) = spawn_v3_ready(&grant_profile, &grant_hmac, rev_g_opts);
+    shutdown_authorized(g2.client(), 1);
+    assert!(g2.wait_exit(EXIT_TIMEOUT).success());
+
+    let (mut g3, _ready) = spawn_v3_ready(
+        &grant_profile,
+        &grant_hmac,
+        V3Opts::open_existing(Some(SUBJECT)),
+    );
+    run_matrix(&mut g3, &g_conf);
+    shutdown_authorized(g3.client(), 7);
+    assert!(g3.wait_exit(EXIT_TIMEOUT).success());
+    assert!(has_denied_reason(&g3.stderr_text(), "revoked"));
+    assert_eq!(read_receiver_records(&grant_profile).len(), 1);
+    assert_eq!(inspect_protected_counts(&grant_profile).reservations, 1);
+    assert_eq!(inspect_protected_counts(&grant_profile).dispatch_events, 1);
+
+    // B. Revoked binding across restart (both old anchor 1/1 and v2 anchor 2/2) has zero oracle.
+    let bind_profile = TestProfile::new("s3orcb");
+    let bind_hmac = hmac_key_for(&bind_profile, "hmac-s3orcb");
+    let (mut b1, _ready) =
+        spawn_v3_ready(&bind_profile, &bind_hmac, V3Opts::create_new(Some(SUBJECT)));
+    assert!(send_rpc_value(
+        &mut b1,
+        &create_req(json!(1), K_CREATE, TASK_ID, "oracle task")
+    )
+    .get("error")
+    .is_none());
+    let b_del = send_rpc_value(
+        &mut b1,
+        &submit_req(json!(2), OP_PROTECTED_1, valid_params()),
+    );
+    let b_conf = b_del["result"]["confirmation_id"]
+        .as_str()
+        .expect("conf_id")
+        .to_owned();
+    shutdown_authorized(b1.client(), 3);
+    assert!(b1.wait_exit(EXIT_TIMEOUT).success());
+
+    let mut rev_b_opts = V3Opts::open_existing(Some(SUBJECT));
+    rev_b_opts.flags |= FLAG_REVOKE_BINDING;
+    let (mut b2, _ready) = spawn_v3_ready(&bind_profile, &bind_hmac, rev_b_opts);
+    shutdown_authorized(b2.client(), 1);
+    assert!(b2.wait_exit(EXIT_TIMEOUT).success());
+
+    for (ver, seq) in [(1u8, 1u8), (2u8, 2u8)] {
+        let mut opts = V3Opts::open_existing(Some(SUBJECT));
+        opts.anchor_binding_version = ver;
+        opts.anchor_row_seq = seq;
+        let (mut b_rst, _ready) = spawn_v3_ready(&bind_profile, &bind_hmac, opts);
+        run_matrix(&mut b_rst, &b_conf);
+        shutdown_authorized(b_rst.client(), 7);
+        assert!(b_rst.wait_exit(EXIT_TIMEOUT).success());
+        assert!(has_denied_reason(&b_rst.stderr_text(), "revoked"));
+    }
+    assert_eq!(read_receiver_records(&bind_profile).len(), 1);
+    assert_eq!(inspect_protected_counts(&bind_profile).reservations, 1);
+
+    // C. Stale binding anchor has zero oracle.
+    let stale_profile = TestProfile::new("s3orcs");
+    let stale_hmac = hmac_key_for(&stale_profile, "hmac-s3orcs");
+    let (mut s1, _ready) = spawn_v3_ready(
+        &stale_profile,
+        &stale_hmac,
+        V3Opts::create_new(Some(SUBJECT)),
+    );
+    assert!(send_rpc_value(
+        &mut s1,
+        &create_req(json!(1), K_CREATE, TASK_ID, "oracle task")
+    )
+    .get("error")
+    .is_none());
+    let s_del = send_rpc_value(
+        &mut s1,
+        &submit_req(json!(2), OP_PROTECTED_1, valid_params()),
+    );
+    let s_conf = s_del["result"]["confirmation_id"]
+        .as_str()
+        .expect("conf_id")
+        .to_owned();
+    shutdown_authorized(s1.client(), 3);
+    assert!(s1.wait_exit(EXIT_TIMEOUT).success());
+
+    let mut stale_opts = V3Opts::open_existing(Some(SUBJECT));
+    stale_opts.flags |= FLAG_STALE_BINDING_ANCHOR;
+    let (mut s2, _ready) = spawn_v3_ready(&stale_profile, &stale_hmac, stale_opts);
+    run_matrix(&mut s2, &s_conf);
+    shutdown_authorized(s2.client(), 7);
+    assert!(s2.wait_exit(EXIT_TIMEOUT).success());
+    assert!(has_denied_reason(
+        &s2.stderr_text(),
+        "hmac_or_binding_invalid"
+    ));
+    assert_eq!(read_receiver_records(&stale_profile).len(), 1);
+
+    // D. Neighboring profile cannot read or discover profile A's settled operation.
+    let other_profile = TestProfile::new("s3orco");
+    let other_hmac = hmac_key_for(&other_profile, "hmac-s3orco");
+    let (mut other, _ready) = spawn_v3_ready(
+        &other_profile,
+        &other_hmac,
+        V3Opts::create_new(Some(SUBJECT)),
+    );
+    let miss_receipt = send_rpc_value(
+        &mut other,
+        &receipt_req(json!(1), "vault.use_domain_binding", OP_PROTECTED_1),
+    );
+    assert_error(&miss_receipt, 1, RpcErrorCode::NOT_FOUND);
+    assert!(!miss_receipt.to_string().contains(&g_conf));
+    assert!(!miss_receipt.to_string().contains(&b_conf));
+    shutdown_authorized(other.client(), 2);
+    assert!(other.wait_exit(EXIT_TIMEOUT).success());
+    assert!(read_receiver_records(&other_profile).is_empty());
+}
+
+#[test]
+fn stage3_real_cedar_fault_distinct_from_revocation_and_keeps_late_ack() {
+    let profile = TestProfile::new("s3cf");
+    let hmac = hmac_key_for(&profile, "hmac-s3cf");
+    let mut lost_opts = V3Opts::create_new(Some(SUBJECT));
+    lost_opts.fault_code = FAULT_LOSE_ACK_AFTER_WRITE;
+    let (mut d1, _ready) = spawn_v3_ready(&profile, &hmac, lost_opts);
+    assert_error(
+        &send_rpc_value(
+            &mut d1,
+            &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+        ),
+        1,
+        RpcErrorCode::INTERNAL_ERROR,
+    );
+    shutdown_authorized(d1.client(), 2);
+    assert!(d1.wait_exit(EXIT_TIMEOUT).success());
+    let conf_id = read_receiver_records(&profile)[0]["confirmation_id"]
+        .as_str()
+        .expect("conf_id")
+        .to_owned();
+
+    // Absent subject with FLAG_CEDAR_FAULT fails closed before ready.
+    let mut no_subj_opts = V3Opts::open_existing(None);
+    no_subj_opts.flags |= FLAG_CEDAR_FAULT;
+    let mut no_subj = spawn_v3(&profile, &hmac, no_subj_opts);
+    assert_ready_failure(&mut no_subj, EXIT_TIMEOUT);
+    assert!(no_subj
+        .stderr_text()
+        .contains("protected revocation flags require confirmed subject"));
+
+    // Under real Cedar evaluation fault: submit, mutated replay, task.create, and receipt are
+    // denied with sanitized `cedar_evaluation_fault` / `integer_overflow` (not `revoked`),
+    // zero new effects, no raw Cedar error text leaked; late ACK still settles once.
+    let mut fault_opts = V3Opts::open_existing(Some(SUBJECT));
+    fault_opts.flags |= FLAG_CEDAR_FAULT;
+    let (mut fault_daemon, _ready) = spawn_v3_ready(&profile, &hmac, fault_opts);
+    let mut mutated = valid_params();
+    mutated["amount_usd_micros"] = json!(REQ_USD_MICROS + 1);
+    for (id, req) in [
+        (1u64, submit_req(json!(1), OP_PROTECTED_2, valid_params())),
+        (2, submit_req(json!(2), OP_PROTECTED_1, valid_params())),
+        (3, submit_req(json!(3), OP_PROTECTED_1, mutated)),
+        (4, create_req(json!(4), K_CREATE, TASK_ID, "blocked task")),
+        (
+            5,
+            receipt_req(json!(5), "vault.use_domain_binding", OP_PROTECTED_1),
+        ),
+    ] {
+        let resp = send_rpc_value(&mut fault_daemon, &req);
+        assert_error(&resp, id, RpcErrorCode::POLICY_DENIED);
+        assert!(resp.get("result").is_none());
+        assert!(resp["error"].get("data").is_none());
+        assert!(!resp.to_string().contains(&conf_id));
+    }
+    let late = send_rpc_value(
+        &mut fault_daemon,
+        &settle_ack_req(json!(6), OP_PROTECTED_1, &conf_id, REQ_USD_MICROS),
+    );
+    assert_eq!(late["result"]["status"], "settled");
+    shutdown_authorized(fault_daemon.client(), 7);
+    assert!(fault_daemon.wait_exit(EXIT_TIMEOUT).success());
+
+    let stderr = fault_daemon.stderr_text();
+    assert!(has_cedar_fault_reason(&stderr, "integer_overflow"));
+    assert!(!has_denied_reason(&stderr, "revoked"));
+    let key_hex = to_lower_hex(&profile.key);
+    let hmac_hex = to_lower_hex(&hmac);
+    for forbidden in [
+        key_hex.as_str(),
+        hmac_hex.as_str(),
+        OP_PROTECTED_1,
+        OP_PROTECTED_2,
+        conf_id.as_str(),
+        "forbid_overflow_probe",
+        "integer overflow while",
+    ] {
+        assert!(!stderr.contains(forbidden), "stderr leaked: {forbidden}");
+    }
+    let counts = inspect_protected_counts(&profile);
+    assert_eq!(counts.grant_revocations, 0);
+    assert_eq!(inspect_binding_state(&profile).2, 0);
+    assert_eq!(read_receiver_records(&profile).len(), 1);
+    assert_eq!(counts.reservations, 1);
+    assert_eq!(counts.dispatch_events, 1);
+    assert_eq!(counts.dispatch_settlements, 1);
+    assert_eq!(
+        inspect_binding_spend(&profile),
+        (
+            REQ_USD_MICROS as i64,
+            REQ_TOKENS as i64,
+            REQ_STEPS as i64,
+            0
+        )
+    );
+}
+
+#[test]
+fn stage3_epoch_revalidation_on_restart_negative_and_late_ack() {
+    let profile = TestProfile::new("s3epch");
+    let hmac = hmac_key_for(&profile, "hmac-s3epch");
+    let mut lost_opts = V3Opts::create_new(Some(SUBJECT));
+    lost_opts.fault_code = FAULT_LOSE_ACK_AFTER_WRITE;
+    let (mut d1, _ready) = spawn_v3_ready(&profile, &hmac, lost_opts);
+    assert_error(
+        &send_rpc_value(
+            &mut d1,
+            &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+        ),
+        1,
+        RpcErrorCode::INTERNAL_ERROR,
+    );
+    shutdown_authorized(d1.client(), 2);
+    assert!(d1.wait_exit(EXIT_TIMEOUT).success());
+    let conf_id = read_receiver_records(&profile)[0]["confirmation_id"]
+        .as_str()
+        .expect("conf_id")
+        .to_owned();
+
+    // Advance restore epoch 1 -> 2 while leaving dispatch_meta.generation at 1.
+    {
+        let mut storage = open_profile_db(&profile);
+        storage
+            .with_transaction(|tx| {
+                tx.execute(
+                    "UPDATE restore_meta SET generation_epoch = 2 WHERE singleton_id = 1;",
+                    &[],
+                )?;
+                tx.execute(
+                    "UPDATE restore_boot SET attempt_epoch = 2 WHERE singleton_id = 1;",
+                    &[],
+                )?;
+                Ok(())
+            })
+            .expect("bump restore epoch to 2");
+        storage.close().expect("close DB");
+    }
+
+    // 1. Stale expected_restore_epoch = 1 fails closed before ready without syncing dispatch.
+    let mut stale_epoch = spawn_v3(&profile, &hmac, V3Opts::open_existing(Some(SUBJECT)));
+    assert_ready_failure(&mut stale_epoch, EXIT_TIMEOUT);
+    assert!(stale_epoch
+        .stderr_text()
+        .contains("restore:fencing_conflict"));
+    assert_eq!(inspect_dispatch_meta_gen(&profile), 1);
+
+    // 2. Absent subject with expected_restore_epoch = 2 cannot sync dispatch generation.
+    let mut no_subj_opts = V3Opts::open_existing(None);
+    no_subj_opts.expected_restore_epoch = 2;
+    let mut no_subj = spawn_v3(&profile, &hmac, no_subj_opts);
+    assert_ready_failure(&mut no_subj, EXIT_TIMEOUT);
+    assert!(no_subj.stderr_text().contains("restore:fencing_conflict"));
+    assert_eq!(inspect_dispatch_meta_gen(&profile), 1);
+
+    // 3. Confirmed subject with epoch 2 syncs dispatch generation (1 -> 2); epoch-1 held replay
+    //    stays fenced with zero resend while late ACK still settles once.
+    let mut epoch2_opts = V3Opts::open_existing(Some(SUBJECT));
+    epoch2_opts.expected_restore_epoch = 2;
+    let (mut d2, ready2) = spawn_v3_ready(&profile, &hmac, epoch2_opts);
+    assert_eq!(ready2["restore_generation_epoch"], 2);
+    assert_eq!(ready2["dispatch_generation"], 2);
+    assert_error(
+        &send_rpc_value(
+            &mut d2,
+            &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+        ),
+        1,
+        RpcErrorCode::FENCING_CONFLICT,
+    );
+    assert_eq!(read_receiver_records(&profile).len(), 1);
+    let late = send_rpc_value(
+        &mut d2,
+        &settle_ack_req(json!(2), OP_PROTECTED_1, &conf_id, REQ_USD_MICROS),
+    );
+    assert_eq!(late["result"]["status"], "settled");
+    shutdown_authorized(d2.client(), 3);
+    assert!(d2.wait_exit(EXIT_TIMEOUT).success());
+    assert_eq!(inspect_dispatch_meta_gen(&profile), 2);
+    assert_eq!(inspect_protected_counts(&profile).dispatch_settlements, 1);
+    assert_eq!(read_receiver_records(&profile).len(), 1);
+
+    // 4. Advance restore epoch 2 -> 3; reopening with stale epoch 2 fails closed.
+    {
+        let mut storage = open_profile_db(&profile);
+        storage
+            .with_transaction(|tx| {
+                tx.execute(
+                    "UPDATE restore_meta SET generation_epoch = 3 WHERE singleton_id = 1;",
+                    &[],
+                )?;
+                tx.execute(
+                    "UPDATE restore_boot SET attempt_epoch = 3 WHERE singleton_id = 1;",
+                    &[],
+                )?;
+                Ok(())
+            })
+            .expect("bump restore epoch to 3");
+        storage.close().expect("close DB");
+    }
+    let mut stale2 = spawn_v3(&profile, &hmac, epoch2_opts);
+    assert_ready_failure(&mut stale2, EXIT_TIMEOUT);
+    assert!(stale2.stderr_text().contains("restore:fencing_conflict"));
+    assert_eq!(inspect_dispatch_meta_gen(&profile), 2);
+    assert_eq!(read_receiver_records(&profile).len(), 1);
 }

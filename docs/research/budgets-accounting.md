@@ -221,3 +221,88 @@ fingerprint, поэтому смена версии цепи не проходи
   при отзыве, истечении срока или рестарте.
 - Время передаётся как доверенное безопасное значение; монотонность хранится в профиле, но
   реальные паузы/сон проверяются через переданное время, а не через `sleep()` в тестах.
+
+## Переход версии `DomainTrustBinding` `v1 → v2` (аудит Neon)
+
+По аудиту Neon проанализирован сценарий обновления одной и той же привязки `binding_id`
+`v1 → v2` под новым L4-подтверждением (`trust::grant_domain_binding` с `expected_version = 1`,
+`new_version = 2`), где меняются `verified_at_ms`, `expires_at_ms` и/или `max_budget`.
+
+### Почему продление/расширение/новый `verified_at_ms` оставлены fail-closed
+
+В рамках только `storage::budgets` (без изменения `trust.rs`, `grants.rs` и `finalgate.rs`)
+**невозможно** криптографически отличить подлинное L4-обновление `v2` от подмены версии или
+лимита:
+
+1. `TrustedBinding` в `ReserveBudgetRequest` — обычная публичная структура с открытыми полями
+   без доказательства L4. Доверять росту `binding_version` в `ensure_account` нельзя: любой
+   прямой вызов `reserve_budget` смог бы произвольно расширять лимит или продлевать срок.
+2. `trust::verify_domain_binding_record` возвращает `DomainBindingRecord`, в котором отсутствуют
+   `version`, `row_sequence`, `approval_id` и незаменимая метка проверки HMAC/`TrustFreshness`.
+3. `grants::AdmittedDomainBinding` внутри `AdmittedGrant` также не несёт `version`,
+   `row_sequence`, `approval_id` и `owner_id`, а сам `admit_grant_action_with_domain` не
+   проверяет HMAC или внешнюю свежесть.
+4. Читать таблицу `domain_trust_bindings` напрямую из `budgets/ledger.rs` небезопасно: у
+   `budgets` нет отдельного Keychain-ключа `DestinationTrustHmacKey` и внешнего якоря
+   `TrustFreshness` (а копия БД при откате сохраняет валидный HMAC); таблица
+   `domain_trust_journal` не защищена HMAC и не хранит `max_budget`, `verified_at_ms` и
+   `expires_at_ms`.
+
+Поэтому `storage/budgets/ledger.rs` (`ensure_account`) и схема `SCHEMA_VERSION = 2` сохранены
+строго fail-closed:
+
+- неизменные ограничения `AccountKind::Source` и `AccountKind::Grant` не ослаблены;
+- при неизменном `verified_at_ms` сужение `max_budget` и `expires_at_ms` на `v1 → v2` проходит
+  на том же счёте `(profile_id, 'binding', binding_id)` с сохранением `spent`, активных
+  резервов (`PossibleSend`) и замка (`locked`);
+- новое `verified_at_ms` (`fixed account start mismatch`), продление `expires_at_ms`
+  (`cannot extend fixed account expiry`) и расширение `max_budget`
+  (`account limit widening is not allowed`) отклоняются без создания резерва и без вызовов
+  исполнителя (в `finalgate.rs` эти три текста сейчас попадают в `FinalDenyCode::StorageError`),
+  с сохранением прошлых `spent`/`reserved`/`locked`/`PossibleSend`;
+- позднее подтверждение/сверка по операциям `v1` продолжает закрываться на том же счёте.
+
+### Что потребуется для поддержки L4-продления `v1 → v2` (отдельная задача)
+
+1. `storage/trust.rs` (`#103`): возвращать из `verify_domain_binding_record` закрытый (sealed)
+   объект подтверждённой версии с `owner_id`, `profile_id`, `binding_id`, `version`,
+   `row_sequence`, `approval_id`, `max_budget`, `verified_at_ms`, `expires_at_ms` (без публичного
+   конструктора вне `trust.rs`), выпускаемый строго после проверки HMAC и `TrustFreshness`.
+2. `storage/finalgate.rs` (`#106`): передавать этот закрытый объект в отдельный внутренний вход
+   `storage::budgets` (а не через открытое поле `TrustedBinding.binding_version`) и при
+   необходимости явно сопоставлять ошибки перехода версии в `decode_storage_error`.
+3. `storage/budgets/{mod,model,ledger}.rs` (`#105`): добавить колонки `binding_version` и
+   `binding_row_sequence` (миграция схемы), проверять строгую монотонность `version` и
+   `row_sequence` и `verified_at_ms >= stored.started_at_ms`, обновлять только лимит и окно
+   `AccountKind::Binding` с полным сохранением `spent`, `reserved`/`PossibleSend` и `locked`,
+   не допуская расширения через обычный `reserve_budget`.
+
+### Регрессионные тесты `v1 → v2`
+
+Добавлен модуль
+[`crates/guanxid/src/storage/finalgate/tests/binding_version_transition.rs`](../../crates/guanxid/src/storage/finalgate/tests/binding_version_transition.rs),
+подключённый из `crates/guanxid/src/storage/finalgate/tests.rs`:
+
+- `v1_to_v2_narrowing_same_verified_at_preserves_spent_and_unknown_hold` — сужение `v1 → v2` с
+  тем же `verified_at_ms`, отказ устаревшему `v1` при свежем якоре `v2`
+  (`domain trust binding version conflict` → `PreflightMismatch`), конфликт идемпотентности при
+  повторе `v1` под `v2` (`IdempotencyConflict`), отказ при превышении суженного лимита
+  (`BudgetExceeded`), прохождение в точный остаток, сохранение `spent`/`PossibleSend` и
+  однократное закрытие поздним ACK;
+- `v1_to_v2_new_verified_at_or_widened_limit_or_extended_expiry_fail_closed` — 4 кейса под
+  валидным L4 `v2` (продление с новым `verified_at_ms`, только продление `expires_at_ms`, только
+  расширение `max_budget`, сужение с новым `verified_at_ms`): подтверждается приём `v2` слоем
+  `trust::verify_domain_binding_record`, затем fail-closed отказ `finalgate` (`StorageError`),
+  откат резерва, 0 новых вызовов исполнителя и сохранность `spent`/`PossibleSend`/дедлайна `v1`;
+- `v1_to_v2_blocks_tampered_row_hmac_stale_freshness_and_locked_account` — подмена строки
+  `domain_trust_bindings` без HMAC-ключа (`HmacOrBindingInvalid`), устаревший якорь
+  `TrustFreshness` от `v1` при `expected_binding_version = v2` (`domain trust binding freshness
+  mismatch` → `HmacOrBindingInvalid`) и попытки обхода `locked` (disputed) счёта через L4 `v2`
+  (`AccountLocked`);
+- `v1_to_v2_direct_reserve_rejects_client_bump_and_keeps_grant_source_immutable` — прямые вызовы
+  `budgets::reserve_budget` с клиентским ростом `binding_version`/`grant_version` для
+  `Binding`, `Source` и `Grant` (расширение, продление, снятие срока, сдвиг старта) с проверкой
+  точных сообщений об ошибке и сохранения остатков.
+
+Запуск и верификация тестов в этом прогоне не выполнялись (ограничение среды: без shell и
+тестовых команд; централизованную проверку выполняет диспетчер).

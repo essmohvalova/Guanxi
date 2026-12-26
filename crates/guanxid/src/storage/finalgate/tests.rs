@@ -43,6 +43,8 @@ use super::{
     OutboxRetryFacts, PreparedExecutorRequest, TrustedChannelFacts, VerifiedDispatchAction,
 };
 
+mod binding_version_transition;
+
 const T0: u64 = 1_766_500_000_000;
 const HOUR_MS: u64 = 3_600_000;
 const ISSUER: &str = "finalgate-test-issuer";
@@ -344,7 +346,12 @@ impl TestEnv {
 
         let (binding_version, binding_row_seq) = storage
             .with_transaction(|tx| {
-                for method in [TRUST_METHOD_GRANT, TRUST_METHOD_REVOKE, TRUST_METHOD_USE] {
+                for method in [
+                    TRUST_METHOD_GRANT,
+                    TRUST_METHOD_REVOKE,
+                    TRUST_METHOD_USE,
+                    grants::GRANT_METHOD_REVOKE,
+                ] {
                     set_authority_tx(tx, OWNER_USER, &profile_id, method, 1, false)?;
                 }
                 trust::migrate_domain_trust_bindings(tx)?;
@@ -1489,6 +1496,13 @@ fn h3_revocation_race_strictly_blocks_after_revoke() {
     let env3 = TestEnv::new("h3-rev-ctrl", EnvOpts::default());
     env3.service()
         .submit_control_revoke_grant(
+            crate::storage::atomic::TrustedContext::new(
+                OWNER_USER.to_owned(),
+                env3.profile_id.clone(),
+                1,
+            )
+            .unwrap(),
+            OperationKey::new("op-ctrl-revoke-root-0001").unwrap(),
             TrustedAuthority::bind(env3.profile_id.as_str()).unwrap(),
             RevokeGrantRequest {
                 grant_id: ROOT_GRANT_ID.to_owned(),
@@ -1548,6 +1562,13 @@ fn h3_post_commit_control_revoke_grant_blocks_child_dispatch() {
         committed_rx.recv().expect("admit committed");
         service
             .submit_control_revoke_grant(
+                crate::storage::atomic::TrustedContext::new(
+                    OWNER_USER.to_owned(),
+                    env.profile_id.clone(),
+                    1,
+                )
+                .unwrap(),
+                OperationKey::new("op-ctrl-revoke-post-0001").unwrap(),
                 TrustedAuthority::bind(env.profile_id.as_str()).unwrap(),
                 RevokeGrantRequest {
                     grant_id: ROOT_GRANT_ID.to_owned(),
@@ -2743,4 +2764,244 @@ fn h3_bind_admitted_grant_integration_and_substitutions() {
         .expect("lookup direct key");
     assert!(no_reserve.is_none());
     assert_eq!(exec.count(), 1);
+}
+
+#[test]
+fn h3_control_revoke_grant_is_atomic_idempotent_and_rejects_conflicts() {
+    let mut env = TestEnv::new(
+        "h3-rev-atomic",
+        EnvOpts {
+            seed_children: vec![
+                ("grant-child-a", "exec-child-a"),
+                ("grant-child-b", "exec-child-b"),
+            ],
+            ..EnvOpts::default()
+        },
+    );
+    let exec = RecordingExecutor::new();
+    let ctx = crate::storage::atomic::TrustedContext::new(
+        OWNER_USER.to_owned(),
+        env.profile_id.clone(),
+        1,
+    )
+    .unwrap();
+    let key_a = OperationKey::new("op-ctrl-rvk-child-a-0001").unwrap();
+    let key_a_alt = OperationKey::new("op-ctrl-rvk-child-a-0002").unwrap();
+    let key_foreign = OperationKey::new("op-ctrl-rvk-foreign-0001").unwrap();
+    let authority = TrustedAuthority::bind(env.profile_id.as_str()).unwrap();
+    let revoke_a = RevokeGrantRequest {
+        grant_id: "grant-child-a".to_owned(),
+        expected_version: 1,
+        kind: RevocationKind::Revoked,
+        reason_code: "USER_REVOKED".to_owned(),
+    };
+
+    let first = env
+        .service()
+        .submit_control_revoke_grant(
+            ctx.clone(),
+            key_a.clone(),
+            authority.clone(),
+            revoke_a.clone(),
+            env.policy.clone(),
+            T0 + 5,
+        )
+        .expect("fresh atomic control revoke");
+    assert!(!first.replayed);
+    assert!(!first.value.already_revoked);
+    assert!(first.value.audit_seq.is_some());
+
+    // Restart service and verify replay, conflict isolation, foreign owner, and sibling survival.
+    let storage = env.shutdown_and_reopen();
+    let restarted = FinalAdmissionService::new(
+        storage,
+        env.admission_gate.clone(),
+        WriterConfig::default(),
+        Arc::clone(&env.policy_store),
+        Arc::new(InMemoryAuditSink::new(64)),
+        Arc::new(StaticHmacResolver {
+            seed: Some(HMAC_KEY_BYTE),
+        }),
+        env.clock.clone(),
+    )
+    .expect("restart finalgate service");
+
+    let replayed = restarted
+        .submit_control_revoke_grant(
+            ctx.clone(),
+            key_a.clone(),
+            authority.clone(),
+            revoke_a.clone(),
+            env.policy.clone(),
+            T0 + 15,
+        )
+        .expect("idempotent replay after restart");
+    assert!(replayed.replayed);
+    assert!(replayed.value.already_revoked);
+    assert_eq!(replayed.value.audit_seq, first.value.audit_seq);
+    assert_eq!(replayed.value.revoked_at_ms, T0 + 5);
+
+    let mut mutated_reason = revoke_a.clone();
+    mutated_reason.reason_code = "OTHER_REASON".to_owned();
+    let err_reason = restarted
+        .submit_control_revoke_grant(
+            ctx.clone(),
+            key_a.clone(),
+            authority.clone(),
+            mutated_reason,
+            env.policy.clone(),
+            T0 + 20,
+        )
+        .expect_err("mutated reason must conflict");
+    assert!(err_reason.to_string().contains("idempotency_conflict"));
+
+    let revoke_b = RevokeGrantRequest {
+        grant_id: "grant-child-b".to_owned(),
+        expected_version: 1,
+        kind: RevocationKind::Revoked,
+        reason_code: "USER_REVOKED".to_owned(),
+    };
+    let err_target = restarted
+        .submit_control_revoke_grant(
+            ctx.clone(),
+            key_a,
+            authority.clone(),
+            revoke_b.clone(),
+            env.policy.clone(),
+            T0 + 20,
+        )
+        .expect_err("reused key for different grant must conflict");
+    assert!(err_target.to_string().contains("idempotency_conflict"));
+
+    let foreign_ctx = crate::storage::atomic::TrustedContext::new(
+        "foreign-owner".to_owned(),
+        env.profile_id.clone(),
+        1,
+    )
+    .unwrap();
+    let err_foreign = restarted
+        .submit_control_revoke_grant(
+            foreign_ctx,
+            key_foreign,
+            authority.clone(),
+            revoke_b.clone(),
+            env.policy.clone(),
+            T0 + 20,
+        )
+        .expect_err("foreign owner must be denied");
+    assert!(err_foreign.to_string().contains("policy_denied"));
+
+    let mut alt_cancel_a = revoke_a;
+    alt_cancel_a.kind = RevocationKind::Cancelled;
+    alt_cancel_a.reason_code = "LATE_CANCEL".to_owned();
+    let already = restarted
+        .submit_control_revoke_grant(
+            ctx.clone(),
+            key_a_alt,
+            authority.clone(),
+            alt_cancel_a,
+            env.policy.clone(),
+            T0 + 25,
+        )
+        .expect("distinct key on already-revoked grant writes receipt only");
+    assert!(!already.replayed);
+    assert!(already.value.already_revoked);
+    assert!(already.value.audit_seq.is_none());
+
+    // Revoked branch is denied; sibling branch was not poisoned by conflicting revokes.
+    let mut req_a = env.base_request("op-child-a-after", "GET", "/reports", 2);
+    req_a.grant_id = "grant-child-a".to_owned();
+    req_a.channel.actor = actor_binding(env.profile_id.as_str(), "exec-child-a");
+    assert_denied(
+        restarted.admit_and_dispatch(req_a, env.freshness(), &exec),
+        FinalDenyCode::Revoked,
+    );
+    let mut req_b = env.base_request("op-child-b-after", "GET", "/reports", 2);
+    req_b.grant_id = "grant-child-b".to_owned();
+    req_b.channel.actor = actor_binding(env.profile_id.as_str(), "exec-child-b");
+    assert!(matches!(
+        restarted.admit_and_dispatch(req_b, env.freshness(), &exec),
+        FinalAdmissionOutcome::Delivered { .. }
+    ));
+    assert_eq!(exec.count(), 1);
+
+    restarted.shutdown_drain().expect("shutdown restarted");
+    let mut inspect = ProfileStorage::open(
+        &StaticResolver {
+            path: env._dir.db_path(),
+        },
+        env.profile_id.clone(),
+        OpenMode::OpenExisting,
+        StorageConfig::default(),
+    )
+    .expect("reopen for inspect");
+    let counts = inspect
+        .with_transaction(|tx| {
+            let rev_rows = tx
+                .query_row("SELECT COUNT(*) FROM guanxi_grant_revocations;", &[])?
+                .get_i64(0)?;
+            let audit_rows = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM guanxi_grant_audit WHERE event_kind = 'revoke';",
+                    &[],
+                )?
+                .get_i64(0)?;
+            let receipt_rows = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM atomic_receipts WHERE method = 'grant.revoke';",
+                    &[],
+                )?
+                .get_i64(0)?;
+            let outbox_rows = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM atomic_outbox WHERE topic = 'grant.revoked';",
+                    &[],
+                )?
+                .get_i64(0)?;
+            // Revoking `grant.revoke` authority blocks further revocations without new rows.
+            set_authority_tx(
+                tx,
+                OWNER_USER,
+                &env.profile_id,
+                grants::GRANT_METHOD_REVOKE,
+                2,
+                true,
+            )?;
+            Ok((rev_rows, audit_rows, receipt_rows, outbox_rows))
+        })
+        .expect("inspect counts");
+    assert_eq!(counts, (1, 1, 2, 1));
+
+    let locked_svc = FinalAdmissionService::new(
+        inspect,
+        env.admission_gate.clone(),
+        WriterConfig::default(),
+        Arc::clone(&env.policy_store),
+        Arc::new(InMemoryAuditSink::new(64)),
+        Arc::new(StaticHmacResolver {
+            seed: Some(HMAC_KEY_BYTE),
+        }),
+        env.clock.clone(),
+    )
+    .expect("restart with revoked grant.revoke authority");
+    let err_auth = locked_svc
+        .submit_control_revoke_grant(
+            ctx,
+            OperationKey::new("op-ctrl-rvk-child-b-0001").unwrap(),
+            authority,
+            revoke_b,
+            env.policy.clone(),
+            T0 + 30,
+        )
+        .expect_err("revoked grant.revoke authority must deny");
+    assert!(err_auth.to_string().contains("policy_denied"));
+    let mut req_b2 = env.base_request("op-child-b-after-2", "GET", "/reports", 2);
+    req_b2.grant_id = "grant-child-b".to_owned();
+    req_b2.channel.actor = actor_binding(env.profile_id.as_str(), "exec-child-b");
+    assert!(matches!(
+        locked_svc.admit_and_dispatch(req_b2, env.freshness(), &exec),
+        FinalAdmissionOutcome::Delivered { .. }
+    ));
+    assert_eq!(exec.count(), 2);
+    locked_svc.shutdown_drain().expect("shutdown locked_svc");
 }
