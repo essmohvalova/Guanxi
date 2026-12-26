@@ -516,3 +516,172 @@ fn rejects_epoch_overflow_without_advancing_pointer_or_wrapping() {
     assert!(!state.admission_open);
     store.close().expect("close");
 }
+
+#[cfg(unix)]
+#[test]
+fn prepared_artifacts_have_single_link_and_no_leftover_temps() {
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = RestoreFixture::new("single-link-artifacts");
+    let mut store = fixture.open_create();
+    run_init(
+        &mut store,
+        &fixture.channel,
+        &fixture.root,
+        &fixture.safe,
+        &fixture.authority,
+    )
+    .expect("init");
+    run_prepare(
+        &mut store,
+        &fixture.channel,
+        &fixture.root,
+        &fixture.a,
+        &fixture.authority,
+    )
+    .expect("prepare A");
+    run_prepare(
+        &mut store,
+        &fixture.channel,
+        &fixture.root,
+        &fixture.b,
+        &fixture.authority,
+    )
+    .expect("prepare B");
+
+    let profile_dir = fixture
+        .root
+        .join("restore-objects")
+        .join(fixture.profile.as_str());
+    for entry in std::fs::read_dir(&profile_dir).expect("read profile dir") {
+        let name = entry
+            .expect("dir entry")
+            .file_name()
+            .into_string()
+            .expect("utf8 filename");
+        assert!(
+            !name.starts_with(".restore-tmp-"),
+            "leftover temp file found: {name}"
+        );
+    }
+    for build in [&fixture.safe, &fixture.a, &fixture.b] {
+        for part in ArtifactPart::ALL {
+            let path = object_path(&fixture.root, fixture.profile.as_str(), build, part);
+            let meta = std::fs::symlink_metadata(&path).expect("stat artifact");
+            assert_eq!(meta.nlink(), 1, "artifact {part} must have nlink=1");
+        }
+    }
+    store.close().expect("close");
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_temp_named_hardlink_on_committed_a_when_preparing_shared_b() {
+    use std::os::unix::fs::MetadataExt;
+
+    let fixture = RestoreFixture::new("astra-shared-nlink");
+    let mut store = fixture.open_create();
+    run_init(
+        &mut store,
+        &fixture.channel,
+        &fixture.root,
+        &fixture.safe,
+        &fixture.authority,
+    )
+    .expect("init");
+    run_prepare(
+        &mut store,
+        &fixture.channel,
+        &fixture.root,
+        &fixture.a,
+        &fixture.authority,
+    )
+    .expect("commit A");
+    assert_eq!(
+        generation_count(&mut store, &fixture.a.envelope.generation_id),
+        1
+    );
+
+    // Add a second hardlink matching the historical temp naming format to A's committed theme.
+    let theme_path = object_path(
+        &fixture.root,
+        fixture.profile.as_str(),
+        &fixture.a,
+        ArtifactPart::Theme,
+    );
+    let expected_theme = fixture
+        .a
+        .artifacts
+        .get(&ArtifactPart::Theme)
+        .expect("A theme bytes")
+        .clone();
+    let orig_ino = std::fs::symlink_metadata(&theme_path).expect("stat").ino();
+    let profile_dir = theme_path.parent().expect("profile dir");
+    let temp_named_link = profile_dir.join(".restore-tmp-42424-1700000000000-0");
+    std::fs::hard_link(&theme_path, &temp_named_link).expect("add temp-named hardlink");
+    assert_eq!(
+        std::fs::symlink_metadata(&theme_path)
+            .expect("stat")
+            .nlink(),
+        2
+    );
+
+    // Prepare a new trusted build B sharing A's exact theme content (build_exists == false).
+    let mut shared_b = fixture.b.clone();
+    shared_b.envelope.manifest.theme = fixture.a.envelope.manifest.theme.clone();
+    shared_b
+        .artifacts
+        .insert(ArtifactPart::Theme, expected_theme.clone());
+    let authority_shared_b = authority_with(
+        fixture.profile.as_str(),
+        &[&fixture.safe, &fixture.a, &shared_b],
+        AuthoritySpec::default(),
+    );
+
+    expect_code(
+        run_prepare(
+            &mut store,
+            &fixture.channel,
+            &fixture.root,
+            &shared_b,
+            &authority_shared_b,
+        ),
+        "artifact_unsafe",
+    );
+    assert_eq!(
+        generation_count(&mut store, &shared_b.envelope.generation_id),
+        0
+    );
+    let after_meta = std::fs::symlink_metadata(&theme_path).expect("stat after reject");
+    assert_eq!(after_meta.nlink(), 2);
+    assert_eq!(after_meta.ino(), orig_ino);
+    assert!(
+        temp_named_link.exists(),
+        "B prepare must not delete existing link on committed A"
+    );
+    assert_eq!(
+        std::fs::read(&theme_path).expect("theme bytes preserved"),
+        expected_theme
+    );
+
+    // Switching to A also fails closed without touching either link.
+    expect_code(
+        run_switch(
+            &mut store,
+            &fixture.channel,
+            &fixture.root,
+            &switch_request(SAFE_ID, 1, &fixture.a.envelope.generation_id),
+            &authority_shared_b,
+        ),
+        "artifact_unsafe",
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&theme_path)
+            .expect("stat after switch reject")
+            .nlink(),
+        2
+    );
+    assert!(temp_named_link.exists());
+    assert_unchanged_safe(&mut store, &fixture);
+    store.close().expect("close");
+}
