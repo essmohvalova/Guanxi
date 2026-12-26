@@ -1298,7 +1298,27 @@ class TestSessionOwnershipSpec(unittest.TestCase):
         rb_params = rb["request"]["params"]
         rb_res = rb["response"]["result"]
         self.assertEqual(rb_params["expected_generation_id"], rb["build_history"][1]["generation_id"])
-        self.assertEqual(rb_params["params_schema_version"], "v1")
+        self.assertEqual(rb["request"]["params_schema_version"], 1)
+        self.assertNotIn("params_schema_version", rb_params)
+        self.assertNotIn("operation_key", rb_params)
+        op_key_re = re.compile(r"^[A-Za-z0-9._-]{22,128}$")
+        for mut_sid in (
+            "session_delete_preserves_audit_and_revocations",
+            "build_rollback_a_to_b_to_a_does_not_resurrect_access",
+        ):
+            mut_req = scenarios[mut_sid]["request"]
+            self.assertRegex(mut_req["operation_key"], op_key_re, mut_sid)
+            self.assertIs(type(mut_req["params_schema_version"]), int, mut_sid)
+            self.assertEqual(mut_req["params_schema_version"], 1, mut_sid)
+            self.assertNotIn("operation_key", mut_req["params"], mut_sid)
+            self.assertNotIn("params_schema_version", mut_req["params"], mut_sid)
+        for compat_sid in (
+            "n_minus_1_client_single_local_profile",
+            "n_minus_1_client_ambiguous_multi_profile_rejected",
+        ):
+            compat_req = scenarios[compat_sid]["request"]
+            self.assertNotIn("operation_key", compat_req, compat_sid)
+            self.assertNotIn("params_schema_version", compat_req, compat_sid)
         self.assertEqual(rb_res["active_generation_id"], rb_params["target_generation_id"])
         self.assertEqual(rb_res["active_generation_id"], rb["build_history"][-1]["generation_id"])
         self.assertGreater(rb_res["generation_epoch"], rb_params["expected_epoch"])

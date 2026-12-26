@@ -597,19 +597,19 @@
     "inbox.decide": {
       "status": "proposed_35",
       "request": {
-        "jsonrpc": "2.0",
-        "id": 43,
-        "method": "inbox.decide",
-        "params": {
-          "item_id": "inb-act-01",
-          "version": 1,
-          "decision": "approve",
-          "expected_binding": "2b531f25f78653cf61a91ba08619ddc565e0de8b48e6c775a2dacaed2fae4a7c",
-          "operation_key": "op-decide-act-01",
-          "params_schema_version": 1,
-          "sec_ui_receipt_id": "secui-rcpt-01"
-        }
-      },
+   "jsonrpc": "2.0",
+   "id": 43,
+   "method": "inbox.decide",
+   "params": {
+     "item_id": "inb-act-01",
+     "version": 1,
+     "decision": "approve",
+     "expected_binding": "2b531f25f78653cf61a91ba08619ddc565e0de8b48e6c775a2dacaed2fae4a7c",
+     "sec_ui_receipt_id": "secui-rcpt-01"
+   },
+   "operation_key": "example-s1-wire-op-decide-act-01",
+   "params_schema_version": 1
+ },
       "result": {
         "item_id": "inb-act-01",
         "version": 1,
@@ -624,11 +624,16 @@
     "inbox.ack_notice": {
       "status": "proposed_35",
       "request": {
-        "jsonrpc": "2.0",
-        "id": 44,
-        "method": "inbox.ack_notice",
-        "params": {"item_id": "inb-err-01", "version": 1, "operation_key": "op-ack-err-01", "params_schema_version": 1}
-      },
+   "jsonrpc": "2.0",
+   "id": 44,
+   "method": "inbox.ack_notice",
+   "params": {
+     "item_id": "inb-err-01",
+     "version": 1
+   },
+   "operation_key": "example-s1-wire-op-ack-err-01",
+   "params_schema_version": 1
+ },
       "result": {
         "item_id": "inb-err-01",
         "version": 1,
@@ -642,11 +647,14 @@
     "operation.get_receipt": {
       "status": "proposed_35",
       "request": {
-        "jsonrpc": "2.0",
-        "id": 21,
-        "method": "operation.get_receipt",
-        "params": {"method": "inbox.decide", "operation_key": "op-decide-act-01"}
-      }
+   "jsonrpc": "2.0",
+   "id": 21,
+   "method": "operation.get_receipt",
+   "params": {
+     "method": "inbox.decide",
+     "operation_key": "example-s1-wire-op-decide-act-01"
+   }
+ }
     }
   },
   "operation_receipt_examples": {
@@ -655,11 +663,13 @@
       "id": 21,
       "result": {
         "receipt_state": "committed",
-        "execution_state": "not_started",
         "delivery_state": "not_sent",
         "replayed": true,
-        "item_id": "inb-act-01",
-        "decision_state": "approved"
+        "result": {
+          "item_id": "inb-act-01",
+          "decision_state": "approved",
+          "execution_state": "not_started"
+        }
       }
     },
     "foreign_profile_error": {
@@ -702,10 +712,12 @@
       "result": {
         "receipt_state": "committed",
         "replayed": true,
-        "item_id": "inb-tofu-01",
-        "version": 1,
-        "decision_state": "expired",
-        "error": {"code": -32003, "message": "expired", "reason": "expired"}
+        "result": {
+          "item_id": "inb-tofu-01",
+          "version": 1,
+          "decision_state": "expired",
+          "error": {"code": -32003, "message": "expired", "reason": "expired"}
+        }
       }
     }
   },
@@ -716,6 +728,33 @@
     "pre_commit_retry_only_after_true_pre_commit": true,
     "precondition_fields_in_digest": ["fencing_epoch", "expected_epoch", "expected_pause_epoch", "view_epoch", "boot_id"],
     "transport_fields_excluded_from_digest": ["jsonrpc", "id", "connection_seq", "attempt", "operation_key"],
-    "required_capability_flag": "rpc_replay_v1"
+    "required_capability_flag": "rpc_replay_v1",
+    "minimal_issue_97_methods": ["task.create", "task.append_journal"],
+    "per_method_capability_prefix": "rpc_replay_v1:",
+    "inbox_decide_required_capabilities": ["rpc_replay_v1", "rpc_replay_v1:inbox.decide"],
+    "old_mode_inbox_decide_rejection": {
+      "advertised_capabilities": ["rpc_replay_v1"],
+      "method": "inbox.decide",
+      "client_may_send_keyed_retry": false,
+      "server_error_on_keyed_send": {"code": -32602, "message": "invalid params"},
+      "fallback_to_no_key_allowed": false,
+      "client_local_state_after_disconnect": "outcome_unknown",
+      "max_effects": 1
+    },
+    "proposed_35_inbox_decide_opt_in_example": {
+      "advertised_capabilities": ["rpc_replay_v1", "rpc_replay_v1:inbox.decide"],
+      "method": "inbox.decide",
+      "operation_key": "example-s1-wire-op-decide-act-01",
+      "disconnect_after_commit": true,
+      "reconcile_method": "operation.get_receipt",
+      "reconcile_request_id": 21,
+      "reconcile_receipt_state": "committed",
+      "reconcile_delivery_state": "not_sent",
+      "reconcile_replayed": true,
+      "reconcile_decision_state": "approved",
+      "reconcile_execution_state": "not_started",
+      "replay_allowed_after_opt_in": true,
+      "max_effects": 1
+    }
   }
 }

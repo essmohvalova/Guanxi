@@ -8,7 +8,7 @@ does NOT implement a production scheduler, live provider calls, or analytics sto
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone, tzinfo
 import hashlib
 import json
@@ -226,6 +226,14 @@ class MemoryPortStandIn:
 
     def __init__(self, data: dict[str, object]) -> None:
         self.governor_paused = False
+        self.profile_owners: dict[str, str] = {
+            "profile-alice": "owner-alice",
+            "profile-other": "owner-eve",
+        }
+        if isinstance(data.get("profile_owners"), dict):
+            self.profile_owners = {
+                str(k): str(v) for k, v in data["profile_owners"].items()
+            }
         self.profile_revisions: dict[tuple[str, str], int] = {
             ("owner-alice", "profile-alice"): 2,
             ("owner-eve", "profile-other"): 2,
@@ -257,7 +265,8 @@ class MemoryPortStandIn:
         }
         self.archived_sessions: set[tuple[str, str, str]] = set()
         self.deleted_sessions: set[tuple[str, str, str]] = set()
-        self._local_l4_put_confirmations: dict[tuple[str, str, str, str], str] = {}
+        self._local_l4_put_confirmations: dict[tuple[str, str, str, str, str, str], str] = {}
+        self.inbox_decisions: dict[str, dict[str, object]] = {}
 
         for raw in data["memories"]:  # type: ignore[index]
             rec = MemoryRecord(
@@ -313,11 +322,44 @@ class MemoryPortStandIn:
             raise StandInError(ERR_POLICY_DENIED, "unknown trusted role")
         if ch.peer_trust_scope != "owner_local_only":
             raise StandInError(ERR_POLICY_DENIED, "guest peer blocked by OwnerLocalOnly")
+        if self.profile_owners.get(ch.profile_id) != ch.owner_user_id:
+            raise StandInError(ERR_POLICY_DENIED, "profile owner binding mismatch")
 
-    @staticmethod
+    def _is_trusted_owner(self, ch: TrustedChannel) -> bool:
+        """Return True iff the trusted channel represents the profile's actual owner.
+
+        Role `human` alone never proves ownership: delegates or members carrying
+        role=`human` with a different `subject_id` (or mismatched profile owner)
+        are denied owner privileges across every operation.
+        """
+        return (
+            ch.role == "human"
+            and ch.peer_trust_scope == "owner_local_only"
+            and bool(ch.owner_user_id)
+            and bool(ch.profile_id)
+            and self.profile_owners.get(ch.profile_id or "") == ch.owner_user_id
+            and ch.subject_id == ch.owner_user_id
+        )
+
+    def _resolve_l4_put_scope(self, ch: TrustedChannel) -> tuple[str | None, int]:
+        skey = (ch.owner_user_id or "", ch.profile_id or "", ch.session_id or "")
+        if skey not in self.session_project:
+            raise StandInError(ERR_POLICY_DENIED, "unknown session for L4 confirmation")
+        if skey in self.deleted_sessions:
+            raise StandInError(ERR_NOT_FOUND, "session deleted")
+        if skey in self.archived_sessions:
+            raise StandInError(ERR_POLICY_DENIED, "archived session is read-only")
+        project_id = self.session_project[skey]
+        if project_id is not None and project_id not in ch.project_ids:
+            raise StandInError(ERR_POLICY_DENIED, "session project not authorized on channel")
+        return project_id, self._get_profile_rev(ch.owner_user_id, ch.profile_id)
+
     def _local_l4_put_binding_digest(
+        self,
         ch: TrustedChannel,
         *,
+        project_id: str | None,
+        permission_revision: int,
         memory_id: str | None,
         tier: str,
         decay_class: str,
@@ -330,6 +372,10 @@ class MemoryPortStandIn:
                 "owner_user_id": ch.owner_user_id,
                 "profile_id": ch.profile_id,
                 "subject_id": ch.subject_id,
+                "session_id": ch.session_id,
+                "project_id": project_id,
+                "project_ids": sorted(set(ch.project_ids)),
+                "permission_revision": permission_revision,
                 "memory_id": memory_id,
                 "tier": tier,
                 "decay_class": decay_class,
@@ -354,24 +400,118 @@ class MemoryPortStandIn:
     ) -> None:
         """Record a verified local L4 owner confirmation for one exact memory.put.
 
-        This models a server-side SecureUI/L4 decision fact bound to exact parameters
-        (not a client-supplied flag on `put`).
+        This models a server-side SecureUI/L4 decision fact bound to exact parameters,
+        session, project, project_ids, and permission_revision (not a client-supplied
+        flag on `put`).
         """
         self._require_trusted(ch)
-        if ch.role != "human":
-            raise StandInError(ERR_POLICY_DENIED, "L4 confirmation requires trusted human owner")
-        if ch.peer_trust_scope != "owner_local_only":
-            raise StandInError(ERR_POLICY_DENIED, "L4 confirmation requires local trusted channel")
+        if not self._is_trusted_owner(ch):
+            raise StandInError(ERR_POLICY_DENIED, "L4 confirmation requires trusted profile owner")
+        project_id, permission_revision = self._resolve_l4_put_scope(ch)
         binding = self._local_l4_put_binding_digest(
             ch,
+            project_id=project_id,
+            permission_revision=permission_revision,
             memory_id=memory_id,
             tier=tier,
             decay_class=decay_class,
             content=content,
             operation_key=operation_key,
         )
-        key = (ch.owner_user_id or "", ch.profile_id or "", ch.subject_id or "", operation_key)
+        key = (
+            ch.owner_user_id or "",
+            ch.profile_id or "",
+            ch.subject_id or "",
+            ch.session_id or "",
+            project_id or "",
+            operation_key,
+        )
         self._local_l4_put_confirmations[key] = binding
+
+    def record_verified_inbox_decision(
+        self,
+        ch: TrustedChannel,
+        *,
+        inbox_item_id: str,
+        memory_id: str,
+        proposal_version: int,
+        content_sha256: str,
+        decision: str = "approve",
+        expires_at_ms: int = 1766576400000,
+        now_ms: int = 1766490500000,
+    ) -> dict[str, object]:
+        """Record a verified local owner inbox decision (#91) for T2 confirmation.
+
+        Stand-in model only (separate from legacy v0.9.0 MockEngine and production runtime):
+        agents and non-owner humans cannot record decisions or directly confirm T2.
+        """
+        self._require_trusted(ch)
+        if not self._is_trusted_owner(ch):
+            raise StandInError(ERR_POLICY_DENIED, "only trusted profile owner may decide inbox items")
+        skey = (ch.owner_user_id or "", ch.profile_id or "", ch.session_id or "")
+        if skey in self.deleted_sessions:
+            raise StandInError(ERR_NOT_FOUND, "session deleted", receipt_state="absent")
+        if skey in self.archived_sessions:
+            raise StandInError(ERR_POLICY_DENIED, "archived session is read-only")
+        if not isinstance(inbox_item_id, str) or not inbox_item_id.strip():
+            raise StandInError(ERR_INVALID_PARAMS, "inbox_item_id must be a non-empty string")
+        if decision not in {"approve", "reject"}:
+            raise StandInError(ERR_INVALID_PARAMS, "decision must be approve or reject")
+        if (
+            isinstance(proposal_version, bool)
+            or not isinstance(proposal_version, int)
+            or proposal_version <= 0
+            or not isinstance(content_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", content_sha256)
+        ):
+            raise StandInError(ERR_IDEMPOTENCY_CONFLICT, "trusted non-empty T2 card binding required")
+        if isinstance(expires_at_ms, bool) or not isinstance(expires_at_ms, int) or now_ms >= expires_at_ms:
+            raise StandInError(ERR_POLICY_DENIED, "inbox decision expired")
+        mkey = (ch.owner_user_id or "", ch.profile_id or "", memory_id)
+        rec = self.memories.get(mkey)
+        if (
+            rec is None
+            or rec.tombstoned
+            or mkey in self.tombstones_by_id
+            or (rec.session_id is not None and (rec.owner_user_id, rec.profile_id, rec.session_id) in self.deleted_sessions)
+        ):
+            raise StandInError(ERR_NOT_FOUND, "memory not found", receipt_state="absent")
+        if rec.session_id is not None and (rec.owner_user_id, rec.profile_id, rec.session_id) in self.archived_sessions:
+            raise StandInError(ERR_POLICY_DENIED, "archived session is read-only")
+        if rec.tier != "T2_PROPOSED":
+            raise StandInError(ERR_INVALID_PARAMS, "only T2_PROPOSED entries can be confirmed")
+        prof_rev = self._get_profile_rev(ch.owner_user_id, ch.profile_id)
+        if rec.permission_revision != prof_rev:
+            raise StandInError(ERR_POLICY_DENIED, "stale permission revision")
+        if (
+            rec.inbox_item_id != inbox_item_id
+            or rec.proposal_version != proposal_version
+            or rec.content_sha256 != content_sha256
+        ):
+            raise StandInError(
+                ERR_IDEMPOTENCY_CONFLICT,
+                "proposal version, content digest, or inbox_item_id mismatch",
+            )
+        if inbox_item_id in self.inbox_decisions:
+            raise StandInError(ERR_IDEMPOTENCY_CONFLICT, "inbox decision already recorded")
+        record: dict[str, object] = {
+            "inbox_item_id": inbox_item_id,
+            "owner_user_id": ch.owner_user_id,
+            "profile_id": ch.profile_id,
+            "approver_subject_id": ch.subject_id,
+            "decided_in_session_id": ch.session_id,
+            "memory_id": memory_id,
+            "proposal_version": proposal_version,
+            "content_sha256": content_sha256,
+            "permission_revision": prof_rev,
+            "decision": decision,
+            "expires_at_ms": expires_at_ms,
+            "consumed": False,
+            "consumed_operation_key": None,
+            "source": "verified_owner_inbox_decision",
+        }
+        self.inbox_decisions[inbox_item_id] = record
+        return dict(record)
 
     def _screen_dlp_before_embed(self, text: str) -> None:
         if _contains_synthetic_secret(text):
@@ -400,7 +540,7 @@ class MemoryPortStandIn:
         return ",".join(sorted(set(ch.project_ids)))
 
     def _require_owned_session(self, ch: TrustedChannel, session_id: str) -> tuple[str, str, str]:
-        if ch.role != "human":
+        if not self._is_trusted_owner(ch):
             raise StandInError(ERR_POLICY_DENIED, "only owner manages session")
         skey = (ch.owner_user_id or "", ch.profile_id or "", session_id)
         if skey not in self.session_project or skey in self.deleted_sessions:
@@ -477,7 +617,11 @@ class MemoryPortStandIn:
         # channel's current scope. Separate owner UI/source reads live in get_source.
         if not self._allows_record_scope(ch, rec):
             return False, None
-        if ch.owner_user_id == rec.owner_user_id and ch.profile_id == rec.profile_id and ch.role == "human":
+        if (
+            ch.owner_user_id == rec.owner_user_id
+            and ch.profile_id == rec.profile_id
+            and self._is_trusted_owner(ch)
+        ):
             return True, rec.content
         sh = self._active_share(ch, rec, now_ms, require_llm_inject=True)
         if sh is not None:
@@ -485,12 +629,13 @@ class MemoryPortStandIn:
         return False, None
 
     def _visible_text_for_dedup(self, ch: TrustedChannel, rec: MemoryRecord, now_ms: int) -> str | None:
+        is_owner = self._is_trusted_owner(ch)
         ok, visible_text = self._is_visible(ch, rec, now_ms)
         if ok and visible_text is not None:
-            if ch.role != "human" or rec.session_id in {ch.session_id, None}:
+            if not is_owner or rec.session_id in {ch.session_id, None}:
                 return visible_text
         if (
-            ch.role == "human"
+            is_owner
             and ch.owner_user_id == rec.owner_user_id
             and ch.profile_id == rec.profile_id
             and rec.session_id == ch.session_id
@@ -507,17 +652,18 @@ class MemoryPortStandIn:
     def _check_replay_acl(self, ch: TrustedChannel, rec: MemoryRecord, now_ms: int) -> None:
         if rec.owner_user_id != ch.owner_user_id or rec.profile_id != ch.profile_id:
             raise StandInError(ERR_NOT_FOUND, "not found", receipt_state="absent")
+        is_owner = self._is_trusted_owner(ch)
         if (
             rec.tombstoned
             or rec.index_state == "tombstoned"
             or (rec.owner_user_id, rec.profile_id, rec.memory_id) in self.tombstones_by_id
         ):
-            msg = "memory_id is tombstoned and cannot be resurrected" if ch.role == "human" else "access denied"
+            msg = "memory_id is tombstoned and cannot be resurrected" if is_owner else "access denied"
             raise StandInError(ERR_POLICY_DENIED, msg)
         skey = (ch.owner_user_id or "", ch.profile_id or "", ch.session_id or "")
         if rec.session_id is not None and (rec.owner_user_id, rec.profile_id, rec.session_id) in self.deleted_sessions:
             raise StandInError(ERR_NOT_FOUND, "session deleted")
-        if ch.role != "human":
+        if not is_owner:
             if skey in self.deleted_sessions:
                 raise StandInError(ERR_NOT_FOUND, "session deleted")
             if skey in self.archived_sessions:
@@ -550,7 +696,7 @@ class MemoryPortStandIn:
             return False
         if rec.session_id is not None and (rec.owner_user_id, rec.profile_id, rec.session_id) in self.deleted_sessions:
             return False
-        if ch.role == "human":
+        if self._is_trusted_owner(ch):
             return True
         if (
             receipt_subject_id is not None
@@ -612,12 +758,13 @@ class MemoryPortStandIn:
             raise StandInError(ERR_POLICY_DENIED, "direct T2_CONFIRMED denied")
         if not isinstance(decay_class, str) or decay_class not in {"episodic", "semantic", "procedural", "pinned_hard"}:
             raise StandInError(ERR_INVALID_PARAMS, "unknown memory decay_class")
-        if ch.role != "human" and (tier in {"T0", "T1"} or decay_class == "pinned_hard"):
+        is_owner = self._is_trusted_owner(ch)
+        if not is_owner and (tier in {"T0", "T1"} or decay_class == "pinned_hard"):
             raise StandInError(ERR_POLICY_DENIED, "agent cannot set T0/T1/PINNED_HARD")
         effective_tier = "T2_PROPOSED" if tier == "T2_HYPOTHESIS" else tier
-        if ch.role != "human":
-            # Agents never select server memory IDs: explicit IDs are rejected before any lookup,
-            # identically for existing and unknown IDs, so existence is not an oracle.
+        if not is_owner:
+            # Agents and non-owner humans never select server memory IDs: explicit IDs are rejected
+            # before any lookup, identically for existing and unknown IDs, so existence is not an oracle.
             if memory_id is not None:
                 raise StandInError(ERR_POLICY_DENIED, "agent cannot choose memory_id")
             server_generated_id = True
@@ -626,15 +773,20 @@ class MemoryPortStandIn:
                 raise StandInError(ERR_INVALID_PARAMS, "memory_id must be a non-empty string")
             server_generated_id = False
 
-        if ch.role == "human" and (effective_tier == "T0" or decay_class == "pinned_hard"):
+        if is_owner and (effective_tier == "T0" or decay_class == "pinned_hard"):
+            project_id, permission_revision = self._resolve_l4_put_scope(ch)
             approval_key = (
                 ch.owner_user_id or "",
                 ch.profile_id or "",
                 ch.subject_id or "",
+                ch.session_id or "",
+                project_id or "",
                 operation_key,
             )
             expected_binding = self._local_l4_put_binding_digest(
                 ch,
+                project_id=project_id,
+                permission_revision=permission_revision,
                 memory_id=memory_id,
                 tier=tier,
                 decay_class=decay_class,
@@ -663,7 +815,7 @@ class MemoryPortStandIn:
             prev_mid = str(prev_res["memory_id"])
             prev_mkey = (ch.owner_user_id or "", ch.profile_id or "", prev_mid)
             if prev_mkey in self.tombstones_by_id:
-                msg = "memory_id is tombstoned and cannot be resurrected" if ch.role == "human" else "access denied"
+                msg = "memory_id is tombstoned and cannot be resurrected" if is_owner else "access denied"
                 raise StandInError(ERR_POLICY_DENIED, msg)
             prev_rec = self.memories.get(prev_mkey)
             if prev_rec is None:
@@ -681,13 +833,13 @@ class MemoryPortStandIn:
         existing = self.memories.get(mkey)
         if existing is not None:
             if existing.tombstoned:
-                msg = "memory_id is tombstoned and cannot be resurrected" if ch.role == "human" else "access denied"
+                msg = "memory_id is tombstoned and cannot be resurrected" if is_owner else "access denied"
                 raise StandInError(ERR_POLICY_DENIED, msg)
-            if ch.role != "human":
+            if not is_owner:
                 raise StandInError(ERR_POLICY_DENIED, "access denied")
             raise StandInError(ERR_INVALID_PARAMS, "memory_id already exists")
         if mkey in self.tombstones_by_id:
-            msg = "memory_id is tombstoned and cannot be resurrected" if ch.role == "human" else "access denied"
+            msg = "memory_id is tombstoned and cannot be resurrected" if is_owner else "access denied"
             raise StandInError(ERR_POLICY_DENIED, msg)
 
         # Distinct operation_key: check semantic duplicate strictly over caller-visible non-quarantined entries.
@@ -864,7 +1016,7 @@ class MemoryPortStandIn:
         if (
             ch.owner_user_id == rec.owner_user_id
             and ch.profile_id == rec.profile_id
-            and ch.role == "human"
+            and self._is_trusted_owner(ch)
         ):
             return rec.source_ref
         if not self._allows_record_scope(ch, rec):
@@ -936,8 +1088,8 @@ class MemoryPortStandIn:
             raise StandInError(ERR_NOT_FOUND, "memory not found", receipt_state="absent")
         if from_agui_event or from_compaction:
             raise StandInError(ERR_POLICY_DENIED, "foreign event or compaction cannot confirm T2")
-        if ch.role != "human":
-            raise StandInError(ERR_POLICY_DENIED, "only trusted human owner may confirm T2")
+        if not self._is_trusted_owner(ch):
+            raise StandInError(ERR_POLICY_DENIED, "only trusted profile owner may confirm T2")
         if client_confirmed_by is not None and client_confirmed_by != ch.subject_id:
             raise StandInError(ERR_POLICY_DENIED, "spoofed confirmed_by does not match channel")
         mkey = (ch.owner_user_id or "", ch.profile_id or "", memory_id)
@@ -996,6 +1148,32 @@ class MemoryPortStandIn:
             or rec.inbox_item_id != inbox_item_id
         ):
             raise StandInError(ERR_IDEMPOTENCY_CONFLICT, "proposal version, content digest, or inbox_item_id mismatch")
+        dec = self.inbox_decisions.get(inbox_item_id)
+        if dec is None:
+            raise StandInError(ERR_POLICY_DENIED, "verified owner inbox decision required for confirm_t2")
+        if (
+            dec.get("source") != "verified_owner_inbox_decision"
+            or dec.get("owner_user_id") != ch.owner_user_id
+            or dec.get("profile_id") != ch.profile_id
+            or dec.get("approver_subject_id") != ch.subject_id
+            or dec.get("decision") != "approve"
+        ):
+            raise StandInError(ERR_POLICY_DENIED, "verified owner inbox approval required for confirm_t2")
+        dec_exp = dec.get("expires_at_ms")
+        if isinstance(dec_exp, bool) or not isinstance(dec_exp, int) or now_ms >= dec_exp:
+            raise StandInError(ERR_POLICY_DENIED, "inbox decision expired")
+        if dec.get("permission_revision") != prof_rev:
+            raise StandInError(ERR_POLICY_DENIED, "stale inbox decision permission revision")
+        if (
+            dec.get("memory_id") != rec.memory_id
+            or dec.get("proposal_version") != proposal_version
+            or dec.get("content_sha256") != content_sha256
+        ):
+            raise StandInError(ERR_IDEMPOTENCY_CONFLICT, "inbox decision binding mismatch")
+        if dec.get("consumed") is True:
+            raise StandInError(ERR_IDEMPOTENCY_CONFLICT, "inbox decision already consumed")
+        dec["consumed"] = True
+        dec["consumed_operation_key"] = operation_key
         rec.tier = "T2_CONFIRMED"
         rec.confirmed_by_subject_id = ch.subject_id
         rec.data_version += 1
@@ -1265,7 +1443,7 @@ class MemoryPortStandIn:
         self._screen_dlp_before_embed(new_content)
         if self.governor_paused:
             raise StandInError(ERR_GOVERNOR_PAUSED, "PAUSE ALL active")
-        if ch.role != "human":
+        if not self._is_trusted_owner(ch):
             # No edit right: fail before lookup for existing and unknown IDs alike.
             raise StandInError(ERR_POLICY_DENIED, "edit requires trusted profile owner")
         skey = (ch.owner_user_id or "", ch.profile_id or "", ch.session_id or "")
@@ -1318,7 +1496,7 @@ class MemoryPortStandIn:
         now_ms: int = 1766490600000,
     ) -> None:
         self._require_trusted(ch)
-        if ch.role != "human" or not l4_approved:
+        if not self._is_trusted_owner(ch) or not l4_approved:
             raise StandInError(ERR_POLICY_DENIED, "L4 approval required for delete")
         mkey = (ch.owner_user_id or "", ch.profile_id or "", memory_id)
         rec = self.memories.get(mkey)
@@ -1349,7 +1527,7 @@ class MemoryPortStandIn:
         l4_approved: bool,
     ) -> dict[str, int]:
         self._require_trusted(ch)
-        if ch.role != "human" or not l4_approved:
+        if not self._is_trusted_owner(ch) or not l4_approved:
             raise StandInError(ERR_POLICY_DENIED, "L4 approval required for archive restore")
         if not re.fullmatch(r"[0-9a-f]{64}", provided_sha256):
             raise StandInError(ERR_INVALID_PARAMS, "ColdArchiveIndexEntry.sha256 must be 64 lowercase hex chars")
@@ -2537,6 +2715,28 @@ class TestMemoryAccessP0(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, ERR_IDEMPOTENCY_CONFLICT)
 
+        # Without a verified owner inbox decision, even the owner with valid inbox_item_id fails closed.
+        with self.assertRaises(StandInError) as ctx:
+            self.store.confirm_t2(
+                self.alice,
+                memory_id=rec.memory_id,
+                proposal_version=1,
+                content_sha256=rec.content_sha256,
+                inbox_item_id="inbox-t2-01",
+                operation_key="op-c-no-decision",
+                client_confirmed_by="owner-alice",
+            )
+        self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+        self.assertEqual((rec.tier, rec.data_version), ("T2_PROPOSED", 1))
+
+        self.store.record_verified_inbox_decision(
+            self.alice,
+            inbox_item_id="inbox-t2-01",
+            memory_id=rec.memory_id,
+            proposal_version=1,
+            content_sha256=rec.content_sha256,
+            decision="approve",
+        )
         confirmed = self.store.confirm_t2(
             self.alice,
             memory_id=rec.memory_id,
@@ -2624,16 +2824,6 @@ class TestMemoryAccessP0(unittest.TestCase):
                 operation_key="op-c-tomb",
             )
         self.assertEqual(ctx.exception.code, ERR_NOT_FOUND)
-        with self.assertRaises(StandInError) as ctx:
-            self.store.put(
-                self.exec_a,
-                memory_id=None,
-                tier="T2_HYPOTHESIS",
-                decay_class="episodic",
-                content="New hypothesis note",
-                operation_key="op-hyp-1",
-            )
-        self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
         with self.assertRaises(StandInError) as ctx:
             self.store.put(
                 self.exec_a,
@@ -2771,6 +2961,93 @@ class TestMemoryAccessP0(unittest.TestCase):
         self.assertEqual((t0_ack["memory_id"], t0_ack["tier"]), ("mem-l4-t0-01", "T0"))
         t0_rec = store.memories[("owner-alice", "profile-alice", "mem-l4-t0-01")]
         self.assertEqual((t0_rec.tier, t0_rec.decay_class), ("T0", "pinned_hard"))
+
+        # (2) L4 confirmation binds session_id, project_id, project_ids, and permission_revision.
+        scoped = MemoryPortStandIn(self.data)
+        alice_beta_sess = replace(alice, session_id="sess-beta-1")
+        alice_sess2 = replace(alice, session_id="sess-2")
+        alice_narrow_proj = replace(alice, project_ids=("proj-beta",))
+        alice_unknown_sess = replace(alice, session_id="sess-unknown")
+        delegate = replace(alice, subject_id="owner-alice-delegate")
+        bob_human = replace(self.bob, role="human")
+
+        def scoped_snapshot() -> tuple[object, ...]:
+            return (
+                scoped.embed_calls,
+                scoped.network_calls,
+                set(scoped.memories),
+                {k: (v[0], v[1], v[2], dict(v[3])) for k, v in scoped.receipts.items()},
+            )
+
+        for label, tier, decay, mid, op_key in (
+            ("pinned_hard", "T1", "pinned_hard", "mem-l4-scope-pin", "op-l4-scope-pin"),
+            ("T0", "T0", "semantic", "mem-l4-scope-t0", "op-l4-scope-t0"),
+        ):
+            with self.subTest(l4_scope=label):
+                scoped_params: dict[str, str] = {
+                    "memory_id": mid,
+                    "tier": tier,
+                    "decay_class": decay,
+                    "content": f"Scoped L4 approval in sess-1 for {label}",
+                    "operation_key": op_key,
+                }
+                scoped.record_local_l4_put_confirmation(alice, **scoped_params)
+                before_scope = scoped_snapshot()
+                for bad_caller in (
+                    alice_beta_sess,
+                    alice_sess2,
+                    alice_narrow_proj,
+                    alice_unknown_sess,
+                    delegate,
+                    bob_human,
+                ):
+                    with self.assertRaises(StandInError) as ctx:
+                        scoped.put(bad_caller, remote_embedder=True, **scoped_params)
+                    self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+                    self.assertEqual(scoped_snapshot(), before_scope)
+                for bad_rec_caller in (delegate, bob_human, alice_unknown_sess, alice_narrow_proj):
+                    with self.assertRaises(StandInError) as ctx:
+                        scoped.record_local_l4_put_confirmation(bad_rec_caller, **scoped_params)
+                    self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+                    self.assertEqual(scoped_snapshot(), before_scope)
+
+        # Moving sess-1 across projects (even A -> B -> A) invalidates the earlier L4 consent.
+        move_store = MemoryPortStandIn(self.data)
+        move_params: dict[str, str] = {
+            "memory_id": "mem-l4-after-aba",
+            "tier": "T0",
+            "decay_class": "pinned_hard",
+            "content": "L4 consent before A->B->A",
+            "operation_key": "op-l4-aba",
+        }
+        move_store.record_local_l4_put_confirmation(alice, **move_params)
+        move_store.move_session(alice, session_id="sess-1", target_project_id="proj-beta")
+        with self.assertRaises(StandInError) as ctx:
+            move_store.put(alice, remote_embedder=True, **move_params)
+        self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+        move_store.move_session(alice, session_id="sess-1", target_project_id="proj-alpha")
+        with self.assertRaises(StandInError) as ctx:
+            move_store.put(alice, remote_embedder=True, **move_params)
+        self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+        self.assertEqual((move_store.embed_calls, move_store.network_calls), (0, 0))
+        self.assertNotIn(("owner-alice", "profile-alice", "mem-l4-after-aba"), move_store.memories)
+
+        # Positive control: explicit L4 consent in sess-beta-1 commits only in sess-beta-1.
+        beta_params: dict[str, str] = {
+            "memory_id": "mem-l4-beta-ok",
+            "tier": "T0",
+            "decay_class": "pinned_hard",
+            "content": "Owner L4 consent recorded directly in proj-beta",
+            "operation_key": "op-l4-beta-ok",
+        }
+        scoped.record_local_l4_put_confirmation(alice_beta_sess, **beta_params)
+        with self.assertRaises(StandInError) as ctx:
+            scoped.put(alice, remote_embedder=True, **beta_params)
+        self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+        beta_ack = scoped.put(alice_beta_sess, remote_embedder=True, **beta_params)
+        self.assertEqual((beta_ack["memory_id"], beta_ack["tier"]), ("mem-l4-beta-ok", "T0"))
+        beta_rec = scoped.memories[("owner-alice", "profile-alice", "mem-l4-beta-ok")]
+        self.assertEqual((beta_rec.session_id, beta_rec.project_id), ("sess-beta-1", "proj-beta"))
 
     def test_idempotency_vs_semantic_dup_pending_index_and_l4_archive_tombstone(self) -> None:
         first = self.store.put(
@@ -3542,7 +3819,24 @@ class TestMemoryAccessP0(unittest.TestCase):
             receipts_before,
         )
 
-        # Live sess-2 owner confirmation still follows current rights and succeeds.
+        # Live sess-2 owner confirmation requires a verified owner inbox decision; deleted sess-1 cannot decide.
+        with self.assertRaises(StandInError) as ctx:
+            store.record_verified_inbox_decision(
+                alice_s1,
+                inbox_item_id="inbox-live-s2",
+                memory_id=live_t2.memory_id,
+                proposal_version=1,
+                content_sha256=live_t2.content_sha256,
+            )
+        self.assertEqual(ctx.exception.code, ERR_NOT_FOUND)
+        self.assertEqual(ctx.exception.receipt_state, "absent")
+        store.record_verified_inbox_decision(
+            alice_s2,
+            inbox_item_id="inbox-live-s2",
+            memory_id=live_t2.memory_id,
+            proposal_version=1,
+            content_sha256=live_t2.content_sha256,
+        )
         confirmed = store.confirm_t2(
             alice_s2,
             memory_id=live_t2.memory_id,
@@ -4208,6 +4502,13 @@ class TestMemoryAccessP0(unittest.TestCase):
 
         # confirm_t2 replay enforces the same creator subject binding for all roles.
         rec = self.store.memories[("owner-alice", "profile-alice", "mem-t2-hyp-01")]
+        self.store.record_verified_inbox_decision(
+            self.alice,
+            inbox_item_id="inbox-t2-01",
+            memory_id=rec.memory_id,
+            proposal_version=1,
+            content_sha256=rec.content_sha256,
+        )
         confirmed = self.store.confirm_t2(
             self.alice,
             memory_id=rec.memory_id,
@@ -4716,6 +5017,313 @@ class TestMemoryAccessP0(unittest.TestCase):
             ["mem-proj-01"],
         )
 
+    def test_trusted_owner_required_not_role_human_alone(self) -> None:
+        store = MemoryPortStandIn(self.data)
+        bob_human = replace(self.bob, role="human")
+        delegate = replace(self.alice, subject_id="owner-alice-delegate")
+        spoofed_owner = replace(self.eve, profile_id="profile-alice")
+
+        # Role="human" never escalates member-bob or owner-alice-delegate to profile owner.
+        bob_prompt = store.query_prompt(bob_human, query="")
+        bob_ids = [str(item["memory_id"]) for item in bob_prompt]
+        self.assertEqual(bob_ids, ["mem-proj-01"])
+        self.assertNotIn("mem-personal-01", bob_ids)
+        self.assertNotIn("mem-pinned-01", bob_ids)
+        self.assertEqual(
+            bob_prompt[0]["text"],
+            store.shares["share-mem-01"].sanitized_fragment,
+        )
+        self.assertEqual(store.query_prompt(delegate, query=""), [])
+
+        # Same-session bob_human without a matching share gets nothing.
+        self.assertEqual(
+            store.query_prompt(replace(bob_human, session_id="sess-1"), query=""),
+            [],
+        )
+
+        # Spoofed (owner_user_id, profile_id) mismatch fails closed at _require_trusted.
+        with self.assertRaises(StandInError) as ctx:
+            store.query_prompt(spoofed_owner, query="")
+        self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+
+        # Non-owner human cannot read owner sources for personal/pinned records.
+        for caller in (bob_human, delegate):
+            for mid in ("mem-personal-01", "mem-pinned-01"):
+                with self.assertRaises(StandInError) as ctx:
+                    store.get_source(caller, memory_id=mid)
+                self.assertEqual(ctx.exception.code, ERR_NOT_FOUND)
+                self.assertEqual(ctx.exception.receipt_state, "absent")
+        with self.assertRaises(StandInError) as ctx:
+            store.get_source(bob_human, memory_id="mem-proj-01")
+        self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+
+        # Non-owner human cannot self-confirm a fresh mem-t2-hyp-01 even with valid inbox_item_id
+        # and even AFTER the actual owner approves it in inbox.
+        rec = store.memories[("owner-alice", "profile-alice", "mem-t2-hyp-01")]
+        store.record_verified_inbox_decision(
+            self.alice,
+            inbox_item_id="inbox-t2-01",
+            memory_id=rec.memory_id,
+            proposal_version=1,
+            content_sha256=rec.content_sha256,
+            decision="approve",
+        )
+        for idx, caller in enumerate((delegate, bob_human, self.exec_a)):
+            with self.assertRaises(StandInError) as ctx:
+                store.confirm_t2(
+                    caller,
+                    memory_id=rec.memory_id,
+                    proposal_version=1,
+                    content_sha256=rec.content_sha256,
+                    inbox_item_id="inbox-t2-01",
+                    operation_key=f"op-non-owner-confirm-{idx}",
+                )
+            self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+        self.assertEqual(rec.tier, "T2_PROPOSED")
+        self.assertIsNone(rec.confirmed_by_subject_id)
+        self.assertEqual(store.inbox_decisions["inbox-t2-01"]["consumed"], False)
+
+        # Non-owner human denied owner-only mutations, inbox decisions, and session lifecycle.
+        for caller in (delegate, bob_human):
+            with self.assertRaises(StandInError) as ctx:
+                store.record_verified_inbox_decision(
+                    caller,
+                    inbox_item_id="inbox-t2-forged",
+                    memory_id=rec.memory_id,
+                    proposal_version=1,
+                    content_sha256=rec.content_sha256,
+                )
+            self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+            with self.assertRaises(StandInError) as ctx:
+                store.put(
+                    caller,
+                    memory_id="mem-deleg-t1",
+                    tier="T1",
+                    decay_class="semantic",
+                    content="Non-owner human write",
+                    operation_key=f"op-deleg-t1-{caller.subject_id}",
+                )
+            self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+            with self.assertRaises(StandInError) as ctx:
+                store.put(
+                    caller,
+                    memory_id="mem-deleg-explicit",
+                    tier="T2_HYPOTHESIS",
+                    decay_class="episodic",
+                    content="Non-owner explicit ID",
+                    operation_key=f"op-deleg-exp-{caller.subject_id}",
+                )
+            self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+            with self.assertRaises(StandInError) as ctx:
+                store.decide_update_cas(
+                    caller,
+                    memory_id="mem-proj-01",
+                    expected_data_version=1,
+                    new_content="Non-owner edit",
+                    operation_key=f"op-deleg-upd-{caller.subject_id}",
+                    l4_approved=True,
+                )
+            self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+            with self.assertRaises(StandInError) as ctx:
+                store.delete_l4(caller, memory_id="mem-proj-01", l4_approved=True)
+            self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+            snapshot = self.data["archive_snapshot"]
+            with self.assertRaises(StandInError) as ctx:
+                store.restore_archive(
+                    caller,
+                    archive=snapshot,
+                    provided_sha256=_compute_archive_sha256(snapshot),
+                    l4_approved=True,
+                )
+            self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+            with self.assertRaises(StandInError) as ctx:
+                store.archive_session(caller, session_id="sess-1")
+            self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+            with self.assertRaises(StandInError) as ctx:
+                store.move_session(caller, session_id="sess-1", target_project_id="proj-beta")
+            self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+            with self.assertRaises(StandInError) as ctx:
+                store.delete_session(caller, session_id="sess-1", now_ms=1766490600000)
+            self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+
+        # Dedup check via T2_HYPOTHESIS does not leak owner pending_index records to non-owner human.
+        pending_content = "Owner-only pending secret note for delegate dedup"
+        store.put(
+            self.alice,
+            memory_id="mem-owner-pending-secret",
+            tier="T1",
+            decay_class="semantic",
+            content=pending_content,
+            operation_key="op-owner-pending-secret",
+            index_immediately=False,
+        )
+        delegate_probe = store.put(
+            delegate,
+            memory_id=None,
+            tier="T2_HYPOTHESIS",
+            decay_class="episodic",
+            content=pending_content,
+            operation_key="op-delegate-dedup-probe",
+        )
+        self.assertFalse(delegate_probe["semantic_duplicate_candidate"])
+
+    def test_confirm_t2_requires_verified_single_use_owner_inbox_decision(self) -> None:
+        # Separation metadata documents legacy mock vs S1 stand-in vs planned production runtime.
+        sep = self.data["contract_baseline"]["model_separation"]
+        self.assertIn("MockEngine", sep["legacy_mock"])
+        self.assertIn("test_events.py", sep["s1_stand_in"])
+        self.assertIn("#35", sep["production_runtime"])
+
+        t2_contract = self.data["t2_inbox_confirmation_contract"]
+        self.assertFalse(t2_contract["direct_agent_confirmation_allowed"])
+        self.assertTrue(t2_contract["requires_verified_owner_inbox_decision"])
+        self.assertTrue(t2_contract["single_use_decision"])
+
+        def fresh_store() -> tuple[MemoryPortStandIn, MemoryRecord]:
+            s = MemoryPortStandIn(self.data)
+            r = s.memories[("owner-alice", "profile-alice", "mem-t2-hyp-01")]
+            return s, r
+
+        # 1. Missing inbox decision fails closed even for trusted owner.
+        s1, r1 = fresh_store()
+        with self.assertRaises(StandInError) as ctx:
+            s1.confirm_t2(
+                self.alice,
+                memory_id=r1.memory_id,
+                proposal_version=1,
+                content_sha256=r1.content_sha256,
+                inbox_item_id="inbox-t2-01",
+                operation_key="op-miss-dec",
+            )
+        self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+        self.assertEqual((r1.tier, r1.data_version), ("T2_PROPOSED", 1))
+        self.assertEqual(s1.receipts, {})
+
+        # 2. Rejected inbox decision fails closed.
+        s2, r2 = fresh_store()
+        s2.record_verified_inbox_decision(
+            self.alice,
+            inbox_item_id="inbox-t2-01",
+            memory_id=r2.memory_id,
+            proposal_version=1,
+            content_sha256=r2.content_sha256,
+            decision="reject",
+        )
+        with self.assertRaises(StandInError) as ctx:
+            s2.confirm_t2(
+                self.alice,
+                memory_id=r2.memory_id,
+                proposal_version=1,
+                content_sha256=r2.content_sha256,
+                inbox_item_id="inbox-t2-01",
+                operation_key="op-rej-dec",
+            )
+        self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+        self.assertEqual((r2.tier, r2.data_version), ("T2_PROPOSED", 1))
+
+        # 3. Expired inbox decision fails closed.
+        s3, r3 = fresh_store()
+        s3.record_verified_inbox_decision(
+            self.alice,
+            inbox_item_id="inbox-t2-01",
+            memory_id=r3.memory_id,
+            proposal_version=1,
+            content_sha256=r3.content_sha256,
+            decision="approve",
+            expires_at_ms=1766490600000,
+            now_ms=1766490500000,
+        )
+        with self.assertRaises(StandInError) as ctx:
+            s3.confirm_t2(
+                self.alice,
+                memory_id=r3.memory_id,
+                proposal_version=1,
+                content_sha256=r3.content_sha256,
+                inbox_item_id="inbox-t2-01",
+                operation_key="op-exp-dec",
+                now_ms=1766490600000,
+            )
+        self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+        self.assertEqual((r3.tier, r3.data_version), ("T2_PROPOSED", 1))
+
+        # 4. Stale permission_revision on inbox decision fails closed.
+        s4, r4 = fresh_store()
+        s4.record_verified_inbox_decision(
+            self.alice,
+            inbox_item_id="inbox-t2-01",
+            memory_id=r4.memory_id,
+            proposal_version=1,
+            content_sha256=r4.content_sha256,
+            decision="approve",
+        )
+        s4._bump_profile_rev("owner-alice", "profile-alice")
+        r4.permission_revision = s4._get_profile_rev("owner-alice", "profile-alice")
+        with self.assertRaises(StandInError) as ctx:
+            s4.confirm_t2(
+                self.alice,
+                memory_id=r4.memory_id,
+                proposal_version=1,
+                content_sha256=r4.content_sha256,
+                inbox_item_id="inbox-t2-01",
+                operation_key="op-stale-dec",
+            )
+        self.assertEqual(ctx.exception.code, ERR_POLICY_DENIED)
+        self.assertEqual((r4.tier, r4.data_version), ("T2_PROPOSED", 1))
+
+        # 5. Valid owner approval works once; consumed decision cannot confirm a different record.
+        s5, r5 = fresh_store()
+        s5.record_verified_inbox_decision(
+            self.alice,
+            inbox_item_id="inbox-t2-01",
+            memory_id=r5.memory_id,
+            proposal_version=1,
+            content_sha256=r5.content_sha256,
+            decision="approve",
+        )
+        ack = s5.confirm_t2(
+            self.alice,
+            memory_id=r5.memory_id,
+            proposal_version=1,
+            content_sha256=r5.content_sha256,
+            inbox_item_id="inbox-t2-01",
+            operation_key="op-valid-dec",
+        )
+        self.assertEqual((ack["tier"], ack["replayed"]), ("T2_CONFIRMED", False))
+        self.assertTrue(s5.inbox_decisions["inbox-t2-01"]["consumed"])
+        replayed = s5.confirm_t2(
+            self.alice,
+            memory_id=r5.memory_id,
+            proposal_version=1,
+            content_sha256=r5.content_sha256,
+            inbox_item_id="inbox-t2-01",
+            operation_key="op-valid-dec",
+        )
+        self.assertTrue(replayed["replayed"])
+        # Reusing the same consumed inbox_item_id on another fresh T2_PROPOSED entry conflicts (-32008).
+        other_put = s5.put(
+            self.exec_a,
+            memory_id=None,
+            tier="T2_HYPOTHESIS",
+            decay_class="episodic",
+            content="Second hypothesis reusing consumed inbox card",
+            operation_key="op-second-hyp",
+        )
+        other_rec = s5.memories[("owner-alice", "profile-alice", str(other_put["memory_id"]))]
+        other_rec.inbox_item_id = "inbox-t2-01"
+        s5.inbox_decisions["inbox-t2-01"]["memory_id"] = other_rec.memory_id
+        s5.inbox_decisions["inbox-t2-01"]["content_sha256"] = other_rec.content_sha256
+        with self.assertRaises(StandInError) as ctx:
+            s5.confirm_t2(
+                self.alice,
+                memory_id=other_rec.memory_id,
+                proposal_version=1,
+                content_sha256=other_rec.content_sha256,
+                inbox_item_id="inbox-t2-01",
+                operation_key="op-reuse-consumed",
+            )
+        self.assertEqual(ctx.exception.code, ERR_IDEMPOTENCY_CONFLICT)
+        self.assertEqual(other_rec.tier, "T2_PROPOSED")
+
 
 @dataclass
 class WakeState:
@@ -4743,6 +5351,7 @@ class WakeState:
     output_tokens_triggered: int = 0
     local_timer_checks: int = 0
     schedule_version: int = 1
+    parked_event: dict[str, object] | None = None
 
 
 class WakeEngineStandIn:
@@ -4807,12 +5416,234 @@ class WakeEngineStandIn:
             return "budget_exhausted"
         return None
 
+    @staticmethod
+    def _validate_reserved_budget(reserved_budget: object) -> int:
+        if isinstance(reserved_budget, bool) or not isinstance(reserved_budget, int) or reserved_budget < 0:
+            raise StandInError(ERR_INVALID_PARAMS, "reserved_budget must be a non-negative integer")
+        return reserved_budget
+
+    def _save_parked_event(
+        self,
+        wait: WakeState,
+        *,
+        wakeup_key: str,
+        source_id: str | None,
+        topic: str | None,
+        filter_match: bool,
+        reserved_budget: int,
+        outbox_rev: int | None,
+        event_kind: str = "answer",
+        min_reserved_budget: int = 0,
+    ) -> str:
+        req_budget = self._validate_reserved_budget(reserved_budget)
+        floor_budget = self._validate_reserved_budget(min_reserved_budget)
+        if wait.parked_event is not None:
+            saved = wait.parked_event
+            if saved["wakeup_key"] == wakeup_key:
+                if (
+                    saved["event_kind"] != event_kind
+                    or saved["source_id"] != source_id
+                    or saved["topic"] != topic
+                    or saved["filter_match"] != filter_match
+                    or saved["requested_reserved_budget"] != req_budget
+                    or saved["outbox_rev"] != outbox_rev
+                ):
+                    raise StandInError(ERR_IDEMPOTENCY_CONFLICT, "parked event payload mismatch")
+                return "parked_by_governor"
+            # Preserve the originally parked event and its held reserve until resume.
+            return "parked_by_governor"
+        held = max(wait.reserved_budget, req_budget, floor_budget)
+        wait.reserved_budget = held
+        wait.parked_by_governor = True
+        wait.pause_epoch_seen = self.pause_epoch
+        wait.parked_event = {
+            "event_kind": event_kind,
+            "wakeup_key": wakeup_key,
+            "source_id": source_id,
+            "topic": topic,
+            "filter_match": filter_match,
+            "requested_reserved_budget": req_budget,
+            "reserved_budget": held,
+            "outbox_rev": outbox_rev,
+            "pause_epoch": self.pause_epoch,
+            "fencing_epoch": self.fencing_epoch,
+        }
+        return "parked_by_governor"
+
+    def _inspect_outbox(
+        self,
+        wait: WakeState,
+        *,
+        epoch: int,
+        requested_budget: int = 0,
+        outbox_rev: int | None = None,
+        allow_confirmed_stale_epoch: bool = False,
+    ) -> tuple[dict[str, object] | None, str | None, int, int, int | None]:
+        """Validate wait/outbox fencing epoch, delivery_state, reserve, and revision."""
+        if epoch != self.fencing_epoch:
+            raise StandInError(ERR_FENCING_CONFLICT, "stale fencing epoch")
+        entry = self.outbox.get(wait.wait_id)
+        delivery_state: str | None = None
+        if entry is not None:
+            raw_state = entry.get("delivery_state")
+            if raw_state not in {"not_sent", "maybe_sent", "acked"}:
+                raise StandInError(ERR_INVALID_PARAMS, "invalid outbox delivery_state")
+            delivery_state = str(raw_state)
+        stale_epoch = wait.fencing_epoch != self.fencing_epoch or (
+            entry is not None and entry.get("attempt_epoch") != self.fencing_epoch
+        )
+        if stale_epoch and not (allow_confirmed_stale_epoch and delivery_state == "maybe_sent"):
+            raise StandInError(ERR_FENCING_CONFLICT, "stale wait or outbox fencing epoch")
+        entry_is_final_ack = self._is_final_outbox_ack(entry, delivery_state)
+        entry_reserve = (
+            self._validate_reserved_budget(entry["reserved_budget"])
+            if entry is not None and not entry_is_final_ack
+            else 0
+        )
+        entry_rev: int | None = None
+        if entry is not None and not entry_is_final_ack and "permission_revision" in entry:
+            raw_rev = entry["permission_revision"]
+            if isinstance(raw_rev, bool) or not isinstance(raw_rev, int) or raw_rev < 0:
+                raise StandInError(ERR_INVALID_PARAMS, "permission_revision must be a non-negative integer")
+            entry_rev = raw_rev
+        # Prefer any revoking revision so neither caller nor stale outbox entry can bypass revocation.
+        if outbox_rev is not None and outbox_rev != self.permission_revision:
+            eff_outbox_rev: int | None = outbox_rev
+        elif entry_rev is not None:
+            eff_outbox_rev = entry_rev
+        else:
+            eff_outbox_rev = outbox_rev
+        required_budget = max(wait.reserved_budget, entry_reserve, requested_budget)
+        return entry, delivery_state, entry_reserve, required_budget, eff_outbox_rev
+
+    @staticmethod
+    def _maybe_sent_dedup_active(entry: dict[str, object], *, now_ms: int) -> bool:
+        window_end = entry.get("dedup_window_expires_at_ms")
+        if window_end is None or isinstance(window_end, bool) or not isinstance(window_end, int):
+            return False
+        return bool(entry.get("recipient_dedup")) and now_ms < window_end
+
+    @staticmethod
+    def _is_final_outbox_ack(entry: dict[str, object] | None, delivery_state: str | None) -> bool:
+        if entry is None or delivery_state != "acked":
+            return False
+        if entry.get("ack_scope") == "final" or bool(entry.get("dispatched")):
+            return True
+        return entry.get("ack_scope") != "message" and entry.get("outcome") != "awaiting_quorum"
+
+    @staticmethod
+    def _apply_outbox_outcome(
+        entry: dict[str, object] | None,
+        wait: WakeState,
+        result: str,
+        *,
+        delivery_state: str | None = None,
+        reconciled: bool = False,
+        finalize: bool = False,
+    ) -> None:
+        if entry is None:
+            return
+        cur_state = delivery_state if delivery_state is not None else entry.get("delivery_state")
+        if result in {"woken_answered", "woken_timed_out"}:
+            if finalize or reconciled or cur_state in {"maybe_sent", "acked"}:
+                entry["delivery_state"] = "acked"
+                entry["ack_scope"] = "final"
+                entry["dispatched"] = True
+                entry["outcome"] = wait.outcome
+                if reconciled:
+                    entry["reconciled"] = True
+            return
+        if result == "awaiting_quorum":
+            if reconciled or cur_state == "maybe_sent":
+                entry["delivery_state"] = "acked"
+                entry["ack_scope"] = "message"
+                entry["outcome"] = result
+                if reconciled:
+                    entry["reconciled"] = True
+            return
+        if result in {
+            "parked_by_governor",
+            "filtered_out",
+            "duplicate_suppressed",
+            "not_expired",
+            "already_closed",
+            "already_acked",
+        }:
+            return
+        entry["outcome"] = (
+            "unknown" if (result == "held_unknown_reserve" or cur_state == "maybe_sent") else result
+        )
+
+    def _check_outbox_and_prewake(
+        self,
+        wait: WakeState,
+        *,
+        entry: dict[str, object] | None,
+        delivery_state: str | None,
+        entry_reserve: int,
+        required_budget: int,
+        req_budget: int,
+        eff_outbox_rev: int | None,
+        now_ms: int,
+        wakeup_key: str,
+        source_id: str | None,
+        topic: str | None,
+        filter_match: bool,
+        event_kind: str = "answer",
+        is_timeout_transition: bool = False,
+        allow_closed_outcome: bool = False,
+        allow_park_on_unknown_maybe_sent: bool = True,
+    ) -> str | None:
+        if (
+            entry is not None
+            and delivery_state == "maybe_sent"
+            and not (allow_park_on_unknown_maybe_sent and self.governor_paused)
+            and not self._maybe_sent_dedup_active(entry, now_ms=now_ms)
+        ):
+            # ADR-0007: never blindly retry maybe_sent; keep outcome unknown & hold reserve.
+            wait.reserved_budget = max(wait.reserved_budget, entry_reserve)
+            entry["outcome"] = "unknown"
+            if not self.governor_paused:
+                wait.parked_by_governor = False
+                wait.parked_event = None
+            return "held_unknown_reserve"
+        gate = self._prewake_gate(
+            wait,
+            now_ms=now_ms,
+            required_budget=required_budget,
+            outbox_rev=eff_outbox_rev,
+            allow_closed_outcome=allow_closed_outcome,
+            is_timeout_transition=is_timeout_transition and (self.governor_paused or delivery_state != "maybe_sent"),
+        )
+        if gate is None:
+            return None
+        if gate == "parked_by_governor":
+            return self._save_parked_event(
+                wait,
+                wakeup_key=wakeup_key,
+                source_id=source_id,
+                topic=topic,
+                filter_match=filter_match,
+                reserved_budget=req_budget,
+                min_reserved_budget=entry_reserve,
+                outbox_rev=eff_outbox_rev,
+                event_kind=event_kind,
+            )
+        wait.parked_by_governor = False
+        wait.parked_event = None
+        if entry is not None:
+            wait.reserved_budget = max(wait.reserved_budget, entry_reserve)
+            entry["outcome"] = "unknown" if delivery_state == "maybe_sent" else gate
+        return gate
+
     def unsubscribe(self, wait_id: str) -> bool:
         wait = self.waits[wait_id]
         if wait.state != "armed":
             return False
         wait.state = "cancelled"
         wait.outcome = "unsubscribed"
+        wait.parked_by_governor = False
+        wait.parked_event = None
         return True
 
     def record_outbox(
@@ -4827,6 +5658,7 @@ class WakeEngineStandIn:
     ) -> None:
         self.outbox[wait_id] = {
             "delivery_state": delivery_state,
+            "ack_scope": "final" if delivery_state == "acked" else None,
             "recipient_dedup": recipient_dedup,
             "dedup_window_expires_at_ms": dedup_window_expires_at_ms,
             "reserved_budget": reserved_budget,
@@ -4850,26 +5682,24 @@ class WakeEngineStandIn:
         filter_match: bool = True,
     ) -> str:
         eff_epoch = self.fencing_epoch if epoch is None else epoch
-        if eff_epoch != self.fencing_epoch:
-            raise StandInError(ERR_FENCING_CONFLICT, "stale fencing epoch")
-        entry = self.outbox[wait_id]
+        if wait_id not in self.outbox:
+            raise KeyError(wait_id)
         wait = self.waits[wait_id]
-        state = entry["delivery_state"]
-        stale_epoch = (
-            wait.fencing_epoch != self.fencing_epoch
-            or entry.get("attempt_epoch") != self.fencing_epoch
+        entry, state, entry_reserve, req_budget, outbox_rev = self._inspect_outbox(
+            wait,
+            epoch=eff_epoch,
+            requested_budget=0,
+            allow_confirmed_stale_epoch=recipient_confirmed,
         )
-        if stale_epoch and not (state == "maybe_sent" and recipient_confirmed):
-            raise StandInError(ERR_FENCING_CONFLICT, "stale wait or outbox fencing epoch")
-        if state == "acked":
+        assert entry is not None
+        if self._is_final_outbox_ack(entry, state):
             return "already_acked"
-        req_budget = max(wait.reserved_budget, int(entry["reserved_budget"]))
-        outbox_rev = int(entry["permission_revision"])
 
         if state == "maybe_sent":
             if recipient_confirmed:
                 # ADR-0007 / ADR-0009: late ACK closes wait without re-sending, new turn, or restoring rights.
                 entry["delivery_state"] = "acked"
+                entry["ack_scope"] = "final"
                 entry["reconciled"] = True
                 entry["recipient_confirmed"] = True
                 entry["dispatched"] = True
@@ -4882,36 +5712,53 @@ class WakeEngineStandIn:
                 wait.card_closed = True
                 entry["outcome"] = wait.outcome or "settled_after_confirmation"
                 return "reconciled_confirmed"
-            window_end = entry["dedup_window_expires_at_ms"]
-            if not entry["recipient_dedup"] or window_end is None or now_ms >= int(window_end):
-                # ADR-0007: never blindly retry maybe_sent; keep outcome unknown & hold reserve.
-                entry["outcome"] = "unknown"
-                return "held_unknown_reserve"
             if wait.state in {"completed_answered", "completed_timed_out"}:
                 if entry["dispatched"] or wait.wakeups_dispatched >= 1:
                     return "duplicate_suppressed"
-                gate = self._prewake_gate(
+                gate = self._check_outbox_and_prewake(
                     wait,
-                    now_ms=now_ms,
+                    entry=entry,
+                    delivery_state=state,
+                    entry_reserve=entry_reserve,
                     required_budget=req_budget,
-                    outbox_rev=outbox_rev,
+                    req_budget=req_budget,
+                    eff_outbox_rev=outbox_rev,
+                    now_ms=now_ms,
+                    wakeup_key=wakeup_key,
+                    source_id=source_id,
+                    topic=topic,
+                    filter_match=filter_match,
                     allow_closed_outcome=True,
+                    allow_park_on_unknown_maybe_sent=False,
                 )
                 if gate is not None:
-                    if gate != "parked_by_governor":
-                        entry["outcome"] = "unknown"
                     return gate
-                entry["delivery_state"] = "acked"
-                entry["reconciled"] = True
-                entry["dispatched"] = True
-                entry["outcome"] = wait.outcome
+                self._apply_outbox_outcome(
+                    entry,
+                    wait,
+                    "woken_answered" if wait.state == "completed_answered" else "woken_timed_out",
+                    delivery_state=state,
+                    reconciled=True,
+                )
                 wait.seen_wakeup_keys.add(wakeup_key)
                 wait.wakeups_dispatched += 1
                 return "reconciled_with_dedup"
-            gate = self._prewake_gate(wait, now_ms=now_ms, required_budget=req_budget, outbox_rev=outbox_rev)
+            gate = self._check_outbox_and_prewake(
+                wait,
+                entry=entry,
+                delivery_state=state,
+                entry_reserve=entry_reserve,
+                required_budget=req_budget,
+                req_budget=req_budget,
+                eff_outbox_rev=outbox_rev,
+                now_ms=now_ms,
+                wakeup_key=wakeup_key,
+                source_id=source_id,
+                topic=topic,
+                filter_match=filter_match,
+                allow_park_on_unknown_maybe_sent=False,
+            )
             if gate is not None:
-                if gate != "parked_by_governor":
-                    entry["outcome"] = "unknown"
                 return gate
             res = self.deliver_answer(
                 wait_id,
@@ -4924,33 +5771,31 @@ class WakeEngineStandIn:
                 reserved_budget=req_budget,
                 outbox_rev=outbox_rev,
             )
+            self._apply_outbox_outcome(entry, wait, res, delivery_state=state, reconciled=True)
             if res == "woken_answered":
-                entry["delivery_state"] = "acked"
-                entry["reconciled"] = True
-                entry["dispatched"] = True
-                entry["outcome"] = wait.outcome
                 return "reconciled_with_dedup"
-            if res == "awaiting_quorum":
-                entry["delivery_state"] = "acked"
-                entry["reconciled"] = True
-                entry["outcome"] = res
-                return res
-            if res != "parked_by_governor":
-                entry["outcome"] = res
             return res
 
-        # delivery_state == "not_sent": handle both post-commit crash (already closed outcome) and armed wait.
+        # delivery_state == "not_sent" or intermediate quorum message ACK:
+        # handle both post-commit crash (already closed outcome) and armed wait.
         if wait.state in {"completed_answered", "completed_timed_out"}:
-            gate = self._prewake_gate(
+            gate = self._check_outbox_and_prewake(
                 wait,
-                now_ms=now_ms,
+                entry=entry,
+                delivery_state=state,
+                entry_reserve=entry_reserve,
                 required_budget=req_budget,
-                outbox_rev=outbox_rev,
+                req_budget=req_budget,
+                eff_outbox_rev=outbox_rev,
+                now_ms=now_ms,
+                wakeup_key=wakeup_key,
+                source_id=source_id,
+                topic=topic,
+                filter_match=filter_match,
                 allow_closed_outcome=True,
+                allow_park_on_unknown_maybe_sent=False,
             )
             if gate is not None:
-                if gate != "parked_by_governor":
-                    entry["outcome"] = gate
                 return gate
             if wait.wakeups_dispatched > 1:
                 return "duplicate_suppressed"
@@ -4958,17 +5803,25 @@ class WakeEngineStandIn:
                 # deliver_answer/trigger_timeout already committed the single wakeup; the crash
                 # happened before the outbox marker. Reconcile to ack without a second wakeup.
                 wait.seen_wakeup_keys.add(wakeup_key)
-                entry["dispatched"] = True
-                entry["delivery_state"] = "acked"
-                entry["outcome"] = wait.outcome
+                self._apply_outbox_outcome(
+                    entry,
+                    wait,
+                    "woken_answered" if wait.state == "completed_answered" else "woken_timed_out",
+                    delivery_state=state,
+                    finalize=True,
+                )
                 return "recovered_answered" if wait.state == "completed_answered" else "recovered_timed_out"
             if entry["dispatched"]:
                 return "duplicate_suppressed"
             wait.seen_wakeup_keys.add(wakeup_key)
             wait.wakeups_dispatched += 1
-            entry["dispatched"] = True
-            entry["delivery_state"] = "acked"
-            entry["outcome"] = wait.outcome
+            self._apply_outbox_outcome(
+                entry,
+                wait,
+                "woken_answered" if wait.state == "completed_answered" else "woken_timed_out",
+                delivery_state=state,
+                finalize=True,
+            )
             return "recovered_answered" if wait.state == "completed_answered" else "recovered_timed_out"
 
         if wait.state == "armed":
@@ -4983,12 +5836,13 @@ class WakeEngineStandIn:
                 reserved_budget=req_budget,
                 outbox_rev=outbox_rev,
             )
-            if res in {"woken_answered", "woken_timed_out"}:
-                entry["dispatched"] = True
-                entry["delivery_state"] = "acked"
-                entry["outcome"] = wait.outcome
-            elif res != "parked_by_governor":
-                entry["outcome"] = res
+            self._apply_outbox_outcome(
+                entry,
+                wait,
+                res,
+                delivery_state=state,
+                finalize=res in {"woken_answered", "woken_timed_out"},
+            )
             return res
 
         entry["outcome"] = "already_closed"
@@ -5138,19 +5992,21 @@ class WakeEngineStandIn:
         reserved_budget: int = 0,
         outbox_rev: int | None = None,
     ) -> str:
+        req_budget = self._validate_reserved_budget(reserved_budget)
         wait = self.waits[wait_id]
-        if epoch != self.fencing_epoch:
-            raise StandInError(ERR_FENCING_CONFLICT, "stale fencing epoch")
-        entry = self.outbox.get(wait_id)
-        if wait.fencing_epoch != self.fencing_epoch or (
-            entry is not None and entry.get("attempt_epoch") != self.fencing_epoch
-        ):
-            raise StandInError(ERR_FENCING_CONFLICT, "stale wait or outbox fencing epoch")
+        entry, delivery_state, entry_reserve, required_budget, eff_outbox_rev = self._inspect_outbox(
+            wait,
+            epoch=epoch,
+            requested_budget=req_budget,
+            outbox_rev=outbox_rev,
+        )
         if wakeup_key in wait.seen_wakeup_keys:
             return "duplicate_suppressed"
         if wait.state != "armed":
             # Never reopen a closed #91 card or wake a second turn.
             return "already_closed"
+        if self._is_final_outbox_ack(entry, delivery_state):
+            return "already_acked"
         if wait.topic is not None and topic != wait.topic:
             return "filtered_out"
         if not filter_match:
@@ -5159,32 +6015,68 @@ class WakeEngineStandIn:
             return "filtered_out"
         if wait.schedule_version != self.current_schedule_version:
             wait.state = "cancelled"
+            wait.parked_by_governor = False
+            wait.parked_event = None
+            if entry is not None:
+                wait.reserved_budget = max(wait.reserved_budget, entry_reserve)
+                entry["outcome"] = "unknown" if delivery_state == "maybe_sent" else "stale_schedule_version"
             return "stale_schedule_version"
         if now_ms >= wait.expires_at_ms:
             return self.trigger_timeout(
                 wait_id,
                 now_ms=now_ms,
-                reserved_budget=reserved_budget,
+                epoch=epoch,
+                reserved_budget=req_budget,
                 outbox_rev=outbox_rev,
+                wakeup_key=wakeup_key,
+                source_id=source_id,
+                topic=topic,
+                filter_match=filter_match,
+                event_kind="answer",
             )
-        gate = self._prewake_gate(
+        gate = self._check_outbox_and_prewake(
             wait,
+            entry=entry,
+            delivery_state=delivery_state,
+            entry_reserve=entry_reserve,
+            required_budget=required_budget,
+            req_budget=req_budget,
+            eff_outbox_rev=eff_outbox_rev,
             now_ms=now_ms,
-            required_budget=max(wait.reserved_budget, reserved_budget),
-            outbox_rev=outbox_rev,
+            wakeup_key=wakeup_key,
+            source_id=source_id,
+            topic=topic,
+            filter_match=filter_match,
+            event_kind="answer",
         )
         if gate is not None:
             return gate
-        wait.reserved_budget = max(wait.reserved_budget, reserved_budget)
+        wait.reserved_budget = required_budget
+        wait.parked_by_governor = False
+        wait.parked_event = None
         wait.seen_wakeup_keys.add(wakeup_key)
         if wait.expected_sources:
             wait.received_sources.add(str(source_id))
             if len(wait.received_sources) < len(set(wait.expected_sources)):
+                self._apply_outbox_outcome(
+                    entry,
+                    wait,
+                    "awaiting_quorum",
+                    delivery_state=delivery_state,
+                    reconciled=(delivery_state == "maybe_sent"),
+                )
                 return "awaiting_quorum"
         wait.state = "completed_answered"
         wait.outcome = "answered"
         wait.wakeups_dispatched += 1
         wait.card_closed = True
+        self._apply_outbox_outcome(
+            entry,
+            wait,
+            "woken_answered",
+            delivery_state=delivery_state,
+            reconciled=(delivery_state == "maybe_sent"),
+        )
         return "woken_answered"
 
     def trigger_timeout(
@@ -5195,33 +6087,57 @@ class WakeEngineStandIn:
         epoch: int | None = None,
         reserved_budget: int = 0,
         outbox_rev: int | None = None,
+        wakeup_key: str | None = None,
+        source_id: str | None = None,
+        topic: str | None = None,
+        filter_match: bool = True,
+        event_kind: str = "timeout",
     ) -> str:
+        req_budget = self._validate_reserved_budget(reserved_budget)
+        if event_kind not in {"answer", "timeout"}:
+            raise StandInError(ERR_INVALID_PARAMS, "invalid event_kind")
         wait = self.waits[wait_id]
         eff_epoch = self.fencing_epoch if epoch is None else epoch
-        if eff_epoch != self.fencing_epoch:
-            raise StandInError(ERR_FENCING_CONFLICT, "stale fencing epoch")
-        entry = self.outbox.get(wait_id)
-        if wait.fencing_epoch != self.fencing_epoch or (
-            entry is not None and entry.get("attempt_epoch") != self.fencing_epoch
-        ):
-            raise StandInError(ERR_FENCING_CONFLICT, "stale wait or outbox fencing epoch")
+        entry, delivery_state, entry_reserve, required_budget, eff_outbox_rev = self._inspect_outbox(
+            wait,
+            epoch=eff_epoch,
+            requested_budget=req_budget,
+            outbox_rev=outbox_rev,
+        )
         if wait.state != "armed":
             return "already_closed"
+        if self._is_final_outbox_ack(entry, delivery_state):
+            return "already_acked"
         if now_ms < wait.expires_at_ms:
             return "not_expired"
-        gate = self._prewake_gate(
+        eff_key = f"timeout:{wait_id}" if wakeup_key is None else wakeup_key
+        gate = self._check_outbox_and_prewake(
             wait,
+            entry=entry,
+            delivery_state=delivery_state,
+            entry_reserve=entry_reserve,
+            required_budget=required_budget,
+            req_budget=req_budget,
+            eff_outbox_rev=eff_outbox_rev,
             now_ms=now_ms,
-            required_budget=max(wait.reserved_budget, reserved_budget),
-            outbox_rev=outbox_rev,
+            wakeup_key=eff_key,
+            source_id=source_id,
+            topic=topic,
+            filter_match=filter_match,
+            event_kind=event_kind,
             is_timeout_transition=True,
         )
         if gate is not None:
             return gate
+        wait.reserved_budget = required_budget
+        wait.parked_by_governor = False
+        wait.parked_event = None
+        wait.seen_wakeup_keys.add(eff_key)
         wait.state = "completed_timed_out"
         wait.outcome = "timed_out"
         wait.wakeups_dispatched += 1
         wait.card_closed = True
+        self._apply_outbox_outcome(entry, wait, "woken_timed_out", delivery_state=delivery_state)
         return "woken_timed_out"
 
     def resume_parked(
@@ -5231,34 +6147,123 @@ class WakeEngineStandIn:
         expected_pause_epoch: int,
         now_ms: int,
         wakeup_key: str,
-        source_id: str | None = None,
-        topic: str | None = None,
-        filter_match: bool = True,
+        source_id: object = _UNSET,
+        topic: object = _UNSET,
+        filter_match: object = _UNSET,
     ) -> str:
         if expected_pause_epoch != self.pause_epoch:
             raise StandInError(ERR_FENCING_CONFLICT, "pause_epoch mismatch")
-        self.governor_paused = False
         wait = self.waits[wait_id]
-        wait.parked_by_governor = False
+        saved = wait.parked_event
+        if saved is None:
+            if wakeup_key in wait.seen_wakeup_keys:
+                return "duplicate_suppressed"
+            if wait.state != "armed":
+                return "already_closed"
+            return "no_parked_event"
         entry = self.outbox.get(wait_id)
-        if entry is not None and entry["delivery_state"] in {"not_sent", "maybe_sent"}:
+        active_outbox = entry is not None and not self._is_final_outbox_ack(
+            entry,
+            entry.get("delivery_state"),  # type: ignore[arg-type]
+        )
+        if (
+            saved["pause_epoch"] != self.pause_epoch
+            or saved["fencing_epoch"] != self.fencing_epoch
+            or wait.fencing_epoch != self.fencing_epoch
+            or (active_outbox and entry.get("attempt_epoch") != self.fencing_epoch)  # type: ignore[union-attr]
+        ):
+            raise StandInError(ERR_FENCING_CONFLICT, "stale parked event epoch")
+        if saved["wakeup_key"] != wakeup_key:
+            raise StandInError(ERR_IDEMPOTENCY_CONFLICT, "parked event wakeup_key mismatch")
+        if source_id is not _UNSET and source_id != saved["source_id"]:
+            raise StandInError(ERR_IDEMPOTENCY_CONFLICT, "parked event source_id mismatch")
+        if topic is not _UNSET and topic != saved["topic"]:
+            raise StandInError(ERR_IDEMPOTENCY_CONFLICT, "parked event topic mismatch")
+        if filter_match is not _UNSET and filter_match != saved["filter_match"]:
+            raise StandInError(ERR_IDEMPOTENCY_CONFLICT, "parked event filter_match mismatch")
+
+        outbox_budget = 0
+        saved_outbox_rev = saved["outbox_rev"]  # type: ignore[assignment]
+        eff_entry_rev: int | None = saved_outbox_rev  # type: ignore[assignment]
+        if active_outbox:
+            _, _, outbox_budget, _, eff_entry_rev = self._inspect_outbox(
+                wait,
+                epoch=self.fencing_epoch,
+                requested_budget=0,
+                outbox_rev=saved_outbox_rev,  # type: ignore[arg-type]
+            )
+        wait.parked_event = None
+        wait.parked_by_governor = False
+        self.governor_paused = False
+        saved_event_kind = str(saved["event_kind"])
+        saved_reserved_budget = int(saved["reserved_budget"])  # type: ignore[arg-type]
+        wait.reserved_budget = max(wait.reserved_budget, saved_reserved_budget)
+        saved_source_id = saved["source_id"]  # type: ignore[assignment]
+        saved_topic = saved["topic"]  # type: ignore[assignment]
+        saved_filter_match = bool(saved["filter_match"])
+
+        timeout_with_open_outbox = (
+            active_outbox
+            and saved_event_kind == "timeout"
+            and entry["delivery_state"] != "maybe_sent"  # type: ignore[index]
+            and wait.state == "armed"
+        )
+        if active_outbox and not timeout_with_open_outbox:
+            if saved_outbox_rev is not None and int(saved_outbox_rev) != self.permission_revision:
+                if wait.state == "armed":
+                    wait.state = "cancelled"
+                entry["outcome"] = "revoked"  # type: ignore[index]
+                return "revoked"
             return self.recover_outbox(
                 wait_id,
                 now_ms=now_ms,
-                wakeup_key=wakeup_key,
+                wakeup_key=str(saved["wakeup_key"]),
                 epoch=self.fencing_epoch,
-                source_id=source_id,
-                topic=topic,
-                filter_match=filter_match,
+                source_id=saved_source_id,  # type: ignore[arg-type]
+                topic=saved_topic,  # type: ignore[arg-type]
+                filter_match=saved_filter_match,
             )
+        if saved_event_kind == "timeout":
+            eff_outbox_rev = saved_outbox_rev
+            eff_budget = saved_reserved_budget
+            if timeout_with_open_outbox:
+                if eff_entry_rev is not None and eff_entry_rev != self.permission_revision:
+                    wait.state = "cancelled"
+                    entry["outcome"] = "revoked"  # type: ignore[index]
+                    return "revoked"
+                eff_outbox_rev = eff_entry_rev
+                eff_budget = max(saved_reserved_budget, outbox_budget)
+            res = self.trigger_timeout(
+                wait_id,
+                now_ms=now_ms,
+                epoch=self.fencing_epoch,
+                reserved_budget=eff_budget,
+                outbox_rev=eff_outbox_rev,  # type: ignore[arg-type]
+                wakeup_key=str(saved["wakeup_key"]),
+                source_id=saved_source_id,  # type: ignore[arg-type]
+                topic=saved_topic,  # type: ignore[arg-type]
+                filter_match=saved_filter_match,
+                event_kind="timeout",
+            )
+            if timeout_with_open_outbox:
+                self._apply_outbox_outcome(
+                    entry,  # type: ignore[arg-type]
+                    wait,
+                    res,
+                    delivery_state=entry["delivery_state"],  # type: ignore[arg-type,index]
+                    finalize=(res == "woken_timed_out"),
+                )
+            return res
         return self.deliver_answer(
             wait_id,
-            wakeup_key=wakeup_key,
+            wakeup_key=str(saved["wakeup_key"]),
             epoch=self.fencing_epoch,
             now_ms=now_ms,
-            source_id=source_id,
-            topic=topic,
-            filter_match=filter_match,
+            source_id=saved_source_id,  # type: ignore[arg-type]
+            topic=saved_topic,  # type: ignore[arg-type]
+            filter_match=saved_filter_match,
+            reserved_budget=saved_reserved_budget,
+            outbox_rev=saved_outbox_rev,  # type: ignore[arg-type]
         )
 
 
@@ -6061,10 +7066,59 @@ class TestWakeSubscriptionsP1(unittest.TestCase):
         self.assertEqual(em.recover_outbox("wm-filt", now_ms=200, wakeup_key="wk-f4", topic="reviews.completed", source_id="review-1"), "awaiting_quorum")
         self.assertEqual(wm_filt.state, "armed")
         self.assertEqual(wm_filt.wakeups_dispatched, 0)
-        em.record_outbox("wm-filt", delivery_state="maybe_sent", recipient_dedup=True, dedup_window_expires_at_ms=5000)
-        self.assertEqual(em.recover_outbox("wm-filt", now_ms=201, wakeup_key="wk-f5", topic="reviews.completed", source_id="review-2"), "reconciled_with_dedup")
-        self.assertEqual(wm_filt.state, "completed_answered")
+        self.assertEqual(em.outbox["wm-filt"]["delivery_state"], "acked")
+        self.assertEqual(em.outbox["wm-filt"]["ack_scope"], "message")
+        self.assertFalse(em.outbox["wm-filt"]["dispatched"])
+        self.assertEqual(em.outbox["wm-filt"]["outcome"], "awaiting_quorum")
+        self.assertEqual(em.deliver_answer("wm-filt", wakeup_key="wk-f4", epoch=1, now_ms=201, topic="reviews.completed", source_id="review-1"), "duplicate_suppressed")
+        self.assertEqual(em.recover_outbox("wm-filt", now_ms=201, wakeup_key="wk-f4", topic="reviews.completed", source_id="review-1"), "duplicate_suppressed")
+        self.assertEqual(em.outbox["wm-filt"]["outcome"], "awaiting_quorum")
+        self.assertEqual(em.outbox["wm-filt"]["ack_scope"], "message")
+        em.tick_sleep("wm-filt", now_ms=wm_filt.expires_at_ms)
+        self.assertEqual(wm_filt.state, "completed_timed_out")
+        self.assertEqual(wm_filt.outcome, "timed_out")
         self.assertEqual(wm_filt.wakeups_dispatched, 1)
+        self.assertEqual(em.outbox["wm-filt"]["delivery_state"], "acked")
+        self.assertEqual(em.outbox["wm-filt"]["ack_scope"], "final")
+        self.assertTrue(em.outbox["wm-filt"]["dispatched"])
+        self.assertEqual(em.outbox["wm-filt"]["outcome"], "timed_out")
+        self.assertEqual(em.deliver_answer("wm-filt", wakeup_key="wk-f5", epoch=1, now_ms=wm_filt.expires_at_ms + 1, topic="reviews.completed", source_id="review-2"), "already_closed")
+        self.assertEqual(em.recover_outbox("wm-filt", now_ms=wm_filt.expires_at_ms + 1, wakeup_key="wk-f5", topic="reviews.completed", source_id="review-2"), "already_acked")
+        self.assertFalse(em.run_llm_turn("wm-filt", input_tokens=10, output_tokens=5, now_ms=wm_filt.expires_at_ms + 1))
+
+        # Second quorum answer succeeds without overwriting outbox (both direct deliver_answer and recover_outbox).
+        for q_id, via_recover in (("wm-filt-direct", False), ("wm-filt-recover", True)):
+            with self.subTest(quorum_second_answer_via_recover=via_recover):
+                wq = WakeState(
+                    wait_id=q_id,
+                    cursor_floor=0,
+                    permission_revision=2,
+                    expires_at_ms=5000,
+                    fencing_epoch=1,
+                    topic="reviews.completed",
+                    expected_sources=("review-1", "review-2"),
+                )
+                em.register_wait_and_check_existing(wq)
+                em.record_outbox(q_id, delivery_state="maybe_sent", recipient_dedup=True, dedup_window_expires_at_ms=5000)
+                self.assertEqual(em.recover_outbox(q_id, now_ms=200, wakeup_key=f"{q_id}-1", topic="reviews.completed", source_id="review-1"), "awaiting_quorum")
+                self.assertEqual(em.outbox[q_id]["ack_scope"], "message")
+                self.assertEqual(em.recover_outbox(q_id, now_ms=200, wakeup_key=f"{q_id}-bad", topic="other", source_id="review-2"), "filtered_out")
+                self.assertEqual(em.outbox[q_id]["outcome"], "awaiting_quorum")
+                res_q2 = (
+                    em.recover_outbox(q_id, now_ms=201, wakeup_key=f"{q_id}-2", topic="reviews.completed", source_id="review-2")
+                    if via_recover
+                    else em.deliver_answer(q_id, wakeup_key=f"{q_id}-2", epoch=1, now_ms=201, topic="reviews.completed", source_id="review-2")
+                )
+                self.assertEqual(res_q2, "woken_answered")
+                self.assertEqual(wq.state, "completed_answered")
+                self.assertEqual(wq.wakeups_dispatched, 1)
+                self.assertEqual(em.outbox[q_id]["delivery_state"], "acked")
+                self.assertEqual(em.outbox[q_id]["ack_scope"], "final")
+                self.assertTrue(em.outbox[q_id]["dispatched"])
+                self.assertEqual(em.outbox[q_id]["outcome"], "answered")
+                self.assertEqual(em.recover_outbox(q_id, now_ms=202, wakeup_key=f"{q_id}-2", topic="reviews.completed", source_id="review-2"), "already_acked")
+                self.assertTrue(em.run_llm_turn(q_id, input_tokens=10, output_tokens=5, now_ms=203))
+                self.assertFalse(em.run_llm_turn(q_id, input_tokens=10, output_tokens=5, now_ms=204))
 
         # resume_parked recovers a parked post-CAS closed not_sent wait instead of returning already_closed.
         ep = WakeEngineStandIn(governor_paused=True, pause_epoch=12)
@@ -7086,6 +8140,507 @@ class TestWakeSubscriptionsP1(unittest.TestCase):
             _rollup_task_usage([wire_true_rollup], parent_id)["parent_direct_input"],
             rollup["expected_parent_direct_input"],
         )
+
+    def test_governor_park_retains_reserved_budget_and_restores_only_saved_event(self) -> None:
+        contract = self.data["governor_park_recovery_contract"]
+        self.assertTrue(contract["retains_reserved_budget_while_parked"])
+        self.assertTrue(contract["restores_only_saved_parked_event"])
+        self.assertTrue(contract["rejects_missing_parked_event"])
+        self.assertTrue(contract["rejects_wakeup_key_or_payload_mismatch"])
+        self.assertTrue(contract["rejects_pause_epoch_mismatch"])
+        self.assertTrue(contract["suppresses_duplicate_after_resume"])
+        self.assertEqual(contract["invalid_reserved_budget_error"], ERR_INVALID_PARAMS)
+
+        # (3) Exact repro: governor_paused=True, pause_epoch=7, deliver_answer(reserved_budget=100)
+        # must retain reserved_budget=100 while parked and fail resume when budget drops to 50.
+        eng = WakeEngineStandIn(governor_paused=True, pause_epoch=7)
+        wait = WakeState(
+            wait_id="w-park-res",
+            cursor_floor=0,
+            permission_revision=2,
+            expires_at_ms=5000,
+            fencing_epoch=1,
+        )
+        eng.register_wait_and_check_existing(wait)
+
+        # Invalid reserved_budget fails closed without parking or mutating state on both entry points.
+        for bad_reserve in (-1, True, 1.5):
+            for entry_name, fn in (
+                (
+                    "deliver_answer",
+                    lambda r=bad_reserve: eng.deliver_answer(
+                        "w-park-res",
+                        wakeup_key="wk-bad-res",
+                        epoch=1,
+                        now_ms=250,
+                        reserved_budget=r,  # type: ignore[arg-type]
+                    ),
+                ),
+                (
+                    "trigger_timeout",
+                    lambda r=bad_reserve: eng.trigger_timeout(
+                        "w-park-res",
+                        now_ms=5500,
+                        reserved_budget=r,  # type: ignore[arg-type]
+                    ),
+                ),
+            ):
+                with self.subTest(entry=entry_name, bad_reserve=bad_reserve):
+                    with self.assertRaises(StandInError) as ctx:
+                        fn()
+                    self.assertEqual(ctx.exception.code, ERR_INVALID_PARAMS)
+        self.assertFalse(wait.parked_by_governor)
+        self.assertIsNone(wait.parked_event)
+        self.assertEqual(wait.reserved_budget, 0)
+
+        # Parameterized park/repeat/reserve-preservation checks across active filtered deliver_answer,
+        # expired deliver_answer (delegates to trigger_timeout with event_kind="answer"), direct
+        # trigger_timeout (with/without explicit wakeup_key and outbox), and recover_outbox(not_sent)
+        # on expired armed and post-CAS closed waits.
+        for (
+            case_name,
+            init_state,
+            expires_at_ms,
+            park_now_ms,
+            entry_kind,
+            explicit_key,
+            expected_key,
+            expected_kind,
+            use_outbox,
+            with_filter,
+            expected_resume,
+        ) in (
+            ("deliver_active_filtered", "armed", 5000, 300, "deliver", True, "wk-park-case", "answer", False, True, "woken_answered"),
+            ("deliver_expired", "armed", 500, 600, "deliver", True, "wk-park-case", "answer", False, False, "woken_timed_out"),
+            ("timeout_expired_filtered", "armed", 500, 600, "timeout", False, "timeout:w-park-case", "timeout", False, True, "woken_timed_out"),
+            ("timeout_explicit_key_outbox_filtered", "armed", 500, 600, "timeout", True, "wk-to-exp", "timeout", True, True, "woken_timed_out"),
+            ("outbox_not_sent_expired", "armed", 500, 600, "outbox", True, "wk-park-case", "answer", True, False, "woken_timed_out"),
+            ("outbox_not_sent_closed", "completed_answered", 5000, 200, "outbox", True, "wk-ob-closed", "answer", True, False, "recovered_answered"),
+        ):
+            for resume_budget, want_budget_fail in ((50, True), (100, False)):
+                with self.subTest(case=case_name, resume_budget=resume_budget):
+                    ep = WakeEngineStandIn(governor_paused=True, pause_epoch=7)
+                    wp = WakeState(
+                        wait_id="w-park-case",
+                        cursor_floor=0,
+                        permission_revision=2,
+                        expires_at_ms=expires_at_ms,
+                        fencing_epoch=1,
+                        state=init_state,
+                        outcome="answered" if init_state == "completed_answered" else None,
+                        card_closed=init_state != "armed",
+                        topic="reviews.completed" if with_filter else None,
+                        expected_sources=("review-1",) if with_filter else (),
+                    )
+                    ep.register_wait_and_check_existing(wp)
+                    if use_outbox:
+                        ep.record_outbox(wp.wait_id, delivery_state="not_sent", reserved_budget=100)
+                    src = "review-1" if (with_filter and entry_kind == "deliver") else None
+                    top = "reviews.completed" if (with_filter and entry_kind == "deliver") else None
+
+                    def invoke(
+                        e: WakeEngineStandIn = ep,
+                        *,
+                        key: str,
+                        now_ms: int,
+                        reserve: int,
+                        mode: str = entry_kind,
+                        pass_key: bool = explicit_key,
+                        s: str | None = src,
+                        t: str | None = top,
+                    ) -> str:
+                        if mode == "timeout":
+                            kw = {"wakeup_key": key} if pass_key else {}
+                            return e.trigger_timeout("w-park-case", now_ms=now_ms, reserved_budget=reserve, **kw)  # type: ignore[arg-type]
+                        if mode == "outbox":
+                            return e.recover_outbox("w-park-case", now_ms=now_ms, wakeup_key=key)
+                        return e.deliver_answer(
+                            "w-park-case",
+                            wakeup_key=key,
+                            epoch=1,
+                            now_ms=now_ms,
+                            source_id=s,
+                            topic=t,
+                            reserved_budget=reserve,
+                        )
+
+                    self.assertEqual(invoke(key=expected_key, now_ms=park_now_ms, reserve=100), "parked_by_governor")
+                    self.assertEqual(wp.reserved_budget, 100)
+                    self.assertTrue(wp.parked_by_governor)
+                    self.assertIsNotNone(wp.parked_event)
+                    self.assertEqual(wp.parked_event["wakeup_key"], expected_key)  # type: ignore[index]
+                    self.assertEqual(wp.parked_event["event_kind"], expected_kind)  # type: ignore[index]
+                    self.assertEqual(wp.parked_event["reserved_budget"], 100)  # type: ignore[index]
+
+                    # Idempotent repeat with identical payload stays parked and preserves reserve.
+                    self.assertEqual(invoke(key=expected_key, now_ms=park_now_ms + 10, reserve=100), "parked_by_governor")
+                    if entry_kind == "timeout":
+                        self.assertEqual(
+                            ep.trigger_timeout("w-park-case", now_ms=park_now_ms + 15, reserved_budget=100, wakeup_key=expected_key),
+                            "parked_by_governor",
+                        )
+                    self.assertEqual(wp.reserved_budget, 100)
+
+                    # Same wakeup_key with changed reserve conflicts (-32008) without clearing pause/reserve.
+                    if entry_kind != "outbox":
+                        for bad_rep_reserve in (0, 200):
+                            with self.assertRaises(StandInError) as ctx:
+                                invoke(key=expected_key, now_ms=park_now_ms + 20, reserve=bad_rep_reserve)
+                            self.assertEqual(ctx.exception.code, ERR_IDEMPOTENCY_CONFLICT)
+                            self.assertTrue(ep.governor_paused)
+                            self.assertEqual(wp.reserved_budget, 100)
+
+                    # Different wakeup_key does not overwrite saved event or held reserve.
+                    self.assertEqual(
+                        ep.deliver_answer(
+                            "w-park-case",
+                            wakeup_key="wk-other",
+                            epoch=1,
+                            now_ms=park_now_ms + 30,
+                            reserved_budget=10,
+                            source_id="review-1" if with_filter else None,
+                            topic="reviews.completed" if with_filter else None,
+                        ),
+                        "parked_by_governor" if init_state == "armed" else "already_closed",
+                    )
+                    self.assertEqual(wp.parked_event["wakeup_key"], expected_key)  # type: ignore[index]
+                    self.assertEqual(wp.reserved_budget, 100)
+
+                    # Cross-kind replay with the same wakeup_key conflicts without mutating state.
+                    if entry_kind != "outbox" and park_now_ms >= expires_at_ms:
+                        with self.assertRaises(StandInError) as ctx:
+                            if expected_kind == "answer":
+                                ep.trigger_timeout("w-park-case", now_ms=park_now_ms + 35, reserved_budget=100, wakeup_key=expected_key)
+                            else:
+                                ep.deliver_answer(
+                                    "w-park-case",
+                                    wakeup_key=expected_key,
+                                    epoch=1,
+                                    now_ms=park_now_ms + 35,
+                                    reserved_budget=100,
+                                    source_id="review-1" if with_filter else None,
+                                    topic="reviews.completed" if with_filter else None,
+                                )
+                        self.assertEqual(ctx.exception.code, ERR_IDEMPOTENCY_CONFLICT)
+                        self.assertEqual(wp.reserved_budget, 100)
+
+                    # Wrong pause_epoch, mismatched wakeup_key, or tampered fields fail closed.
+                    bad_resumes: list[tuple[int, dict[str, object]]] = [
+                        (ERR_FENCING_CONFLICT, dict(expected_pause_epoch=6, wakeup_key=expected_key)),
+                        (ERR_IDEMPOTENCY_CONFLICT, dict(expected_pause_epoch=7, wakeup_key="wk-other")),
+                    ]
+                    if case_name == "deliver_active_filtered":
+                        bad_resumes.extend(
+                            [
+                                (ERR_IDEMPOTENCY_CONFLICT, dict(expected_pause_epoch=7, wakeup_key=expected_key, source_id="review-2")),
+                                (ERR_IDEMPOTENCY_CONFLICT, dict(expected_pause_epoch=7, wakeup_key=expected_key, topic="other.topic")),
+                                (ERR_IDEMPOTENCY_CONFLICT, dict(expected_pause_epoch=7, wakeup_key=expected_key, filter_match=False)),
+                            ]
+                        )
+                    for err_code, rkw in bad_resumes:
+                        with self.assertRaises(StandInError) as ctx:
+                            ep.resume_parked("w-park-case", now_ms=700, **rkw)  # type: ignore[arg-type]
+                        self.assertEqual(ctx.exception.code, err_code)
+                        self.assertTrue(ep.governor_paused)
+                        self.assertIsNotNone(wp.parked_event)
+                        self.assertEqual(wp.reserved_budget, 100)
+
+                    ep.budget_remaining = resume_budget
+                    res = ep.resume_parked("w-park-case", expected_pause_epoch=7, now_ms=700, wakeup_key=expected_key)
+                    self.assertFalse(ep.governor_paused)
+                    self.assertEqual(wp.reserved_budget, 100)
+                    if want_budget_fail:
+                        self.assertEqual(res, "budget_exhausted")
+                        self.assertEqual(wp.wakeups_dispatched, 0)
+                        self.assertEqual(wp.state, "cancelled" if init_state == "armed" else init_state)
+                        self.assertFalse(ep.run_llm_turn("w-park-case", input_tokens=10, output_tokens=5, now_ms=700))
+                        self.assertEqual(ep.budget_remaining, 50)
+                        if use_outbox:
+                            self.assertEqual(ep.outbox["w-park-case"]["delivery_state"], "not_sent")
+                        self.assertEqual(
+                            ep.resume_parked("w-park-case", expected_pause_epoch=7, now_ms=701, wakeup_key=expected_key),
+                            "already_closed",
+                        )
+                    else:
+                        self.assertEqual(res, expected_resume)
+                        self.assertEqual(wp.wakeups_dispatched, 1)
+                        self.assertEqual(
+                            ep.resume_parked("w-park-case", expected_pause_epoch=7, now_ms=701, wakeup_key=expected_key),
+                            "duplicate_suppressed",
+                        )
+                        if use_outbox:
+                            self.assertEqual(ep.outbox["w-park-case"]["delivery_state"], "acked")
+                            self.assertEqual(ep.recover_outbox("w-park-case", now_ms=701, wakeup_key=expected_key), "already_acked")
+                        if expected_resume == "woken_timed_out":
+                            self.assertEqual((wp.state, wp.outcome), ("completed_timed_out", "timed_out"))
+                            if use_outbox:
+                                self.assertEqual(ep.outbox["w-park-case"]["outcome"], "timed_out")
+                            self.assertFalse(ep.run_llm_turn("w-park-case", input_tokens=10, output_tokens=5, now_ms=700))
+                            self.assertEqual(ep.budget_remaining, 100)
+                        else:
+                            self.assertTrue(ep.run_llm_turn("w-park-case", input_tokens=10, output_tokens=5, now_ms=702))
+                            self.assertEqual(ep.budget_remaining, 85)
+                            self.assertEqual(wp.llm_calls, 1)
+
+        # Timeout + outbox edge cases: stale outbox rev, outbox reserve > parked reserve,
+        # maybe_sent (never auto-acked/woken_timed_out), and re-park across pause epochs after not_expired.
+        eng_to_rev = WakeEngineStandIn(governor_paused=True, pause_epoch=7)
+        w_to_rev = WakeState(wait_id="w-to-ob-rev", cursor_floor=0, permission_revision=2, expires_at_ms=500, fencing_epoch=1, topic="reviews.completed", expected_sources=("review-1",))
+        eng_to_rev.register_wait_and_check_existing(w_to_rev)
+        eng_to_rev.record_outbox("w-to-ob-rev", delivery_state="not_sent", reserved_budget=100, permission_revision=1)
+        self.assertEqual(eng_to_rev.trigger_timeout("w-to-ob-rev", now_ms=600, reserved_budget=100), "parked_by_governor")
+        self.assertEqual(eng_to_rev.resume_parked("w-to-ob-rev", expected_pause_epoch=7, now_ms=700, wakeup_key="timeout:w-to-ob-rev"), "revoked")
+        self.assertEqual((w_to_rev.state, w_to_rev.wakeups_dispatched, eng_to_rev.outbox["w-to-ob-rev"]["delivery_state"], eng_to_rev.outbox["w-to-ob-rev"]["outcome"]), ("cancelled", 0, "not_sent", "revoked"))
+
+        eng_to_bud = WakeEngineStandIn(governor_paused=True, pause_epoch=7)
+        w_to_bud = WakeState(wait_id="w-to-ob-bud", cursor_floor=0, permission_revision=2, expires_at_ms=500, fencing_epoch=1, topic="reviews.completed", expected_sources=("review-1",))
+        eng_to_bud.register_wait_and_check_existing(w_to_bud)
+        eng_to_bud.record_outbox("w-to-ob-bud", delivery_state="not_sent", reserved_budget=100)
+        self.assertEqual(eng_to_bud.trigger_timeout("w-to-ob-bud", now_ms=600, reserved_budget=50), "parked_by_governor")
+        eng_to_bud.budget_remaining = 75
+        self.assertEqual(eng_to_bud.resume_parked("w-to-ob-bud", expected_pause_epoch=7, now_ms=700, wakeup_key="timeout:w-to-ob-bud"), "budget_exhausted")
+        self.assertEqual((w_to_bud.state, w_to_bud.wakeups_dispatched, eng_to_bud.outbox["w-to-ob-bud"]["delivery_state"]), ("cancelled", 0, "not_sent"))
+
+        for dedup, window_end, want_res in ((False, None, "held_unknown_reserve"), (True, 5000, "expired")):
+            with self.subTest(timeout_maybe_sent_dedup=dedup):
+                eng_ms = WakeEngineStandIn(governor_paused=True, pause_epoch=7)
+                w_ms = WakeState(wait_id="w-to-ms", cursor_floor=0, permission_revision=2, expires_at_ms=500, fencing_epoch=1, topic="reviews.completed", expected_sources=("review-1",))
+                eng_ms.register_wait_and_check_existing(w_ms)
+                eng_ms.record_outbox("w-to-ms", delivery_state="maybe_sent", recipient_dedup=dedup, dedup_window_expires_at_ms=window_end, reserved_budget=100)
+                self.assertEqual(eng_ms.trigger_timeout("w-to-ms", now_ms=600, reserved_budget=100), "parked_by_governor")
+                self.assertEqual(eng_ms.resume_parked("w-to-ms", expected_pause_epoch=7, now_ms=700, wakeup_key="timeout:w-to-ms"), want_res)
+                self.assertEqual((eng_ms.outbox["w-to-ms"]["delivery_state"], eng_ms.outbox["w-to-ms"]["outcome"], w_ms.wakeups_dispatched), ("maybe_sent", "unknown", 0))
+
+        # Unpaused direct trigger_timeout / deliver_answer obey stored outbox state, reserve, and revision.
+        for dedup, window_end, want_res, want_state in (
+            (False, None, "held_unknown_reserve", "armed"),
+            (True, 5000, "expired", "cancelled"),
+        ):
+            with self.subTest(unpaused_timeout_maybe_sent_dedup=dedup):
+                eng_ms = WakeEngineStandIn(governor_paused=False)
+                w_ms = WakeState(
+                    wait_id="w-to-ms-unpaused",
+                    cursor_floor=0,
+                    permission_revision=2,
+                    expires_at_ms=500,
+                    fencing_epoch=1,
+                    topic="reviews.completed",
+                    expected_sources=("review-1",),
+                )
+                eng_ms.register_wait_and_check_existing(w_ms)
+                eng_ms.record_outbox(
+                    "w-to-ms-unpaused",
+                    delivery_state="maybe_sent",
+                    recipient_dedup=dedup,
+                    dedup_window_expires_at_ms=window_end,
+                    reserved_budget=100,
+                )
+                self.assertEqual(eng_ms.trigger_timeout("w-to-ms-unpaused", now_ms=600), want_res)
+                self.assertEqual(
+                    (
+                        eng_ms.outbox["w-to-ms-unpaused"]["delivery_state"],
+                        eng_ms.outbox["w-to-ms-unpaused"]["outcome"],
+                        w_ms.wakeups_dispatched,
+                        w_ms.state,
+                        w_ms.reserved_budget,
+                    ),
+                    ("maybe_sent", "unknown", 0, want_state, 100),
+                )
+
+        for dedup, window_end, want_res, want_ob_state, want_ob_outcome, want_dispatched in (
+            (False, None, "held_unknown_reserve", "maybe_sent", "unknown", 0),
+            (True, 5000, "woken_answered", "acked", "answered", 1),
+        ):
+            with self.subTest(unpaused_deliver_maybe_sent_dedup=dedup):
+                eng_dm = WakeEngineStandIn(governor_paused=False)
+                w_dm = WakeState(
+                    wait_id="w-dl-ms-unpaused",
+                    cursor_floor=0,
+                    permission_revision=2,
+                    expires_at_ms=500,
+                    fencing_epoch=1,
+                )
+                eng_dm.register_wait_and_check_existing(w_dm)
+                eng_dm.record_outbox(
+                    "w-dl-ms-unpaused",
+                    delivery_state="maybe_sent",
+                    recipient_dedup=dedup,
+                    dedup_window_expires_at_ms=window_end,
+                    reserved_budget=100,
+                )
+                self.assertEqual(
+                    eng_dm.deliver_answer("w-dl-ms-unpaused", wakeup_key="wk-dl-ms", epoch=1, now_ms=200),
+                    want_res,
+                )
+                self.assertEqual(
+                    (
+                        eng_dm.outbox["w-dl-ms-unpaused"]["delivery_state"],
+                        eng_dm.outbox["w-dl-ms-unpaused"]["outcome"],
+                        w_dm.wakeups_dispatched,
+                        w_dm.reserved_budget,
+                    ),
+                    (want_ob_state, want_ob_outcome, want_dispatched, 100),
+                )
+
+        # Unpaused direct deliver_answer after deadline delegates to trigger_timeout and stays unknown on maybe_sent.
+        for dedup, window_end, want_res in ((False, None, "held_unknown_reserve"), (True, 5000, "expired")):
+            with self.subTest(unpaused_expired_deliver_maybe_sent_dedup=dedup):
+                eng_dme = WakeEngineStandIn(governor_paused=False)
+                w_dme = WakeState(
+                    wait_id="w-dme",
+                    cursor_floor=0,
+                    permission_revision=2,
+                    expires_at_ms=500,
+                    fencing_epoch=1,
+                )
+                eng_dme.register_wait_and_check_existing(w_dme)
+                eng_dme.record_outbox(
+                    "w-dme",
+                    delivery_state="maybe_sent",
+                    recipient_dedup=dedup,
+                    dedup_window_expires_at_ms=window_end,
+                    reserved_budget=100,
+                )
+                self.assertEqual(
+                    eng_dme.deliver_answer("w-dme", wakeup_key="wk-dme", epoch=1, now_ms=600),
+                    want_res,
+                )
+                self.assertEqual(
+                    (eng_dme.outbox["w-dme"]["delivery_state"], eng_dme.outbox["w-dme"]["outcome"], w_dme.wakeups_dispatched, w_dme.reserved_budget),
+                    ("maybe_sent", "unknown", 0, 100),
+                )
+
+        # Unpaused direct trigger_timeout / deliver_answer enforce stored not_sent reserve and revision without explicit args.
+        for entry_kind in ("timeout", "deliver"):
+            with self.subTest(unpaused_not_sent_reserve=entry_kind):
+                eng_nr = WakeEngineStandIn(governor_paused=False)
+                eng_nr.budget_remaining = 1
+                w_nr = WakeState(
+                    wait_id="w-nr",
+                    cursor_floor=0,
+                    permission_revision=2,
+                    expires_at_ms=500,
+                    fencing_epoch=1,
+                )
+                eng_nr.register_wait_and_check_existing(w_nr)
+                eng_nr.record_outbox("w-nr", delivery_state="not_sent", reserved_budget=100)
+                res_nr = (
+                    eng_nr.trigger_timeout("w-nr", now_ms=600)
+                    if entry_kind == "timeout"
+                    else eng_nr.deliver_answer("w-nr", wakeup_key="wk-nr", epoch=1, now_ms=200)
+                )
+                self.assertEqual(res_nr, "budget_exhausted")
+                self.assertEqual(
+                    (
+                        w_nr.state,
+                        w_nr.wakeups_dispatched,
+                        w_nr.reserved_budget,
+                        eng_nr.outbox["w-nr"]["delivery_state"],
+                        eng_nr.outbox["w-nr"]["outcome"],
+                    ),
+                    ("cancelled", 0, 100, "not_sent", "budget_exhausted"),
+                )
+
+            with self.subTest(unpaused_not_sent_stale_rev=entry_kind):
+                eng_rv = WakeEngineStandIn(governor_paused=False)
+                w_rv = WakeState(
+                    wait_id="w-rv",
+                    cursor_floor=0,
+                    permission_revision=2,
+                    expires_at_ms=500,
+                    fencing_epoch=1,
+                )
+                eng_rv.register_wait_and_check_existing(w_rv)
+                eng_rv.record_outbox("w-rv", delivery_state="not_sent", reserved_budget=100, permission_revision=1)
+                res_rv = (
+                    eng_rv.trigger_timeout("w-rv", now_ms=600)
+                    if entry_kind == "timeout"
+                    else eng_rv.deliver_answer("w-rv", wakeup_key="wk-rv", epoch=1, now_ms=200, outbox_rev=2)
+                )
+                self.assertEqual(res_rv, "revoked")
+                self.assertEqual(
+                    (
+                        w_rv.state,
+                        w_rv.wakeups_dispatched,
+                        w_rv.reserved_budget,
+                        eng_rv.outbox["w-rv"]["delivery_state"],
+                        eng_rv.outbox["w-rv"]["outcome"],
+                    ),
+                    ("cancelled", 0, 100, "not_sent", "revoked"),
+                )
+
+            with self.subTest(unpaused_acked_direct=entry_kind):
+                eng_ack = WakeEngineStandIn(governor_paused=False)
+                w_ack = WakeState(
+                    wait_id="w-ack",
+                    cursor_floor=0,
+                    permission_revision=2,
+                    expires_at_ms=500,
+                    fencing_epoch=1,
+                )
+                eng_ack.register_wait_and_check_existing(w_ack)
+                eng_ack.record_outbox("w-ack", delivery_state="acked", reserved_budget=100)
+                res_ack = (
+                    eng_ack.trigger_timeout("w-ack", now_ms=600)
+                    if entry_kind == "timeout"
+                    else eng_ack.deliver_answer("w-ack", wakeup_key="wk-ack", epoch=1, now_ms=200)
+                )
+                self.assertEqual(res_ack, "already_acked")
+                self.assertEqual(w_ack.wakeups_dispatched, 0)
+
+        eng_rp = WakeEngineStandIn(governor_paused=True, pause_epoch=7)
+        w_rp = WakeState(wait_id="w-repark", cursor_floor=0, permission_revision=2, expires_at_ms=500, fencing_epoch=1, topic="reviews.completed", expected_sources=("review-1",))
+        eng_rp.register_wait_and_check_existing(w_rp)
+        eng_rp.record_outbox("w-repark", delivery_state="not_sent", reserved_budget=100)
+        self.assertEqual(eng_rp.trigger_timeout("w-repark", now_ms=600, reserved_budget=100), "parked_by_governor")
+        self.assertEqual(eng_rp.resume_parked("w-repark", expected_pause_epoch=7, now_ms=400, wakeup_key="timeout:w-repark"), "not_expired")
+        self.assertEqual((w_rp.state, w_rp.wakeups_dispatched, eng_rp.outbox["w-repark"]["delivery_state"]), ("armed", 0, "not_sent"))
+        eng_rp.governor_paused = True
+        eng_rp.pause_epoch = 8
+        self.assertEqual(eng_rp.trigger_timeout("w-repark", now_ms=600, reserved_budget=100), "parked_by_governor")
+        self.assertEqual((w_rp.parked_event["pause_epoch"], w_rp.parked_event["event_kind"], w_rp.reserved_budget), (8, "timeout", 100))  # type: ignore[index]
+        self.assertEqual(eng_rp.resume_parked("w-repark", expected_pause_epoch=8, now_ms=700, wakeup_key="timeout:w-repark"), "woken_timed_out")
+        self.assertEqual((w_rp.state, w_rp.wakeups_dispatched, eng_rp.outbox["w-repark"]["delivery_state"], eng_rp.outbox["w-repark"]["outcome"]), ("completed_timed_out", 1, "acked", "timed_out"))
+        self.assertEqual(eng_rp.resume_parked("w-repark", expected_pause_epoch=8, now_ms=701, wakeup_key="timeout:w-repark"), "duplicate_suppressed")
+
+        # Parked before deadline, repeated identically after deadline while still paused, then resumed expired.
+        eng_cross = WakeEngineStandIn(governor_paused=True, pause_epoch=7)
+        eng_cross.budget_remaining = 100
+        wait_cross = WakeState(wait_id="w-cross", cursor_floor=0, permission_revision=2, expires_at_ms=500, fencing_epoch=1)
+        eng_cross.register_wait_and_check_existing(wait_cross)
+        self.assertEqual(eng_cross.deliver_answer("w-cross", wakeup_key="wk-cross", epoch=1, now_ms=300, reserved_budget=100), "parked_by_governor")
+        self.assertEqual(eng_cross.deliver_answer("w-cross", wakeup_key="wk-cross", epoch=1, now_ms=600, reserved_budget=100), "parked_by_governor")
+        self.assertEqual(wait_cross.reserved_budget, 100)
+        self.assertEqual(eng_cross.resume_parked("w-cross", expected_pause_epoch=7, now_ms=700, wakeup_key="wk-cross"), "woken_timed_out")
+        self.assertEqual((wait_cross.reserved_budget, wait_cross.wakeups_dispatched), (100, 1))
+
+        # Direct trigger_timeout clears parked_by_governor/parked_event when a non-park gate denies.
+        eng_rev = WakeEngineStandIn(governor_paused=True, pause_epoch=7)
+        wait_rev = WakeState(wait_id="w-to-rev", cursor_floor=0, permission_revision=2, expires_at_ms=500, fencing_epoch=1)
+        eng_rev.register_wait_and_check_existing(wait_rev)
+        self.assertEqual(eng_rev.trigger_timeout("w-to-rev", now_ms=600, reserved_budget=100), "parked_by_governor")
+        eng_rev.governor_paused = False
+        eng_rev.permission_revision = 3
+        self.assertEqual(eng_rev.trigger_timeout("w-to-rev", now_ms=600, reserved_budget=100), "revoked")
+        self.assertFalse(wait_rev.parked_by_governor)
+        self.assertIsNone(wait_rev.parked_event)
+
+        # Fresh wait with no parked event refuses resume without unpausing or waking.
+        eng_empty = WakeEngineStandIn(governor_paused=True, pause_epoch=7)
+        wait_empty = WakeState(
+            wait_id="w-empty-park",
+            cursor_floor=0,
+            permission_revision=2,
+            expires_at_ms=5000,
+            fencing_epoch=1,
+        )
+        eng_empty.register_wait_and_check_existing(wait_empty)
+        self.assertEqual(
+            eng_empty.resume_parked("w-empty-park", expected_pause_epoch=7, now_ms=400, wakeup_key="wk-never"),
+            "no_parked_event",
+        )
+        self.assertTrue(eng_empty.governor_paused)
+        self.assertEqual(wait_empty.wakeups_dispatched, 0)
 
 
 if __name__ == "__main__":

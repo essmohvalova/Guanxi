@@ -1008,6 +1008,8 @@
         "name": "IDEMPOTENCY_CONFLICT",
         "proposal": "#84/#97/#35",
         "params_version_field": "params_schema_version",
+        "params_version_type": "u32_min_1_not_string",
+        "operation_key_wire_rule": "22..=128 ASCII [A-Za-z0-9._-] bytes (#97); short op-* ids in this fixture are symbolic model ids",
         "client_version_gate": "rpc_replay_v1",
         "in_v0_9": false
       }
