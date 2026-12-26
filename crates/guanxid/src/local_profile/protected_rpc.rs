@@ -4333,7 +4333,7 @@ mod tests {
 
     fn seed_aged_lost_ack_profile(tag: &str, revoke_all: bool) -> AgedFixture {
         let dir = TestProfileDir::new(tag);
-        let profile_id = ProfileId::new("local-test-aged01").expect("profile id");
+        let profile_id = ProfileId::new(format!("local-test-aged-{tag}")).expect("profile id");
         let owner_id = "testsubject1";
         let sql_key = [0x33u8; 32];
         let hmac_key = [0x55u8; 32];
