@@ -1201,6 +1201,253 @@ fn expired_policy_reconcile_only_fails_closed_on_invalid_inputs_and_integrity() 
     .is_err());
 }
 
+struct TestClock(std::sync::atomic::AtomicU64);
+
+impl PolicyClock for TestClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+fn start_with_test_clock(
+    tag: &str,
+    fault_code: u8,
+) -> (
+    TestProfileDir,
+    ProtectedSession,
+    Arc<TestClock>,
+    StaticResolver,
+    ProfileId,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let dir = TestProfileDir::new(tag);
+    let profile_id = ProfileId::new(format!("local-test-{tag}")).expect("profile id");
+    let resolver = StaticResolver {
+        path: dir.0.join("profile.db"),
+        key: [0x33; 32],
+    };
+    let storage = ProfileStorage::open(
+        &resolver,
+        profile_id.clone(),
+        OpenMode::CreateNew,
+        StorageConfig::default(),
+    )
+    .expect("create profile");
+    let clock = Arc::new(TestClock(AtomicU64::new(0)));
+    let mut options = default_v3_opts([0x55; 32]);
+    options.fault_code = fault_code;
+    let (session, _, _) = ProtectedSession::start_with_clock(
+        storage,
+        OpenMode::CreateNew,
+        &dir.0,
+        Some("testsubject1"),
+        &profile_id,
+        options,
+        clock.clone(),
+    )
+    .expect("start session");
+    clock.0.store(session.fixture_t0_ms, Ordering::SeqCst);
+    (dir, session, clock, resolver, profile_id)
+}
+
+#[test]
+fn submit_after_operation_deadline_only_reconciles_held_outcomes_with_live_access() {
+    use std::sync::atomic::Ordering;
+    let (dir, session, clock, resolver, profile_id) =
+        start_with_test_clock("operation-deadline", FAULT_LOSE_ACK_AFTER_WRITE);
+    let t0 = session.fixture_t0_ms;
+    let key = "opk-deadline-held-000001";
+    let submit = submit_frame(key);
+    let lost = call_frame(&session, &submit);
+    assert_eq!(lost["error"]["code"], RpcErrorCode::INTERNAL_ERROR.code());
+    let receiver_path = dir.0.join(RECEIVER_FILE_NAME);
+    let before = std::fs::read(&receiver_path).expect("receiver record");
+    let record: serde_json::Value = serde_json::from_slice(&before).expect("record");
+    let confirmation = record["confirmation_id"].as_str().expect("confirmation");
+    let receipt = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": OPERATION_GET_RECEIPT_METHOD,
+        "params": { "method": TRUST_METHOD_USE, "operation_key": key }
+    });
+    let fresh = submit_frame("opk-deadline-fresh-000001");
+    for elapsed in [DEADLINE_WINDOW_MS, DEADLINE_WINDOW_MS + 1] {
+        clock.0.store(t0 + elapsed, Ordering::SeqCst);
+        let replay = call_frame(&session, &submit);
+        assert_eq!(
+            replay["error"]["code"],
+            RpcErrorCode::FENCING_CONFLICT.code()
+        );
+        let msg = replay["error"]["message"].as_str().expect("guidance");
+        assert!(msg.contains("post_commit_held"));
+        assert!(msg.contains("reservation_state=possible_send"));
+        assert!(msg.contains(PROTECTED_SETTLE_ACK_METHOD));
+        assert_eq!(
+            call_frame(&session, &receipt)["result"]["result"]["reconciliation_path"],
+            PROTECTED_SETTLE_ACK_METHOD
+        );
+        let denied = call_frame(&session, &fresh);
+        assert_eq!(denied["error"]["code"], RpcErrorCode::POLICY_DENIED.code());
+        assert_eq!(denied["error"]["message"], "policy denied");
+    }
+    let mut changed = submit.clone();
+    changed["params"]["tokens"] = serde_json::json!(REQ_TOKENS - 1);
+    assert_eq!(
+        call_frame(&session, &changed)["error"]["code"],
+        RpcErrorCode::IDEMPOTENCY_CONFLICT.code()
+    );
+    clock.0.store(t0 + DAY_MS - 1, Ordering::SeqCst);
+    assert_eq!(
+        call_frame(&session, &submit)["error"]["code"],
+        RpcErrorCode::FENCING_CONFLICT.code()
+    );
+    clock.0.store(t0 + DAY_MS, Ordering::SeqCst);
+    for request in [&submit, &changed, &fresh, &receipt] {
+        let denied = call_frame(&session, request);
+        assert_eq!(denied["error"]["code"], RpcErrorCode::POLICY_DENIED.code());
+        assert_eq!(denied["error"]["message"], "policy denied");
+    }
+    let ack = settle_frame(3, key, confirmation, REQ_USD_MICROS);
+    assert_eq!(call_frame(&session, &ack)["result"]["status"], "settled");
+    assert_eq!(
+        call_frame(&session, &ack)["result"]["status"],
+        "duplicate_settled"
+    );
+    assert_eq!(
+        std::fs::read(&receiver_path).expect("receiver record"),
+        before
+    );
+    session.shutdown_drain().expect("close session");
+    let mut storage = ProfileStorage::open(
+        &resolver,
+        profile_id,
+        OpenMode::OpenExisting,
+        StorageConfig::default(),
+    )
+    .expect("reopen profile");
+    storage
+        .with_transaction(|tx| {
+            for table in [
+                "dispatch_events",
+                "dispatch_attempts",
+                "dispatch_settlements",
+                "_guanxi_budget_reservations",
+            ] {
+                let count = tx
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), &[])?
+                    .get_i64(0)?;
+                assert_eq!(count, 1, "{table}");
+            }
+            Ok(())
+        })
+        .expect("check durable state");
+    storage.close().expect("close profile");
+}
+
+#[test]
+fn expired_submit_hides_settled_result_and_stopped_submit_cannot_probe_keys() {
+    use std::sync::atomic::Ordering;
+    let (_dir, session, clock, _, _) = start_with_test_clock("settled-deadline", FAULT_NONE);
+    let submit = submit_frame("opk-deadline-settled-000001");
+    assert_eq!(
+        call_frame(&session, &submit)["result"]["status"],
+        "delivered"
+    );
+    clock.0.store(
+        session.fixture_t0_ms + DEADLINE_WINDOW_MS + 1,
+        Ordering::SeqCst,
+    );
+    let denied = call_frame(&session, &submit);
+    assert_eq!(denied["error"]["code"], RpcErrorCode::POLICY_DENIED.code());
+    assert_eq!(denied["error"]["message"], "policy denied");
+    assert!(denied.get("result").is_none());
+    session.service.as_ref().expect("service").stop_admissions();
+    let mut changed = submit.clone();
+    changed["params"]["tokens"] = serde_json::json!(REQ_TOKENS - 1);
+    for request in [submit, changed, submit_frame("opk-deadline-fresh-000001")] {
+        assert_eq!(call_frame(&session, &request)["error"], denied["error"]);
+    }
+    session.shutdown_drain().expect("close session");
+}
+
+#[test]
+fn reconciliation_checks_current_receiver_evidence_and_final_response_budget() {
+    let (dir, session, _, _, _) =
+        start_with_test_clock("receiver-evidence", FAULT_LOSE_ACK_AFTER_WRITE);
+    let key = "opk-receiver-evidence-000001";
+    let submit = submit_frame(key);
+    let lost = call_frame(&session, &submit);
+    assert_eq!(lost["error"]["code"], RpcErrorCode::INTERNAL_ERROR.code());
+    let path = dir.0.join(RECEIVER_FILE_NAME);
+    let original = std::fs::read(&path).expect("receiver record");
+    let record: serde_json::Value = serde_json::from_slice(&original).expect("record");
+    let channel = session.channel.as_ref().expect("channel");
+    let policy = session.policy_binding.as_ref().expect("policy");
+    let service = session.service.as_ref().expect("service");
+    let read = |budget| {
+        let ctx = TrustedContext::new(channel.owner.user_id.clone(), channel.profile_id.clone(), 1)
+            .expect("context");
+        let request = parse_get_receipt(&serde_json::json!({
+            "method": TRUST_METHOD_USE,
+            "operation_key": key,
+        }))
+        .expect("request");
+        service.get_receipt(
+            &session.receiver,
+            ctx,
+            request,
+            budget,
+            Some(build_protected_access(&session, channel, policy)),
+        )
+    };
+    let mut manual_budget = 0;
+    for (field, value) in [
+        ("attempt_id", serde_json::json!("another-attempt")),
+        ("binding_version", serde_json::json!(2)),
+        ("method", serde_json::json!("GET")),
+        ("origin", serde_json::json!("https://other.example")),
+        ("path", serde_json::json!("/other")),
+        ("intent", serde_json::json!("other")),
+        ("body_sha256", serde_json::json!("a".repeat(64))),
+        ("usd_micros", serde_json::json!(REQ_USD_MICROS + 1)),
+        ("wall_time_ms", serde_json::json!(REQ_WALL_MS + 1)),
+    ] {
+        let mut modified = record.clone();
+        modified[field] = value;
+        let mut bytes = serde_json::to_vec(&modified).expect("serialize record");
+        bytes.push(b'\n');
+        std::fs::write(&path, bytes).expect("change receiver record");
+        let receipt =
+            read(crate::rpc::default_ok_result_byte_budget()).expect("authorized receipt");
+        assert_eq!(
+            receipt.result.as_ref().expect("result")["reconciliation_path"],
+            "manual_reconcile"
+        );
+        manual_budget = serde_json::to_vec(&receipt)
+            .expect("serialize receipt")
+            .len();
+        let replay = call_frame(&session, &submit);
+        assert_eq!(
+            replay["error"]["code"],
+            RpcErrorCode::FENCING_CONFLICT.code()
+        );
+        let message = replay["error"]["message"].as_str().expect("guidance");
+        assert!(message.contains("manual reconciliation"), "{field}");
+        assert!(!message.contains(PROTECTED_SETTLE_ACK_METHOD), "{field}");
+    }
+    std::fs::write(&path, original).expect("restore receiver record");
+    assert!(matches!(
+        read(Some(manual_budget)),
+        Err(AtomicError::CapacityLimitExceeded(_))
+    ));
+    let verified = read(crate::rpc::default_ok_result_byte_budget()).expect("verified receipt");
+    assert_eq!(
+        verified.result.expect("result")["reconciliation_path"],
+        PROTECTED_SETTLE_ACK_METHOD
+    );
+    session.shutdown_drain().expect("close session");
+}
+
 #[test]
 fn reconciliation_path_and_messages_never_route_disputed_or_reserved_to_settle_ack() {
     use super::super::protected_dispatch::ReconciliationPath;
@@ -1240,21 +1487,21 @@ fn reconciliation_path_and_messages_never_route_disputed_or_reserved_to_settle_a
         (None, true, ReconciliationPath::ManualReconcile),
     ] {
         assert_eq!(
-            reconciliation_path(state, disputed),
+            reconciliation_path(state, disputed, || true),
             expected,
             "state={state:?} disputed={disputed}"
         );
     }
 
     // Non-budget settlement_disputed on first submit has reservation_state=None.
-    let non_budget_dispute = submit_uncertain_message("settlement_disputed", None);
+    let non_budget_dispute = submit_uncertain_message("settlement_disputed", None, || true);
     assert!(non_budget_dispute.contains("reason=settlement_disputed"));
     assert!(non_budget_dispute.contains("reservation_state=unknown"));
     assert!(non_budget_dispute.contains("manual reconciliation"));
     assert!(!non_budget_dispute.contains(PROTECTED_SETTLE_ACK_METHOD));
 
     for state in [Some(ReservationState::Reserved), None] {
-        let uncertain = submit_uncertain_message("delivery_outcome_unknown", state);
+        let uncertain = submit_uncertain_message("delivery_outcome_unknown", state, || true);
         assert!(uncertain.contains("manual reconciliation"), "{uncertain}");
         assert!(
             !uncertain.contains(PROTECTED_SETTLE_ACK_METHOD),
@@ -1265,6 +1512,7 @@ fn reconciliation_path_and_messages_never_route_disputed_or_reserved_to_settle_a
             FinalDenyCode::AlreadyMarkedReconciliationRequired,
             true,
             state,
+            || true,
         );
         assert!(denied.contains("post_commit_held"), "{denied}");
         assert!(denied.contains("manual reconciliation"), "{denied}");
@@ -1274,12 +1522,13 @@ fn reconciliation_path_and_messages_never_route_disputed_or_reserved_to_settle_a
     let held_possible = submit_uncertain_message(
         "delivery_outcome_unknown",
         Some(ReservationState::PossibleSend),
+        || true,
     );
     assert!(held_possible.contains("reservation_state=possible_send"));
     assert!(held_possible.contains(PROTECTED_SETTLE_ACK_METHOD));
 
     assert_eq!(
-        submit_denied_message(FinalDenyCode::DeadlineExpired, false, None),
+        submit_denied_message(FinalDenyCode::DeadlineExpired, false, None, || false),
         "policy denied"
     );
 }

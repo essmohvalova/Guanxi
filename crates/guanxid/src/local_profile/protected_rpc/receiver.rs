@@ -24,6 +24,9 @@ use guanxi_contract::{is_clean_identifier, is_js_safe_u64, parse_json_unique};
 use serde::{Deserialize, Serialize};
 
 use super::super::protected_dispatch::{ReceiverDelivery, ResponseLost};
+use super::{
+    synthetic_body_sha256, PROTECTED_INTENT, PROTECTED_METHOD, PROTECTED_ORIGIN, PROTECTED_PATH,
+};
 use crate::authorization::to_lower_hex;
 use crate::storage::budgets::BudgetUsage;
 use crate::storage::dispatch::AttemptView;
@@ -35,7 +38,7 @@ const MAX_RECEIVER_LOG_BYTES: u64 = 256 * 1024;
 const MAX_RECEIVER_RECORDS: usize = 1024;
 const CONFIRMATION_ID_PREFIX: &str = "local-rx-";
 
-pub(super) struct LocalFileReceiver {
+pub(in crate::local_profile) struct LocalFileReceiver {
     path: PathBuf,
     dir: PathBuf,
     exit_after_write: bool,
@@ -389,8 +392,9 @@ impl ReceiverLogIndex {
     }
 }
 
-pub(super) struct CurrentReceiverSnapshot {
+pub(in crate::local_profile) struct CurrentReceiverSnapshot {
     pub(super) evidence: ReceiptEvidence,
+    matches_fixture: bool,
     pub(super) owner_id: String,
     pub(super) profile_id: String,
     pub(super) rpc_method: String,
@@ -403,6 +407,32 @@ pub(super) struct CurrentReceiverSnapshot {
     pub(super) action_sha256: [u8; 32],
     pub(super) effect_key: String,
     pub(super) billing_key: String,
+    pub(super) wall_time_ms: u64,
+}
+
+impl CurrentReceiverSnapshot {
+    pub(in crate::local_profile) fn retained_bytes(&self) -> Option<usize> {
+        [
+            &self.owner_id,
+            &self.profile_id,
+            &self.rpc_method,
+            &self.evidence.operation_key,
+            &self.event_id,
+            &self.attempt_id,
+            &self.executor_id,
+            &self.reservation_id,
+            &self.evidence.recipient,
+            &self.effect_key,
+            &self.billing_key,
+            &self.evidence.grant_id,
+            &self.evidence.binding_id,
+            &self.evidence.confirmation_id,
+        ]
+        .into_iter()
+        .try_fold(std::mem::size_of::<Self>(), |n, s| {
+            n.checked_add(s.capacity())
+        })
+    }
 }
 
 /// Shared facts used to check coverage. Never sufficient to authorize a settlement.
@@ -503,6 +533,7 @@ fn scan_locked_receiver_log_inner(
             if collect_entries {
                 entries.push(ReceiverSnapshotEntry::Current(Box::new(
                     CurrentReceiverSnapshot {
+                        matches_fixture: record.matches_fixture(),
                         evidence: ReceiptEvidence {
                             operation_key: record.operation_key.clone(),
                             recipient: record.recipient.clone(),
@@ -528,6 +559,7 @@ fn scan_locked_receiver_log_inner(
                         action_sha256,
                         effect_key: record.effect_key.clone(),
                         billing_key: record.billing_key.clone(),
+                        wall_time_ms: record.wall_time_ms,
                     },
                 )));
             }
@@ -645,6 +677,14 @@ fn verify_scanned_receipt(
 }
 
 impl ReceiverRecord {
+    fn matches_fixture(&self) -> bool {
+        self.origin == PROTECTED_ORIGIN
+            && self.method == PROTECTED_METHOD
+            && self.path == PROTECTED_PATH
+            && self.intent == PROTECTED_INTENT
+            && self.body_sha256 == synthetic_body_sha256()
+    }
+
     fn validate(&self) -> Result<[u8; 32], &'static str> {
         let valid_ids = is_clean_identifier(&self.owner_id, 256)
             && is_clean_identifier(&self.profile_id, 256)
@@ -806,6 +846,23 @@ impl LocalFileReceiver {
         let mut locked = open_locked_receiver_file(&self.path, false)?;
         let scanned = scan_locked_receiver_log(&mut locked, Some(claim.operation_key))?;
         verify_scanned_receipt(scanned, claim)
+    }
+
+    pub(in crate::local_profile) fn current_entry(
+        &self,
+        operation_key: &str,
+    ) -> Option<Box<CurrentReceiverSnapshot>> {
+        let ReceiverSnapshot::Loaded(entries) = self.load_snapshot().ok()? else {
+            return None;
+        };
+        entries.into_iter().find_map(|entry| match entry {
+            ReceiverSnapshotEntry::Current(record)
+                if record.evidence.operation_key == operation_key && record.matches_fixture =>
+            {
+                Some(record)
+            }
+            _ => None,
+        })
     }
 
     /// Reads and validates the entire controlled receiver log outside any SQLCipher transaction

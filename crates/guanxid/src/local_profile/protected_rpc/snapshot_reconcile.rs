@@ -80,6 +80,7 @@ struct ReservationRow {
     request_usd_micros: u64,
     request_tokens: u64,
     request_steps: u64,
+    request_wall_time_ms: u64,
     state: String,
     confirmation_id: Option<String>,
     actual_usd_micros: Option<u64>,
@@ -392,7 +393,8 @@ fn load_reservation(
     let row = tx.query_row(
         "SELECT grant_id, grant_version, binding_id, binding_version,
                 request_usd_micros, request_tokens, request_steps,
-                state, confirmation_id, actual_usd_micros, actual_tokens, actual_steps
+                state, confirmation_id, actual_usd_micros, actual_tokens, actual_steps,
+                request_wall_time_ms
          FROM _guanxi_budget_reservations
          WHERE profile_id = ?1 AND owner_id = ?2 AND method = ?3 AND operation_key = ?4;",
         &scope,
@@ -421,6 +423,11 @@ fn load_reservation(
         request_usd_micros,
         request_tokens,
         request_steps,
+        request_wall_time_ms: u64::try_from(row.get_i64(12)?).map_err(|_| {
+            StorageError::IntegrityCheckFailed {
+                detail: "invalid request_wall_time_ms".to_owned(),
+            }
+        })?,
         state: row.get_text(7)?.to_owned(),
         confirmation_id: opt_text(&row, 8),
         actual_usd_micros,
@@ -429,15 +436,25 @@ fn load_reservation(
     }))
 }
 
+#[derive(Clone, Copy)]
+enum Check {
+    Startup(i64),
+    CurrentAck(u64),
+}
+
 fn verify_accounting(
     tx: &StorageTx<'_>,
     owner_id: &str,
     profile_id: &str,
-    next_event_seq: i64,
+    check: Check,
     event: &EventRow,
     attempt: &AttemptRow,
     evidence: &ReceiptEvidence,
 ) -> Result<Option<&'static str>, StorageError> {
+    let next_event_seq = match check {
+        Check::Startup(seq) => seq,
+        Check::CurrentAck(_) => next_event_seq(tx)?,
+    };
     if let Some(reason) =
         verify_outbox_and_seq(tx, owner_id, profile_id, &event.event_id, next_event_seq)?
     {
@@ -463,6 +480,11 @@ fn verify_accounting(
         || attempt.reservation_units != rsv.request_usd_micros
     {
         return Ok(Some(REASON_RESERVATION_MISMATCH));
+    }
+    if let Check::CurrentAck(wall_time_ms) = check {
+        if wall_time_ms > rsv.request_wall_time_ms || rsv.state != "possible_send" {
+            return Ok(Some(REASON_RESERVATION_MISMATCH));
+        }
     }
     match rsv.state.as_str() {
         "possible_send" => {
@@ -539,9 +561,10 @@ fn verify_current_entry(
     tx: &StorageTx<'_>,
     expected_owner_id: &str,
     expected_profile_id: &ProfileId,
-    next_event_seq: i64,
+    check: Check,
     rec: &CurrentReceiverSnapshot,
 ) -> Result<Option<&'static str>, StorageError> {
+    let for_ack = matches!(check, Check::CurrentAck(_));
     let profile_str = expected_profile_id.as_str();
     if rec.owner_id != expected_owner_id
         || rec.profile_id != profile_str
@@ -572,6 +595,7 @@ fn verify_current_entry(
         || event.fencing_epoch != rec.fencing_epoch
         || event.policy_revision != rec.evidence.policy_generation
         || event.current_attempt < rec.attempt_no
+        || (for_ack && event.current_attempt != rec.attempt_no)
         || rec.attempt_no == 0
         || event.reservation_id.as_deref() != Some(rec.reservation_id.as_str())
         || rec.reservation_id != expected_rsv_id
@@ -603,6 +627,7 @@ fn verify_current_entry(
         || attempt.billing_key != rec.billing_key
         || attempt.reservation_id != rec.reservation_id
         || !is_valid_attempt_state(&attempt.state)
+        || (for_ack && !matches!(attempt.state.as_str(), "marked" | "maybe_sent" | "unknown"))
         || attempt
             .confirmation_id
             .as_deref()
@@ -614,7 +639,7 @@ fn verify_current_entry(
         tx,
         expected_owner_id,
         profile_str,
-        next_event_seq,
+        check,
         &event,
         &attempt,
         &rec.evidence,
@@ -682,11 +707,31 @@ fn verify_legacy_entry(
         tx,
         expected_owner_id,
         profile_str,
-        next_event_seq,
+        Check::Startup(next_event_seq),
         &event,
         &attempt,
         leg,
     )
+}
+
+fn next_event_seq(tx: &StorageTx<'_>) -> Result<i64, StorageError> {
+    tx.query_row(
+        "SELECT next_event_seq FROM _guanxi_atomic_meta WHERE singleton_id = 1;",
+        &[],
+    )?
+    .get_i64(0)
+}
+
+/// A startup snapshot can cover past attempts and completed operations. A settlement
+/// hint requires the current attempt with a live possible-send reservation.
+pub(in crate::local_profile) fn verify_receiver_ack_tx(
+    tx: &StorageTx<'_>,
+    owner_id: &str,
+    profile_id: &ProfileId,
+    rec: &CurrentReceiverSnapshot,
+) -> Result<bool, StorageError> {
+    let check = Check::CurrentAck(rec.wall_time_ms);
+    Ok(verify_current_entry(tx, owner_id, profile_id, check, rec)?.is_none())
 }
 
 /// Checks every entry loaded from the independent `receiver.jsonl` against the sender SQLCipher
@@ -702,19 +747,14 @@ pub(super) fn verify_receiver_snapshot_tx(
         ReceiverSnapshot::Loaded(entries) if entries.is_empty() => return Ok(None),
         ReceiverSnapshot::Loaded(entries) => entries,
     };
-    let next_event_seq = tx
-        .query_row(
-            "SELECT next_event_seq FROM _guanxi_atomic_meta WHERE singleton_id = 1;",
-            &[],
-        )?
-        .get_i64(0)?;
+    let next_event_seq = next_event_seq(tx)?;
     for entry in entries {
         let mismatch = match entry {
             ReceiverSnapshotEntry::Current(rec) => verify_current_entry(
                 tx,
                 expected_owner_id,
                 expected_profile_id,
-                next_event_seq,
+                Check::Startup(next_event_seq),
                 rec,
             )?,
             ReceiverSnapshotEntry::Legacy(leg) => verify_legacy_entry(

@@ -76,10 +76,11 @@ use super::imp::{
 mod receiver;
 mod snapshot_reconcile;
 
-pub(super) use self::receiver::VerifiedReceiverReceipt;
-use self::receiver::{
-    parse_lower_sha256_hex, LocalFileReceiver, ReceiverAckClaim, RECEIVER_FILE_NAME,
+use self::receiver::{parse_lower_sha256_hex, ReceiverAckClaim, RECEIVER_FILE_NAME};
+pub(super) use self::receiver::{
+    CurrentReceiverSnapshot, LocalFileReceiver, VerifiedReceiverReceipt,
 };
+pub(super) use self::snapshot_reconcile::verify_receiver_ack_tx;
 use super::protected_dispatch::{
     parse_get_receipt, protected_method_is_supported, reconciliation_path, reservation_state_str,
     BindingAnchor, CedarFaultReport, ProtectedDispatchService, ProtectedReceiptAccess,
@@ -1697,12 +1698,32 @@ impl ProtectedSession {
     }
 
     pub(super) fn start(
+        storage: ProfileStorage,
+        mode: OpenMode,
+        profile_dir: &Path,
+        subject: Option<&str>,
+        profile_id: &ProfileId,
+        options: ProtectedBootstrapOptions,
+    ) -> ProfileResult<(Self, Option<LocalPolicy>, ProtectedReadyInfo)> {
+        Self::start_with_clock(
+            storage,
+            mode,
+            profile_dir,
+            subject,
+            profile_id,
+            options,
+            Arc::new(SystemPolicyClock),
+        )
+    }
+
+    fn start_with_clock(
         mut storage: ProfileStorage,
         mode: OpenMode,
         profile_dir: &Path,
         subject: Option<&str>,
         profile_id: &ProfileId,
         options: ProtectedBootstrapOptions,
+        clock: Arc<dyn PolicyClock>,
     ) -> ProfileResult<(Self, Option<LocalPolicy>, ProtectedReadyInfo)> {
         let db_schema_version = storage.build_info().schema_version;
         let receiver = LocalFileReceiver::new(
@@ -1929,7 +1950,7 @@ impl ProtectedSession {
                     Arc::clone(&policy_store),
                     Arc::new(InMemoryAuditSink::default()),
                     hmac_resolver,
-                    Arc::new(SystemPolicyClock),
+                    clock,
                 )
                 .map_err(|err| {
                     fail(format!("failed to start protected dispatch service: {err}"))
@@ -2328,7 +2349,7 @@ impl ProtectedSession {
                     Arc::clone(&policy_store),
                     Arc::new(InMemoryAuditSink::default()),
                     hmac_resolver,
-                    Arc::new(SystemPolicyClock),
+                    clock,
                     admission_block_reason,
                 )
                 .map_err(|err| {
@@ -2869,7 +2890,7 @@ fn handle_submit(
     let req_for_rx = request.clone();
     let rev_epoch = session
         .policy_store
-        .active_snapshot(PolicyClock::now_ms(&SystemPolicyClock))
+        .active_snapshot(service.now_ms())
         .map_or(0, |s| s.revocations.revocation_epoch);
     let binding_version = session.anchor_binding_version;
     let binding_anchor = BindingAnchor {
@@ -2881,8 +2902,15 @@ fn handle_submit(
         revoked: false,
         revoked_at_ms: None,
     };
+    let has_evidence = || {
+        service.has_receiver_evidence(
+            &session.receiver,
+            &trust_ctx,
+            req_for_rx.operation_key.as_str(),
+        )
+    };
     let input = SubmitInput {
-        ctx: trust_ctx,
+        ctx: trust_ctx.clone(),
         canonical_payload: canonical_payload.into_bytes(),
         request,
         freshness,
@@ -2911,7 +2939,7 @@ fn handle_submit(
             Some(encode_error_frame(
                 resp_id,
                 deny_code_to_rpc(code),
-                submit_denied_message(code, post_commit_held, reservation_state),
+                submit_denied_message(code, post_commit_held, reservation_state, has_evidence),
                 None,
             ))
         }
@@ -2944,7 +2972,7 @@ fn handle_submit(
             Some(encode_error_frame(
                 resp_id,
                 RpcErrorCode::INTERNAL_ERROR,
-                submit_uncertain_message(reason, reservation_state),
+                submit_uncertain_message(reason, reservation_state, has_evidence),
                 None,
             ))
         }
@@ -2955,7 +2983,7 @@ fn handle_submit(
                 RpcErrorCode::INTERNAL_ERROR,
                 format!(
                     "operation outcome uncertain (reason=uncertain_before_send, reservation_state=unknown); do not retry automatically; {}",
-                    reconciliation_path(None, false).guidance()
+                    reconciliation_path(None, false, || false).guidance()
                 ),
                 None,
             ))
@@ -3062,8 +3090,7 @@ fn handle_settle_ack(
             ));
         }
     };
-    let now_ms = PolicyClock::now_ms(&SystemPolicyClock);
-    match service.settle_ack(trust_ctx, receipt, now_ms) {
+    match service.settle_ack(trust_ctx, receipt, service.now_ms()) {
         Ok(SettleOutcomeKind::Settled {
             event_id,
             confirmation_id,
@@ -3280,7 +3307,8 @@ fn handle_task_method(
             };
             let protected_access = (req.method == TRUST_METHOD_USE)
                 .then(|| build_protected_access(session, channel, policy_binding));
-            match service.get_receipt(ctx, req, result_budget, protected_access) {
+            match service.get_receipt(&session.receiver, ctx, req, result_budget, protected_access)
+            {
                 Ok(receipt) => Some(encode_ok_value(resp_id, &receipt)),
                 Err(err) => Some(task_error_frame(method, resp_id, err)),
             }
@@ -3357,6 +3385,7 @@ fn submit_denied_message(
     code: FinalDenyCode,
     post_commit_held: bool,
     reservation_state: Option<ReservationState>,
+    has_evidence: impl FnOnce() -> bool,
 ) -> String {
     match code {
         FinalDenyCode::IdempotencyConflict => {
@@ -3365,7 +3394,8 @@ fn submit_denied_message(
         FinalDenyCode::AlreadyMarkedReconciliationRequired => {
             let state = reservation_state_str(reservation_state);
             let disputed = reservation_state == Some(ReservationState::Disputed);
-            let guidance = reconciliation_path(reservation_state, disputed).guidance();
+            let guidance =
+                reconciliation_path(reservation_state, disputed, has_evidence).guidance();
             if disputed {
                 format!(
                     "settlement disputed (reservation_state={state}); automatic retry blocked; {guidance}"
@@ -3384,7 +3414,11 @@ fn submit_denied_message(
     }
 }
 
-fn submit_uncertain_message(reason: &str, reservation_state: Option<ReservationState>) -> String {
+fn submit_uncertain_message(
+    reason: &str,
+    reservation_state: Option<ReservationState>,
+    has_evidence: impl FnOnce() -> bool,
+) -> String {
     let safe_reason = match reason {
         "settlement_disputed" => "settlement_disputed",
         "record_outcome_failed" => "record_outcome_failed",
@@ -3393,7 +3427,7 @@ fn submit_uncertain_message(reason: &str, reservation_state: Option<ReservationS
     let disputed = safe_reason == "settlement_disputed"
         || reservation_state == Some(ReservationState::Disputed);
     let state = reservation_state_str(reservation_state);
-    let guidance = reconciliation_path(reservation_state, disputed).guidance();
+    let guidance = reconciliation_path(reservation_state, disputed, has_evidence).guidance();
     if disputed {
         format!(
             "settlement disputed (reason={safe_reason}, reservation_state={state}); automatic retry blocked; {guidance}"

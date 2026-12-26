@@ -1123,11 +1123,23 @@ fn stage3_crash_after_commit_before_first_byte_and_post_settle_replay() {
     let rec_mid_pfb: OperationReceipt =
         serde_json::from_value(rec_after_fake["result"].clone()).expect("pfb receipt");
     assert_eq!(rec_mid_pfb.delivery_state, Some(DeliveryState::MaybeSent));
+    assert_eq!(
+        rec_after_fake["result"]["result"]["reservation_state"],
+        "possible_send"
+    );
+    assert_eq!(
+        rec_after_fake["result"]["result"]["reconciliation_path"],
+        "manual_reconcile"
+    );
     let replay_pfb = send_rpc_value(
         &mut d1_rst,
         &submit_req(json!(3), OP_PROTECTED_1, valid_params()),
     );
     assert_error(&replay_pfb, 3, RpcErrorCode::FENCING_CONFLICT);
+    let message = replay_pfb["error"]["message"].as_str().expect("guidance");
+    assert!(message.contains("reservation_state=possible_send"));
+    assert!(message.contains("manual reconciliation"));
+    assert!(!message.contains(PROTECTED_SETTLE_ACK_METHOD));
     shutdown_authorized(d1_rst.client(), 4);
     assert!(d1_rst.wait_exit(EXIT_TIMEOUT).success());
     assert!(has_settle_event_reason(
@@ -4074,6 +4086,24 @@ mod legacy_receiver_compat {
             &settle_ack_req(json!(1), OP_PROTECTED_2, &conf_op2, REQ_USD_MICROS),
         );
         assert_error(&blocked_by_corrupt, 1, RpcErrorCode::FENCING_CONFLICT);
+        let corrupt_receipt = send_rpc_value(
+            &mut d4,
+            &receipt_req(json!(5), "vault.use_domain_binding", OP_PROTECTED_2),
+        );
+        assert_eq!(
+            corrupt_receipt["result"]["result"]["reconciliation_path"],
+            "manual_reconcile"
+        );
+        let blocked_existing = send_rpc_value(
+            &mut d4,
+            &submit_req(json!(6), OP_PROTECTED_2, valid_params()),
+        );
+        let blocked_fresh = send_rpc_value(
+            &mut d4,
+            &submit_req(json!(7), "opk-unknown-receiver-000001", valid_params()),
+        );
+        assert_error(&blocked_existing, 6, RpcErrorCode::FENCING_CONFLICT);
+        assert_eq!(blocked_existing["error"], blocked_fresh["error"]);
         shutdown_authorized(d4.client(), 2);
         assert!(d4.wait_exit(EXIT_TIMEOUT).success());
         let first_log = d4.stderr_text();
@@ -4095,6 +4125,32 @@ mod legacy_receiver_compat {
         assert_error(&legacy_refused, 2, RpcErrorCode::FENCING_CONFLICT);
         assert!(legacy_refused.get("result").is_none());
         assert!(legacy_refused["error"].get("data").is_none());
+        let legacy_receipt = send_rpc_value(
+            &mut d4,
+            &receipt_req(json!(5), "vault.use_domain_binding", OP_PROTECTED_1),
+        );
+        assert_eq!(
+            legacy_receipt["result"]["result"]["reconciliation_path"],
+            "manual_reconcile"
+        );
+        let legacy_replay = send_rpc_value(
+            &mut d4,
+            &submit_req(json!(6), OP_PROTECTED_1, valid_params()),
+        );
+        assert_error(&legacy_replay, 6, RpcErrorCode::FENCING_CONFLICT);
+        let message = legacy_replay["error"]["message"]
+            .as_str()
+            .expect("guidance");
+        assert!(message.contains("manual reconciliation"));
+        assert!(!message.contains(PROTECTED_SETTLE_ACK_METHOD));
+        let current_receipt = send_rpc_value(
+            &mut d4,
+            &receipt_req(json!(7), "vault.use_domain_binding", OP_PROTECTED_2),
+        );
+        assert_eq!(
+            current_receipt["result"]["result"]["reconciliation_path"],
+            PROTECTED_SETTLE_ACK_METHOD
+        );
 
         let current_settled = send_rpc_value(
             &mut d4,
@@ -4133,7 +4189,7 @@ mod legacy_receiver_compat {
         assert_eq!(
             inspect_dispatch_state(&mixed_unknown, OP_PROTECTED_1),
             (
-                "unknown".to_owned(),
+                "manual_reconcile".to_owned(),
                 "held".to_owned(),
                 "unknown".to_owned(),
             )

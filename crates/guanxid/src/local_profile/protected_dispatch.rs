@@ -24,7 +24,9 @@ use guanxi_contract::rpc::{
 use guanxi_contract::task_handoff::HandoffEnvelope;
 use serde_json::Value;
 
-use super::protected_rpc::VerifiedReceiverReceipt;
+use super::protected_rpc::{
+    verify_receiver_ack_tx, CurrentReceiverSnapshot, LocalFileReceiver, VerifiedReceiverReceipt,
+};
 use crate::authorization::{
     sha256_bytes, to_lower_hex, AuditSink, CedarAuthorizer, OwnerContext, PolicyClock, PolicyStore,
 };
@@ -116,22 +118,18 @@ impl ReconciliationPath {
     }
 }
 
-pub(super) const fn reconciliation_path(
+pub(super) fn reconciliation_path(
     reservation_state: Option<budgets::ReservationState>,
     disputed: bool,
+    has_evidence: impl FnOnce() -> bool,
 ) -> ReconciliationPath {
-    if disputed {
-        return ReconciliationPath::ManualReconcile;
-    }
-    match reservation_state {
-        Some(budgets::ReservationState::PossibleSend) => ReconciliationPath::SettleAck,
-        Some(
-            budgets::ReservationState::Reserved
-            | budgets::ReservationState::Disputed
-            | budgets::ReservationState::Settled
-            | budgets::ReservationState::Cancelled,
-        )
-        | None => ReconciliationPath::ManualReconcile,
+    if !disputed
+        && reservation_state == Some(budgets::ReservationState::PossibleSend)
+        && has_evidence()
+    {
+        ReconciliationPath::SettleAck
+    } else {
+        ReconciliationPath::ManualReconcile
     }
 }
 
@@ -1132,8 +1130,11 @@ enum ProtectedCommand {
     GetReceipt {
         ctx: TrustedContext,
         request: GetOperationReceiptRequest,
-        result_budget: Option<usize>,
         protected_access: Option<Box<ResolvedProtectedAccess>>,
+    },
+    CheckReceiver {
+        ctx: TrustedContext,
+        entry: Box<CurrentReceiverSnapshot>,
     },
 }
 
@@ -1366,6 +1367,10 @@ impl ProtectedCommand {
                 acc.add_str(request.operation_key.as_str());
                 acc.add_access(protected_access.as_deref());
             }
+            Self::CheckReceiver { ctx, entry } => {
+                acc.add_ctx(ctx);
+                acc.add(entry.retained_bytes()?);
+            }
         }
         acc.finish()
     }
@@ -1412,7 +1417,8 @@ enum ProtectedOutput {
         ack: AppendJournalAck,
     },
     Handoff(HandoffEnvelope),
-    Receipt(OperationReceipt),
+    Receipt(OperationReceipt, Option<budgets::ReservationState>),
+    ReceiverVerified(bool),
 }
 
 struct ProtectedHandler {
@@ -1576,8 +1582,14 @@ impl ProtectedHandler {
         hmac_key: DestinationTrustHmacKey,
         initial_bundle_version: String,
         initial_revocation_epoch: u64,
-        now_ms: u64,
+        submitted_ms: u64,
     ) -> Result<ProtectedOutput, StorageError> {
+        let now_ms = self.clock.now_ms();
+        if now_ms < submitted_ms {
+            return Err(crate::storage::finalgate::deny_err(
+                FinalDenyCode::DeadlineExpired,
+            ));
+        }
         let op_key_str = input.request.operation_key.as_str().to_owned();
         // Verify live access (owner/profile, atomic_authority, grant chain, control/policy
         // revocations, HMAC/binding/anchor) and live `#108` restore epoch strictly before
@@ -1824,6 +1836,12 @@ impl ProtectedHandler {
             });
         };
         if event.state == "acknowledged" && event.reservation_state == "settled" {
+            check_stop_and_deadline(
+                &self.admission_gate,
+                input.request.deadline_ms,
+                self.clock.now_ms(),
+            )
+            .map_err(crate::storage::finalgate::deny_err)?;
             let meta_val: Value = serde_json::from_str(stored_result_json).map_err(|_| {
                 StorageError::IntegrityCheckFailed {
                     detail: "invalid stored receipt result".to_owned(),
@@ -2233,7 +2251,6 @@ impl ProtectedHandler {
         tx: &mut StorageTx<'_>,
         ctx: TrustedContext,
         request: GetOperationReceiptRequest,
-        result_budget: Option<usize>,
         protected_access: Option<ResolvedProtectedAccess>,
     ) -> Result<ProtectedOutput, StorageError> {
         if !matches!(
@@ -2308,6 +2325,7 @@ impl ProtectedHandler {
             outbox_event_id.as_deref(),
             base_delivery,
         )?;
+        let mut reconciliation = None;
         if request.method == TRUST_METHOD_USE {
             let reservation_state =
                 lookup_reservation_state(tx, &ctx, request.operation_key.as_str())?;
@@ -2320,28 +2338,23 @@ impl ProtectedHandler {
                 "reservation_state".to_owned(),
                 Value::String(reservation_state_str(reservation_state).to_owned()),
             );
-            if reservation_state == Some(budgets::ReservationState::Disputed) {
-                let path = reconciliation_path(reservation_state, true);
+            let disputed = reservation_state == Some(budgets::ReservationState::Disputed);
+            if disputed || delivery_state == Some(DeliveryState::MaybeSent) {
+                let reason = if disputed {
+                    "settlement_disputed"
+                } else {
+                    "delivery_outcome_unknown"
+                };
                 obj.insert(
                     "outcome_reason".to_owned(),
-                    Value::String("settlement_disputed".to_owned()),
+                    Value::String(reason.to_owned()),
                 );
                 obj.insert("reconciliation_required".to_owned(), Value::Bool(true));
                 obj.insert(
                     "reconciliation_path".to_owned(),
-                    Value::String(path.as_str().to_owned()),
+                    Value::String(ReconciliationPath::ManualReconcile.as_str().to_owned()),
                 );
-            } else if delivery_state == Some(DeliveryState::MaybeSent) {
-                let path = reconciliation_path(reservation_state, false);
-                obj.insert(
-                    "outcome_reason".to_owned(),
-                    Value::String("delivery_outcome_unknown".to_owned()),
-                );
-                obj.insert("reconciliation_required".to_owned(), Value::Bool(true));
-                obj.insert(
-                    "reconciliation_path".to_owned(),
-                    Value::String(path.as_str().to_owned()),
-                );
+                reconciliation = reservation_state;
             }
         }
         let receipt = OperationReceipt {
@@ -2358,8 +2371,7 @@ impl ProtectedHandler {
             .map_err(|_| StorageError::IntegrityCheckFailed {
                 detail: "invalid receipt invariants".to_owned(),
             })?;
-        ensure_budget(result_budget, &receipt)?;
-        Ok(ProtectedOutput::Receipt(receipt))
+        Ok(ProtectedOutput::Receipt(receipt, reconciliation))
     }
 }
 
@@ -2600,15 +2612,12 @@ impl ProfileTxHandler for ProtectedHandler {
             ProtectedCommand::GetReceipt {
                 ctx,
                 request,
-                result_budget,
                 protected_access,
-            } => self.exec_get_receipt(
-                tx,
-                ctx,
-                request,
-                result_budget,
-                protected_access.map(|access| *access),
-            ),
+            } => self.exec_get_receipt(tx, ctx, request, protected_access.map(|access| *access)),
+            ProtectedCommand::CheckReceiver { ctx, entry } => {
+                verify_receiver_ack_tx(tx, ctx.owner_id(), ctx.profile_id(), &entry)
+                    .map(ProtectedOutput::ReceiverVerified)
+            }
         }
     }
 }
@@ -2713,6 +2722,15 @@ impl ProtectedDispatchService {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *guard = Some(hook);
+    }
+
+    pub(super) fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    #[cfg(test)]
+    pub(super) fn stop_admissions(&self) {
+        self.admission_gate.close_admissions();
     }
 
     fn check_cedar_fault(&self) -> Option<CedarFaultReport> {
@@ -2882,11 +2900,11 @@ impl ProtectedDispatchService {
             };
         }
         let now_ms = self.clock.now_ms();
-        if let Err(code) =
-            check_stop_and_deadline(&self.admission_gate, input.request.deadline_ms, now_ms)
-        {
+        // The operation deadline gates fresh work and result disclosure. An authorized
+        // replay of a held reservation still needs reconciliation after that deadline.
+        if !self.admission_gate.is_open() || !self.admission_gate.snapshot().is_open {
             return SubmitOutcomeKind::Denied {
-                code,
+                code: FinalDenyCode::Stopped,
                 post_commit_held: false,
                 reservation_state: None,
             };
@@ -3367,8 +3385,33 @@ impl ProtectedDispatchService {
         }
     }
 
+    pub(super) fn has_receiver_evidence(
+        &self,
+        receiver: &LocalFileReceiver,
+        ctx: &TrustedContext,
+        operation_key: &str,
+    ) -> bool {
+        // Only called after an authorized response. Release the receiver lock before
+        // submitting the read-only comparison to the profile writer.
+        let Some(entry) = receiver.current_entry(operation_key) else {
+            return false;
+        };
+        matches!(
+            self.submit_tx(
+                WorkClass::NewCommand,
+                "check-receiver",
+                ProtectedCommand::CheckReceiver {
+                    ctx: ctx.clone(),
+                    entry,
+                },
+            ),
+            Ok(ProtectedOutput::ReceiverVerified(true))
+        )
+    }
+
     pub(super) fn get_receipt(
         &self,
+        receiver: &LocalFileReceiver,
         ctx: TrustedContext,
         request: GetOperationReceiptRequest,
         result_budget: Option<usize>,
@@ -3382,22 +3425,43 @@ impl ProtectedDispatchService {
         } else {
             None
         };
-        match self.submit_tx(
-            WorkClass::NewCommand,
-            "get-receipt",
-            ProtectedCommand::GetReceipt {
-                ctx,
-                request,
-                result_budget,
-                protected_access: resolved_access,
-            },
-        ) {
-            Ok(ProtectedOutput::Receipt(r)) => Ok(r),
-            Ok(_) => Err(AtomicError::Storage(StorageError::TransactionFailed(
+        let operation_key = request.operation_key.clone();
+        let output = self
+            .submit_tx(
+                WorkClass::NewCommand,
+                "get-receipt",
+                ProtectedCommand::GetReceipt {
+                    ctx: ctx.clone(),
+                    request,
+                    protected_access: resolved_access,
+                },
+            )
+            .map_err(decode_atomic_err)?;
+        let ProtectedOutput::Receipt(mut receipt, reconciliation) = output else {
+            return Err(AtomicError::Storage(StorageError::TransactionFailed(
                 "unexpected_output".to_owned(),
-            ))),
-            Err(err) => Err(decode_atomic_err(err)),
+            )));
+        };
+        if reconciliation.is_some() {
+            let path = reconciliation_path(reconciliation, false, || {
+                self.has_receiver_evidence(receiver, &ctx, operation_key.as_str())
+            });
+            let result = receipt
+                .result
+                .as_mut()
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| {
+                    AtomicError::Storage(StorageError::IntegrityCheckFailed {
+                        detail: "missing protected receipt result".to_owned(),
+                    })
+                })?;
+            result.insert(
+                "reconciliation_path".to_owned(),
+                Value::String(path.as_str().to_owned()),
+            );
         }
+        ensure_budget(result_budget, &receipt).map_err(decode_atomic_err)?;
+        Ok(receipt)
     }
 
     pub(super) fn shutdown_drain(self) -> Result<(), StorageError> {
