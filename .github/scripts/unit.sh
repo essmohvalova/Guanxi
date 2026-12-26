@@ -72,4 +72,21 @@ cargo test --workspace
 echo "=== 7. Contract 0-drift check (JSON Schema + contract-ts) ==="
 cargo run -p guanxi-contract --bin generate_contract -- --check
 
-echo "=== ALL UNIT CHECKS PASSED ==="
+echo "=== 8. Storage SQLCipher build & mlock runtime probe (#79) ==="
+STORAGE_PROBE_STATUS="passed"
+UNAME_S="$(uname -s)"
+case "${UNAME_S}" in
+  Linux|Darwin)
+    python3 bench/check_storage_probe.py
+    ;;
+  *)
+    STORAGE_PROBE_STATUS="unverified (${UNAME_S})"
+    echo "UNVERIFIED: storage SQLCipher & mlock runtime probe is not implemented for OS '${UNAME_S}'; NOT counted as passed (Windows runtime/VirtualLock/DACL is tracked in #53)." >&2
+    ;;
+esac
+
+if [[ "${STORAGE_PROBE_STATUS}" == "passed" ]]; then
+  echo "=== ALL UNIT CHECKS PASSED ==="
+else
+  echo "=== UNIT CHECKS PASSED WITH UNVERIFIED STORAGE PROBE: ${STORAGE_PROBE_STATUS} ==="
+fi

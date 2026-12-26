@@ -266,6 +266,30 @@ impl TrustedBuildPin {
     pub fn build_metadata_version(&self) -> u64 {
         self.build_metadata_version
     }
+
+    pub(super) fn retained_heap_bytes(&self) -> Option<usize> {
+        self.profile_id
+            .capacity()
+            .checked_add(self.generation_id.capacity())?
+            .checked_add(self.digest_sha256.capacity())?
+            .checked_add(self.envelope_sha256.capacity())
+    }
+}
+
+fn checked_strings_retained_bytes(capacity: usize, items: &[String]) -> Option<usize> {
+    let mut total = capacity.checked_mul(std::mem::size_of::<String>())?;
+    for item in items {
+        total = total.checked_add(item.capacity())?;
+    }
+    Some(total)
+}
+
+fn checked_pins_retained_bytes(capacity: usize, pins: &[TrustedBuildPin]) -> Option<usize> {
+    let mut total = capacity.checked_mul(std::mem::size_of::<TrustedBuildPin>())?;
+    for pin in pins {
+        total = total.checked_add(pin.retained_heap_bytes()?)?;
+    }
+    Some(total)
 }
 
 /// Current verified local index/decision supplied by the authorized trust layer.
@@ -325,6 +349,29 @@ impl TrustedRecoveryAuthority {
 
     pub fn index_metadata_version(&self) -> u64 {
         self.index_metadata_version
+    }
+
+    /// Computes the overflow-checked size in bytes of all variable heap buffers retained by this
+    /// authority: each `Vec`'s backing allocation (`capacity() * size_of::<T>()`) plus each owned
+    /// `String`'s `capacity()`.
+    pub(super) fn retained_bytes(&self) -> Option<usize> {
+        checked_pins_retained_bytes(self.pins.capacity(), &self.pins)?
+            .checked_add(checked_strings_retained_bytes(
+                self.revoked_build_digests.capacity(),
+                &self.revoked_build_digests,
+            )?)?
+            .checked_add(checked_strings_retained_bytes(
+                self.global_revoked_build_digests.capacity(),
+                &self.global_revoked_build_digests,
+            )?)?
+            .checked_add(checked_strings_retained_bytes(
+                self.banned_plugin_ids.capacity(),
+                &self.banned_plugin_ids,
+            )?)?
+            .checked_add(checked_strings_retained_bytes(
+                self.banned_plugin_digests.capacity(),
+                &self.banned_plugin_digests,
+            )?)
     }
 
     pub(super) fn pin(&self, profile_id: &str, generation_id: &str) -> Option<&TrustedBuildPin> {
@@ -517,4 +564,100 @@ pub struct BootDecision {
     pub attempt_sequence: u64,
     pub admission_open: bool,
     pub generation: Option<VerifiedGeneration>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex_digest(n: u64) -> String {
+        format!("{n:064x}")
+    }
+
+    #[test]
+    fn authority_retained_bytes_counts_vec_and_string_capacities() {
+        let mut profile_id = String::with_capacity(48);
+        profile_id.push_str("prof-cap");
+        let mut generation_id = String::with_capacity(40);
+        generation_id.push_str("gen-cap");
+        let mut digest = String::with_capacity(96);
+        digest.push_str(&hex_digest(1));
+        let mut envelope = String::with_capacity(80);
+        envelope.push_str(&hex_digest(2));
+
+        let expected_pin_heap = profile_id.capacity()
+            + generation_id.capacity()
+            + digest.capacity()
+            + envelope.capacity();
+        let pin = TrustedBuildPin::new(profile_id, generation_id, digest, envelope, 1)
+            .expect("valid pin");
+
+        let mut pins = Vec::with_capacity(4);
+        pins.push(pin);
+
+        let mut revoked_item = String::with_capacity(128);
+        revoked_item.push_str(&hex_digest(3));
+        let revoked_item_cap = revoked_item.capacity();
+        let mut revoked = Vec::with_capacity(8);
+        revoked.push(revoked_item);
+
+        let mut global_item = String::with_capacity(80);
+        global_item.push_str(&hex_digest(4));
+        let global_item_cap = global_item.capacity();
+        let mut global_revoked = Vec::with_capacity(6);
+        global_revoked.push(global_item);
+
+        let mut banned_id = String::with_capacity(64);
+        banned_id.push_str("plug.banned");
+        let banned_id_cap = banned_id.capacity();
+        let mut banned_plugin_ids = Vec::with_capacity(5);
+        banned_plugin_ids.push(banned_id);
+
+        let mut banned_digest = String::with_capacity(112);
+        banned_digest.push_str(&hex_digest(5));
+        let banned_digest_cap = banned_digest.capacity();
+        let mut banned_plugin_digests = Vec::with_capacity(3);
+        banned_plugin_digests.push(banned_digest);
+
+        let expected = pins.capacity() * std::mem::size_of::<TrustedBuildPin>()
+            + expected_pin_heap
+            + (revoked.capacity()
+                + global_revoked.capacity()
+                + banned_plugin_ids.capacity()
+                + banned_plugin_digests.capacity())
+                * std::mem::size_of::<String>()
+            + revoked_item_cap
+            + global_item_cap
+            + banned_id_cap
+            + banned_digest_cap;
+
+        let authority = TrustedRecoveryAuthority::new(
+            1,
+            pins,
+            revoked,
+            global_revoked,
+            banned_plugin_ids,
+            banned_plugin_digests,
+        )
+        .expect("valid authority");
+        assert_eq!(authority.retained_bytes(), Some(expected));
+    }
+
+    #[test]
+    fn retained_bytes_helpers_reject_overflow() {
+        let string_size = std::mem::size_of::<String>();
+        let max_strings = usize::MAX / string_size;
+        assert_eq!(checked_strings_retained_bytes(max_strings + 1, &[]), None);
+        assert_eq!(
+            checked_strings_retained_bytes(max_strings, &[hex_digest(1)]),
+            None
+        );
+
+        let pin_size = std::mem::size_of::<TrustedBuildPin>();
+        let max_pins = usize::MAX / pin_size;
+        let pin = TrustedBuildPin::new("prof", "gen-1", hex_digest(1), hex_digest(2), 1)
+            .expect("valid pin");
+        assert_eq!(checked_pins_retained_bytes(max_pins + 1, &[]), None);
+        assert_eq!(checked_pins_retained_bytes(max_pins, &[pin]), None);
+    }
 }
