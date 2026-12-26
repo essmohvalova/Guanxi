@@ -6,5 +6,6 @@ description = "Shared cross-module contract types and invariants for Guanxi v3.1
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# Preserve replay digest inputs at the exact-integer boundary (see replay_canonical_parity).
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 schemars = "1.2"

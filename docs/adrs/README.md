@@ -21,4 +21,4 @@ python3 scripts/new_adr.py <slug> "<Название решения>" --author "
 | [ADR-0008](ADR-0008-sessions-and-delegated-context.md) | 2026-12-23 | Accepted | `area:contract` | Владение сессиями и обмен контекстом между агентами |
 | [ADR-0009](ADR-0009-authority-and-profile-recovery.md) | 2026-12-23 | Accepted | `area:runtime` | Права на ресурсы, автономность и возврат сборки профиля |
 | [ADR-0010](ADR-0010-runtime-measurement-and-c7.md) | 2026-12-23 | Accepted | `area:runtime` | Измерения ядра и раздельная приёмка C7 |
-| [ADR-0011](ADR-0011-idna-psl-and-canonical-https-origin.md) | 2026-12-23 | Proposed | `area:contract` | Стратегия IDNA, PSL и канонического HTTPS origin для доверенных назначений |
+| [ADR-0011](ADR-0011-idna-psl-and-canonical-https-origin.md) | 2026-12-23 | Proposed | `area:contract` | Стратегия IDNA, PSL и канонического HTTPS origin для доверенных назначений (S1: B согласовано 2026-12-26, без заморозки `v1.0`) |

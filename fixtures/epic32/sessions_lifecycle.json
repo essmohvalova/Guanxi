@@ -873,107 +873,107 @@
     },
     "session.create": {
       "status": "proposed_35",
-      "request": {"jsonrpc": "2.0", "id": 17, "method": "session.create", "params": {"project_id": null, "title": "Новая личная", "operation_key": "op-create-01", "params_schema_version": 1}},
+      "request": {"jsonrpc": "2.0", "id": 17, "method": "session.create", "params": {"project_id": null, "title": "Новая личная"}, "operation_key": "example-s1-wire-op-create-01", "params_schema_version": 1},
       "result": {"session_id": "sess-new-01", "project_id": null, "version": 1, "lifecycle_state": "active", "source_visibility": "personal", "task_id": null, "receipt_state": "committed"},
-      "with_initial_task_request": {"jsonrpc": "2.0", "id": 170, "method": "session.create", "params": {"project_id": "proj-01", "title": "Сессия с задачей", "initial_task_spec": {"goal": "Проверить отчёт"}, "operation_key": "op-create-02", "params_schema_version": 1}},
+      "with_initial_task_request": {"jsonrpc": "2.0", "id": 170, "method": "session.create", "params": {"project_id": "proj-01", "title": "Сессия с задачей", "initial_task_spec": {"goal": "Проверить отчёт"}}, "operation_key": "example-s1-wire-op-create-02", "params_schema_version": 1},
       "with_initial_task_result": {"session_id": "sess-new-02", "project_id": "proj-01", "version": 1, "lifecycle_state": "active", "source_visibility": "personal", "task_id": "task-init-01", "receipt_state": "committed"},
       "error": {"code": -32008, "message": "idempotency conflict"}
     },
     "session.send_message": {
       "status": "proposed_35",
-      "request": {"jsonrpc": "2.0", "id": 18, "method": "session.send_message", "params": {"session_id": "sess-pin-01", "expected_version": 4, "text": "Уточни план", "operation_key": "op-msg-01", "params_schema_version": 1}},
+      "request": {"jsonrpc": "2.0", "id": 18, "method": "session.send_message", "params": {"session_id": "sess-pin-01", "expected_version": 4, "text": "Уточни план"}, "operation_key": "example-s1-wire-op-msg-01", "params_schema_version": 1},
       "result": {"session_id": "sess-pin-01", "message_id": "msg-2", "version": 5, "source_visibility": "personal", "receipt_state": "committed"},
       "error": {"code": -32002, "message": "governor paused"}
     },
     "session.resume": {
       "status": "proposed_35",
-      "request": {"jsonrpc": "2.0", "id": 19, "method": "session.resume", "params": {"session_id": "sess-work-01", "expected_version": 2, "expected_epoch": 3, "expected_permission_revision": 7, "task_id": "task-c", "operation_key": "op-resume-01", "params_schema_version": 1}},
+      "request": {"jsonrpc": "2.0", "id": 19, "method": "session.resume", "params": {"session_id": "sess-work-01", "expected_version": 2, "expected_epoch": 3, "expected_permission_revision": 7, "task_id": "task-c"}, "operation_key": "example-s1-wire-op-resume-01", "params_schema_version": 1},
       "result": {"session_id": "sess-work-01", "task_id": "task-c", "run_id": "run-5", "previous_run_id": "run-4", "fencing_epoch": 4, "version": 3, "receipt_state": "committed"},
       "error": {"code": -32003, "message": "version conflict"}
     },
     "session.rename": {
       "status": "proposed_35",
-      "request": {"jsonrpc": "2.0", "id": 20, "method": "session.rename", "params": {"session_id": "sess-pin-01", "expected_version": 5, "title": "Итоговая проверка", "operation_key": "op-ren-01", "params_schema_version": 1}},
+      "request": {"jsonrpc": "2.0", "id": 20, "method": "session.rename", "params": {"session_id": "sess-pin-01", "expected_version": 5, "title": "Итоговая проверка"}, "operation_key": "example-s1-wire-op-ren-01", "params_schema_version": 1},
       "result": {"session_id": "sess-pin-01", "title": "Итоговая проверка", "version": 6, "receipt_state": "committed"},
       "error": {"code": -32003, "message": "version conflict"}
     },
     "session.move": {
       "status": "proposed_35",
-      "request": {"jsonrpc": "2.0", "id": 21, "method": "session.move", "params": {"session_id": "sess-move-1", "expected_version": 2, "source_project_id": "proj-01", "target_project_id": "proj-02", "target_membership_revision": 3, "active_task_policy": "pause_and_keep_owner", "operation_key": "op-move-01", "params_schema_version": 1}},
+      "request": {"jsonrpc": "2.0", "id": 21, "method": "session.move", "params": {"session_id": "sess-move-1", "expected_version": 2, "source_project_id": "proj-01", "target_project_id": "proj-02", "target_membership_revision": 3, "active_task_policy": "pause_and_keep_owner"}, "operation_key": "example-s1-wire-op-move-01", "params_schema_version": 1},
       "result": {"session_id": "sess-move-1", "project_id": "proj-02", "version": 3, "permission_revision": 4, "source_visibility": "personal", "receipt_state": "committed"},
       "error": {"code": -32001, "message": "policy denied", "data": {"reason": "move_blocked_incompatible_rights"}}
     },
     "session.archive": {
       "status": "proposed_35",
-      "personal_request": {"jsonrpc": "2.0", "id": 22, "method": "session.archive", "params": {"session_id": "sess-pin-01", "scope": "personal", "expected_personal_view_version": 3, "operation_key": "op-arch-p-01", "params_schema_version": 1}},
+      "personal_request": {"jsonrpc": "2.0", "id": 22, "method": "session.archive", "params": {"session_id": "sess-pin-01", "scope": "personal", "expected_personal_view_version": 3}, "operation_key": "example-s1-wire-op-arch-p-01", "params_schema_version": 1},
       "personal_result": {"session_id": "sess-pin-01", "scope": "personal", "personal_view_version": 4, "shared_version_unchanged": true, "tasks_stopped": false, "receipt_state": "committed"},
-      "shared_request": {"jsonrpc": "2.0", "id": 23, "method": "session.archive", "params": {"session_id": "sess-pin-01", "scope": "shared", "expected_version": 6, "operation_key": "op-arch-s-01", "params_schema_version": 1}},
+      "shared_request": {"jsonrpc": "2.0", "id": 23, "method": "session.archive", "params": {"session_id": "sess-pin-01", "scope": "shared", "expected_version": 6}, "operation_key": "example-s1-wire-op-arch-s-01", "params_schema_version": 1},
       "shared_result": {"session_id": "sess-pin-01", "scope": "shared", "lifecycle_state": "archived", "version": 7, "tasks_stopped": false, "receipt_state": "committed"},
       "error": {"code": -32003, "message": "version conflict"}
     },
     "session.unarchive": {
       "status": "proposed_35",
-      "request": {"jsonrpc": "2.0", "id": 24, "method": "session.unarchive", "params": {"session_id": "sess-pin-01", "scope": "shared", "expected_version": 7, "operation_key": "op-unarch-01", "params_schema_version": 1}},
+      "request": {"jsonrpc": "2.0", "id": 24, "method": "session.unarchive", "params": {"session_id": "sess-pin-01", "scope": "shared", "expected_version": 7}, "operation_key": "example-s1-wire-op-unarch-01", "params_schema_version": 1},
       "result": {"session_id": "sess-pin-01", "scope": "shared", "lifecycle_state": "active", "version": 8, "receipt_state": "committed"},
       "error": {"code": -32003, "message": "version conflict"}
     },
     "session.delete": {
       "status": "proposed_35",
-      "request": {"jsonrpc": "2.0", "id": 25, "method": "session.delete", "params": {"session_id": "sess-pin-01", "expected_version": 8, "mode": "soft", "active_task_policy": "pause_tasks", "operation_key": "op-del-01", "params_schema_version": 1}},
+      "request": {"jsonrpc": "2.0", "id": 25, "method": "session.delete", "params": {"session_id": "sess-pin-01", "expected_version": 8, "mode": "soft", "active_task_policy": "pause_tasks"}, "operation_key": "example-s1-wire-op-del-01", "params_schema_version": 1},
       "result": {"session_id": "sess-pin-01", "lifecycle_state": "deleted_soft", "version": 9, "permission_revision": 8, "revoked_open_decisions": 2, "revoked_shares": 1, "tasks_paused": 1, "receipt_state": "committed"},
       "error": {"code": -32003, "message": "version conflict", "data": {"conflict_kind": "active_tasks_exist"}}
     },
     "session.restore": {
       "status": "proposed_35",
-      "request": {"jsonrpc": "2.0", "id": 26, "method": "session.restore", "params": {"session_id": "sess-pin-01", "expected_version": 9, "operation_key": "op-rest-01", "params_schema_version": 1}},
+      "request": {"jsonrpc": "2.0", "id": 26, "method": "session.restore", "params": {"session_id": "sess-pin-01", "expected_version": 9}, "operation_key": "example-s1-wire-op-rest-01", "params_schema_version": 1},
       "result": {"session_id": "sess-pin-01", "lifecycle_state": "active", "version": 10, "permission_revision": 9, "resurrected_revoked_shares": false, "resurrected_revoked_decisions": false, "auto_started_tasks": false, "receipt_state": "committed"},
       "error": {"code": -32003, "message": "version conflict"}
     },
     "session.purge": {
       "status": "proposed_35",
-      "request": {"jsonrpc": "2.0", "id": 27, "method": "session.purge", "params": {"session_id": "sess-pin-01", "expected_version": 9, "sec_ui_receipt_id": "secui-purge-01", "operation_key": "op-purge-01", "params_schema_version": 1}},
+      "request": {"jsonrpc": "2.0", "id": 27, "method": "session.purge", "params": {"session_id": "sess-pin-01", "expected_version": 9, "sec_ui_receipt_id": "secui-purge-01"}, "operation_key": "example-s1-wire-op-purge-01", "params_schema_version": 1},
       "result": {"session_id": "sess-pin-01", "purged": true, "audit_and_costs_preserved": true, "receipt_state": "committed"},
       "error": {"code": -32003, "message": "version conflict", "data": {"conflict_kind": "active_or_unreconciled_tasks"}}
     },
     "session.pin": {
       "status": "proposed_35",
-      "request": {"jsonrpc": "2.0", "id": 28, "method": "session.pin", "params": {"session_id": "sess-dup-a", "scope": "personal", "pinned": true, "expected_order_version": 5, "operation_key": "op-pin-01", "params_schema_version": 1}},
+      "request": {"jsonrpc": "2.0", "id": 28, "method": "session.pin", "params": {"session_id": "sess-dup-a", "scope": "personal", "pinned": true, "expected_order_version": 5}, "operation_key": "example-s1-wire-op-pin-01", "params_schema_version": 1},
       "result": {"session_id": "sess-dup-a", "scope": "personal", "pinned": true, "manual_rank": 3, "order_version": 6, "receipt_state": "committed"},
-      "unpin_request": {"jsonrpc": "2.0", "id": 29, "method": "session.pin", "params": {"session_id": "sess-dup-a", "scope": "personal", "pinned": false, "expected_order_version": 6, "operation_key": "op-unpin-01", "params_schema_version": 1}},
+      "unpin_request": {"jsonrpc": "2.0", "id": 29, "method": "session.pin", "params": {"session_id": "sess-dup-a", "scope": "personal", "pinned": false, "expected_order_version": 6}, "operation_key": "example-s1-wire-op-unpin-01", "params_schema_version": 1},
       "unpin_result": {"session_id": "sess-dup-a", "scope": "personal", "pinned": false, "manual_rank": null, "order_version": 7, "receipt_state": "committed"},
-      "project_scope_request": {"jsonrpc": "2.0", "id": 280, "method": "session.pin", "params": {"session_id": "s-scope-1", "scope": "project", "project_id": "proj-02", "pinned": true, "expected_order_version": 2, "operation_key": "op-pin-project-01", "params_schema_version": 1}},
+      "project_scope_request": {"jsonrpc": "2.0", "id": 280, "method": "session.pin", "params": {"session_id": "s-scope-1", "scope": "project", "project_id": "proj-02", "pinned": true, "expected_order_version": 2}, "operation_key": "example-s1-wire-op-pin-project-01", "params_schema_version": 1},
       "project_scope_result": {"session_id": "s-scope-1", "scope": "project", "project_id": "proj-02", "pinned": true, "manual_rank": 3, "order_version": 3, "receipt_state": "committed"},
       "error": {"code": -32003, "message": "version conflict", "data": {"conflict_kind": "order_conflict"}}
     },
     "session.reorder": {
       "status": "proposed_35",
-      "request": {"jsonrpc": "2.0", "id": 30, "method": "session.reorder", "params": {"session_id": "s-vis-2", "scope": "personal", "before_session_id": "s-vis-1", "expected_order_version": 5, "operation_key": "op-reorder-01", "params_schema_version": 1}},
+      "request": {"jsonrpc": "2.0", "id": 30, "method": "session.reorder", "params": {"session_id": "s-vis-2", "scope": "personal", "before_session_id": "s-vis-1", "expected_order_version": 5}, "operation_key": "example-s1-wire-op-reorder-01", "params_schema_version": 1},
       "result": {"session_id": "s-vis-2", "scope": "personal", "manual_rank": 1, "order_version": 6, "receipt_state": "committed"},
-      "project_scope_request": {"jsonrpc": "2.0", "id": 300, "method": "session.reorder", "params": {"session_id": "s-scope-2", "scope": "project", "project_id": "proj-02", "before_session_id": "s-scope-3", "expected_order_version": 3, "operation_key": "op-reorder-project-01", "params_schema_version": 1}},
+      "project_scope_request": {"jsonrpc": "2.0", "id": 300, "method": "session.reorder", "params": {"session_id": "s-scope-2", "scope": "project", "project_id": "proj-02", "before_session_id": "s-scope-3", "expected_order_version": 3}, "operation_key": "example-s1-wire-op-reorder-project-01", "params_schema_version": 1},
       "project_scope_result": {"session_id": "s-scope-2", "scope": "project", "project_id": "proj-02", "manual_rank": 1, "order_version": 4, "receipt_state": "committed"},
       "error": {"code": -32003, "message": "version conflict", "data": {"conflict_kind": "order_conflict"}}
     },
     "session.set_display_date": {
       "status": "proposed_35",
-      "request": {"jsonrpc": "2.0", "id": 31, "method": "session.set_display_date", "params": {"session_id": "s-vis-1", "scope": "personal", "expected_personal_view_version": 3, "display_date_ms": 1766599999000, "operation_key": "op-date-01", "params_schema_version": 1}},
+      "request": {"jsonrpc": "2.0", "id": 31, "method": "session.set_display_date", "params": {"session_id": "s-vis-1", "scope": "personal", "expected_personal_view_version": 3, "display_date_ms": 1766599999000}, "operation_key": "example-s1-wire-op-date-01", "params_schema_version": 1},
       "result": {"session_id": "s-vis-1", "scope": "personal", "personal_view_version": 4, "display_date_ms": 1766599999000, "effective_sort_ts_ms": 1766599999000, "receipt_state": "committed"},
-      "reset_request": {"jsonrpc": "2.0", "id": 32, "method": "session.set_display_date", "params": {"session_id": "s-vis-1", "scope": "personal", "expected_personal_view_version": 4, "display_date_ms": null, "operation_key": "op-date-02", "params_schema_version": 1}},
+      "reset_request": {"jsonrpc": "2.0", "id": 32, "method": "session.set_display_date", "params": {"session_id": "s-vis-1", "scope": "personal", "expected_personal_view_version": 4, "display_date_ms": null}, "operation_key": "example-s1-wire-op-date-02", "params_schema_version": 1},
       "reset_result": {"session_id": "s-vis-1", "scope": "personal", "personal_view_version": 5, "display_date_ms": null, "effective_sort_ts_ms": 1766500010000, "receipt_state": "committed"},
-      "project_scope_request": {"jsonrpc": "2.0", "id": 310, "method": "session.set_display_date", "params": {"session_id": "s-scope-2", "scope": "project", "project_id": "proj-02", "expected_order_version": 4, "display_date_ms": 1766600002000, "operation_key": "op-date-project-01", "params_schema_version": 1}},
+      "project_scope_request": {"jsonrpc": "2.0", "id": 310, "method": "session.set_display_date", "params": {"session_id": "s-scope-2", "scope": "project", "project_id": "proj-02", "expected_order_version": 4, "display_date_ms": 1766600002000}, "operation_key": "example-s1-wire-op-date-project-01", "params_schema_version": 1},
       "project_scope_result": {"session_id": "s-scope-2", "scope": "project", "project_id": "proj-02", "order_version": 5, "display_date_ms": 1766600002000, "effective_sort_ts_ms": 1766600002000, "receipt_state": "committed"},
-      "project_scope_reset_request": {"jsonrpc": "2.0", "id": 311, "method": "session.set_display_date", "params": {"session_id": "s-scope-2", "scope": "project", "project_id": "proj-02", "expected_order_version": 5, "display_date_ms": null, "operation_key": "op-date-project-02", "params_schema_version": 1}},
+      "project_scope_reset_request": {"jsonrpc": "2.0", "id": 311, "method": "session.set_display_date", "params": {"session_id": "s-scope-2", "scope": "project", "project_id": "proj-02", "expected_order_version": 5, "display_date_ms": null}, "operation_key": "example-s1-wire-op-date-project-02", "params_schema_version": 1},
       "project_scope_reset_result": {"session_id": "s-scope-2", "scope": "project", "project_id": "proj-02", "order_version": 6, "display_date_ms": null, "effective_sort_ts_ms": 1766500020000, "receipt_state": "committed"},
       "error": {"code": -32003, "message": "version conflict", "data": {"conflict_kind": "view_version_conflict"}}
     },
     "task.pause": {
       "status": "proposed_35",
-      "request": {"jsonrpc": "2.0", "id": 33, "method": "task.pause", "params": {"task_id": "task-c", "expected_epoch": 3, "operation_key": "op-tpause-01", "params_schema_version": 1}},
+      "request": {"jsonrpc": "2.0", "id": 33, "method": "task.pause", "params": {"task_id": "task-c", "expected_epoch": 3}, "operation_key": "example-s1-wire-op-tpause-01", "params_schema_version": 1},
       "result": {"task_id": "task-c", "state": "paused_by_user", "fencing_epoch": 3, "receipt_state": "committed"},
       "error": {"code": -32003, "message": "version conflict"}
     },
     "task.cancel": {
       "status": "proposed_35",
-      "request": {"jsonrpc": "2.0", "id": 34, "method": "task.cancel", "params": {"task_id": "task-c", "expected_epoch": 3, "operation_key": "op-tcancel-01", "params_schema_version": 1}},
+      "request": {"jsonrpc": "2.0", "id": 34, "method": "task.cancel", "params": {"task_id": "task-c", "expected_epoch": 3}, "operation_key": "example-s1-wire-op-tcancel-01", "params_schema_version": 1},
       "result": {"task_id": "task-c", "state": "cancelled", "delivery_state": "not_sent", "fencing_epoch": 3, "receipt_state": "committed"},
       "error": {"code": -32003, "message": "version conflict"}
     },

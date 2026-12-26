@@ -5,6 +5,15 @@
   "blocks_p0": false,
   "synthetic_only": true,
   "disclaimer": "Synthetic reference model inputs for #32/#98. Does not implement a production scheduler, live API calls, or analytics storage.",
+  "governor_park_recovery_contract": {
+    "retains_reserved_budget_while_parked": true,
+    "restores_only_saved_parked_event": true,
+    "rejects_missing_parked_event": true,
+    "rejects_wakeup_key_or_payload_mismatch": true,
+    "rejects_pause_epoch_mismatch": true,
+    "suppresses_duplicate_after_resume": true,
+    "invalid_reserved_budget_error": -32602
+  },
   "contract_baseline": {
     "version": "0.9.0",
     "schema_namespace": "guanxi.v1",

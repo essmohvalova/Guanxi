@@ -10,6 +10,23 @@ import pathlib
 import re
 import unittest
 
+if __package__:
+    from .replay_canonical import (
+        MAX_SAFE_JS_INT,
+        MAX_CANONICAL_DEPTH,
+        _validate_schema_version,
+        _normalize_params,
+        _canonical_json_bytes,
+    )
+else:
+    from replay_canonical import (
+        MAX_SAFE_JS_INT,
+        MAX_CANONICAL_DEPTH,
+        _validate_schema_version,
+        _normalize_params,
+        _canonical_json_bytes,
+    )
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 METHODS_RS = ROOT / "crates" / "guanxi-contract" / "src" / "rpc" / "methods.rs"
 RPC_MOD_RS = ROOT / "crates" / "guanxi-contract" / "src" / "rpc" / "mod.rs"
@@ -18,6 +35,7 @@ CONTRACT_SPEC_MD = ROOT / "docs" / "architecture" / "contract-v1-spec.md"
 REPLAY_DOC_MD = ROOT / "docs" / "architecture" / "rpc-replay.md"
 CATALOG_JSON = ROOT / "fixtures" / "epic32" / "replay_catalog.json"
 SCENARIOS_JSON = ROOT / "fixtures" / "epic32" / "replay_scenarios.json"
+CANONICAL_VECTORS_JSON = ROOT / "fixtures" / "epic32" / "replay_canonical_vectors.json"
 
 FORBIDDEN_LEAK_KEYS = frozenset(
     {
@@ -37,9 +55,6 @@ EXPECTED_VAULT_BINDING_METHODS = (
     "vault.grant_domain_binding",
     "vault.revoke_domain_binding",
 )
-MAX_SAFE_JS_INT = 9_007_199_254_740_991
-MAX_CANONICAL_DEPTH = 126
-TYPED_FLOAT_FIELDS = frozenset({("memory.put", ("confidence",))})
 ALLOWED_PRE_ADMISSION_CODES = frozenset(
     {-32700, -32600, -32602, -32002, -32003, -32004, -32005, -32007}
 )
@@ -161,67 +176,6 @@ UNRESOLVED_CLIENT_STATUSES = frozenset(
         "unsupported_server",
     }
 )
-PARAM_DEFAULTS: dict[tuple[str, int], dict[str, object]] = {
-    ("system.shutdown", 1): {"reason": None},
-    ("policy.evaluate", 1): {"vault_refs": []},
-    ("policy.mint_subgrant", 1): {},
-    ("vault.resolve_ref", 1): {
-        "target_host": None,
-        "target_origin": None,
-        "sensitivity_class": None,
-    },
-    ("task.create", 1): {
-        "parent_task_id": None,
-        "acceptance_criteria": [],
-        "constraints": [],
-    },
-    ("task.append_journal", 1): {
-        "artifacts": [],
-        "verdict": None,
-    },
-    ("task.acquire_lease", 1): {"expected_epoch": None},
-    ("memory.put", 1): {
-        "source_task_id": None,
-        "confirmed_by": None,
-    },
-    ("governor.pause_all", 1): {"unload_vram": False},
-    ("governor.resume", 1): {"expected_pause_epoch": None},
-    ("mesh.revoke_peer", 1): {"sla_ms": 500},
-    ("agui.submit_panel_action", 1): {"form_values": {}},
-    ("vault.grant_domain_binding", 1): {
-        "peer_scope": "owner_local_only",
-        "allowed_classes": [],
-        "allowed_methods": [],
-        "path_prefixes": [],
-        "max_budget": None,
-        "expires_at_ms": None,
-        "policy_sha256": None,
-        "revoked": False,
-    },
-}
-NESTED_PARAM_DEFAULTS: dict[tuple[str, int, str], dict[str, object]] = {
-    ("policy.evaluate", 1, "context"): {
-        "grant_id": None,
-        "web_tainted": False,
-        "taint_level": "clean_user_intent",
-        "worktree_path": None,
-        "canonical_target_path": None,
-        "peer_id": None,
-        "target_origin": None,
-        "sensitivity_class": None,
-        "input_field_hint": None,
-        "input_text_preview": None,
-    },
-    ("policy.mint_subgrant", 1, "request"): {
-        "allowed_paths": [],
-        "expires_at_ms": None,
-    },
-    ("task.append_journal", 1, "verdict"): {
-        "checks_passed": [],
-        "checks_failed": [],
-        "evidence_refs": [],
-    },
-}
 HANDOFF_INTENT_FIELDS = (
     "operation_key",
     "method",
@@ -333,10 +287,6 @@ def _extract_rpc_error_codes(text: str) -> dict[str, int]:
 
 def _validate_operation_key(opk: object) -> bool:
     return isinstance(opk, str) and bool(OPERATION_KEY_RE.fullmatch(opk))
-
-
-def _validate_schema_version(ver: object) -> bool:
-    return isinstance(ver, int) and not isinstance(ver, bool) and 1 <= ver <= 0xFFFF_FFFF
 
 
 def _is_safe_int(value: object, *, minimum: int = 0) -> bool:
@@ -536,90 +486,6 @@ def _static_params_error(
 def _validate_static_params(method: str, params: object) -> bool:
     """Validates the static parameter subset used by the reference model."""
     return _static_params_error(method, params) is None
-
-
-def _canonicalize_value(
-    val: object,
-    *,
-    method: str | None = None,
-    path: tuple[str, ...] = (),
-    depth: int = 0,
-) -> object:
-    if isinstance(val, (list, dict)) and depth > MAX_CANONICAL_DEPTH:
-        raise ValueError("params container depth exceeds MAX_CANONICAL_DEPTH")
-    if val is None or isinstance(val, (bool, str)):
-        return val
-    if isinstance(val, int):
-        if not (-MAX_SAFE_JS_INT <= val <= MAX_SAFE_JS_INT):
-            raise ValueError("integer exceeds +/-MAX_SAFE_JS_INT")
-        if (method, path) in TYPED_FLOAT_FIELDS:
-            return float(val)
-        return val
-    if isinstance(val, float):
-        if not math.isfinite(val):
-            raise ValueError("non-finite float is forbidden in canonical digest")
-        if val == 0.0:
-            return 0.0
-        return val
-    if isinstance(val, list):
-        return [
-            _canonicalize_value(item, method=method, path=path, depth=depth + 1)
-            for item in val
-        ]
-    if isinstance(val, dict):
-        return {
-            k: _canonicalize_value(v, method=method, path=path + (k,), depth=depth + 1)
-            for k, v in sorted(val.items(), key=lambda item: item[0])
-        }
-    raise ValueError(f"unsupported type in canonical digest: {type(val).__name__}")
-
-
-def _normalize_params(
-    method: str | None, params_schema_version: int, params: dict | None
-) -> dict:
-    if params is None:
-        normalized: dict = {}
-    elif isinstance(params, dict):
-        normalized = copy.deepcopy(params)
-    else:
-        raise ValueError("params must be a JSON object or null")
-    if method is not None:
-        defaults = PARAM_DEFAULTS.get((method, params_schema_version), {})
-        for key, val in defaults.items():
-            normalized.setdefault(key, copy.deepcopy(val))
-        for (m_name, s_ver, field_name), ndefs in NESTED_PARAM_DEFAULTS.items():
-            if m_name == method and s_ver == params_schema_version:
-                nested = normalized.get(field_name)
-                if isinstance(nested, dict):
-                    for key, val in ndefs.items():
-                        nested.setdefault(key, copy.deepcopy(val))
-    return normalized
-
-
-def _canonical_json_bytes(
-    method: str, params_schema_version: int, params: dict | None
-) -> bytes:
-    if not isinstance(method, str) or not method:
-        raise ValueError("canonical payload requires method")
-    if not _validate_schema_version(params_schema_version):
-        raise ValueError("invalid params_schema_version")
-    normalized = _normalize_params(method, params_schema_version, params)
-    # Guanxi canonical JSON (NOT RFC 8785 / JCS): nested keys sorted by Unicode scalar value
-    # (Python str order matches Rust BTreeMap<String, _>, not UTF-16 code units).
-    # Canonical #97 payload has exactly these three top-level keys in this order; params depth
-    # counts containers in params including the params object itself (max 126).
-    canonical = {
-        "method": method,
-        "params": _canonicalize_value(normalized, method=method, path=(), depth=1),
-        "params_schema_version": params_schema_version,
-    }
-    return json.dumps(
-        canonical,
-        sort_keys=False,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    ).encode("utf-8")
 
 
 def _canonical_digest(
@@ -5849,7 +5715,10 @@ class TestRpcReplaySpecAndFixtures(unittest.TestCase):
             _request_digest({**req_sub, "params_schema_version": 2}),
         )
 
-        # Typed DTO float field (memory.put.confidence: f64): 1 == 1.0, -0.0 == 0.0, NaN/Inf rejected.
+        # Integral finite floats within +/-MAX_SAFE_JS_INT normalize to integer tokens everywhere
+        # (matching crates/guanxi-contract/src/rpc/replay.rs::canonicalize_replay_request_payload):
+        # 1 == 1.0, 0 == 0.0 == -0.0, -5 == -5.0, 100 == 1e2; NaN/Inf and unsafe integral floats
+        # (e.g. 2^53, 1e20) are rejected.
         self.assertEqual(
             _canonical_digest("memory.put", 1, {"confidence": 1}),
             _canonical_digest("memory.put", 1, {"confidence": 1.0}),
@@ -5858,17 +5727,29 @@ class TestRpcReplaySpecAndFixtures(unittest.TestCase):
             _canonical_digest("memory.put", 1, {"confidence": -0.0}),
             _canonical_digest("memory.put", 1, {"confidence": 0.0}),
         )
-        for bad_float in (float("nan"), float("inf"), float("-inf")):
-            with self.assertRaises(ValueError):
+        self.assertEqual(
+            _canonical_digest("memory.put", 1, {"confidence": -0.0}),
+            _canonical_digest("memory.put", 1, {"confidence": 0}),
+        )
+        for bad_float in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            9007199254740992.0,
+            -9007199254740992.0,
+            1e20,
+            -1e20,
+        ):
+            with self.assertRaises(ValueError, msg=repr(bad_float)):
                 _canonical_digest("memory.put", 1, {"confidence": bad_float})
 
-        # Untyped JSON payload (capability.invoke.payload: serde_json::Value):
-        # preserves int vs float distinction (1 != 1.0, 0 != 0.0) while normalizing -0.0 == 0.0.
-        self.assertNotEqual(
+        # In replay.rs (#97), canonicalization emits integer tokens for safe integral floats
+        # everywhere, including untyped capability.invoke.payload (1 == 1.0, 0 == 0.0 == -0.0).
+        self.assertEqual(
             _canonical_digest("capability.invoke", 1, {"payload": {"x": 1}}),
             _canonical_digest("capability.invoke", 1, {"payload": {"x": 1.0}}),
         )
-        self.assertNotEqual(
+        self.assertEqual(
             _canonical_digest("capability.invoke", 1, {"payload": {"x": 0}}),
             _canonical_digest("capability.invoke", 1, {"payload": {"x": 0.0}}),
         )
@@ -5884,13 +5765,15 @@ class TestRpcReplaySpecAndFixtures(unittest.TestCase):
         scalar_text = scalar_bytes.decode("utf-8")
         self.assertLess(scalar_text.index("\uE000"), scalar_text.index("\U00010000"))
 
-        # Explicitly pin Python json.dumps float notation as verified vectors only;
-        # no cross-language float compatibility is claimed beyond such verified vectors.
+        # Explicitly pin Python json.dumps fractional-float notation as verified vectors only;
+        # integral float 1e20 is rejected as UnsafeInteger matching replay.rs.
         float_vec = _canonical_json_bytes(
-            "capability.invoke", 1, {"a": 1e-5, "b": 1e20}
+            "capability.invoke", 1, {"a": 1e-5, "b": 0.85}
         ).decode("utf-8")
         self.assertIn('"a":1e-05', float_vec)
-        self.assertIn('"b":1e+20', float_vec)
+        self.assertIn('"b":0.85', float_vec)
+        with self.assertRaises(ValueError):
+            _canonical_json_bytes("capability.invoke", 1, {"b": 1e20})
 
         # Signed/unsigned integer bounds (+/-MAX_SAFE_JS_INT) and max params container depth 126
         # including the params object itself; 127 and 128 wrappers are forbidden.
@@ -10146,6 +10029,95 @@ class TestRpcReplaySpecAndFixtures(unittest.TestCase):
         self.assertEqual(pol_other["response_kind"], "ok")
         self.assertEqual(pol_other["receipt_state"], "in_progress")
         self.assertEqual(pol_eng.effect_count(ch_a, "policy.evaluate"), 2)
+
+    def test_shared_canonical_vectors_parity_and_future_only_diff(self) -> None:
+        fixture = _load_json_unique(CANONICAL_VECTORS_JSON)
+        self.assertEqual(
+            fixture["canonicalization_standard"], "guanxi_canonical_json_v1_not_rfc8785"
+        )
+        self.assertEqual(
+            fixture["source_of_truth"],
+            "crates/guanxi-contract/src/rpc/replay.rs::canonicalize_replay_request_payload",
+        )
+        self.assertTrue(fixture["parity_vectors"])
+        self.assertTrue(fixture["future_only_default_vectors"])
+        self.assertTrue(fixture["rejected_vectors"])
+        self.assertTrue(fixture["known_fractional_float_divergences"])
+
+        for vec in fixture["parity_vectors"]:
+            params = json.loads(vec["raw_params_json"])
+            expected = vec["expected_canonical_json"].encode("utf-8")
+            with self.subTest(parity=vec["id"]):
+                self.assertEqual(
+                    _canonical_json_bytes(
+                        vec["method"],
+                        vec["params_schema_version"],
+                        params,
+                        include_future_defaults=False,
+                    ),
+                    expected,
+                )
+                self.assertEqual(
+                    _canonical_json_bytes(
+                        vec["method"],
+                        vec["params_schema_version"],
+                        params,
+                        include_future_defaults=True,
+                    ),
+                    expected,
+                )
+
+        for vec in fixture["future_only_default_vectors"]:
+            params = json.loads(vec["raw_params_json"])
+            with self.subTest(future_only=vec["id"]):
+                rust_97 = _canonical_json_bytes(
+                    vec["method"],
+                    vec["params_schema_version"],
+                    params,
+                    include_future_defaults=False,
+                ).decode("utf-8")
+                py_future = _canonical_json_bytes(
+                    vec["method"],
+                    vec["params_schema_version"],
+                    params,
+                    include_future_defaults=True,
+                ).decode("utf-8")
+                self.assertEqual(rust_97, vec["expected_rust_issue_97_json"])
+                self.assertEqual(py_future, vec["expected_python_future_model_json"])
+                self.assertNotEqual(rust_97, py_future)
+
+        for vec in fixture["rejected_vectors"]:
+            params = json.loads(vec["raw_params_json"])
+            with self.subTest(rejected=vec["id"]):
+                with self.assertRaises(ValueError):
+                    _canonical_json_bytes(
+                        vec["method"],
+                        vec["params_schema_version"],
+                        params,
+                        include_future_defaults=False,
+                    )
+
+        for vec in fixture["known_fractional_float_divergences"]:
+            params = json.loads(vec["raw_params_json"])
+            with self.subTest(divergence=vec["id"]):
+                py_out = _canonical_json_bytes(
+                    vec["method"],
+                    vec["params_schema_version"],
+                    params,
+                    include_future_defaults=False,
+                ).decode("utf-8")
+                self.assertEqual(py_out, vec["python_canonical_json"])
+
+        # Agreement metadata and bare pre-commit vs stored receipt markers stay aligned.
+        agreement = self.catalog["contract_agreement"]
+        self.assertEqual(agreement["date"], "2026-12-26")
+        self.assertFalse(agreement["v1_frozen"])
+        self.assertEqual(
+            self.catalog["key_policy"]["canonical_parity_vectors_fixture"],
+            "fixtures/epic32/replay_canonical_vectors.json",
+        )
+        for marker in ("2026-12-26", "replay_canonical_vectors.json", "future-only", "zmij"):
+            self.assertIn(marker, self.replay_doc)
 
     def test_stage1_policy_denied_records_target_and_blocks_new_key(self) -> None:
         conflict_code = self.catalog["proposed_additions"]["conflict_error_code"]["code"]

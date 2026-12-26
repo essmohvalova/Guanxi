@@ -1,0 +1,264 @@
+{
+  "schema_version": "epic32.replay.canonical_vectors.v1",
+  "status": "shared_rust_python_parity_vectors_agreed_2026_12_26_no_v1_freeze",
+  "source_of_truth": "crates/guanxi-contract/src/rpc/replay.rs::canonicalize_replay_request_payload",
+  "canonicalization_standard": "guanxi_canonical_json_v1_not_rfc8785",
+  "scope_note": "Integral finite floats within +/-MAX_SAFE_JS_INT canonicalize to integer tokens everywhere in Rust (#97) and Python (1.0==1, -0.0==0.0==0); unsafe integers and unsafe integral floats (>=2^53 in magnitude, e.g. 9007199254740992.0 and 1e20) are rejected. Non-integral fractional floats are guaranteed to match across serde_json (zmij/ryu) and Python json.dumps only on explicitly verified vectors.",
+  "parity_vectors": [
+    {
+      "id": "task_create_v1_defaults_omitted",
+      "method": "task.create",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"task_id\":\"task-p-1\",\"goal\":\"Parity check\",\"budget\":{\"max_usd_micros\":1000,\"max_tokens\":500,\"max_wall_time_ms\":30000,\"max_steps\":4},\"locality\":\"migratable\",\"lease_scope\":\"LocalSingleNode\"}",
+      "expected_canonical_json": "{\"method\":\"task.create\",\"params\":{\"acceptance_criteria\":[],\"budget\":{\"max_steps\":4,\"max_tokens\":500,\"max_usd_micros\":1000,\"max_wall_time_ms\":30000},\"constraints\":[],\"goal\":\"Parity check\",\"lease_scope\":\"LocalSingleNode\",\"locality\":\"migratable\",\"parent_task_id\":null,\"task_id\":\"task-p-1\"},\"params_schema_version\":1}"
+    },
+    {
+      "id": "task_create_v1_defaults_explicit",
+      "method": "task.create",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"constraints\":[],\"lease_scope\":\"LocalSingleNode\",\"locality\":\"migratable\",\"parent_task_id\":null,\"acceptance_criteria\":[],\"budget\":{\"max_steps\":4,\"max_wall_time_ms\":30000,\"max_tokens\":500,\"max_usd_micros\":1000},\"goal\":\"Parity check\",\"task_id\":\"task-p-1\"}",
+      "expected_canonical_json": "{\"method\":\"task.create\",\"params\":{\"acceptance_criteria\":[],\"budget\":{\"max_steps\":4,\"max_tokens\":500,\"max_usd_micros\":1000,\"max_wall_time_ms\":30000},\"constraints\":[],\"goal\":\"Parity check\",\"lease_scope\":\"LocalSingleNode\",\"locality\":\"migratable\",\"parent_task_id\":null,\"task_id\":\"task-p-1\"},\"params_schema_version\":1}"
+    },
+    {
+      "id": "task_create_v1_unknown_field_preserved",
+      "method": "task.create",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"task_id\":\"task-u-1\",\"goal\":\"g\",\"budget\":{\"max_usd_micros\":1,\"max_tokens\":1,\"max_wall_time_ms\":1,\"max_steps\":1},\"locality\":\"local_bound\",\"lease_scope\":\"LocalSingleNode\",\"z_future\":{\"b\":2,\"a\":1}}",
+      "expected_canonical_json": "{\"method\":\"task.create\",\"params\":{\"acceptance_criteria\":[],\"budget\":{\"max_steps\":1,\"max_tokens\":1,\"max_usd_micros\":1,\"max_wall_time_ms\":1},\"constraints\":[],\"goal\":\"g\",\"lease_scope\":\"LocalSingleNode\",\"locality\":\"local_bound\",\"parent_task_id\":null,\"task_id\":\"task-u-1\",\"z_future\":{\"a\":1,\"b\":2}},\"params_schema_version\":1}"
+    },
+    {
+      "id": "task_create_v2_no_v1_defaults",
+      "method": "task.create",
+      "params_schema_version": 2,
+      "raw_params_json": "{\"task_id\":\"task-p-2\",\"goal\":\"v2 raw\"}",
+      "expected_canonical_json": "{\"method\":\"task.create\",\"params\":{\"goal\":\"v2 raw\",\"task_id\":\"task-p-2\"},\"params_schema_version\":2}"
+    },
+    {
+      "id": "task_append_journal_v1_nested_verdict_defaults",
+      "method": "task.append_journal",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"entry_id\":\"e-1\",\"task_id\":\"t-1\",\"step_index\":1,\"fencing_epoch\":2,\"actor_role\":\"executor\",\"summary\":\"ok\",\"timestamp_ms\":1734437200000,\"verdict\":{\"outcome\":\"pass\",\"reason\":\"clean\"}}",
+      "expected_canonical_json": "{\"method\":\"task.append_journal\",\"params\":{\"actor_role\":\"executor\",\"artifacts\":[],\"entry_id\":\"e-1\",\"fencing_epoch\":2,\"step_index\":1,\"summary\":\"ok\",\"task_id\":\"t-1\",\"timestamp_ms\":1734437200000,\"verdict\":{\"checks_failed\":[],\"checks_passed\":[],\"evidence_refs\":[],\"outcome\":\"pass\",\"reason\":\"clean\"}},\"params_schema_version\":1}"
+    },
+    {
+      "id": "task_append_journal_v1_verdict_omitted",
+      "method": "task.append_journal",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"entry_id\":\"e-2\",\"task_id\":\"t-1\",\"step_index\":1,\"fencing_epoch\":1,\"actor_role\":\"executor\",\"summary\":\"no verdict\",\"timestamp_ms\":1734437200000}",
+      "expected_canonical_json": "{\"method\":\"task.append_journal\",\"params\":{\"actor_role\":\"executor\",\"artifacts\":[],\"entry_id\":\"e-2\",\"fencing_epoch\":1,\"step_index\":1,\"summary\":\"no verdict\",\"task_id\":\"t-1\",\"timestamp_ms\":1734437200000,\"verdict\":null},\"params_schema_version\":1}"
+    },
+    {
+      "id": "capability_invoke_integral_float_and_neg_zero_parity",
+      "method": "capability.invoke",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"kind\":\"typed_invoke\",\"capability_id\":\"cap.num\",\"payload\":{\"neg_five\":-5.0,\"neg_zero\":-0.0,\"one_float\":1.0,\"one_int\":1,\"safe_max_float\":9007199254740991.0,\"safe_min_float\":-9007199254740991.0,\"sci_hundred\":1e2,\"zero_float\":0.0,\"zero_int\":0}}",
+      "expected_canonical_json": "{\"method\":\"capability.invoke\",\"params\":{\"capability_id\":\"cap.num\",\"kind\":\"typed_invoke\",\"payload\":{\"neg_five\":-5,\"neg_zero\":0,\"one_float\":1,\"one_int\":1,\"safe_max_float\":9007199254740991,\"safe_min_float\":-9007199254740991,\"sci_hundred\":100,\"zero_float\":0,\"zero_int\":0}},\"params_schema_version\":1}"
+    },
+    {
+      "id": "capability_invoke_int_equivalent_to_integral_float",
+      "method": "capability.invoke",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"capability_id\":\"cap.num\",\"kind\":\"typed_invoke\",\"payload\":{\"neg_five\":-5,\"neg_zero\":0,\"one_float\":1,\"one_int\":1,\"safe_max_float\":9007199254740991,\"safe_min_float\":-9007199254740991,\"sci_hundred\":100,\"zero_float\":0,\"zero_int\":0}}",
+      "expected_canonical_json": "{\"method\":\"capability.invoke\",\"params\":{\"capability_id\":\"cap.num\",\"kind\":\"typed_invoke\",\"payload\":{\"neg_five\":-5,\"neg_zero\":0,\"one_float\":1,\"one_int\":1,\"safe_max_float\":9007199254740991,\"safe_min_float\":-9007199254740991,\"sci_hundred\":100,\"zero_float\":0,\"zero_int\":0}},\"params_schema_version\":1}"
+    },
+    {
+      "id": "capability_invoke_safe_fractional_floats",
+      "method": "capability.invoke",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"capability_id\":\"cap.frac\",\"kind\":\"typed_invoke\",\"payload\":{\"a\":0.5,\"b\":0.85,\"c\":-1.25,\"d\":0.125}}",
+      "expected_canonical_json": "{\"method\":\"capability.invoke\",\"params\":{\"capability_id\":\"cap.frac\",\"kind\":\"typed_invoke\",\"payload\":{\"a\":0.5,\"b\":0.85,\"c\":-1.25,\"d\":0.125}},\"params_schema_version\":1}"
+    },
+    {
+      "id": "capability_invoke_unicode_scalar_key_order_and_arrays",
+      "method": "capability.invoke",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"capability_id\":\"cap.uni\",\"kind\":\"typed_invoke\",\"payload\":{\"\\ud800\\udc00\":1,\"\\ue000\":2,\"z\":3,\"é\":4,\"arr\":[3,1,2]}}",
+      "expected_canonical_json": "{\"method\":\"capability.invoke\",\"params\":{\"capability_id\":\"cap.uni\",\"kind\":\"typed_invoke\",\"payload\":{\"arr\":[3,1,2],\"z\":3,\"é\":4,\"\ue000\":2,\"\ud800\udc00\":1}},\"params_schema_version\":1}"
+    },
+    {
+      "id": "memory_put_confidence_float_1_0_with_explicit_fields",
+      "method": "memory.put",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"memory_id\":\"m-1\",\"tier\":\"T1\",\"decay_class\":\"semantic\",\"content\":\"note\",\"source_task_id\":null,\"confidence\":1.0,\"created_at_ms\":1,\"confirmed_by\":null}",
+      "expected_canonical_json": "{\"method\":\"memory.put\",\"params\":{\"confidence\":1,\"confirmed_by\":null,\"content\":\"note\",\"created_at_ms\":1,\"decay_class\":\"semantic\",\"memory_id\":\"m-1\",\"source_task_id\":null,\"tier\":\"T1\"},\"params_schema_version\":1}"
+    },
+    {
+      "id": "memory_put_confidence_int_1_same_as_float_1_0",
+      "method": "memory.put",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"memory_id\":\"m-1\",\"tier\":\"T1\",\"decay_class\":\"semantic\",\"content\":\"note\",\"source_task_id\":null,\"confidence\":1,\"created_at_ms\":1,\"confirmed_by\":null}",
+      "expected_canonical_json": "{\"method\":\"memory.put\",\"params\":{\"confidence\":1,\"confirmed_by\":null,\"content\":\"note\",\"created_at_ms\":1,\"decay_class\":\"semantic\",\"memory_id\":\"m-1\",\"source_task_id\":null,\"tier\":\"T1\"},\"params_schema_version\":1}"
+    },
+    {
+      "id": "memory_put_confidence_neg_zero_same_as_0",
+      "method": "memory.put",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"memory_id\":\"m-1\",\"tier\":\"T1\",\"decay_class\":\"semantic\",\"content\":\"note\",\"source_task_id\":null,\"confidence\":-0.0,\"created_at_ms\":1,\"confirmed_by\":null}",
+      "expected_canonical_json": "{\"method\":\"memory.put\",\"params\":{\"confidence\":0,\"confirmed_by\":null,\"content\":\"note\",\"created_at_ms\":1,\"decay_class\":\"semantic\",\"memory_id\":\"m-1\",\"source_task_id\":null,\"tier\":\"T1\"},\"params_schema_version\":1}"
+    },
+    {
+      "id": "memory_confirm_t2_no_defaults",
+      "method": "memory.confirm_t2",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"memory_id\":\"m-1\",\"confirmed_by\":\"owner-a\"}",
+      "expected_canonical_json": "{\"method\":\"memory.confirm_t2\",\"params\":{\"confirmed_by\":\"owner-a\",\"memory_id\":\"m-1\"},\"params_schema_version\":1}"
+    },
+    {
+      "id": "capability_invoke_envelope_fields_in_params_untouched",
+      "method": "capability.invoke",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"capability_id\":\"cap.env\",\"kind\":\"typed_invoke\",\"payload\":{\"method\":\"other\",\"params_schema_version\":99}}",
+      "expected_canonical_json": "{\"method\":\"capability.invoke\",\"params\":{\"capability_id\":\"cap.env\",\"kind\":\"typed_invoke\",\"payload\":{\"method\":\"other\",\"params_schema_version\":99}},\"params_schema_version\":1}"
+    }
+  ],
+  "future_only_default_vectors": [
+    {
+      "id": "system_shutdown_v1_reason_omitted",
+      "method": "system.shutdown",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"boot_id\":\"boot-1\"}",
+      "expected_rust_issue_97_json": "{\"method\":\"system.shutdown\",\"params\":{\"boot_id\":\"boot-1\"},\"params_schema_version\":1}",
+      "expected_python_future_model_json": "{\"method\":\"system.shutdown\",\"params\":{\"boot_id\":\"boot-1\",\"reason\":null},\"params_schema_version\":1}"
+    },
+    {
+      "id": "mesh_revoke_peer_v1_sla_omitted",
+      "method": "mesh.revoke_peer",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"peer_endpoint_id\":\"peer-1\"}",
+      "expected_rust_issue_97_json": "{\"method\":\"mesh.revoke_peer\",\"params\":{\"peer_endpoint_id\":\"peer-1\"},\"params_schema_version\":1}",
+      "expected_python_future_model_json": "{\"method\":\"mesh.revoke_peer\",\"params\":{\"peer_endpoint_id\":\"peer-1\",\"sla_ms\":500},\"params_schema_version\":1}"
+    },
+    {
+      "id": "task_acquire_lease_v1_expected_epoch_omitted",
+      "method": "task.acquire_lease",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"task_id\":\"t-1\",\"scope\":\"LocalSingleNode\"}",
+      "expected_rust_issue_97_json": "{\"method\":\"task.acquire_lease\",\"params\":{\"scope\":\"LocalSingleNode\",\"task_id\":\"t-1\"},\"params_schema_version\":1}",
+      "expected_python_future_model_json": "{\"method\":\"task.acquire_lease\",\"params\":{\"expected_epoch\":null,\"scope\":\"LocalSingleNode\",\"task_id\":\"t-1\"},\"params_schema_version\":1}"
+    },
+    {
+      "id": "memory_put_v1_optional_fields_omitted",
+      "method": "memory.put",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"memory_id\":\"m-1\",\"confidence\":1.0}",
+      "expected_rust_issue_97_json": "{\"method\":\"memory.put\",\"params\":{\"confidence\":1,\"memory_id\":\"m-1\"},\"params_schema_version\":1}",
+      "expected_python_future_model_json": "{\"method\":\"memory.put\",\"params\":{\"confidence\":1,\"confirmed_by\":null,\"memory_id\":\"m-1\",\"source_task_id\":null},\"params_schema_version\":1}"
+    },
+    {
+      "id": "governor_pause_all_v1_unload_vram_omitted",
+      "method": "governor.pause_all",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"reason\":\"stop\"}",
+      "expected_rust_issue_97_json": "{\"method\":\"governor.pause_all\",\"params\":{\"reason\":\"stop\"},\"params_schema_version\":1}",
+      "expected_python_future_model_json": "{\"method\":\"governor.pause_all\",\"params\":{\"reason\":\"stop\",\"unload_vram\":false},\"params_schema_version\":1}"
+    },
+    {
+      "id": "governor_resume_v1_expected_pause_epoch_omitted",
+      "method": "governor.resume",
+      "params_schema_version": 1,
+      "raw_params_json": "{}",
+      "expected_rust_issue_97_json": "{\"method\":\"governor.resume\",\"params\":{},\"params_schema_version\":1}",
+      "expected_python_future_model_json": "{\"method\":\"governor.resume\",\"params\":{\"expected_pause_epoch\":null},\"params_schema_version\":1}"
+    },
+    {
+      "id": "agui_submit_panel_action_v1_form_values_omitted",
+      "method": "agui.submit_panel_action",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"panel_id\":\"p\",\"action_id\":\"a\",\"submitted_at_ms\":1,\"view_epoch\":1}",
+      "expected_rust_issue_97_json": "{\"method\":\"agui.submit_panel_action\",\"params\":{\"action_id\":\"a\",\"panel_id\":\"p\",\"submitted_at_ms\":1,\"view_epoch\":1},\"params_schema_version\":1}",
+      "expected_python_future_model_json": "{\"method\":\"agui.submit_panel_action\",\"params\":{\"action_id\":\"a\",\"form_values\":{},\"panel_id\":\"p\",\"submitted_at_ms\":1,\"view_epoch\":1},\"params_schema_version\":1}"
+    }
+  ],
+  "rejected_vectors": [
+    {
+      "id": "unsafe_int_positive_overflow",
+      "method": "capability.invoke",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"n\":9007199254740992}",
+      "expected_rust_error": "UnsafeInteger"
+    },
+    {
+      "id": "unsafe_int_negative_overflow",
+      "method": "capability.invoke",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"n\":-9007199254740992}",
+      "expected_rust_error": "UnsafeInteger"
+    },
+    {
+      "id": "unsafe_int_i64_min",
+      "method": "capability.invoke",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"n\":-9223372036854775808}",
+      "expected_rust_error": "UnsafeInteger"
+    },
+    {
+      "id": "unsafe_integral_float_2_pow_53",
+      "method": "capability.invoke",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"n\":9007199254740992.0}",
+      "expected_rust_error": "UnsafeInteger"
+    },
+    {
+      "id": "unsafe_integral_float_rounded_above_max",
+      "method": "capability.invoke",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"n\":9007199254740993.0}",
+      "expected_rust_error": "UnsafeInteger"
+    },
+    {
+      "id": "unsafe_integral_float_neg_2_pow_53",
+      "method": "capability.invoke",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"n\":-9007199254740992.0}",
+      "expected_rust_error": "UnsafeInteger"
+    },
+    {
+      "id": "unsafe_integral_float_1e20",
+      "method": "capability.invoke",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"n\":1e20}",
+      "expected_rust_error": "UnsafeInteger"
+    },
+    {
+      "id": "unsafe_integral_float_neg_1e20",
+      "method": "capability.invoke",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"n\":-1e20}",
+      "expected_rust_error": "UnsafeInteger"
+    },
+    {
+      "id": "invalid_schema_version_zero",
+      "method": "task.create",
+      "params_schema_version": 0,
+      "raw_params_json": "{}",
+      "expected_rust_error": "InvalidParamsSchemaVersion"
+    },
+    {
+      "id": "invalid_method_whitespace",
+      "method": "task.create ",
+      "params_schema_version": 1,
+      "raw_params_json": "{}",
+      "expected_rust_error": "InvalidMethod"
+    }
+  ],
+  "known_fractional_float_divergences": [
+    {
+      "id": "scientific_small_fractional_1e_minus_5",
+      "method": "capability.invoke",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"capability_id\":\"cap.frac\",\"kind\":\"typed_invoke\",\"payload\":{\"tiny\":1e-5}}",
+      "python_canonical_json": "{\"method\":\"capability.invoke\",\"params\":{\"capability_id\":\"cap.frac\",\"kind\":\"typed_invoke\",\"payload\":{\"tiny\":1e-05}},\"params_schema_version\":1}",
+      "expected_numeric_value": 1e-5,
+      "reason": "Python json.dumps emits two-digit scientific notation (1e-05) while serde_json (zmij/ryu) formats 1e-5 differently; cross-language fractional float parity is not claimed outside verified parity_vectors."
+    },
+    {
+      "id": "scientific_small_fractional_1e_minus_7",
+      "method": "capability.invoke",
+      "params_schema_version": 1,
+      "raw_params_json": "{\"capability_id\":\"cap.frac\",\"kind\":\"typed_invoke\",\"payload\":{\"tiny\":1e-7}}",
+      "python_canonical_json": "{\"method\":\"capability.invoke\",\"params\":{\"capability_id\":\"cap.frac\",\"kind\":\"typed_invoke\",\"payload\":{\"tiny\":1e-07}},\"params_schema_version\":1}",
+      "expected_numeric_value": 1e-7,
+      "reason": "Python json.dumps zero-pads the exponent (1e-07) while serde_json (zmij/ryu) omits leading exponent zeros."
+    }
+  ]
+}

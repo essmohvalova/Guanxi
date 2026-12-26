@@ -9,6 +9,17 @@ import re
 import unittest
 from typing import Any
 
+if __package__:
+    from .replay_canonical import (
+        _canonical_json_bytes,
+        _canonicalize_value,
+    )
+else:
+    from replay_canonical import (
+        _canonical_json_bytes,
+        _canonicalize_value,
+    )
+
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES_DIR = ROOT / "fixtures" / "epic32"
 LIFECYCLE_FIXTURE = FIXTURES_DIR / "sessions_lifecycle.json"
@@ -20,10 +31,24 @@ DOCS = (
 )
 
 MAX_SAFE_JS_INT = 9_007_199_254_740_991
+MIN_OPERATION_KEY_LEN = 22
+MAX_OPERATION_KEY_LEN = 128
+OPERATION_KEY_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 TRANSPORT_KEYS = frozenset({"jsonrpc", "id", "connection_seq", "attempt", "operation_key"})
 RECEIPT_STATES = frozenset(
     {"committed", "in_progress", "rejected_pre_commit", "expired_ttl", "storage_unavailable"}
+)
+OPERATION_RECEIPT_FIELDS = frozenset(
+    {
+        "receipt_state",
+        "delivery_state",
+        "replayed",
+        "result",
+        "approval_id",
+        "approval_status",
+        "lease_still_current",
+    }
 )
 ACTIVE_TASK_STATES = frozenset(
     {"pending", "running", "verifying", "paused_by_governor", "paused_on_sleep"}
@@ -81,32 +106,27 @@ def load_json_unique(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicate_keys)
 
 
-def _check_js_safe_ints(value: Any) -> None:
-    if isinstance(value, bool):
-        return
-    if isinstance(value, int):
-        if value < 0 or value > MAX_SAFE_JS_INT:
-            raise ValueError(f"integer out of JS-safe range: {value}")
-        return
-    if isinstance(value, list):
-        for item in value:
-            _check_js_safe_ints(item)
-    elif isinstance(value, dict):
-        for v in value.values():
-            _check_js_safe_ints(v)
-
-
 def canonical_digest(payload: Any) -> str:
-    _check_js_safe_ints(payload)
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-        "utf-8"
-    )
+    encoded = json.dumps(
+        _canonicalize_value(payload), allow_nan=False, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
-def request_digest(params: dict[str, Any]) -> str:
-    filtered = {k: v for k, v in params.items() if k not in TRANSPORT_KEYS}
-    return canonical_digest(filtered)
+def replay_request_digest(method: str, params_schema_version: int, params: dict[str, Any]) -> str:
+    return hashlib.sha256(_canonical_json_bytes(
+        method, params_schema_version, params, include_future_defaults=False
+    )).hexdigest()
+
+
+def envelope_replay_digest(envelope: dict[str, Any]) -> str:
+    """Compute replay digest excluding TRANSPORT_KEYS strictly at the top-level envelope."""
+    core = {k: v for k, v in envelope.items() if k not in TRANSPORT_KEYS}
+    return replay_request_digest(
+        core["method"],
+        core["params_schema_version"],
+        core.get("params", {}),
+    )
 
 
 def _contains_any_key(value: Any, forbidden: frozenset[str]) -> str | None:
@@ -363,11 +383,12 @@ class SnapshotCatalog:
 
 
 class ReplayLedger:
-    """Reference #84 idempotency ledger scoped to trusted (owner, profile, method, op_key).
+    """Reference #84/#97 idempotency ledger scoped to trusted (owner, profile, method, op_key).
 
-    ``("error", ...)`` denotes a true pre-commit rejection (retryable with the same key);
+    ``("error", ...)`` denotes a true pre-commit rejection: it is NOT stored in the receipt
+    ledger so retries with the same key can execute again and ``get_receipt`` reports absent.
     ``("committed_error", ...)`` stores a committed state-transition outcome (e.g. expired)
-    and replays it without executing again.
+    and replays it with ``replayed: True`` without executing again.
     """
 
     def __init__(self) -> None:
@@ -389,10 +410,14 @@ class ReplayLedger:
         if not has_read_perm:
             return ("error", {"code": -32001, "message": "policy denied"})
         pk = (trusted_owner, trusted_profile, method, operation_key)
-        digest = request_digest(params)
+        digest = replay_request_digest(method, params_schema_version, params)
         if pk in self._entries:
             rec = self._entries[pk]
-            if rec["params_schema_version"] != params_schema_version or rec["digest"] != digest:
+            if (
+                rec.get("method", method) != method
+                or rec["params_schema_version"] != params_schema_version
+                or rec["digest"] != digest
+            ):
                 return ("error", {"code": -32008, "message": "idempotency conflict"})
             rs = rec["receipt_state"]
             if rs == "committed":
@@ -400,14 +425,23 @@ class ReplayLedger:
                     return ("error", {**rec["error"], "replayed": True, "receipt_state": "committed"})
                 return ("ok", {**rec["result"], "replayed": True})
             if rs == "rejected_pre_commit":
-                # Pre-commit rejection (e.g. -32002 Governor paused) permits retry with same key.
+                # Pre-commit rejection (e.g. seeded from external state) permits retry with same key.
                 pass
             elif rs == "in_progress":
-                return ("error", {"code": -32003, "message": "operation in progress", "receipt_state": rs})
+                return (
+                    "error",
+                    {"code": -32003, "message": "operation in progress", "receipt_state": rs, "replayed": False},
+                )
             elif rs == "expired_ttl":
-                return ("error", {"code": -32003, "message": "receipt expired", "receipt_state": rs})
+                return (
+                    "error",
+                    {"code": -32003, "message": "receipt expired", "receipt_state": rs, "replayed": False},
+                )
             else:
-                return ("error", {"code": -32603, "message": "receipt storage unavailable", "receipt_state": rs})
+                return (
+                    "error",
+                    {"code": -32603, "message": "receipt storage unavailable", "receipt_state": rs, "replayed": False},
+                )
         if params_schema_version != 1:
             return (
                 "error",
@@ -419,13 +453,7 @@ class ReplayLedger:
             )
         outcome = execute_fn()
         if isinstance(outcome, tuple) and len(outcome) == 2 and outcome[0] == "error":
-            self._entries[pk] = {
-                "params_schema_version": params_schema_version,
-                "digest": digest,
-                "error": outcome[1],
-                "result": {},
-                "receipt_state": "rejected_pre_commit",
-            }
+            # Do NOT persist pre-commit rejections into the receipt ledger.
             return ("error", {**outcome[1], "replayed": False})
         if isinstance(outcome, tuple) and len(outcome) == 2 and outcome[0] == "committed_error":
             # The transaction committed a state transition (e.g. pending -> expired) before
@@ -433,6 +461,7 @@ class ReplayLedger:
             error_payload = copy.deepcopy(outcome[1])
             committed_result = error_payload.pop("committed_result", {})
             self._entries[pk] = {
+                "method": method,
                 "params_schema_version": params_schema_version,
                 "digest": digest,
                 "error": error_payload,
@@ -441,6 +470,7 @@ class ReplayLedger:
             }
             return ("error", {**error_payload, "replayed": False, "receipt_state": "committed"})
         self._entries[pk] = {
+            "method": method,
             "params_schema_version": params_schema_version,
             "digest": digest,
             "result": outcome,
@@ -457,9 +487,11 @@ class ReplayLedger:
         operation_key: str,
         receipt_state: str,
         digest: str = "0" * 64,
+        params_schema_version: int = 1,
     ) -> None:
         self._entries[(trusted_owner, trusted_profile, method, operation_key)] = {
-            "params_schema_version": 1,
+            "method": method,
+            "params_schema_version": params_schema_version,
             "digest": digest,
             "result": {},
             "receipt_state": receipt_state,
@@ -489,9 +521,18 @@ class ReplayLedger:
                 },
             }
         rec = self._entries[pk]
-        payload = {**rec["result"], "receipt_state": rec["receipt_state"], "replayed": True}
-        if "error" in rec:
-            payload["error"] = copy.deepcopy(rec["error"])
+        if rec["receipt_state"] == "committed":
+            inner_result = copy.deepcopy(rec["result"])
+            if "error" in rec:
+                inner_result["error"] = copy.deepcopy(rec["error"])
+            payload: dict[str, Any] = {
+                "receipt_state": "committed",
+                "replayed": True,
+                "result": inner_result,
+            }
+        else:
+            # #97 replay.rs: replayed: true and result are allowed ONLY when receipt_state == committed.
+            payload = {"receipt_state": rec["receipt_state"], "replayed": False}
         return {
             "jsonrpc": "2.0",
             "id": 1,
@@ -499,8 +540,19 @@ class ReplayLedger:
         }
 
 
-def _can_retry_mutating_rpc(server_capabilities: list[str]) -> bool:
-    return "rpc_replay_v1" in server_capabilities
+RPC_REPLAY_V1_CAPABILITY = "rpc_replay_v1"
+PER_METHOD_REPLAY_PREFIX = "rpc_replay_v1:"
+MINIMAL_ISSUE97_REPLAY_METHODS = ("task.create", "task.append_journal")
+
+
+def _can_retry_mutating_rpc(server_capabilities: list[str], method: str) -> bool:
+    if not isinstance(method, str) or not method or method == "operation.get_receipt":
+        return False
+    if RPC_REPLAY_V1_CAPABILITY not in server_capabilities:
+        return False
+    if method in MINIMAL_ISSUE97_REPLAY_METHODS:
+        return True
+    return f"{PER_METHOD_REPLAY_PREFIX}{method}" in server_capabilities
 
 
 def _order_item_sort_key(item: dict[str, Any], rank_key: str) -> tuple[int, int, int, int, str]:
@@ -2642,6 +2694,53 @@ class TestSessionsRepoAlignmentAndHygiene(unittest.TestCase):
             self.inbox["rpc_examples"]["inbox.decide"]["request"]["params"]["expected_binding"],
             SHA256_RE,
         )
+
+        # #97 replay.rs envelope parity: top-level operation_key (22..128) and params_schema_version=1
+        # on all 30 mutating requests across lifecycle (23), inbox (2), and batch (5).
+        # Only operation.get_receipt stores operation_key inside params.
+        mutating_envelopes: list[tuple[str, dict[str, Any]]] = []
+        for source_name, fixture_data in (
+            ("lifecycle", self.lifecycle),
+            ("inbox", self.inbox),
+            ("batch", self.batch),
+        ):
+            for method_name, block in fixture_data["rpc_examples"].items():
+                for key_name, val in block.items():
+                    if not (key_name == "request" or key_name.endswith("_request")):
+                        continue
+                    if not isinstance(val, dict):
+                        continue
+                    if method_name == "operation.get_receipt":
+                        self.assertNotIn("operation_key", val, f"{source_name}.{method_name}.{key_name}")
+                        self.assertNotIn("params_schema_version", val, f"{source_name}.{method_name}.{key_name}")
+                        op_key = val["params"]["operation_key"]
+                        self.assertGreaterEqual(len(op_key), MIN_OPERATION_KEY_LEN)
+                        self.assertLessEqual(len(op_key), MAX_OPERATION_KEY_LEN)
+                        self.assertRegex(op_key, OPERATION_KEY_RE)
+                        self.assertEqual(val["params"]["method"], "inbox.decide")
+                        self.assertEqual(
+                            op_key,
+                            self.inbox["rpc_examples"]["inbox.decide"]["request"]["operation_key"],
+                        )
+                    elif "operation_key" in val or "params_schema_version" in val:
+                        mutating_envelopes.append((f"{source_name}.{method_name}.{key_name}", val))
+                    elif isinstance(val.get("params"), dict):
+                        self.assertNotIn("operation_key", val["params"], f"{source_name}.{method_name}.{key_name}")
+                        self.assertNotIn("params_schema_version", val["params"], f"{source_name}.{method_name}.{key_name}")
+        self.assertEqual(len(mutating_envelopes), 30)
+        for label, req_env in mutating_envelopes:
+            self.assertIn("id", req_env, label)
+            op_key = req_env.get("operation_key")
+            self.assertIsInstance(op_key, str, label)
+            self.assertGreaterEqual(len(op_key), MIN_OPERATION_KEY_LEN, label)
+            self.assertLessEqual(len(op_key), MAX_OPERATION_KEY_LEN, label)
+            self.assertRegex(op_key, OPERATION_KEY_RE, label)
+            schema_ver = req_env.get("params_schema_version")
+            self.assertIs(type(schema_ver), int, label)
+            self.assertEqual(schema_ver, 1, label)
+            if isinstance(req_env.get("params"), dict):
+                self.assertNotIn("operation_key", req_env["params"], label)
+                self.assertNotIn("params_schema_version", req_env["params"], label)
         poll_neg = self.inbox["agui_poll_negotiation_examples"]
         self.assertNotIn("since_seq", poll_neg["scoped_omitted_since_seq"]["request"]["params"])
         v09_params = poll_neg["new_client_to_v0_9_server"]["request"]["params"]
@@ -2654,7 +2753,14 @@ class TestSessionsRepoAlignmentAndHygiene(unittest.TestCase):
             has_err = "error" in env
             self.assertNotEqual(has_res, has_err, f"XOR violated in {name}")
             if has_res:
-                self.assertIn(env["result"]["receipt_state"], RECEIPT_STATES)
+                res = env["result"]
+                self.assertIn(res["receipt_state"], RECEIPT_STATES, name)
+                self.assertTrue(set(res.keys()).issubset(OPERATION_RECEIPT_FIELDS), name)
+                if res["receipt_state"] == "committed":
+                    self.assertIsInstance(res.get("result"), dict, name)
+                else:
+                    self.assertNotIn("result", res, name)
+                    self.assertFalse(res.get("replayed", False), name)
             else:
                 code = env["error"]["code"]
                 if code == -32006:
@@ -4982,7 +5088,12 @@ class TestInboxRecoveryAndIdempotencyP0(unittest.TestCase):
         self.assertFalse(t2["visible_in_prompt"])
         self.assertEqual(self.data["two_requests_one_session_scenario"]["replayed_event"]["event_type"], "t2_proposal_queued")
         committed = self.data["operation_receipt_examples"]["committed_result"]["result"]
-        self.assertEqual((committed["item_id"], committed["decision_state"], committed["delivery_state"]), ("inb-act-01", "approved", "not_sent"))
+        self.assertTrue(set(committed.keys()).issubset(OPERATION_RECEIPT_FIELDS))
+        self.assertEqual(committed["delivery_state"], "not_sent")
+        self.assertEqual(
+            (committed["result"]["item_id"], committed["result"]["decision_state"], committed["result"]["execution_state"]),
+            ("inb-act-01", "approved", "not_started"),
+        )
         self.assertNotIn("approval_id", committed)
         self.assertNotIn("approval_status", committed)
 
@@ -5442,10 +5553,116 @@ class TestInboxRecoveryAndIdempotencyP0(unittest.TestCase):
         self.assertEqual(cards[target_id]["decision_state"], "approved")
         self.assertEqual(_inbox_counts(list(cards.values())), scn["reopen_after_dropped_events_counts"])
 
+    def test_replay_request_uses_shared_issue97_vectors(self) -> None:
+        vectors = load_json_unique(ROOT / "fixtures/epic32/replay_canonical_vectors.json")
+        for case in vectors["parity_vectors"]:
+            with self.subTest(case=case["id"]):
+                expected = hashlib.sha256(case["expected_canonical_json"].encode()).hexdigest()
+                self.assertEqual(
+                    replay_request_digest(
+                        case["method"], case["params_schema_version"], json.loads(case["raw_params_json"])
+                    ),
+                    expected,
+                )
+        for invalid in [float("nan"), float("inf"), -(2**53)]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                replay_request_digest("inbox.decide", 1, {"value": invalid})
+
     def test_concurrent_decide_race_replay_capability_and_zero_oracle(self) -> None:
-        # v0.9.0 server without rpc_replay_v1 must block unsafe mutating retries
-        self.assertFalse(_can_retry_mutating_rpc([]))
-        self.assertTrue(_can_retry_mutating_rpc(["rpc_replay_v1"]))
+        replay_cases = self.data["operation_key_replay_cases"]
+        self.assertEqual(replay_cases["required_capability_flag"], RPC_REPLAY_V1_CAPABILITY)
+        self.assertEqual(
+            replay_cases["minimal_issue_97_methods"],
+            list(MINIMAL_ISSUE97_REPLAY_METHODS),
+        )
+        self.assertEqual(replay_cases["per_method_capability_prefix"], PER_METHOD_REPLAY_PREFIX)
+        proposed_35_caps = list(replay_cases["inbox_decide_required_capabilities"])
+        self.assertEqual(
+            proposed_35_caps,
+            [RPC_REPLAY_V1_CAPABILITY, f"{PER_METHOD_REPLAY_PREFIX}inbox.decide"],
+        )
+
+        # v0.9.0 without rpc_replay_v1 blocks all mutating retries; minimal #97 covers only
+        # task.create/task.append_journal and MUST reject inbox.decide without per-method opt-in.
+        self.assertFalse(_can_retry_mutating_rpc([], "task.create"))
+        self.assertFalse(_can_retry_mutating_rpc([], "task.append_journal"))
+        self.assertFalse(_can_retry_mutating_rpc([], "inbox.decide"))
+        self.assertTrue(_can_retry_mutating_rpc([RPC_REPLAY_V1_CAPABILITY], "task.create"))
+        self.assertTrue(_can_retry_mutating_rpc([RPC_REPLAY_V1_CAPABILITY], "task.append_journal"))
+        self.assertFalse(_can_retry_mutating_rpc([RPC_REPLAY_V1_CAPABILITY], "inbox.decide"))
+        self.assertFalse(_can_retry_mutating_rpc([RPC_REPLAY_V1_CAPABILITY], "inbox.ack_notice"))
+        self.assertFalse(_can_retry_mutating_rpc([RPC_REPLAY_V1_CAPABILITY], "operation.get_receipt"))
+        self.assertFalse(_can_retry_mutating_rpc([f"{PER_METHOD_REPLAY_PREFIX}inbox.decide"], "inbox.decide"))
+        self.assertFalse(
+            _can_retry_mutating_rpc([RPC_REPLAY_V1_CAPABILITY, f"{PER_METHOD_REPLAY_PREFIX}inbox.decide_extra"], "inbox.decide")
+        )
+        self.assertFalse(
+            _can_retry_mutating_rpc([RPC_REPLAY_V1_CAPABILITY, f"{PER_METHOD_REPLAY_PREFIX}operation.get_receipt"], "operation.get_receipt")
+        )
+        self.assertFalse(_can_retry_mutating_rpc([RPC_REPLAY_V1_CAPABILITY, PER_METHOD_REPLAY_PREFIX], ""))
+        self.assertTrue(_can_retry_mutating_rpc(proposed_35_caps, "inbox.decide"))
+        self.assertFalse(_can_retry_mutating_rpc(proposed_35_caps, "inbox.ack_notice"))
+        self.assertFalse(_can_retry_mutating_rpc(proposed_35_caps, "session.batch_apply"))
+        self.assertFalse(_can_retry_mutating_rpc(proposed_35_caps, "operation.get_receipt"))
+
+        # Negative test of the old minimal #97 mode: one general flag must not retry inbox.decide
+        # or cause a second effect after a disconnect.
+        old_mode = replay_cases["old_mode_inbox_decide_rejection"]
+        old_caps = list(old_mode["advertised_capabilities"])
+        self.assertEqual(old_caps, [RPC_REPLAY_V1_CAPABILITY])
+        self.assertEqual(old_mode["method"], "inbox.decide")
+        self.assertFalse(old_mode["client_may_send_keyed_retry"])
+        self.assertFalse(old_mode["fallback_to_no_key_allowed"])
+        self.assertEqual(old_mode["client_local_state_after_disconnect"], "outcome_unknown")
+        self.assertEqual(old_mode["max_effects"], 1)
+        self.assertEqual(old_mode["server_error_on_keyed_send"]["code"], -32602)
+        self.assertNotIn("data", old_mode["server_error_on_keyed_send"])
+
+        old_state = {"decision_state": "pending", "executions": 0}
+        old_state["decision_state"] = "approved"
+        old_state["executions"] += 1
+        old_client_local_state = "outcome_unknown"
+        if _can_retry_mutating_rpc(old_caps, "inbox.decide"):
+            old_state["executions"] += 1
+        self.assertEqual((old_state["executions"], old_client_local_state), (1, "outcome_unknown"))
+        # Even if a keyed retry reaches a minimal #97 server without rpc_replay_v1:inbox.decide,
+        # it fails closed with bare -32602 (no receipt_state, no no-key fallback, no second effect).
+        if not _can_retry_mutating_rpc(old_caps, "inbox.decide"):
+            minimal_server_reply = {"error": copy.deepcopy(old_mode["server_error_on_keyed_send"])}
+        else:
+            old_state["executions"] += 1
+            minimal_server_reply = {"result": {"decision_state": "approved"}}
+        self.assertEqual(minimal_server_reply["error"]["code"], -32602)
+        self.assertIsNone(_contains_any_key(minimal_server_reply["error"], frozenset({"receipt_state"})))
+        self.assertEqual(old_state["executions"], 1)
+
+        # Positive #35 fixture example parity: rpc_replay_v1 + rpc_replay_v1:inbox.decide
+        # with disconnect reconciliation via operation.get_receipt.
+        opt_in_ex = replay_cases["proposed_35_inbox_decide_opt_in_example"]
+        self.assertEqual(opt_in_ex["advertised_capabilities"], proposed_35_caps)
+        self.assertEqual(opt_in_ex["method"], "inbox.decide")
+        self.assertTrue(opt_in_ex["disconnect_after_commit"])
+        self.assertTrue(opt_in_ex["replay_allowed_after_opt_in"])
+        self.assertEqual(opt_in_ex["max_effects"], 1)
+        decide_req = self.data["rpc_examples"]["inbox.decide"]["request"]
+        reconcile_req = self.data["rpc_examples"]["operation.get_receipt"]["request"]
+        committed_rcpt = self.data["operation_receipt_examples"]["committed_result"]
+        self.assertEqual(opt_in_ex["operation_key"], decide_req["operation_key"])
+        self.assertEqual(opt_in_ex["reconcile_method"], reconcile_req["method"])
+        self.assertEqual(opt_in_ex["reconcile_request_id"], reconcile_req["id"])
+        self.assertEqual(opt_in_ex["operation_key"], reconcile_req["params"]["operation_key"])
+        self.assertEqual(opt_in_ex["reconcile_request_id"], committed_rcpt["id"])
+        self.assertEqual(opt_in_ex["reconcile_receipt_state"], committed_rcpt["result"]["receipt_state"])
+        self.assertEqual(opt_in_ex["reconcile_delivery_state"], committed_rcpt["result"]["delivery_state"])
+        self.assertEqual(opt_in_ex["reconcile_replayed"], committed_rcpt["result"]["replayed"])
+        self.assertEqual(
+            opt_in_ex["reconcile_decision_state"],
+            committed_rcpt["result"]["result"]["decision_state"],
+        )
+        self.assertEqual(
+            opt_in_ex["reconcile_execution_state"],
+            committed_rcpt["result"]["result"]["execution_state"],
+        )
 
         scn = self.data["concurrent_decide_race_scenario"]
         for order in ((scn["device_1"], scn["device_2"]), (scn["device_2"], scn["device_1"])):
@@ -5485,11 +5702,9 @@ class TestInboxRecoveryAndIdempotencyP0(unittest.TestCase):
             self.assertFalse(can_release)
             self.assertTrue(scn["unknown_external_outcome_holds_reserve"])
 
-            # Post-commit server fencing_epoch bump does NOT break identical replay
-            ledger.server_fencing_epoch = 99
-            replay_status, replay_res = _apply(order[0])
-            self.assertEqual((replay_status, replay_res["replayed"], state["executions"]), ("ok", True, 1))
-
+            # Proposed #35 opt-in (rpc_replay_v1 + rpc_replay_v1:inbox.decide): reconcile via
+            # operation.get_receipt after disconnect, then verify post-commit replay causes no 2nd effect.
+            self.assertTrue(_can_retry_mutating_rpc(proposed_35_caps, "inbox.decide"))
             receipt = ledger.get_receipt(
                 trusted_owner="alice",
                 trusted_profile="prof-alice-1",
@@ -5497,8 +5712,16 @@ class TestInboxRecoveryAndIdempotencyP0(unittest.TestCase):
                 operation_key=order[0]["operation_key"],
                 has_read_perm=True,
             )
+            self.assertTrue(set(receipt["result"].keys()).issubset(OPERATION_RECEIPT_FIELDS))
             self.assertEqual(receipt["result"]["receipt_state"], "committed")
-            self.assertEqual(receipt["result"]["decision_state"], first_res["decision_state"])
+            self.assertTrue(receipt["result"]["replayed"])
+            self.assertEqual(receipt["result"]["result"]["decision_state"], first_res["decision_state"])
+            self.assertEqual(state["executions"], 1)
+
+            # Post-commit server fencing_epoch bump does NOT break identical replay
+            ledger.server_fencing_epoch = 99
+            replay_status, replay_res = _apply(order[0])
+            self.assertEqual((replay_status, replay_res["replayed"], state["executions"]), ("ok", True, 1))
 
             # Foreign profile gets -32006 with receipt_state: absent
             foreign = ledger.get_receipt(
@@ -5551,12 +5774,70 @@ class TestInboxRecoveryAndIdempotencyP0(unittest.TestCase):
             self.assertEqual(resp["error"]["code"], -32001)
             self.assertNotIn("data", resp["error"])
 
-        # Transport fields excluded from digest; precondition fields included
-        base = {"item_id": "x", "fencing_epoch": 1, "jsonrpc": "2.0", "id": 1, "operation_key": "k"}
-        self.assertEqual(request_digest(base), request_digest({**base, "id": 999, "attempt": 2, "connection_seq": 4}))
-        self.assertNotEqual(request_digest(base), request_digest({**base, "fencing_epoch": 2}))
+        # Top-level transport fields excluded from envelope digest;
+        # business fields inside params (even with transport names) remain bound.
+        base_params = {"item_id": "x", "fencing_epoch": 1, "id": 1, "attempt": 1, "connection_seq": 1}
+        base_env = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "inbox.decide",
+            "operation_key": "example-s1-wire-op-digest-01",
+            "params_schema_version": 1,
+            "params": base_params,
+        }
+        self.assertEqual(
+            envelope_replay_digest(base_env),
+            envelope_replay_digest(
+                {**base_env, "id": 999, "attempt": 2, "connection_seq": 4, "operation_key": "example-s1-wire-op-digest-02"}
+            ),
+        )
+        for field, alt in (
+            ("fencing_epoch", 2),
+            ("id", 2),
+            ("attempt", 2),
+            ("connection_seq", 2),
+            ("jsonrpc", "custom"),
+            ("operation_key", "biz-key"),
+        ):
+            self.assertNotEqual(
+                replay_request_digest("inbox.decide", 1, base_params),
+                replay_request_digest("inbox.decide", 1, {**base_params, field: alt}),
+                field,
+            )
+        self.assertNotEqual(
+            replay_request_digest("inbox.decide", 1, base_params),
+            replay_request_digest("inbox.ack_notice", 1, base_params),
+        )
+        self.assertNotEqual(
+            replay_request_digest("inbox.decide", 1, base_params),
+            replay_request_digest("inbox.decide", 2, base_params),
+        )
 
-        # Pre-commit rejection (-32002) permits retry with same key & params (ADR-0007)
+        # Business-field collision inside params triggers -32008 conflict on committed entry
+        collision_ledger = ReplayLedger()
+        collision_params = {"item_id": "inb-act-01", "id": "biz-1", "attempt": 1, "connection_seq": 1}
+        self.assertEqual(
+            collision_ledger.record_or_replay(
+                trusted_owner="alice", trusted_profile="prof-alice-1", method="inbox.decide",
+                operation_key="op-biz-collision-01", params_schema_version=1, params=collision_params,
+                has_read_perm=True, execute_fn=lambda: {"decision_state": "approved"},
+            ),
+            ("ok", {"decision_state": "approved", "replayed": False}),
+        )
+        for field, alt in (("id", "biz-2"), ("attempt", 2), ("connection_seq", 2), ("jsonrpc", "x"), ("operation_key", "y")):
+            must_not_run = {"called": False}
+            def _collision_exec() -> dict[str, Any]:
+                must_not_run["called"] = True
+                return {"unexpected": True}
+            st_col, res_col = collision_ledger.record_or_replay(
+                trusted_owner="alice", trusted_profile="prof-alice-1", method="inbox.decide",
+                operation_key="op-biz-collision-01", params_schema_version=1,
+                params={**collision_params, field: alt},
+                has_read_perm=True, execute_fn=_collision_exec,
+            )
+            self.assertEqual((st_col, res_col["code"], must_not_run["called"]), ("error", -32008, False), field)
+
+        # Pre-commit rejection (-32002) is NOT stored in receipts and permits retry with same key (ADR-0007)
         retry_ledger = ReplayLedger()
         retry_params = {"item_id": "inb-act-01", "version": 1}
         attempts = {"n": 0}
@@ -5577,8 +5858,18 @@ class TestInboxRecoveryAndIdempotencyP0(unittest.TestCase):
             trusted_owner="alice", trusted_profile="prof-alice-1", method="inbox.decide",
             operation_key="op-precommit-1", has_read_perm=True,
         )
-        self.assertEqual(precommit_rcpt["result"]["receipt_state"], "rejected_pre_commit")
-        self.assertEqual(precommit_rcpt["result"]["error"]["code"], -32002)
+        self.assertEqual(precommit_rcpt["error"]["code"], -32006)
+        self.assertEqual(precommit_rcpt["error"]["data"]["receipt_state"], "absent")
+        # Retry with unsupported schema version after pre-commit reject still fails before execute and leaves no receipt
+        st_bad_retry_ver, res_bad_retry_ver = retry_ledger.record_or_replay(
+            trusted_owner="alice", trusted_profile="prof-alice-1", method="inbox.decide",
+            operation_key="op-precommit-1", params_schema_version=2, params=retry_params,
+            has_read_perm=True, execute_fn=_flaky_exec,
+        )
+        self.assertEqual(
+            (st_bad_retry_ver, res_bad_retry_ver["code"], res_bad_retry_ver["data"]["reason"], attempts["n"]),
+            ("error", -32602, "unsupported_params_schema_version", 1),
+        )
         self.assertEqual(
             retry_ledger.record_or_replay(
                 trusted_owner="alice", trusted_profile="prof-alice-1", method="inbox.decide",
@@ -5587,21 +5878,64 @@ class TestInboxRecoveryAndIdempotencyP0(unittest.TestCase):
             ),
             ("ok", {"decision_state": "approved", "replayed": False}),
         )
+        # Repeat after commit replays stored result without re-executing
+        self.assertEqual(
+            retry_ledger.record_or_replay(
+                trusted_owner="alice", trusted_profile="prof-alice-1", method="inbox.decide",
+                operation_key="op-precommit-1", params_schema_version=1, params=retry_params,
+                has_read_perm=True, execute_fn=_flaky_exec,
+            ),
+            ("ok", {"decision_state": "approved", "replayed": True}),
+        )
         committed_rcpt = retry_ledger.get_receipt(
             trusted_owner="alice", trusted_profile="prof-alice-1", method="inbox.decide",
             operation_key="op-precommit-1", has_read_perm=True,
         )
+        self.assertTrue(set(committed_rcpt["result"].keys()).issubset(OPERATION_RECEIPT_FIELDS))
         self.assertEqual(committed_rcpt["result"]["receipt_state"], "committed")
+        self.assertTrue(committed_rcpt["result"]["replayed"])
+        self.assertEqual(committed_rcpt["result"]["result"], {"decision_state": "approved"})
         self.assertNotIn("error", committed_rcpt["result"])
+        self.assertNotIn("error", committed_rcpt["result"]["result"])
         self.assertEqual(attempts["n"], 2)
 
+        # Seeded rejected_pre_commit reports replayed: False and conflicts on changed digest
+        seeded_pre_key = "op-seeded-precommit-1"
+        retry_ledger.seed_state(
+            trusted_owner="alice", trusted_profile="prof-alice-1", method="inbox.decide",
+            operation_key=seeded_pre_key, receipt_state="rejected_pre_commit",
+            digest=replay_request_digest("inbox.decide", 1, retry_params),
+        )
+        seeded_pre_rcpt = retry_ledger.get_receipt(
+            trusted_owner="alice", trusted_profile="prof-alice-1", method="inbox.decide",
+            operation_key=seeded_pre_key, has_read_perm=True,
+        )
+        self.assertEqual(
+            seeded_pre_rcpt["result"],
+            {"receipt_state": "rejected_pre_commit", "replayed": False},
+        )
+        st_pre_conf, res_pre_conf = retry_ledger.record_or_replay(
+            trusted_owner="alice", trusted_profile="prof-alice-1", method="inbox.decide",
+            operation_key=seeded_pre_key, params_schema_version=1,
+            params={**retry_params, "version": 2},
+            has_read_perm=True, execute_fn=lambda: {"unexpected": True},
+        )
+        self.assertEqual((st_pre_conf, res_pre_conf["code"]), ("error", -32008))
+
         # Non-committed states (in_progress, expired_ttl, storage_unavailable) never replay as ok
+        # and report replayed: False in get_receipt; changed digest/version triggers -32008.
         for rs, exp_code in (("in_progress", -32003), ("expired_ttl", -32003), ("storage_unavailable", -32603)):
             nc_key = f"op-nc-{rs}"
             retry_ledger.seed_state(
                 trusted_owner="alice", trusted_profile="prof-alice-1", method="inbox.decide",
-                operation_key=nc_key, receipt_state=rs, digest=request_digest(retry_params),
+                operation_key=nc_key, receipt_state=rs,
+                digest=replay_request_digest("inbox.decide", 1, retry_params),
             )
+            nc_rcpt = retry_ledger.get_receipt(
+                trusted_owner="alice", trusted_profile="prof-alice-1", method="inbox.decide",
+                operation_key=nc_key, has_read_perm=True,
+            )
+            self.assertEqual(nc_rcpt["result"], {"receipt_state": rs, "replayed": False})
             called = {"yes": False}
             def _must_not_run() -> dict[str, Any]:
                 called["yes"] = True
@@ -5611,7 +5945,23 @@ class TestInboxRecoveryAndIdempotencyP0(unittest.TestCase):
                 operation_key=nc_key, params_schema_version=1, params=retry_params,
                 has_read_perm=True, execute_fn=_must_not_run,
             )
-            self.assertEqual((st_nc, res_nc["code"], res_nc["receipt_state"], called["yes"]), ("error", exp_code, rs, False))
+            self.assertEqual(
+                (st_nc, res_nc["code"], res_nc["receipt_state"], res_nc["replayed"], called["yes"]),
+                ("error", exp_code, rs, False, False),
+            )
+            st_nc_conf, res_nc_conf = retry_ledger.record_or_replay(
+                trusted_owner="alice", trusted_profile="prof-alice-1", method="inbox.decide",
+                operation_key=nc_key, params_schema_version=1,
+                params={**retry_params, "id": "changed"},
+                has_read_perm=True, execute_fn=_must_not_run,
+            )
+            self.assertEqual((st_nc_conf, res_nc_conf["code"], called["yes"]), ("error", -32008, False))
+            st_nc_ver, res_nc_ver = retry_ledger.record_or_replay(
+                trusted_owner="alice", trusted_profile="prof-alice-1", method="inbox.decide",
+                operation_key=nc_key, params_schema_version=2, params=retry_params,
+                has_read_perm=True, execute_fn=_must_not_run,
+            )
+            self.assertEqual((st_nc_ver, res_nc_ver["code"], called["yes"]), ("error", -32008, False))
 
         # Unknown params_schema_version is rejected for a new operation before execution or recording.
         schema_calls = {"n": 0}
@@ -5669,7 +6019,6 @@ class TestInboxRecoveryAndIdempotencyP0(unittest.TestCase):
             "version": 1,
             "decision": "approve",
             "expected_binding": digest,
-            "params_schema_version": 1,
         }
 
         def _exec_decide() -> Any:
@@ -5738,13 +6087,18 @@ class TestInboxRecoveryAndIdempotencyP0(unittest.TestCase):
             trusted_owner="alice", trusted_profile="prof-alice-1", method="inbox.decide",
             operation_key="op-exp-decide-1", has_read_perm=True,
         )
+        self.assertTrue(set(exp_decide_receipt["result"].keys()).issubset(OPERATION_RECEIPT_FIELDS))
         self.assertEqual(exp_decide_receipt["result"]["receipt_state"], "committed")
-        self.assertEqual(exp_decide_receipt["result"]["error"]["code"], -32003)
-        self.assertEqual(exp_decide_receipt["result"]["error"]["reason"], "expired")
+        self.assertTrue(exp_decide_receipt["result"]["replayed"])
+        exp_inner = exp_decide_receipt["result"]["result"]
+        self.assertEqual(exp_inner["error"]["code"], -32003)
+        self.assertEqual(exp_inner["error"]["reason"], "expired")
         fixture_expired = self.data["operation_receipt_examples"]["committed_expired_error_result"]["result"]
-        self.assertEqual(exp_decide_receipt["result"]["item_id"], fixture_expired["item_id"])
-        self.assertEqual(exp_decide_receipt["result"]["version"], fixture_expired["version"])
-        self.assertEqual(exp_decide_receipt["result"]["decision_state"], fixture_expired["decision_state"])
+        self.assertTrue(set(fixture_expired.keys()).issubset(OPERATION_RECEIPT_FIELDS))
+        self.assertEqual(exp_inner["item_id"], fixture_expired["result"]["item_id"])
+        self.assertEqual(exp_inner["version"], fixture_expired["result"]["version"])
+        self.assertEqual(exp_inner["decision_state"], fixture_expired["result"]["decision_state"])
+        self.assertEqual(exp_inner["error"], fixture_expired["result"]["error"])
 
         # Path 2: vault.grant_domain_binding / inbox.decide TOFU wrapper pending -> expired likewise commits.
         grant_card = copy.deepcopy(bound)
@@ -5842,10 +6196,15 @@ class TestInboxRecoveryAndIdempotencyP0(unittest.TestCase):
             trusted_owner="alice", trusted_profile="prof-alice-1", method="inbox.decide",
             operation_key="op-exp-grant-1", has_read_perm=True,
         )
-        self.assertEqual(grant_receipt["result"]["error"]["code"], -32003)
-        self.assertEqual(grant_receipt["result"]["item_id"], fixture_expired["item_id"])
-        self.assertEqual(grant_receipt["result"]["version"], 1)
-        self.assertEqual(grant_receipt["result"]["decision_state"], "expired")
+        self.assertTrue(set(grant_receipt["result"].keys()).issubset(OPERATION_RECEIPT_FIELDS))
+        self.assertEqual(grant_receipt["result"]["receipt_state"], "committed")
+        self.assertTrue(grant_receipt["result"]["replayed"])
+        grant_inner = grant_receipt["result"]["result"]
+        self.assertEqual(grant_inner["error"]["code"], -32003)
+        self.assertEqual(grant_inner["item_id"], fixture_expired["result"]["item_id"])
+        self.assertEqual(grant_inner["version"], 1)
+        self.assertEqual(grant_inner["decision_state"], "expired")
+        self.assertEqual(grant_inner["error"], fixture_expired["result"]["error"])
 
     def test_domain_tamper_secui_bypass_branches_and_pause_all(self) -> None:
         tofu = next(c for c in self.data["cards_5_types"] if c["item_type"] == "tofu_domain_binding")
@@ -7695,8 +8054,10 @@ class TestBatchOrganizationP1(unittest.TestCase):
         self.assertEqual(len(prev_res["items"]), prev_res["item_count"])
         preview_rpc = self.data["rpc_examples"]["session.batch_preview"]
         for req_key in ("request", "move_request"):
-            self.assertIn("operation_key", preview_rpc[req_key]["params"])
-            self.assertEqual(preview_rpc[req_key]["params"]["params_schema_version"], 1)
+            self.assertIn("operation_key", preview_rpc[req_key])
+            self.assertEqual(preview_rpc[req_key]["params_schema_version"], 1)
+            self.assertNotIn("operation_key", preview_rpc[req_key]["params"])
+            self.assertNotIn("params_schema_version", preview_rpc[req_key]["params"])
         for entry in prev_res["items"]:
             self.assertTrue({"before", "after", "reason", "audience_delta", "skippable"}.issubset(entry.keys()))
         move_res = self.data["rpc_examples"]["session.batch_preview"]["move_result"]
@@ -7833,10 +8194,12 @@ class TestBatchOrganizationP1(unittest.TestCase):
             operation_key=idem["operation_key"],
             has_read_perm=True,
         )
+        self.assertTrue(set(rec["result"].keys()).issubset(OPERATION_RECEIPT_FIELDS))
         self.assertEqual(rec["result"]["receipt_state"], "committed")
-        self.assertEqual(rec["result"]["batch_status"], idem["batch_status_after_disconnect"])
-        self.assertEqual(rec["result"]["applied"], ["s1"])
-        self.assertEqual(rec["result"]["pending"], preview_ids[1:])
+        self.assertTrue(rec["result"]["replayed"])
+        self.assertEqual(rec["result"]["result"]["batch_status"], idem["batch_status_after_disconnect"])
+        self.assertEqual(rec["result"]["result"]["applied"], ["s1"])
+        self.assertEqual(rec["result"]["result"]["pending"], preview_ids[1:])
         st2, r2 = ledger.record_or_replay(
             trusted_owner="alice",
             trusted_profile="prof-alice-1",

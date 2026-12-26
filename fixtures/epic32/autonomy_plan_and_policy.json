@@ -707,6 +707,221 @@
       "s1_expected": "require_sec_ui_approval"
     }
   ],
+  "l3_strict_negative_cases": [
+    {
+      "id": "l3-neg-missing-concrete-approval",
+      "set_fields": {
+        "has_concrete_l3_approval": false
+      },
+      "s1_expected": "require_sec_ui_approval",
+      "note": "Even with full binding_checks=true, budget_ok=true, and idempotent_retry_confirmed=true, L3 without concrete approval must not return allow"
+    },
+    {
+      "id": "l3-neg-wide-autonomy-without-concrete-approval",
+      "set_fields": {
+        "has_concrete_l3_approval": false,
+        "wide_autonomy_enabled": true
+      },
+      "s1_expected": "require_sec_ui_approval",
+      "note": "wide_autonomy_enabled must never substitute for concrete L3 approval"
+    },
+    {
+      "id": "l3-neg-dropped-concrete-approval-field",
+      "delete_fields": [
+        "has_concrete_l3_approval"
+      ],
+      "s1_expected": "deny"
+    },
+    {
+      "id": "l3-neg-invalid-type-concrete-approval",
+      "set_fields": {
+        "has_concrete_l3_approval": 1
+      },
+      "s1_expected": "deny"
+    },
+    {
+      "id": "l3-neg-deleted-allowed-method-match",
+      "delete_binding_keys": [
+        "allowed_method_match"
+      ],
+      "s1_expected": "deny",
+      "note": "Missing mandatory binding constraint fails closed (ADR-0009 N-1)"
+    },
+    {
+      "id": "l3-neg-empty-binding-checks",
+      "set_fields": {
+        "binding_checks": {}
+      },
+      "s1_expected": "deny"
+    },
+    {
+      "id": "l3-neg-non-dict-binding-checks",
+      "set_fields": {
+        "binding_checks": [
+          "allowed_method_match"
+        ]
+      },
+      "s1_expected": "deny"
+    },
+    {
+      "id": "l3-neg-invalid-type-binding-check",
+      "binding_overrides": {
+        "allowed_method_match": 1
+      },
+      "s1_expected": "deny"
+    },
+    {
+      "id": "l3-neg-none-binding-check",
+      "binding_overrides": {
+        "path_prefix_segment_match": null
+      },
+      "s1_expected": "deny"
+    },
+    {
+      "id": "l3-neg-extra-false-binding-check",
+      "binding_overrides": {
+        "extra_guard": false
+      },
+      "s1_expected": "deny"
+    },
+    {
+      "id": "l3-neg-public-web-egress",
+      "set_fields": {
+        "egress_zone": "public_web"
+      },
+      "s1_expected": "deny"
+    },
+    {
+      "id": "l3-neg-invalid-isolation-type",
+      "set_fields": {
+        "isolation_available": "true"
+      },
+      "s1_expected": "deny"
+    },
+    {
+      "id": "l3-neg-invalid-budget-type",
+      "set_fields": {
+        "budget_ok": 1
+      },
+      "s1_expected": "deny"
+    },
+    {
+      "id": "l3-neg-unknown-sensitivity-class",
+      "set_fields": {
+        "sensitivity_class": "unknown_class"
+      },
+      "s1_expected": "deny"
+    }
+  ],
+  "clean_l0_l2_negative_cases": [
+    {
+      "id": "clean-l1-external-write-from-m12",
+      "base_case": "m12-clean-l3-unknown-mock-divergence",
+      "set_fields": {
+        "required_trust": "L1"
+      },
+      "s1_expected": "deny",
+      "note": "External write downgraded to L1 without binding or concrete approval must fail closed"
+    },
+    {
+      "id": "clean-l2-external-write-from-m12",
+      "base_case": "m12-clean-l3-unknown-mock-divergence",
+      "set_fields": {
+        "required_trust": "L2"
+      },
+      "s1_expected": "deny"
+    },
+    {
+      "id": "clean-l2-browser-input-denied",
+      "base_case": "m03-clean-l2-worktree",
+      "set_fields": {
+        "action_class": "browser_input"
+      },
+      "s1_expected": "deny"
+    },
+    {
+      "id": "clean-l2-worktree-missing-worktree",
+      "base_case": "m03-clean-l2-worktree",
+      "set_fields": {
+        "worktree_path": null
+      },
+      "s1_expected": "deny"
+    },
+    {
+      "id": "clean-l2-worktree-target-outside",
+      "base_case": "m03-clean-l2-worktree",
+      "set_fields": {
+        "canonical_target_path": "/workspace/outside/fix.rs"
+      },
+      "s1_expected": "deny"
+    },
+    {
+      "id": "clean-l2-worktree-egress-not-zero",
+      "base_case": "m03-clean-l2-worktree",
+      "set_fields": {
+        "egress_zone": "allowlisted_external"
+      },
+      "s1_expected": "deny"
+    },
+    {
+      "id": "clean-l1-draft-missing-worktree",
+      "base_case": "m02-clean-l1-local-draft",
+      "set_fields": {
+        "worktree_path": null
+      },
+      "s1_expected": "deny"
+    },
+    {
+      "id": "clean-l1-draft-target-outside",
+      "base_case": "m02-clean-l1-local-draft",
+      "set_fields": {
+        "canonical_target_path": "/workspace/outside/draft.md"
+      },
+      "s1_expected": "deny"
+    },
+    {
+      "id": "clean-l0-readonly-egress-external",
+      "base_case": "m01-clean-l0-local-read",
+      "set_fields": {
+        "egress_zone": "allowlisted_external"
+      },
+      "s1_expected": "deny"
+    },
+    {
+      "id": "clean-l0-readonly-missing-canonical-path",
+      "base_case": "m01-clean-l0-local-read",
+      "set_fields": {
+        "canonical_target_path": null
+      },
+      "s1_expected": "deny"
+    },
+    {
+      "id": "clean-l0-readonly-root-path",
+      "base_case": "m01-clean-l0-local-read",
+      "set_fields": {
+        "canonical_target_path": "/"
+      },
+      "s1_expected": "deny"
+    },
+    {
+      "id": "clean-l0-readonly-vault-ref-denied",
+      "base_case": "m01-clean-l0-local-read",
+      "set_fields": {
+        "vault_refs": [
+          "vault://github/pr_token_synth"
+        ]
+      },
+      "s1_expected": "deny"
+    },
+    {
+      "id": "clean-l2-readonly-mismatched-trust",
+      "base_case": "m01-clean-l0-local-read",
+      "set_fields": {
+        "required_trust": "L2"
+      },
+      "s1_expected": "deny"
+    }
+  ],
   "failure_reasons": [
     {
       "code": "no_permission",

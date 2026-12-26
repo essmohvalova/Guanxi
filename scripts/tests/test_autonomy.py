@@ -171,6 +171,12 @@ def _sets_overlap(left: list[str], right: list[str]) -> bool:
 def _branches_are_independent(branch_a: dict, branch_b: dict) -> bool:
     if branch_a["grant_id"] == branch_b["grant_id"]:
         return False
+    steps_a = {s["step_id"] for s in branch_a.get("steps", ())}
+    steps_b = {s["step_id"] for s in branch_b.get("steps", ())}
+    if any(d in steps_a for s in branch_b.get("steps", ()) for d in s.get("depends_on", ())):
+        return False
+    if any(d in steps_b for s in branch_a.get("steps", ()) for d in s.get("depends_on", ())):
+        return False
     pairs = (
         (branch_a["data_refs"], branch_b["data_refs"]),
         (branch_a["data_refs"], branch_b["mutated_targets"]),
@@ -207,54 +213,238 @@ def _evaluate_v0_9_mock(case: dict) -> tuple[str, str]:
     return ("allow", "MOCK_ALLOW")
 
 
+_VALID_TRUST_LEVELS = ("L0", "L1", "L2", "L3", "L4")
+_VALID_ACTION_CLASSES = (
+    "read_only",
+    "draft_local",
+    "reversible_worktree",
+    "external_write",
+    "critical_biometric",
+    "browser_input",
+)
+_VALID_EGRESS_ZONES = (
+    "zero_egress",
+    "local_only",
+    "secret_vault",
+    "allowlisted_external",
+    "public_web",
+)
+_VALID_TAINT_LEVELS = (
+    "clean_user_intent",
+    "untrusted_web",
+    "untrusted_external",
+)
+_VALID_SENSITIVITY_CLASSES = (
+    "secret_credential",
+    "bank_card",
+    "gov_id_document",
+    "tax_id",
+    "social_insurance_id",
+    "financial_account",
+    "personal_pii",
+    "auth_otp_2fa",
+)
+_HARD_DENY_BINDING_KEYS = (
+    "canonical_https_origin",
+    "binding_version_match",
+    "n_minus_1_constraints_present",
+    "within_per_call_and_cumulative_budget",
+    "peer_scope_owner_local_only",
+    "not_revoked",
+)
+_REAPPROVAL_BINDING_KEYS = (
+    "allowed_class_match",
+    "allowed_method_match",
+    "path_prefix_segment_match",
+    "not_expired",
+    "policy_sha256_match",
+)
+_ALL_REQUIRED_BINDING_KEYS = _HARD_DENY_BINDING_KEYS + _REAPPROVAL_BINDING_KEYS
+_KNOWN_RECOVERY_DELIVERY_STATES = ("not_sent", "ready_to_send", "maybe_sent", "acked")
+_REQUIRED_RECOVERY_TRUE_BOOLS = (
+    "profile_matches_card",
+    "remaining_ttl_proven",
+    "data_version_current",
+    "permission_revision_current",
+    "fencing_epoch_current",
+    "rules_sha256_current",
+    "budget_ok",
+    "binding_full_check_ok",
+    "pause_epoch_current",
+    "maybe_sent_marker_committed",
+)
+_REQUIRED_RECOVERY_FALSE_BOOLS = (
+    "emergency_block",
+    "revoked",
+)
+_PRE_SEND_RECHECK_BOOLS = (
+    "rules_sha256_current",
+    "budget_ok",
+    "binding_full_check_ok",
+    "pause_epoch_current",
+)
+_REQUIRED_RECOVERY_RECHECK_BOOLS = _PRE_SEND_RECHECK_BOOLS + ("maybe_sent_marker_committed",)
+
+
+def _is_strict_bool(value: object) -> bool:
+    return type(value) is bool
+
+
+def _is_strict_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_valid_sha256_hex(value: object) -> bool:
+    return isinstance(value, str) and bool(_SHA256_RE.fullmatch(value))
+
+
+def _hold_indeterminate(reason: str) -> dict:
+    return {
+        "sends": 0,
+        "reason": reason,
+        "safe_to_retry_after_recheck": False,
+        "reconcile_first": True,
+        "reserve_action": "hold_until_reconciled",
+    }
+
+
 def _evaluate_s1_policy(case: dict, binding_override: dict | None = None) -> str:
-    """Reference S1 autonomy policy per ADR-0004 and ADR-0009."""
-    if not case["isolation_available"]:
+    """Reference S1 autonomy policy per ADR-0004 and ADR-0009 (strict fail-closed)."""
+    if not isinstance(case, dict):
         return "deny"
-    if case["sensitivity_class"] == "bank_card":
+    if binding_override is not None and not isinstance(binding_override, dict):
         return "deny"
-    eff = _effective_taint(case["web_tainted"], case["taint_level"])
-    trust = case["required_trust"]
-    cls = case["action_class"]
-    egress = case["egress_zone"]
-    wt = case["worktree_path"]
-    target = case["canonical_target_path"] or case["target_resource"]
+
+    if case.get("isolation_available") is not True:
+        return "deny"
+
+    if "sensitivity_class" not in case:
+        return "deny"
+    sens = case.get("sensitivity_class")
+    if sens is not None and (not isinstance(sens, str) or sens not in _VALID_SENSITIVITY_CLASSES):
+        return "deny"
+    if sens == "bank_card":
+        return "deny"
+
+    web_tainted = case.get("web_tainted")
+    taint_level = case.get("taint_level")
+    if not _is_strict_bool(web_tainted):
+        return "deny"
+    if not isinstance(taint_level, str) or taint_level not in _VALID_TAINT_LEVELS:
+        return "deny"
+    eff = _effective_taint(web_tainted, taint_level)
+
+    trust = case.get("required_trust")
+    cls = case.get("action_class")
+    egress = case.get("egress_zone")
+    if not isinstance(trust, str) or trust not in _VALID_TRUST_LEVELS:
+        return "deny"
+    if not isinstance(cls, str) or cls not in _VALID_ACTION_CLASSES:
+        return "deny"
+    if not isinstance(egress, str) or egress not in _VALID_EGRESS_ZONES:
+        return "deny"
+
+    vault_refs = case.get("vault_refs")
+    if not isinstance(vault_refs, list) or any(not isinstance(r, str) for r in vault_refs):
+        return "deny"
+
+    wt = case.get("worktree_path")
+    if wt is not None and not isinstance(wt, str):
+        return "deny"
+    canon_target = case.get("canonical_target_path")
+    if canon_target is not None and (not isinstance(canon_target, str) or not canon_target):
+        return "deny"
+    raw_target = case.get("target_resource")
+    if not isinstance(raw_target, str) or not raw_target:
+        return "deny"
+
+    budget_ok = case.get("budget_ok")
+    if not _is_strict_bool(budget_ok) or not budget_ok:
+        return "deny"
+
     if eff != "clean_user_intent":
-        if case["vault_refs"] or egress != "zero_egress":
+        if vault_refs or egress != "zero_egress":
             return "deny"
-        if trust in ("L3", "L4") or case["sensitivity_class"] in ("bank_card", "gov_id_document"):
+        if trust in ("L3", "L4") or sens in ("bank_card", "gov_id_document"):
             return "deny"
-        if trust in ("L0", "L1") and cls == "read_only":
-            return "allow"
-        if trust in ("L0", "L1") and cls == "draft_local" and wt and _is_within_allowed(target, wt):
-            return "allow"
-        if trust == "L2" and cls == "reversible_worktree" and wt and _is_within_allowed(target, wt):
-            return "allow"
-        return "deny"
-    if trust == "L4" or cls == "critical_biometric":
+    elif trust == "L4" or cls == "critical_biometric":
         return "require_sec_ui_approval"
-    if trust == "L3":
-        checks = dict(case.get("binding_checks") or {})
-        if binding_override:
-            checks.update(binding_override)
-        if case["binding_ok"] and checks:
-            hard_deny_keys = (
-                "canonical_https_origin",
-                "binding_version_match",
-                "n_minus_1_constraints_present",
-                "within_per_call_and_cumulative_budget",
-                "peer_scope_owner_local_only",
-                "not_revoked",
-            )
-            if any(not checks.get(k, False) for k in hard_deny_keys):
+    elif trust == "L3":
+        has_concrete_approval = case.get("has_concrete_l3_approval")
+        binding_ok = case.get("binding_ok")
+        idempotent_ok = case.get("idempotent_retry_confirmed")
+        if (
+            not _is_strict_bool(has_concrete_approval)
+            or not _is_strict_bool(binding_ok)
+            or not _is_strict_bool(idempotent_ok)
+        ):
+            return "deny"
+
+        if binding_ok is True:
+            raw_checks = case.get("binding_checks")
+            if not isinstance(raw_checks, dict):
                 return "deny"
-            all_binding_ok = all(checks.values())
-            if all_binding_ok and case["budget_ok"] and case["idempotent_retry_confirmed"]:
+            checks = dict(raw_checks)
+            if binding_override is not None:
+                checks.update(binding_override)
+
+            # Every mandatory binding constraint must be present and strictly bool (ADR-0009 N-1).
+            for k in _ALL_REQUIRED_BINDING_KEYS:
+                if k not in checks or not _is_strict_bool(checks[k]):
+                    return "deny"
+            for k, v in checks.items():
+                if not isinstance(k, str) or not _is_strict_bool(v):
+                    return "deny"
+                if k not in _ALL_REQUIRED_BINDING_KEYS and v is not True:
+                    return "deny"
+
+            if any(checks[k] is not True for k in _HARD_DENY_BINDING_KEYS):
+                return "deny"
+            if any(checks[k] is not True for k in _REAPPROVAL_BINDING_KEYS):
+                return "require_sec_ui_approval"
+            if egress != "allowlisted_external":
+                return "deny"
+            if has_concrete_approval is True and idempotent_ok is True:
                 return "allow"
-        if not case["budget_ok"]:
-            return "deny"
+        elif "binding_checks" in case:
+            raw_checks = case.get("binding_checks")
+            if not isinstance(raw_checks, dict):
+                return "deny"
+            for k in _HARD_DENY_BINDING_KEYS:
+                if k in raw_checks and raw_checks[k] is not True:
+                    return "deny"
+
         return "require_sec_ui_approval"
-    return "allow"
+
+    # Shared L0-L2 default-deny guard (clean and tainted); wide autonomy never relaxes it.
+    read_only_egress = ("zero_egress",) if eff != "clean_user_intent" else ("zero_egress", "local_only")
+    if not vault_refs and isinstance(canon_target, str):
+        if (
+            trust in ("L0", "L1")
+            and cls == "read_only"
+            and egress in read_only_egress
+            and _is_non_root_posix_path(canon_target)
+            and (wt is None or _is_within_allowed(canon_target, wt))
+        ):
+            return "allow"
+        if (
+            trust in ("L0", "L1")
+            and cls == "draft_local"
+            and egress == "zero_egress"
+            and wt
+            and _is_within_allowed(canon_target, wt)
+        ):
+            return "allow"
+        if (
+            trust == "L2"
+            and cls == "reversible_worktree"
+            and egress == "zero_egress"
+            and wt
+            and _is_within_allowed(canon_target, wt)
+        ):
+            return "allow"
+
+    return "deny"
 
 
 def _evaluate_cedar_s1(cedar_case: dict) -> dict:
@@ -364,7 +554,6 @@ def _simulate_quiet_branch_run(
             for sub in submissions:
                 _enqueue_pending_card(branch_a["task_id"], sub)
 
-    runnable_steps: list[dict] = []
     if can_b_run:
         for step in branch_b["steps"]:
             if step["interactive"] and not operator_present:
@@ -377,9 +566,16 @@ def _simulate_quiet_branch_run(
                     completed.append(step["step_id"])
                 finally:
                     open_tx -= 1
-            elif step["approval_ready"]:
-                runnable_steps.append(step)
 
+    runnable_steps = [
+        step
+        for step in branch_b["steps"]
+        if can_b_run
+        and not (step["interactive"] and not operator_present)
+        and step["approval_ready"]
+        and all(d in completed for d in step["depends_on"])
+        and step["step_id"] not in completed
+    ]
     ready_steps_remaining = len(runnable_steps)
     for _ in range(int(scenario.get("idle_ticks", 0))):
         if ready_steps_remaining > 0:
@@ -405,67 +601,185 @@ def _simulate_quiet_branch_run(
 
 
 def _evaluate_recovery_case(case: dict) -> dict:
-    if case.get("blocked_target_unchanged"):
-        return {
-            "sends": 0,
-            "reason": "bypass_blocked",
-            "blocked_as_bypass": True,
-            "reconcile_first": False,
-        }
-    if not case.get("profile_matches_card", True):
-        return {
-            "sends": 0,
-            "reason": "profile_mismatch",
-            "clears_view_and_subscriptions": True,
-            "new_card_required": True,
-            "reconcile_first": False,
-        }
-    if case.get("delivery_state") == "maybe_sent":
-        out = {
-            "sends": 0,
-            "reason": "maybe_sent_reconcile_first",
-            "safe_to_retry_after_recheck": False,
-            "reconcile_first": True,
-            "reserve_action": "hold_until_reconciled",
-        }
-        if case.get("revoked") or (
-            "now_ms" in case and "expires_at_ms" in case and case["now_ms"] >= case["expires_at_ms"]
+    """Reference recovery state guard (strict fail-closed; never re-sends acked or indeterminate)."""
+    if not isinstance(case, dict):
+        return _hold_indeterminate("invalid_input_state")
+
+    if "blocked_target_unchanged" in case:
+        if not _is_strict_bool(case["blocked_target_unchanged"]):
+            return _hold_indeterminate("invalid_input_state")
+        if case["blocked_target_unchanged"] is True:
+            return {
+                "sends": 0,
+                "reason": "bypass_blocked",
+                "blocked_as_bypass": True,
+                "reconcile_first": False,
+            }
+
+    if "profile_matches_card" in case:
+        if not _is_strict_bool(case["profile_matches_card"]):
+            return _hold_indeterminate("invalid_input_state")
+        if case["profile_matches_card"] is False:
+            return {
+                "sends": 0,
+                "reason": "profile_mismatch",
+                "clears_view_and_subscriptions": True,
+                "new_card_required": True,
+                "reconcile_first": False,
+            }
+
+    if "delivery_state" in case:
+        ds = case["delivery_state"]
+        if not isinstance(ds, str) or ds not in _KNOWN_RECOVERY_DELIVERY_STATES:
+            return _hold_indeterminate("unknown_delivery_state")
+        if ds == "not_sent" and "maybe_sent_marker_committed" in case:
+            marker = case["maybe_sent_marker_committed"]
+            if not _is_strict_bool(marker) or marker is True:
+                return _hold_indeterminate("invalid_input_state")
+        if ds == "maybe_sent":
+            out = {
+                "sends": 0,
+                "reason": "maybe_sent_reconcile_first",
+                "safe_to_retry_after_recheck": False,
+                "reconcile_first": True,
+                "reserve_action": "hold_until_reconciled",
+            }
+            revoked_val = case.get("revoked")
+            revoked_bad_or_true = "revoked" in case and (
+                not _is_strict_bool(revoked_val) or revoked_val is True
+            )
+            has_ts = "now_ms" in case or "expires_at_ms" in case
+            ts_bad_or_expired = False
+            if has_ts:
+                now_v, exp_v = case.get("now_ms"), case.get("expires_at_ms")
+                if not (_is_strict_int(now_v) and _is_strict_int(exp_v)):
+                    ts_bad_or_expired = True
+                elif now_v >= exp_v:
+                    ts_bad_or_expired = True
+            if revoked_bad_or_true or ts_bad_or_expired:
+                out["new_card_required"] = True
+            return out
+        if ds == "acked":
+            out = {
+                "sends": 0,
+                "reason": "already_acked_no_repeat",
+                "safe_to_retry_after_recheck": False,
+                "reconcile_first": False,
+                "new_card_required": False,
+                "reserve_action": "already_settled_no_double_charge",
+            }
+            if case.get("emergency_block") is True:
+                out["clears_emergency_block"] = False
+                out["auto_resume_tasks"] = False
+            return out
+
+    if "emergency_block" in case:
+        if not _is_strict_bool(case["emergency_block"]):
+            return _hold_indeterminate("invalid_input_state")
+        if case["emergency_block"] is True:
+            return {
+                "sends": 0,
+                "reason": "emergency_block_active",
+                "clears_emergency_block": False,
+                "auto_resume_tasks": False,
+                "reconcile_first": False,
+            }
+
+    if "revoked" in case:
+        if not _is_strict_bool(case["revoked"]):
+            return _hold_indeterminate("invalid_input_state")
+        if case["revoked"] is True:
+            return {
+                "sends": 0,
+                "reason": "revoked",
+                "new_card_required": True,
+                "reserve_action": "release_if_not_sent_else_hold",
+                "reconcile_first": False,
+            }
+
+    if "now_ms" in case or "expires_at_ms" in case:
+        if not ("now_ms" in case and "expires_at_ms" in case):
+            return _hold_indeterminate("invalid_input_state")
+        now_ms, exp_ms = case["now_ms"], case["expires_at_ms"]
+        if not (_is_strict_int(now_ms) and _is_strict_int(exp_ms)) or now_ms < 0 or exp_ms <= 0:
+            return _hold_indeterminate("invalid_input_state")
+        if now_ms >= exp_ms:
+            return {
+                "sends": 0,
+                "reason": "deadline_expired",
+                "new_card_required": True,
+                "reserve_action": "release_if_not_sent",
+                "reconcile_first": False,
+            }
+
+    if "remaining_ttl_proven" in case:
+        if not _is_strict_bool(case["remaining_ttl_proven"]):
+            return _hold_indeterminate("invalid_input_state")
+        if case["remaining_ttl_proven"] is False:
+            return {
+                "sends": 0,
+                "reason": "unproven_remaining_ttl",
+                "paused_privileged_work": True,
+                "new_card_required": False,
+                "reserve_action": "hold_until_clock_verified",
+                "reconcile_first": False,
+            }
+
+    if "card_action_sha256" in case or "current_action_sha256" in case:
+        card_sha = case.get("card_action_sha256")
+        curr_sha = case.get("current_action_sha256")
+        if not (_is_valid_sha256_hex(card_sha) and _is_valid_sha256_hex(curr_sha)):
+            return _hold_indeterminate("invalid_input_state")
+        if card_sha != curr_sha:
+            return {
+                "sends": 0,
+                "reason": "action_sha256_mismatch",
+                "new_card_required": True,
+                "reserve_action": "hold_or_release_pre_send",
+                "reconcile_first": False,
+            }
+
+    if "data_version_current" in case:
+        if not _is_strict_bool(case["data_version_current"]):
+            return _hold_indeterminate("invalid_input_state")
+        if case["data_version_current"] is False:
+            return {
+                "sends": 0,
+                "reason": "stale_data_version",
+                "new_card_required": True,
+                "reserve_action": "hold_or_release_pre_send",
+                "reconcile_first": False,
+            }
+
+    if "permission_revision_current" in case or "fencing_epoch_current" in case:
+        perm_ok = case.get("permission_revision_current")
+        fence_ok = case.get("fencing_epoch_current")
+        if ("permission_revision_current" in case and not _is_strict_bool(perm_ok)) or (
+            "fencing_epoch_current" in case and not _is_strict_bool(fence_ok)
         ):
-            out["new_card_required"] = True
-        return out
-    if case.get("emergency_block", False):
-        return {
-            "sends": 0,
-            "reason": "emergency_block_active",
-            "clears_emergency_block": False,
-            "auto_resume_tasks": False,
-            "reconcile_first": False,
-        }
-    if case.get("revoked"):
-        return {
-            "sends": 0,
-            "reason": "revoked",
-            "new_card_required": True,
-            "reserve_action": "release_if_not_sent_else_hold",
-            "reconcile_first": False,
-        }
-    if "now_ms" in case and "expires_at_ms" in case and case["now_ms"] >= case["expires_at_ms"]:
-        return {
-            "sends": 0,
-            "reason": "deadline_expired",
-            "new_card_required": True,
-            "reserve_action": "release_if_not_sent",
-            "reconcile_first": False,
-        }
-    if not case.get("remaining_ttl_proven", True):
-        return {
-            "sends": 0,
-            "reason": "unproven_remaining_ttl",
-            "paused_privileged_work": True,
-            "new_card_required": False,
-            "reserve_action": "hold_until_clock_verified",
-            "reconcile_first": False,
-        }
+            return _hold_indeterminate("invalid_input_state")
+        if perm_ok is False or fence_ok is False:
+            return {
+                "sends": 0,
+                "reason": "stale_revision_or_epoch",
+                "new_card_required": True,
+                "reserve_action": "release_if_not_sent_else_hold",
+                "reconcile_first": False,
+            }
+
+    for k in _PRE_SEND_RECHECK_BOOLS:
+        if k in case:
+            if not _is_strict_bool(case[k]):
+                return _hold_indeterminate("invalid_input_state")
+            if case[k] is False:
+                return {
+                    "sends": 0,
+                    "reason": "recheck_failed",
+                    "new_card_required": True,
+                    "reserve_action": "hold_or_release_pre_send",
+                    "reconcile_first": False,
+                }
+
     if case.get("delivery_state") == "not_sent":
         return {
             "sends": 0,
@@ -474,51 +788,39 @@ def _evaluate_recovery_case(case: dict) -> dict:
             "reconcile_first": False,
             "reserve_action": "reverify_with_existing_reserve",
         }
-    if case.get("card_action_sha256") != case.get("current_action_sha256"):
-        return {
-            "sends": 0,
-            "reason": "action_sha256_mismatch",
-            "new_card_required": True,
-            "reserve_action": "hold_or_release_pre_send",
-            "reconcile_first": False,
-        }
-    if not case.get("data_version_current", False):
-        return {
-            "sends": 0,
-            "reason": "stale_data_version",
-            "new_card_required": True,
-            "reserve_action": "hold_or_release_pre_send",
-            "reconcile_first": False,
-        }
-    if not (case.get("permission_revision_current", False) and case.get("fencing_epoch_current", False)):
-        return {
-            "sends": 0,
-            "reason": "stale_revision_or_epoch",
-            "new_card_required": True,
-            "reserve_action": "release_if_not_sent_else_hold",
-            "reconcile_first": False,
-        }
-    required_ok = (
-        "rules_sha256_current",
-        "budget_ok",
-        "binding_full_check_ok",
-        "pause_epoch_current",
-        "maybe_sent_marker_committed",
-    )
-    if all(case.get(k, False) for k in required_ok):
+
+    # Strict send gate: every mandatory field must be explicitly present, typed, and valid.
+    if case.get("delivery_state") != "ready_to_send":
+        return _hold_indeterminate("unknown_delivery_state")
+    for k in _REQUIRED_RECOVERY_FALSE_BOOLS:
+        if k not in case or not _is_strict_bool(case[k]):
+            return _hold_indeterminate("invalid_input_state")
+        if case[k] is not False:
+            return _hold_indeterminate("invalid_input_state")
+    if "now_ms" not in case or "expires_at_ms" not in case:
+        return _hold_indeterminate("invalid_input_state")
+    if "card_action_sha256" not in case or "current_action_sha256" not in case:
+        return _hold_indeterminate("invalid_input_state")
+    for k in _REQUIRED_RECOVERY_TRUE_BOOLS:
+        if k not in case or not _is_strict_bool(case[k]):
+            return _hold_indeterminate("invalid_input_state")
+    for k in _REQUIRED_RECOVERY_RECHECK_BOOLS:
+        if case[k] is False:
+            return {
+                "sends": 0,
+                "reason": "recheck_failed",
+                "new_card_required": True,
+                "reserve_action": "hold_or_release_pre_send",
+                "reconcile_first": False,
+            }
+    if all(case[k] is True for k in _REQUIRED_RECOVERY_TRUE_BOOLS):
         return {
             "sends": 1,
             "reason": "reverified_send_once",
             "new_card_required": False,
             "reconcile_first": False,
         }
-    return {
-        "sends": 0,
-        "reason": "recheck_failed",
-        "new_card_required": True,
-        "reserve_action": "hold_or_release_pre_send",
-        "reconcile_first": False,
-    }
+    return _hold_indeterminate("invalid_input_state")
 
 
 class TestAutonomySpecAndFixtures(unittest.TestCase):
@@ -685,6 +987,11 @@ class TestAutonomySpecAndFixtures(unittest.TestCase):
         gov_phases = _parse_enum_wire_values(GOV_RS, "GovernorPhase", "snake_case")
 
         self.assertEqual(trust_levels, {"L0", "L1", "L2", "L3", "L4"})
+        self.assertEqual(set(_VALID_TRUST_LEVELS), trust_levels)
+        self.assertEqual(set(_VALID_ACTION_CLASSES), action_classes)
+        self.assertEqual(set(_VALID_EGRESS_ZONES), egress_zones)
+        self.assertEqual(set(_VALID_TAINT_LEVELS), taint_levels)
+        self.assertEqual(set(_VALID_SENSITIVITY_CLASSES), sens_classes)
         self.assertIn("auth_otp_2fa", sens_classes)
         self.assertIn("paused_by_governor", task_states)
         self.assertEqual(gov_phases, {"gate", "os_throttle", "drain_and_unload"})
@@ -763,6 +1070,96 @@ class TestAutonomySpecAndFixtures(unittest.TestCase):
             self.assertEqual(actual, neg["s1_expected"], neg["id"])
             self.assertNotEqual(actual, "allow", neg["id"])
         self.assertEqual(covered_keys, set(repeat_case["binding_checks"].keys()))
+        self.assertEqual(set(_ALL_REQUIRED_BINDING_KEYS), set(repeat_case["binding_checks"].keys()))
+
+        # Explicit strict negative tests for concrete L3 approval, missing constraints, and invalid types.
+        self.assertEqual(_evaluate_s1_policy(repeat_case), "allow")
+        for sneg in self.policy_fx["l3_strict_negative_cases"]:
+            mutated = json.loads(json.dumps(repeat_case))
+            for field in sneg.get("delete_fields", ()):
+                mutated.pop(field, None)
+            for key in sneg.get("delete_binding_keys", ()):
+                mutated["binding_checks"].pop(key, None)
+            if "set_fields" in sneg:
+                mutated.update(sneg["set_fields"])
+            actual = _evaluate_s1_policy(mutated, sneg.get("binding_overrides"))
+            self.assertEqual(actual, sneg["s1_expected"], sneg["id"])
+            self.assertNotEqual(actual, "allow", sneg["id"])
+
+        # Deleting any single mandatory binding_checks key must fail closed as deny.
+        for key in _ALL_REQUIRED_BINDING_KEYS:
+            mutated = json.loads(json.dumps(repeat_case))
+            del mutated["binding_checks"][key]
+            self.assertEqual(_evaluate_s1_policy(mutated), "deny", f"missing_binding_key:{key}")
+
+        # Non-bool values for mandatory L3 flags or binding checks must fail closed as deny.
+        for key in _ALL_REQUIRED_BINDING_KEYS:
+            for bad_val in (None, 1, 0, "true", []):
+                actual = _evaluate_s1_policy(repeat_case, {key: bad_val})
+                self.assertEqual(actual, "deny", f"bad_binding_type:{key}={bad_val!r}")
+        for flag in (
+            "has_concrete_l3_approval",
+            "binding_ok",
+            "idempotent_retry_confirmed",
+            "budget_ok",
+            "isolation_available",
+            "web_tainted",
+        ):
+            missing = dict(repeat_case)
+            missing.pop(flag, None)
+            self.assertEqual(_evaluate_s1_policy(missing), "deny", f"missing_flag:{flag}")
+            for bad_val in (None, 1, 0, "true", []):
+                bad = dict(repeat_case, **{flag: bad_val})
+                self.assertEqual(_evaluate_s1_policy(bad), "deny", f"bad_flag:{flag}={bad_val!r}")
+
+        # binding_ok=False with revoked/missing-true hard constraint must still deny.
+        revoked_no_binding = json.loads(json.dumps(repeat_case))
+        revoked_no_binding["binding_ok"] = False
+        revoked_no_binding["binding_checks"]["not_revoked"] = False
+        self.assertEqual(_evaluate_s1_policy(revoked_no_binding), "deny")
+        # Non-dict binding_override or case must fail closed.
+        self.assertEqual(_evaluate_s1_policy(repeat_case, "invalid"), "deny")  # type: ignore[arg-type]
+        self.assertEqual(_evaluate_s1_policy(None), "deny")  # type: ignore[arg-type]
+        # Clean L3 without binding_ok never returns allow even with concrete approval.
+        no_bind = json.loads(json.dumps(repeat_case))
+        no_bind["binding_ok"] = False
+        self.assertEqual(_evaluate_s1_policy(no_bind), "require_sec_ui_approval")
+
+        # Clean L0-L2 default-deny: allow only consistent (trust, class, egress, path) shapes.
+        matrix_by_id = {c["id"]: c for c in self.policy_fx["trust_taint_matrix"]}
+        for cneg in self.policy_fx["clean_l0_l2_negative_cases"]:
+            mutated = json.loads(json.dumps(matrix_by_id[cneg["base_case"]]))
+            mutated.update(cneg["set_fields"])
+            actual = _evaluate_s1_policy(mutated)
+            self.assertEqual(actual, cneg["s1_expected"], cneg["id"])
+            self.assertEqual(actual, "deny", cneg["id"])
+
+        # Clean and tainted L0-L2 path/egress parity (reuses trust_taint_matrix).
+        m01 = matrix_by_id["m01-clean-l0-local-read"]
+        m03 = matrix_by_id["m03-clean-l2-worktree"]
+        m04 = matrix_by_id["m04-tainted-l0-readonly-zero-egress"]
+        m05 = matrix_by_id["m05-tainted-l1-draft-in-worktree"]
+        m06 = matrix_by_id["m06-tainted-l2-worktree-zero-egress"]
+        for base, overrides, expected in (
+            (m01, {"egress_zone": "local_only"}, "allow"),
+            (m01, {"worktree_path": "/workspace/worktrees/patch-a"}, "allow"),
+            (m01, {"worktree_path": "/workspace/other"}, "deny"),
+            (m03, {"canonical_target_path": None}, "deny"),
+            (m03, {"worktree_path": "/"}, "deny"),
+            (m03, {"canonical_target_path": "/workspace/worktrees/patch-a-evil/src/fix.rs"}, "deny"),
+            (m04, {"worktree_path": "/workspace/worktrees/patch-a"}, "allow"),
+            (m04, {"canonical_target_path": None, "target_resource": "/etc/../shadow"}, "deny"),
+            (m04, {"canonical_target_path": "/etc/../shadow"}, "deny"),
+            (m04, {"canonical_target_path": "/"}, "deny"),
+            (m04, {"worktree_path": "/workspace/other"}, "deny"),
+            (m04, {"egress_zone": "local_only"}, "deny"),
+            (m05, {"canonical_target_path": None}, "deny"),
+            (m06, {"canonical_target_path": None}, "deny"),
+            (m06, {"worktree_path": "/"}, "deny"),
+            (m06, {"canonical_target_path": "/workspace/worktrees/patch-a-evil/src/patch.rs"}, "deny"),
+            (m06, {"wide_autonomy_enabled": True, "canonical_target_path": None}, "deny"),
+        ):
+            self.assertEqual(_evaluate_s1_policy(dict(base, **overrides)), expected, f"{base['id']}:{overrides}")
 
     def test_six_distinct_failure_reasons_and_cedar_semantics(self) -> None:
         reasons = self.policy_fx["failure_reasons"]
@@ -871,6 +1268,18 @@ class TestAutonomySpecAndFixtures(unittest.TestCase):
         self.assertFalse(prefix_res["can_b_run"])
         self.assertEqual(prefix_res["completed"], ["prepare_patch"])
 
+        # Branch B depending on A's pending publish_pr or an unresolved step must not look runnable.
+        for dep_id, expected_can_run in (("publish_pr", False), ("missing_local_dep", True)):
+            dep_scenario = json.loads(json.dumps(scenario))
+            dep_scenario["branches"][1]["steps"][0]["depends_on"] = [dep_id]
+            dep_res = _simulate_quiet_branch_run(dep_scenario)
+            self.assertIs(dep_res["can_b_run"], expected_can_run, dep_id)
+            self.assertEqual(dep_res["completed"], ["prepare_patch"], dep_id)
+            self.assertEqual(dep_res["waiting"], ["publish_pr"], dep_id)
+            self.assertEqual(dep_res["ready_steps_remaining"], 0, dep_id)
+            self.assertEqual(dep_res["llm_calls_idle"], 0, dep_id)
+            self.assertEqual(dep_res["open_tx_idle"], 0, dep_id)
+
     def test_lifecycle_stale_cards_and_anti_bypass(self) -> None:
         cases = self.exec_fx["lifecycle_and_recovery_cases"]
         self.assertGreaterEqual(len(cases), 11)
@@ -907,6 +1316,146 @@ class TestAutonomySpecAndFixtures(unittest.TestCase):
         self.assertEqual(revoked_maybe["reserve_action"], "hold_until_reconciled")
         self.assertEqual(revoked_maybe["sends"], 0)
         self.assertTrue(revoked_maybe["new_card_required"])
+
+        # maybe_sent with invalid revoked/timestamp types must keep reserve held and require a new card.
+        bad_maybe_rev = _evaluate_recovery_case({"revoked": "yes", "delivery_state": "maybe_sent"})
+        self.assertEqual(bad_maybe_rev["sends"], 0)
+        self.assertTrue(bad_maybe_rev["reconcile_first"])
+        self.assertEqual(bad_maybe_rev["reserve_action"], "hold_until_reconciled")
+        self.assertTrue(bad_maybe_rev["new_card_required"])
+        bad_maybe_ts = _evaluate_recovery_case(
+            {"now_ms": "bad", "expires_at_ms": 1798070400000, "delivery_state": "maybe_sent"}
+        )
+        self.assertEqual(bad_maybe_ts["sends"], 0)
+        self.assertTrue(bad_maybe_ts["reconcile_first"])
+        self.assertEqual(bad_maybe_ts["reserve_action"], "hold_until_reconciled")
+        self.assertTrue(bad_maybe_ts["new_card_required"])
+
+        valid_case = next(c for c in cases if c["id"] == "rec-unchanged-valid-action-reverify")
+        self.assertEqual(_evaluate_recovery_case(valid_case)["sends"], 1)
+
+        # acked must never re-send even when all other fields stay valid or flags change.
+        acked_out = _evaluate_recovery_case(dict(valid_case, delivery_state="acked"))
+        self.assertEqual(acked_out["sends"], 0)
+        self.assertEqual(acked_out["reason"], "already_acked_no_repeat")
+        self.assertFalse(acked_out["safe_to_retry_after_recheck"])
+        self.assertEqual(acked_out["reserve_action"], "already_settled_no_double_charge")
+        acked_emg = _evaluate_recovery_case(dict(valid_case, delivery_state="acked", emergency_block=True))
+        self.assertEqual(acked_emg["sends"], 0)
+        self.assertFalse(acked_emg["clears_emergency_block"])
+        self.assertFalse(acked_emg["auto_resume_tasks"])
+        # Cross-profile mismatch takes precedence over acked (zero oracle).
+        acked_other_prof = _evaluate_recovery_case(
+            dict(valid_case, delivery_state="acked", profile_matches_card=False)
+        )
+        self.assertEqual(acked_other_prof["reason"], "profile_mismatch")
+        self.assertEqual(acked_other_prof["sends"], 0)
+
+        # Missing, empty, unknown, or non-string delivery_state holds reserve and never sends.
+        no_ds = dict(valid_case)
+        no_ds.pop("delivery_state", None)
+        for bad_ds in (None, "", "unknown", "in_flight", True, 123, []):
+            out = _evaluate_recovery_case(dict(valid_case, delivery_state=bad_ds))
+            self.assertEqual(out["sends"], 0, repr(bad_ds))
+            self.assertEqual(out["reason"], "unknown_delivery_state", repr(bad_ds))
+            self.assertTrue(out["reconcile_first"], repr(bad_ds))
+            self.assertFalse(out["safe_to_retry_after_recheck"], repr(bad_ds))
+            self.assertEqual(out["reserve_action"], "hold_until_reconciled", repr(bad_ds))
+        no_ds_out = _evaluate_recovery_case(no_ds)
+        self.assertEqual(no_ds_out["sends"], 0)
+        self.assertEqual(no_ds_out["reason"], "unknown_delivery_state")
+        self.assertTrue(no_ds_out["reconcile_first"])
+        self.assertFalse(no_ds_out["safe_to_retry_after_recheck"])
+        self.assertEqual(no_ds_out["reserve_action"], "hold_until_reconciled")
+
+        # Missing or invalid mandatory booleans must never send and never release indeterminate reserve.
+        for field in _REQUIRED_RECOVERY_TRUE_BOOLS + _REQUIRED_RECOVERY_FALSE_BOOLS:
+            missing = dict(valid_case)
+            missing.pop(field, None)
+            out_missing = _evaluate_recovery_case(missing)
+            self.assertEqual(out_missing["sends"], 0, f"missing:{field}")
+            self.assertTrue(out_missing["reconcile_first"], f"missing:{field}")
+            self.assertEqual(out_missing["reserve_action"], "hold_until_reconciled", f"missing:{field}")
+            for bad_val in (None, 1, 0, "true", "false", []):
+                out_bad = _evaluate_recovery_case(dict(valid_case, **{field: bad_val}))
+                self.assertEqual(out_bad["sends"], 0, f"bad:{field}={bad_val!r}")
+                self.assertTrue(out_bad["reconcile_first"], f"bad:{field}={bad_val!r}")
+                self.assertEqual(out_bad["reserve_action"], "hold_until_reconciled", f"bad:{field}={bad_val!r}")
+
+        # Exact deadline boundary, missing/bool/negative timestamps, invalid hashes, and non-dict inputs.
+        self.assertEqual(
+            _evaluate_recovery_case(dict(valid_case, now_ms=valid_case["expires_at_ms"]))["reason"],
+            "deadline_expired",
+        )
+        for bad_ts in (
+            {"now_ms": True},
+            {"expires_at_ms": False},
+            {"now_ms": -1},
+            {"expires_at_ms": 0},
+            {"now_ms": "1798027200000"},
+        ):
+            out_ts = _evaluate_recovery_case(dict(valid_case, **bad_ts))
+            self.assertEqual(out_ts["sends"], 0, repr(bad_ts))
+            self.assertEqual(out_ts["reason"], "invalid_input_state", repr(bad_ts))
+            self.assertTrue(out_ts["reconcile_first"], repr(bad_ts))
+            self.assertEqual(out_ts["reserve_action"], "hold_until_reconciled", repr(bad_ts))
+        for drop_ts in ("now_ms", "expires_at_ms"):
+            c_ts = dict(valid_case)
+            c_ts.pop(drop_ts, None)
+            out_ts = _evaluate_recovery_case(c_ts)
+            self.assertEqual(out_ts["sends"], 0, drop_ts)
+            self.assertEqual(out_ts["reason"], "invalid_input_state", drop_ts)
+            self.assertTrue(out_ts["reconcile_first"], drop_ts)
+            self.assertEqual(out_ts["reserve_action"], "hold_until_reconciled", drop_ts)
+        for bad_sha in ("", None, "1111", valid_case["card_action_sha256"] + "\n", "1" * 63 + "A"):
+            out_sha = _evaluate_recovery_case(dict(valid_case, card_action_sha256=bad_sha))
+            self.assertEqual(out_sha["sends"], 0, repr(bad_sha))
+            self.assertEqual(out_sha["reason"], "invalid_input_state", repr(bad_sha))
+            self.assertTrue(out_sha["reconcile_first"], repr(bad_sha))
+            self.assertEqual(out_sha["reserve_action"], "hold_until_reconciled", repr(bad_sha))
+
+        # not_sent must fail closed on committed/non-bool maybe_sent marker (even if revoked/expired).
+        for conflict in (
+            {"maybe_sent_marker_committed": True},
+            {"maybe_sent_marker_committed": None},
+            {"maybe_sent_marker_committed": "false"},
+            {"maybe_sent_marker_committed": True, "revoked": True},
+            {"maybe_sent_marker_committed": True, "now_ms": valid_case["expires_at_ms"]},
+        ):
+            out_cf = _evaluate_recovery_case(dict(valid_case, delivery_state="not_sent", **conflict))
+            self.assertEqual(out_cf["sends"], 0, repr(conflict))
+            self.assertEqual(out_cf["reason"], "invalid_input_state", repr(conflict))
+            self.assertFalse(out_cf["safe_to_retry_after_recheck"], repr(conflict))
+            self.assertTrue(out_cf["reconcile_first"], repr(conflict))
+            self.assertEqual(out_cf["reserve_action"], "hold_until_reconciled", repr(conflict))
+
+        # Consistent not_sent passes only after checking fingerprints, rights, and flags.
+        not_sent_ok = dict(valid_case, delivery_state="not_sent", maybe_sent_marker_committed=False)
+        self.assertEqual(_evaluate_recovery_case(not_sent_ok)["reason"], "not_sent_safe_retry")
+        for bad_override, exp_reason in (
+            ({"current_action_sha256": "4" * 64}, "action_sha256_mismatch"),
+            ({"card_action_sha256": "1" * 63 + "A"}, "invalid_input_state"),
+            ({"data_version_current": False}, "stale_data_version"),
+            ({"permission_revision_current": False}, "stale_revision_or_epoch"),
+            ({"fencing_epoch_current": False}, "stale_revision_or_epoch"),
+            ({"budget_ok": False}, "recheck_failed"),
+            ({"rules_sha256_current": "yes"}, "invalid_input_state"),
+        ):
+            out_ns = _evaluate_recovery_case(dict(not_sent_ok, **bad_override))
+            self.assertEqual(out_ns["sends"], 0, repr(bad_override))
+            self.assertEqual(out_ns["reason"], exp_reason, repr(bad_override))
+            self.assertIsNot(out_ns.get("safe_to_retry_after_recheck"), True, repr(bad_override))
+        for bad_case in (None, "invalid", []):
+            out_bad_case = _evaluate_recovery_case(bad_case)  # type: ignore[arg-type]
+            self.assertEqual(out_bad_case["sends"], 0)
+            self.assertTrue(out_bad_case["reconcile_first"])
+            self.assertEqual(out_bad_case["reserve_action"], "hold_until_reconciled")
+        # Explicit False on recheck boolean fails closed without sending.
+        for field in _REQUIRED_RECOVERY_RECHECK_BOOLS:
+            out_rc = _evaluate_recovery_case(dict(valid_case, **{field: False}))
+            self.assertEqual(out_rc["sends"], 0, field)
+            self.assertEqual(out_rc["reason"], "recheck_failed", field)
+            self.assertTrue(out_rc["new_card_required"], field)
 
     def test_six_screens_and_secui_boundary(self) -> None:
         screens = self.exec_fx["screens_matrix"]
