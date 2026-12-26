@@ -5494,13 +5494,14 @@ class WakeEngineStandIn:
         )
         if stale_epoch and not (allow_confirmed_stale_epoch and delivery_state == "maybe_sent"):
             raise StandInError(ERR_FENCING_CONFLICT, "stale wait or outbox fencing epoch")
+        entry_is_final_ack = self._is_final_outbox_ack(entry, delivery_state)
         entry_reserve = (
             self._validate_reserved_budget(entry["reserved_budget"])
-            if entry is not None and delivery_state != "acked"
+            if entry is not None and not entry_is_final_ack
             else 0
         )
         entry_rev: int | None = None
-        if entry is not None and delivery_state != "acked" and "permission_revision" in entry:
+        if entry is not None and not entry_is_final_ack and "permission_revision" in entry:
             raw_rev = entry["permission_revision"]
             if isinstance(raw_rev, bool) or not isinstance(raw_rev, int) or raw_rev < 0:
                 raise StandInError(ERR_INVALID_PARAMS, "permission_revision must be a non-negative integer")
@@ -5523,21 +5524,55 @@ class WakeEngineStandIn:
         return bool(entry.get("recipient_dedup")) and now_ms < window_end
 
     @staticmethod
-    def _mark_outbox_reconciled(
-        entry: dict[str, object],
+    def _is_final_outbox_ack(entry: dict[str, object] | None, delivery_state: str | None) -> bool:
+        if entry is None or delivery_state != "acked":
+            return False
+        if entry.get("ack_scope") == "final" or bool(entry.get("dispatched")):
+            return True
+        return entry.get("ack_scope") != "message" and entry.get("outcome") != "awaiting_quorum"
+
+    @staticmethod
+    def _apply_outbox_outcome(
+        entry: dict[str, object] | None,
         wait: WakeState,
         result: str,
         *,
-        reconciled: bool = True,
+        delivery_state: str | None = None,
+        reconciled: bool = False,
+        finalize: bool = False,
     ) -> None:
-        entry["delivery_state"] = "acked"
-        if reconciled:
-            entry["reconciled"] = True
+        if entry is None:
+            return
+        cur_state = delivery_state if delivery_state is not None else entry.get("delivery_state")
         if result in {"woken_answered", "woken_timed_out"}:
-            entry["dispatched"] = True
-            entry["outcome"] = wait.outcome
-        elif result == "awaiting_quorum":
-            entry["outcome"] = result
+            if finalize or reconciled or cur_state in {"maybe_sent", "acked"}:
+                entry["delivery_state"] = "acked"
+                entry["ack_scope"] = "final"
+                entry["dispatched"] = True
+                entry["outcome"] = wait.outcome
+                if reconciled:
+                    entry["reconciled"] = True
+            return
+        if result == "awaiting_quorum":
+            if reconciled or cur_state == "maybe_sent":
+                entry["delivery_state"] = "acked"
+                entry["ack_scope"] = "message"
+                entry["outcome"] = result
+                if reconciled:
+                    entry["reconciled"] = True
+            return
+        if result in {
+            "parked_by_governor",
+            "filtered_out",
+            "duplicate_suppressed",
+            "not_expired",
+            "already_closed",
+            "already_acked",
+        }:
+            return
+        entry["outcome"] = (
+            "unknown" if (result == "held_unknown_reserve" or cur_state == "maybe_sent") else result
+        )
 
     def _check_outbox_and_prewake(
         self,
@@ -5623,6 +5658,7 @@ class WakeEngineStandIn:
     ) -> None:
         self.outbox[wait_id] = {
             "delivery_state": delivery_state,
+            "ack_scope": "final" if delivery_state == "acked" else None,
             "recipient_dedup": recipient_dedup,
             "dedup_window_expires_at_ms": dedup_window_expires_at_ms,
             "reserved_budget": reserved_budget,
@@ -5656,13 +5692,14 @@ class WakeEngineStandIn:
             allow_confirmed_stale_epoch=recipient_confirmed,
         )
         assert entry is not None
-        if state == "acked":
+        if self._is_final_outbox_ack(entry, state):
             return "already_acked"
 
         if state == "maybe_sent":
             if recipient_confirmed:
                 # ADR-0007 / ADR-0009: late ACK closes wait without re-sending, new turn, or restoring rights.
                 entry["delivery_state"] = "acked"
+                entry["ack_scope"] = "final"
                 entry["reconciled"] = True
                 entry["recipient_confirmed"] = True
                 entry["dispatched"] = True
@@ -5696,10 +5733,12 @@ class WakeEngineStandIn:
                 )
                 if gate is not None:
                     return gate
-                self._mark_outbox_reconciled(
+                self._apply_outbox_outcome(
                     entry,
                     wait,
                     "woken_answered" if wait.state == "completed_answered" else "woken_timed_out",
+                    delivery_state=state,
+                    reconciled=True,
                 )
                 wait.seen_wakeup_keys.add(wakeup_key)
                 wait.wakeups_dispatched += 1
@@ -5732,17 +5771,13 @@ class WakeEngineStandIn:
                 reserved_budget=req_budget,
                 outbox_rev=outbox_rev,
             )
+            self._apply_outbox_outcome(entry, wait, res, delivery_state=state, reconciled=True)
             if res == "woken_answered":
-                self._mark_outbox_reconciled(entry, wait, res)
                 return "reconciled_with_dedup"
-            if res == "awaiting_quorum":
-                self._mark_outbox_reconciled(entry, wait, res)
-                return res
-            if res != "parked_by_governor":
-                entry["outcome"] = res
             return res
 
-        # delivery_state == "not_sent": handle both post-commit crash (already closed outcome) and armed wait.
+        # delivery_state == "not_sent" or intermediate quorum message ACK:
+        # handle both post-commit crash (already closed outcome) and armed wait.
         if wait.state in {"completed_answered", "completed_timed_out"}:
             gate = self._check_outbox_and_prewake(
                 wait,
@@ -5768,22 +5803,24 @@ class WakeEngineStandIn:
                 # deliver_answer/trigger_timeout already committed the single wakeup; the crash
                 # happened before the outbox marker. Reconcile to ack without a second wakeup.
                 wait.seen_wakeup_keys.add(wakeup_key)
-                self._mark_outbox_reconciled(
+                self._apply_outbox_outcome(
                     entry,
                     wait,
                     "woken_answered" if wait.state == "completed_answered" else "woken_timed_out",
-                    reconciled=False,
+                    delivery_state=state,
+                    finalize=True,
                 )
                 return "recovered_answered" if wait.state == "completed_answered" else "recovered_timed_out"
             if entry["dispatched"]:
                 return "duplicate_suppressed"
             wait.seen_wakeup_keys.add(wakeup_key)
             wait.wakeups_dispatched += 1
-            self._mark_outbox_reconciled(
+            self._apply_outbox_outcome(
                 entry,
                 wait,
                 "woken_answered" if wait.state == "completed_answered" else "woken_timed_out",
-                reconciled=False,
+                delivery_state=state,
+                finalize=True,
             )
             return "recovered_answered" if wait.state == "completed_answered" else "recovered_timed_out"
 
@@ -5799,10 +5836,13 @@ class WakeEngineStandIn:
                 reserved_budget=req_budget,
                 outbox_rev=outbox_rev,
             )
-            if res in {"woken_answered", "woken_timed_out"}:
-                self._mark_outbox_reconciled(entry, wait, res, reconciled=False)
-            elif res != "parked_by_governor":
-                entry["outcome"] = res
+            self._apply_outbox_outcome(
+                entry,
+                wait,
+                res,
+                delivery_state=state,
+                finalize=res in {"woken_answered", "woken_timed_out"},
+            )
             return res
 
         entry["outcome"] = "already_closed"
@@ -5965,7 +6005,7 @@ class WakeEngineStandIn:
         if wait.state != "armed":
             # Never reopen a closed #91 card or wake a second turn.
             return "already_closed"
-        if delivery_state == "acked":
+        if self._is_final_outbox_ack(entry, delivery_state):
             return "already_acked"
         if wait.topic is not None and topic != wait.topic:
             return "filtered_out"
@@ -6018,15 +6058,25 @@ class WakeEngineStandIn:
         if wait.expected_sources:
             wait.received_sources.add(str(source_id))
             if len(wait.received_sources) < len(set(wait.expected_sources)):
-                if entry is not None and delivery_state == "maybe_sent":
-                    self._mark_outbox_reconciled(entry, wait, "awaiting_quorum")
+                self._apply_outbox_outcome(
+                    entry,
+                    wait,
+                    "awaiting_quorum",
+                    delivery_state=delivery_state,
+                    reconciled=(delivery_state == "maybe_sent"),
+                )
                 return "awaiting_quorum"
         wait.state = "completed_answered"
         wait.outcome = "answered"
         wait.wakeups_dispatched += 1
         wait.card_closed = True
-        if entry is not None and delivery_state == "maybe_sent":
-            self._mark_outbox_reconciled(entry, wait, "woken_answered")
+        self._apply_outbox_outcome(
+            entry,
+            wait,
+            "woken_answered",
+            delivery_state=delivery_state,
+            reconciled=(delivery_state == "maybe_sent"),
+        )
         return "woken_answered"
 
     def trigger_timeout(
@@ -6056,7 +6106,7 @@ class WakeEngineStandIn:
         )
         if wait.state != "armed":
             return "already_closed"
-        if delivery_state == "acked":
+        if self._is_final_outbox_ack(entry, delivery_state):
             return "already_acked"
         if now_ms < wait.expires_at_ms:
             return "not_expired"
@@ -6087,6 +6137,7 @@ class WakeEngineStandIn:
         wait.outcome = "timed_out"
         wait.wakeups_dispatched += 1
         wait.card_closed = True
+        self._apply_outbox_outcome(entry, wait, "woken_timed_out", delivery_state=delivery_state)
         return "woken_timed_out"
 
     def resume_parked(
@@ -6111,7 +6162,10 @@ class WakeEngineStandIn:
                 return "already_closed"
             return "no_parked_event"
         entry = self.outbox.get(wait_id)
-        active_outbox = entry is not None and entry["delivery_state"] in {"not_sent", "maybe_sent"}
+        active_outbox = entry is not None and not self._is_final_outbox_ack(
+            entry,
+            entry.get("delivery_state"),  # type: ignore[arg-type]
+        )
         if (
             saved["pause_epoch"] != self.pause_epoch
             or saved["fencing_epoch"] != self.fencing_epoch
@@ -6148,13 +6202,13 @@ class WakeEngineStandIn:
         saved_topic = saved["topic"]  # type: ignore[assignment]
         saved_filter_match = bool(saved["filter_match"])
 
-        timeout_with_not_sent = (
+        timeout_with_open_outbox = (
             active_outbox
             and saved_event_kind == "timeout"
-            and entry["delivery_state"] == "not_sent"  # type: ignore[index]
+            and entry["delivery_state"] != "maybe_sent"  # type: ignore[index]
             and wait.state == "armed"
         )
-        if active_outbox and not timeout_with_not_sent:
+        if active_outbox and not timeout_with_open_outbox:
             if saved_outbox_rev is not None and int(saved_outbox_rev) != self.permission_revision:
                 if wait.state == "armed":
                     wait.state = "cancelled"
@@ -6172,7 +6226,7 @@ class WakeEngineStandIn:
         if saved_event_kind == "timeout":
             eff_outbox_rev = saved_outbox_rev
             eff_budget = saved_reserved_budget
-            if timeout_with_not_sent:
+            if timeout_with_open_outbox:
                 if eff_entry_rev is not None and eff_entry_rev != self.permission_revision:
                     wait.state = "cancelled"
                     entry["outcome"] = "revoked"  # type: ignore[index]
@@ -6191,11 +6245,14 @@ class WakeEngineStandIn:
                 filter_match=saved_filter_match,
                 event_kind="timeout",
             )
-            if timeout_with_not_sent:
-                if res == "woken_timed_out":
-                    self._mark_outbox_reconciled(entry, wait, res, reconciled=False)  # type: ignore[arg-type]
-                elif res != "parked_by_governor":
-                    entry["outcome"] = res  # type: ignore[index]
+            if timeout_with_open_outbox:
+                self._apply_outbox_outcome(
+                    entry,  # type: ignore[arg-type]
+                    wait,
+                    res,
+                    delivery_state=entry["delivery_state"],  # type: ignore[arg-type,index]
+                    finalize=(res == "woken_timed_out"),
+                )
             return res
         return self.deliver_answer(
             wait_id,
@@ -7009,10 +7066,59 @@ class TestWakeSubscriptionsP1(unittest.TestCase):
         self.assertEqual(em.recover_outbox("wm-filt", now_ms=200, wakeup_key="wk-f4", topic="reviews.completed", source_id="review-1"), "awaiting_quorum")
         self.assertEqual(wm_filt.state, "armed")
         self.assertEqual(wm_filt.wakeups_dispatched, 0)
-        em.record_outbox("wm-filt", delivery_state="maybe_sent", recipient_dedup=True, dedup_window_expires_at_ms=5000)
-        self.assertEqual(em.recover_outbox("wm-filt", now_ms=201, wakeup_key="wk-f5", topic="reviews.completed", source_id="review-2"), "reconciled_with_dedup")
-        self.assertEqual(wm_filt.state, "completed_answered")
+        self.assertEqual(em.outbox["wm-filt"]["delivery_state"], "acked")
+        self.assertEqual(em.outbox["wm-filt"]["ack_scope"], "message")
+        self.assertFalse(em.outbox["wm-filt"]["dispatched"])
+        self.assertEqual(em.outbox["wm-filt"]["outcome"], "awaiting_quorum")
+        self.assertEqual(em.deliver_answer("wm-filt", wakeup_key="wk-f4", epoch=1, now_ms=201, topic="reviews.completed", source_id="review-1"), "duplicate_suppressed")
+        self.assertEqual(em.recover_outbox("wm-filt", now_ms=201, wakeup_key="wk-f4", topic="reviews.completed", source_id="review-1"), "duplicate_suppressed")
+        self.assertEqual(em.outbox["wm-filt"]["outcome"], "awaiting_quorum")
+        self.assertEqual(em.outbox["wm-filt"]["ack_scope"], "message")
+        em.tick_sleep("wm-filt", now_ms=wm_filt.expires_at_ms)
+        self.assertEqual(wm_filt.state, "completed_timed_out")
+        self.assertEqual(wm_filt.outcome, "timed_out")
         self.assertEqual(wm_filt.wakeups_dispatched, 1)
+        self.assertEqual(em.outbox["wm-filt"]["delivery_state"], "acked")
+        self.assertEqual(em.outbox["wm-filt"]["ack_scope"], "final")
+        self.assertTrue(em.outbox["wm-filt"]["dispatched"])
+        self.assertEqual(em.outbox["wm-filt"]["outcome"], "timed_out")
+        self.assertEqual(em.deliver_answer("wm-filt", wakeup_key="wk-f5", epoch=1, now_ms=wm_filt.expires_at_ms + 1, topic="reviews.completed", source_id="review-2"), "already_closed")
+        self.assertEqual(em.recover_outbox("wm-filt", now_ms=wm_filt.expires_at_ms + 1, wakeup_key="wk-f5", topic="reviews.completed", source_id="review-2"), "already_acked")
+        self.assertFalse(em.run_llm_turn("wm-filt", input_tokens=10, output_tokens=5, now_ms=wm_filt.expires_at_ms + 1))
+
+        # Second quorum answer succeeds without overwriting outbox (both direct deliver_answer and recover_outbox).
+        for q_id, via_recover in (("wm-filt-direct", False), ("wm-filt-recover", True)):
+            with self.subTest(quorum_second_answer_via_recover=via_recover):
+                wq = WakeState(
+                    wait_id=q_id,
+                    cursor_floor=0,
+                    permission_revision=2,
+                    expires_at_ms=5000,
+                    fencing_epoch=1,
+                    topic="reviews.completed",
+                    expected_sources=("review-1", "review-2"),
+                )
+                em.register_wait_and_check_existing(wq)
+                em.record_outbox(q_id, delivery_state="maybe_sent", recipient_dedup=True, dedup_window_expires_at_ms=5000)
+                self.assertEqual(em.recover_outbox(q_id, now_ms=200, wakeup_key=f"{q_id}-1", topic="reviews.completed", source_id="review-1"), "awaiting_quorum")
+                self.assertEqual(em.outbox[q_id]["ack_scope"], "message")
+                self.assertEqual(em.recover_outbox(q_id, now_ms=200, wakeup_key=f"{q_id}-bad", topic="other", source_id="review-2"), "filtered_out")
+                self.assertEqual(em.outbox[q_id]["outcome"], "awaiting_quorum")
+                res_q2 = (
+                    em.recover_outbox(q_id, now_ms=201, wakeup_key=f"{q_id}-2", topic="reviews.completed", source_id="review-2")
+                    if via_recover
+                    else em.deliver_answer(q_id, wakeup_key=f"{q_id}-2", epoch=1, now_ms=201, topic="reviews.completed", source_id="review-2")
+                )
+                self.assertEqual(res_q2, "woken_answered")
+                self.assertEqual(wq.state, "completed_answered")
+                self.assertEqual(wq.wakeups_dispatched, 1)
+                self.assertEqual(em.outbox[q_id]["delivery_state"], "acked")
+                self.assertEqual(em.outbox[q_id]["ack_scope"], "final")
+                self.assertTrue(em.outbox[q_id]["dispatched"])
+                self.assertEqual(em.outbox[q_id]["outcome"], "answered")
+                self.assertEqual(em.recover_outbox(q_id, now_ms=202, wakeup_key=f"{q_id}-2", topic="reviews.completed", source_id="review-2"), "already_acked")
+                self.assertTrue(em.run_llm_turn(q_id, input_tokens=10, output_tokens=5, now_ms=203))
+                self.assertFalse(em.run_llm_turn(q_id, input_tokens=10, output_tokens=5, now_ms=204))
 
         # resume_parked recovers a parked post-CAS closed not_sent wait instead of returning already_closed.
         ep = WakeEngineStandIn(governor_paused=True, pause_epoch=12)
