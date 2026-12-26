@@ -3971,4 +3971,178 @@ mod legacy_receiver_compat {
             )
         );
     }
+
+    fn restore_db_only_keep_receiver(profile: &TestProfile, snapshot: &[u8]) {
+        let db_path = profile.db_path();
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = db_path.with_file_name(format!("profile.db{suffix}"));
+            let _ = fs::remove_file(sidecar);
+        }
+        fs::write(&db_path, snapshot).expect("restore profile.db");
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).expect("chmod profile.db");
+    }
+
+    #[test]
+    fn stage3_sender_db_snapshot_restore_preserves_receiver_log_and_allows_distinct_submit() {
+        for (tag, use_legacy_rx) in [("cur", false), ("leg", true)] {
+            let profile = TestProfile::new(tag);
+            let hmac = hmac_key_for(&profile, &format!("hmac-{tag}"));
+
+            // 1. Create profile, shut down cleanly, and snapshot DB BEFORE the first submit(K).
+            let (mut init, _ready) =
+                spawn_v3_ready(&profile, &hmac, V3Opts::create_new(Some(SUBJECT)));
+            shutdown_authorized(init.client(), 1);
+            assert!(init.wait_exit(EXIT_TIMEOUT).success());
+            let snap = fs::read(profile.db_path()).expect("read closed profile snapshot");
+
+            // 2. Run first submit(OP_PROTECTED_1) successfully and shut down cleanly.
+            let (mut first_run, _ready) =
+                spawn_v3_ready(&profile, &hmac, V3Opts::open_existing(Some(SUBJECT)));
+            let first = send_rpc_value(
+                &mut first_run,
+                &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+            );
+            assert_eq!(first["result"]["status"], "delivered");
+            assert_eq!(first["result"]["settlement_status"], "settled");
+            let conf_1 = first["result"]["confirmation_id"]
+                .as_str()
+                .expect("confirmation_id")
+                .to_owned();
+            shutdown_authorized(first_run.client(), 2);
+            assert!(first_run.wait_exit(EXIT_TIMEOUT).success());
+
+            if use_legacy_rx {
+                let recs = read_receiver_records(&profile);
+                assert_eq!(recs.len(), 1);
+                rewrite_receiver_records(&profile, &[to_legacy_e23d462_record(&recs[0])]);
+            }
+            let rx_path = profile.dir.join("receiver.jsonl");
+            let rx_before = fs::read(&rx_path).expect("read receiver.jsonl before restore");
+            assert_eq!(read_receiver_records(&profile).len(), 1);
+
+            // 3. Restore ONLY sender DB from snapshot, preserving independent receiver.jsonl.
+            restore_db_only_keep_receiver(&profile, &snap);
+
+            // 4. Reopen with the same active binding/epoch and repeat submit(OP_PROTECTED_1).
+            let (mut replayed, _ready) =
+                spawn_v3_ready(&profile, &hmac, V3Opts::open_existing(Some(SUBJECT)));
+            let dup = send_rpc_value(
+                &mut replayed,
+                &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+            );
+            assert_error(&dup, 1, RpcErrorCode::INTERNAL_ERROR);
+            assert!(dup.get("result").is_none());
+            assert!(dup["error"].get("data").is_none());
+            assert_eq!(
+                fs::read(&rx_path).expect("read receiver.jsonl after dup"),
+                rx_before,
+                "duplicate submit must not append to or alter receiver.jsonl ({tag})"
+            );
+
+            // Blind retry after uncertain outcome stays fenced with no write to receiver.jsonl.
+            let fenced = send_rpc_value(
+                &mut replayed,
+                &submit_req(json!(2), OP_PROTECTED_1, valid_params()),
+            );
+            assert_error(&fenced, 2, RpcErrorCode::FENCING_CONFLICT);
+            assert_eq!(
+                fs::read(&rx_path).expect("read receiver.jsonl after retry"),
+                rx_before
+            );
+
+            // Legacy receipt is never auto-confirmed and stays on manual reconciliation.
+            if use_legacy_rx {
+                let leg_ack = send_rpc_value(
+                    &mut replayed,
+                    &settle_ack_req(json!(3), OP_PROTECTED_1, &conf_1, REQ_USD_MICROS),
+                );
+                assert_error(&leg_ack, 3, RpcErrorCode::FENCING_CONFLICT);
+                assert!(leg_ack.get("result").is_none());
+                assert!(leg_ack["error"].get("data").is_none());
+            }
+
+            // A new submit with a distinct key still obtains a verified ACK and settles once.
+            let second = send_rpc_value(
+                &mut replayed,
+                &submit_req(json!(4), OP_PROTECTED_2, valid_params()),
+            );
+            assert!(
+                second.get("error").is_none(),
+                "distinct submit failed after duplicate ({tag}): {second}"
+            );
+            assert_eq!(second["result"]["status"], "delivered");
+            assert_eq!(second["result"]["settlement_status"], "settled");
+            assert_eq!(second["result"]["replayed"], false);
+            shutdown_authorized(replayed.client(), 5);
+            assert!(replayed.wait_exit(EXIT_TIMEOUT).success());
+
+            let stderr = replayed.stderr_text();
+            assert!(stderr.lines().any(|line| {
+                serde_json::from_str::<Value>(line).is_ok_and(|value| {
+                    value["event"] == "protected_denied"
+                        && value["method"] == PROTECTED_SUBMIT_METHOD
+                        && value["reason"] == "uncertain_after_send"
+                        && value["post_commit_held"] == true
+                })
+            }));
+            if use_legacy_rx {
+                assert!(has_settle_event_reason(
+                    &stderr,
+                    "receiver_receipt_legacy_manual_reconcile",
+                    true
+                ));
+            }
+            let key_hex = to_lower_hex(&profile.key);
+            let hmac_hex = to_lower_hex(&hmac);
+            for forbidden in [
+                key_hex.as_str(),
+                hmac_hex.as_str(),
+                OP_PROTECTED_1,
+                OP_PROTECTED_2,
+                conf_1.as_str(),
+            ] {
+                assert!(!stderr.contains(forbidden), "sensitive field in stderr");
+            }
+
+            let rx_after = read_receiver_records(&profile);
+            assert_eq!(rx_after.len(), 2);
+            let first_before: Value =
+                serde_json::from_slice(&rx_before).expect("parse original record");
+            assert_eq!(rx_after[0], first_before);
+            assert_eq!(rx_after[1]["operation_key"], OP_PROTECTED_2);
+
+            assert_eq!(
+                inspect_dispatch_state(&profile, OP_PROTECTED_1),
+                (
+                    "manual_reconcile".to_owned(),
+                    "held".to_owned(),
+                    "unknown".to_owned(),
+                )
+            );
+            assert_eq!(
+                inspect_reservation_state(&profile, OP_PROTECTED_1).0,
+                "possible_send"
+            );
+            assert_eq!(
+                inspect_dispatch_state(&profile, OP_PROTECTED_2),
+                (
+                    "acknowledged".to_owned(),
+                    "settled".to_owned(),
+                    "acknowledged".to_owned(),
+                )
+            );
+            let counts = inspect_protected_counts(&profile);
+            assert_eq!(counts.dispatch_events, 2);
+            assert_eq!(counts.dispatch_settlements, 1);
+            assert_eq!(
+                inspect_binding_spend(&profile),
+                (
+                    REQ_USD_MICROS as i64,
+                    REQ_TOKENS as i64,
+                    REQ_STEPS as i64,
+                    0
+                )
+            );
+        }
+    }
 }

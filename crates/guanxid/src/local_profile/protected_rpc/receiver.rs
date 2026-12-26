@@ -1,16 +1,22 @@
 //! Controlled local file receiver for `bootstrap v3` (`#109`).
 //!
-//! Writes durable 30-field receiver records using `O_NOFOLLOW | O_NONBLOCK` and propagates both
-//! file and parent-directory `fsync` errors. When reading `<profile_dir>/receiver.jsonl`, strictly
-//! recognizes legacy 16-field `e23d462` records (`deny_unknown_fields`, unique JSON keys, full
-//! validation, byte/record limits, and `operation_key`/`confirmation_id` uniqueness) so new
-//! commands with distinct keys can still obtain verified ACKs. Legacy records are **never**
-//! promoted to [`VerifiedReceiverReceipt`] and cannot authorize automatic settlement or reserve
-//! release; matching legacy keys require manual reconciliation.
+//! Uses one locked read/validate/append path on a single safely opened descriptor
+//! (`O_NOFOLLOW | O_NONBLOCK`, `O_APPEND` for writes, exclusive non-blocking `flock`, and
+//! `fstat`/`lstat` inode match), validates existing limits and uniqueness **before** appending,
+//! never modifies a corrupt/ambiguous/busy/oversized log, and propagates both file and parent
+//! directory `fsync` errors. This controlled local journal is **not** a deduplication guarantee
+//! for arbitrary remote systems.
+//!
+//! When reading `<profile_dir>/receiver.jsonl`, strictly recognizes legacy 16-field `e23d462`
+//! records (`deny_unknown_fields`, unique JSON keys, full validation, byte/record limits, and
+//! `operation_key`/`confirmation_id` uniqueness) so new commands with distinct keys can still
+//! obtain verified ACKs. Legacy records are **never** promoted to [`VerifiedReceiverReceipt`] and
+//! cannot authorize automatic settlement or reserve release; matching legacy keys require manual
+//! reconciliation.
 
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -87,7 +93,9 @@ struct LegacyReceiverRecordV1 {
     binding_version: u64,
     usd_micros: u64,
     tokens: u64,
-    steps: u32,
+    // Require a typed field, but never use a legacy record for settlement.
+    #[serde(rename = "steps")]
+    _steps: u32,
     policy_generation: u64,
     revocation_epoch: u64,
     confirmation_id: String,
@@ -277,7 +285,12 @@ fn is_valid_legacy_confirmation_id(value: &str) -> bool {
     hex.len() == 16 && hex.bytes().all(|b| from_lower_hex_nibble(b).is_some())
 }
 
-fn check_receiver_file_metadata(file: &File) -> Result<u64, &'static str> {
+struct LockedReceiverFile {
+    file: File,
+    len: u64,
+}
+
+fn check_receiver_file_metadata(file: &File, path: &Path) -> Result<u64, &'static str> {
     let meta = file.metadata().map_err(|_| "receiver_log_invalid")?;
     // SAFETY: `geteuid()` takes no pointers and cannot fail.
     let euid = unsafe { libc::geteuid() };
@@ -288,7 +301,40 @@ fn check_receiver_file_metadata(file: &File) -> Result<u64, &'static str> {
     {
         return Err("receiver_log_invalid");
     }
+    let path_meta = std::fs::symlink_metadata(path).map_err(|_| "receiver_log_invalid")?;
+    if path_meta.dev() != meta.dev() || path_meta.ino() != meta.ino() {
+        return Err("receiver_log_invalid");
+    }
     Ok(meta.len())
+}
+
+fn open_locked_receiver_file(
+    path: &Path,
+    create_for_write: bool,
+) -> Result<LockedReceiverFile, &'static str> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    if create_for_write {
+        opts.append(true).create(true).mode(0o600);
+    }
+    let file = match opts
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if !create_for_write && err.kind() == ErrorKind::NotFound => {
+            return Err("receiver_receipt_missing");
+        }
+        Err(_) => return Err("receiver_log_invalid"),
+    };
+    // Keep this descriptor open throughout validation, append, sync, and verification.
+    // The exclusive lock is released on close, including every early return.
+    file.try_lock().map_err(|err| match err {
+        std::fs::TryLockError::WouldBlock => "receiver_log_busy",
+        std::fs::TryLockError::Error(_) => "receiver_log_invalid",
+    })?;
+    let len = check_receiver_file_metadata(&file, path)?;
+    Ok(LockedReceiverFile { file, len })
 }
 
 fn sync_receiver_dir(dir: &Path) -> std::io::Result<()> {
@@ -299,29 +345,200 @@ fn sync_receiver_dir(dir: &Path) -> std::io::Result<()> {
     dir_file.sync_all()
 }
 
-fn write_receiver_line(path: &Path, dir: &Path, line: &[u8]) -> bool {
-    let open_res = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path);
-    let Ok(mut file) = open_res else {
-        return false;
-    };
-    let Ok(file_len) = check_receiver_file_metadata(&file) else {
-        return false;
-    };
-    if file_len.saturating_add(line.len() as u64) > MAX_RECEIVER_LOG_BYTES {
-        return false;
+#[derive(Default)]
+struct ReceiverLogIndex {
+    op_keys: BTreeSet<String>,
+    conf_ids: BTreeSet<String>,
+    event_ids: BTreeSet<String>,
+    attempt_ids: BTreeSet<String>,
+    reservation_ids: BTreeSet<String>,
+    effect_keys: BTreeSet<String>,
+    billing_keys: BTreeSet<String>,
+    line_count: usize,
+}
+
+impl ReceiverLogIndex {
+    fn insert_current(&mut self, record: &ReceiverRecord) -> Result<(), &'static str> {
+        if !self.op_keys.insert(record.operation_key.clone())
+            || !self.conf_ids.insert(record.confirmation_id.clone())
+            || !self.event_ids.insert(record.event_id.clone())
+            || !self.attempt_ids.insert(record.attempt_id.clone())
+            || !self.reservation_ids.insert(record.reservation_id.clone())
+            || !self.effect_keys.insert(record.effect_key.clone())
+            || !self.billing_keys.insert(record.billing_key.clone())
+        {
+            return Err("receiver_log_ambiguous");
+        }
+        Ok(())
     }
-    if file.write_all(line).is_err() || file.sync_all().is_err() {
-        return false;
+
+    fn insert_legacy(&mut self, legacy: &LegacyReceiverRecordV1) -> Result<(), &'static str> {
+        if !self.op_keys.insert(legacy.operation_key.clone())
+            || !self.conf_ids.insert(legacy.confirmation_id.clone())
+        {
+            return Err("receiver_log_ambiguous");
+        }
+        Ok(())
+    }
+
+    fn check_append_limits(&self, current_bytes: u64, line_len: usize) -> Result<(), &'static str> {
+        if self.line_count >= MAX_RECEIVER_RECORDS {
+            return Err("receiver_log_too_large");
+        }
+        let line_bytes = u64::try_from(line_len).map_err(|_| "receiver_log_too_large")?;
+        let next_bytes = current_bytes
+            .checked_add(line_bytes)
+            .ok_or("receiver_log_too_large")?;
+        if next_bytes > MAX_RECEIVER_LOG_BYTES {
+            return Err("receiver_log_too_large");
+        }
+        Ok(())
+    }
+}
+
+struct ScannedReceiverLog {
+    index: ReceiverLogIndex,
+    matched: Option<(ReceiverRecord, [u8; 32])>,
+    legacy_matched: bool,
+}
+
+fn scan_locked_receiver_log(
+    locked: &mut LockedReceiverFile,
+    target_op_key: Option<&str>,
+) -> Result<ScannedReceiverLog, &'static str> {
+    if locked.len > MAX_RECEIVER_LOG_BYTES {
+        return Err("receiver_log_too_large");
+    }
+    if locked.len == 0 {
+        return Ok(ScannedReceiverLog {
+            index: ReceiverLogIndex::default(),
+            matched: None,
+            legacy_matched: false,
+        });
+    }
+    locked
+        .file
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| "receiver_log_invalid")?;
+    let mut buf = Vec::with_capacity(usize::try_from(locked.len).unwrap_or(0));
+    (&mut locked.file)
+        .take(MAX_RECEIVER_LOG_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|_| "receiver_log_invalid")?;
+    let actual_len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+    if actual_len > MAX_RECEIVER_LOG_BYTES {
+        return Err("receiver_log_too_large");
+    }
+    if actual_len != locked.len || !buf.ends_with(b"\n") || buf.contains(&0) {
+        return Err("receiver_log_corrupt");
+    }
+    let text = std::str::from_utf8(&buf).map_err(|_| "receiver_log_corrupt")?;
+    let body = text.strip_suffix('\n').ok_or("receiver_log_corrupt")?;
+    let mut index = ReceiverLogIndex::default();
+    let mut matched = None;
+    let mut legacy_matched = false;
+    for line in body.split('\n') {
+        index.line_count += 1;
+        if index.line_count > MAX_RECEIVER_RECORDS {
+            return Err("receiver_log_too_large");
+        }
+        match parse_receiver_line(line)? {
+            ParsedReceiverLine::Current(record, action_sha256) => {
+                index.insert_current(&record)?;
+                if target_op_key == Some(record.operation_key.as_str()) {
+                    matched = Some((record, action_sha256));
+                }
+            }
+            ParsedReceiverLine::LegacyV1(legacy) => {
+                index.insert_legacy(&legacy)?;
+                if target_op_key == Some(legacy.operation_key.as_str()) {
+                    legacy_matched = true;
+                }
+            }
+        }
+    }
+    Ok(ScannedReceiverLog {
+        index,
+        matched,
+        legacy_matched,
+    })
+}
+
+fn append_receiver_record(
+    path: &Path,
+    dir: &Path,
+    record: &ReceiverRecord,
+    line: &[u8],
+) -> Result<LockedReceiverFile, &'static str> {
+    if !line.ends_with(b"\n") || line.contains(&0) {
+        return Err("receiver_log_corrupt");
+    }
+    let _ = record.validate()?;
+    let mut locked = open_locked_receiver_file(path, true)?;
+    let mut scanned = scan_locked_receiver_log(&mut locked, None)?;
+    scanned.index.check_append_limits(locked.len, line.len())?;
+    scanned.index.insert_current(record)?;
+    if locked.file.write_all(line).is_err() || locked.file.sync_all().is_err() {
+        return Err("receiver_log_io");
     }
     if sync_receiver_dir(dir).is_err() {
-        return false;
+        return Err("receiver_log_io");
     }
-    true
+    locked.len = locked
+        .len
+        .checked_add(u64::try_from(line.len()).unwrap_or(u64::MAX))
+        .ok_or("receiver_log_too_large")?;
+    Ok(locked)
+}
+
+fn verify_scanned_receipt(
+    scanned: ScannedReceiverLog,
+    claim: &ReceiverAckClaim<'_>,
+) -> Result<VerifiedReceiverReceipt, &'static str> {
+    let Some((record, action_sha256)) = scanned.matched else {
+        return Err(if scanned.legacy_matched {
+            "receiver_receipt_legacy_manual_reconcile"
+        } else {
+            "receiver_receipt_missing"
+        });
+    };
+    if record.owner_id != claim.owner_id
+        || record.profile_id != claim.profile_id
+        || record.confirmation_id != claim.confirmation_id
+        || record.usd_micros != claim.actual_usd_micros
+        || record.tokens != claim.actual_tokens
+        || u64::from(record.steps) != claim.actual_steps
+    {
+        return Err("receiver_receipt_mismatch");
+    }
+    Ok(VerifiedReceiverReceipt {
+        owner_id: record.owner_id,
+        profile_id: record.profile_id,
+        rpc_method: record.rpc_method,
+        operation_key: record.operation_key,
+        event_id: record.event_id,
+        attempt_id: record.attempt_id,
+        attempt_no: record.attempt_no,
+        executor_id: record.executor_id,
+        fencing_epoch: record.fencing_epoch,
+        reservation_id: record.reservation_id,
+        recipient: record.recipient,
+        action_sha256,
+        effect_key: record.effect_key,
+        billing_key: record.billing_key,
+        grant_id: record.grant_id,
+        grant_version: record.grant_version,
+        binding_id: record.binding_id,
+        binding_version: record.binding_version,
+        policy_generation: record.policy_generation,
+        confirmation_id: record.confirmation_id,
+        actual: BudgetUsage {
+            usd_micros: record.usd_micros,
+            tokens: record.tokens,
+            wall_time_ms: record.wall_time_ms,
+            steps: u64::from(record.steps),
+        },
+    })
 }
 
 impl ReceiverRecord {
@@ -477,9 +694,9 @@ impl LocalFileReceiver {
         };
         line.push(b'\n');
 
-        if !write_receiver_line(&self.path, &self.dir, &line) {
+        let Ok(mut locked) = append_receiver_record(&self.path, &self.dir, &record, &line) else {
             return ReceiverDelivery::ResponseLost;
-        }
+        };
         if self.exit_after_write {
             std::process::exit(86);
         }
@@ -495,7 +712,9 @@ impl LocalFileReceiver {
             actual_tokens: record.tokens,
             actual_steps: u64::from(record.steps),
         };
-        match self.verify_receipt(&claim) {
+        match scan_locked_receiver_log(&mut locked, Some(claim.operation_key))
+            .and_then(|scanned| verify_scanned_receipt(scanned, &claim))
+        {
             Ok(receipt) => ReceiverDelivery::Delivered { receipt },
             Err(_) => ReceiverDelivery::ResponseLost,
         }
@@ -505,453 +724,11 @@ impl LocalFileReceiver {
         &self,
         claim: &ReceiverAckClaim<'_>,
     ) -> Result<VerifiedReceiverReceipt, &'static str> {
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.path)
-        {
-            Ok(file) => file,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return Err("receiver_receipt_missing");
-            }
-            Err(_) => return Err("receiver_log_invalid"),
-        };
-        let file_len = check_receiver_file_metadata(&file)?;
-        if file_len == 0 {
-            return Err("receiver_receipt_missing");
-        }
-        if file_len > MAX_RECEIVER_LOG_BYTES {
-            return Err("receiver_log_too_large");
-        }
-        let mut buf = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
-        file.take(MAX_RECEIVER_LOG_BYTES.saturating_add(1))
-            .read_to_end(&mut buf)
-            .map_err(|_| "receiver_log_invalid")?;
-        if buf.is_empty() {
-            return Err("receiver_receipt_missing");
-        }
-        if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_RECEIVER_LOG_BYTES {
-            return Err("receiver_log_too_large");
-        }
-        if !buf.ends_with(b"\n") || buf.contains(&0) {
-            return Err("receiver_log_corrupt");
-        }
-        let text = std::str::from_utf8(&buf).map_err(|_| "receiver_log_corrupt")?;
-        let body = text.strip_suffix('\n').ok_or("receiver_log_corrupt")?;
-        let mut seen_op_keys = BTreeSet::new();
-        let mut seen_conf_ids = BTreeSet::new();
-        let mut seen_event_ids = BTreeSet::new();
-        let mut seen_attempt_ids = BTreeSet::new();
-        let mut matched: Option<(ReceiverRecord, [u8; 32])> = None;
-        let mut legacy_matched = false;
-        let mut line_count = 0usize;
-        for line in body.split('\n') {
-            line_count += 1;
-            if line_count > MAX_RECEIVER_RECORDS {
-                return Err("receiver_log_too_large");
-            }
-            match parse_receiver_line(line)? {
-                ParsedReceiverLine::Current(record, action_sha256) => {
-                    if !seen_op_keys.insert(record.operation_key.clone())
-                        || !seen_conf_ids.insert(record.confirmation_id.clone())
-                        || !seen_event_ids.insert(record.event_id.clone())
-                        || !seen_attempt_ids.insert(record.attempt_id.clone())
-                    {
-                        return Err("receiver_log_ambiguous");
-                    }
-                    if record.operation_key == claim.operation_key {
-                        matched = Some((record, action_sha256));
-                    }
-                }
-                ParsedReceiverLine::LegacyV1(legacy) => {
-                    if !seen_op_keys.insert(legacy.operation_key.clone())
-                        || !seen_conf_ids.insert(legacy.confirmation_id.clone())
-                    {
-                        return Err("receiver_log_ambiguous");
-                    }
-                    if legacy.operation_key == claim.operation_key {
-                        legacy_matched = true;
-                    }
-                }
-            }
-        }
-        let Some((record, action_sha256)) = matched else {
-            return Err(if legacy_matched {
-                "receiver_receipt_legacy_manual_reconcile"
-            } else {
-                "receiver_receipt_missing"
-            });
-        };
-        if record.owner_id != claim.owner_id
-            || record.profile_id != claim.profile_id
-            || record.confirmation_id != claim.confirmation_id
-            || record.usd_micros != claim.actual_usd_micros
-            || record.tokens != claim.actual_tokens
-            || u64::from(record.steps) != claim.actual_steps
-        {
-            return Err("receiver_receipt_mismatch");
-        }
-        Ok(VerifiedReceiverReceipt {
-            owner_id: record.owner_id,
-            profile_id: record.profile_id,
-            rpc_method: record.rpc_method,
-            operation_key: record.operation_key,
-            event_id: record.event_id,
-            attempt_id: record.attempt_id,
-            attempt_no: record.attempt_no,
-            executor_id: record.executor_id,
-            fencing_epoch: record.fencing_epoch,
-            reservation_id: record.reservation_id,
-            recipient: record.recipient,
-            action_sha256,
-            effect_key: record.effect_key,
-            billing_key: record.billing_key,
-            grant_id: record.grant_id,
-            grant_version: record.grant_version,
-            binding_id: record.binding_id,
-            binding_version: record.binding_version,
-            policy_generation: record.policy_generation,
-            confirmation_id: record.confirmation_id,
-            actual: BudgetUsage {
-                usd_micros: record.usd_micros,
-                tokens: record.tokens,
-                wall_time_ms: record.wall_time_ms,
-                steps: u64::from(record.steps),
-            },
-        })
+        let mut locked = open_locked_receiver_file(&self.path, false)?;
+        let scanned = scan_locked_receiver_log(&mut locked, Some(claim.operation_key))?;
+        verify_scanned_receipt(scanned, claim)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{symlink, PermissionsExt};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let pid = std::process::id();
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.subsec_nanos());
-            let dir = std::env::temp_dir().join(format!("gx-rx-unit-{tag}-{pid}-{nanos}"));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).expect("create temp receiver dir");
-            Self(dir)
-        }
-
-        fn rx_path(&self) -> PathBuf {
-            self.0.join(RECEIVER_FILE_NAME)
-        }
-
-        fn receiver(&self) -> LocalFileReceiver {
-            LocalFileReceiver::new(self.rx_path(), self.0.clone(), false, false)
-        }
-
-        fn write_lines(&self, lines: &[String]) {
-            let path = self.rx_path();
-            let _ = std::fs::remove_file(&path);
-            let mut out = Vec::new();
-            for line in lines {
-                out.extend_from_slice(line.as_bytes());
-                out.push(b'\n');
-            }
-            std::fs::write(&path, out).expect("write receiver.jsonl");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                .expect("chmod receiver.jsonl");
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn legacy_json(op_key: &str, conf_suffix_hex16: &str, revocation_epoch: u64) -> String {
-        serde_json::json!({
-            "operation_key": op_key,
-            "origin": "https://local-test.example",
-            "method": "POST",
-            "path": "/local-test/protected/submit",
-            "intent": "submit:SyntheticProtectedAction",
-            "body_sha256": "a".repeat(64),
-            "grant_id": "local-test-root-grant-1",
-            "grant_version": 1,
-            "binding_id": "local-test-domain-binding-1",
-            "binding_version": 1,
-            "usd_micros": 10_000,
-            "tokens": 1_000,
-            "steps": 1,
-            "policy_generation": 1,
-            "revocation_epoch": revocation_epoch,
-            "confirmation_id": format!("{CONFIRMATION_ID_PREFIX}{conf_suffix_hex16}"),
-        })
-        .to_string()
-    }
-
-    fn current_json(op_key: &str, conf_suffix_hex16: &str, event_suffix: &str) -> String {
-        let action_sha = format!("{conf_suffix_hex16}{}", "b".repeat(48));
-        serde_json::json!({
-            "owner_id": "testsubject1",
-            "profile_id": "local-test-unit01",
-            "rpc_method": TRUST_METHOD_USE,
-            "operation_key": op_key,
-            "event_id": format!("evt-{event_suffix}"),
-            "attempt_id": format!("att-{event_suffix}"),
-            "attempt_no": 1,
-            "executor_id": "local-test-executor-1",
-            "fencing_epoch": 1,
-            "reservation_id": format!("rsv-{event_suffix}"),
-            "recipient": "https://local-test.example/local-test/protected/submit",
-            "action_sha256": action_sha,
-            "effect_key": format!("eff-{event_suffix}"),
-            "billing_key": format!("bill-{event_suffix}"),
-            "origin": "https://local-test.example",
-            "method": "POST",
-            "path": "/local-test/protected/submit",
-            "intent": "submit:SyntheticProtectedAction",
-            "body_sha256": "a".repeat(64),
-            "grant_id": "local-test-root-grant-1",
-            "grant_version": 1,
-            "binding_id": "local-test-domain-binding-1",
-            "binding_version": 1,
-            "usd_micros": 10_000,
-            "tokens": 1_000,
-            "wall_time_ms": 100,
-            "steps": 1,
-            "policy_generation": 1,
-            "revocation_epoch": 0,
-            "confirmation_id": format!("{CONFIRMATION_ID_PREFIX}{conf_suffix_hex16}"),
-        })
-        .to_string()
-    }
-
-    fn claim<'a>(op_key: &'a str, conf_id: &'a str) -> ReceiverAckClaim<'a> {
-        ReceiverAckClaim {
-            owner_id: "testsubject1",
-            profile_id: "local-test-unit01",
-            operation_key: op_key,
-            confirmation_id: conf_id,
-            actual_usd_micros: 10_000,
-            actual_tokens: 1_000,
-            actual_steps: 1,
-        }
-    }
-
-    #[test]
-    fn legacy_v1_strict_record_allows_new_current_ack_and_rejects_legacy_manual_reconcile() {
-        let dir = TempDir::new("mixed-ok");
-        let legacy = legacy_json("opk-legacy-01", "0123456789abcdef", 0);
-        let current = current_json("opk-current-02", "fedcba9876543210", "02");
-        dir.write_lines(&[legacy, current]);
-
-        let rx = dir.receiver();
-        let new_conf = "local-rx-fedcba9876543210";
-        let receipt = rx
-            .verify_receipt(&claim("opk-current-02", new_conf))
-            .expect("current receipt must verify alongside strict legacy v1 record");
-        assert_eq!(receipt.operation_key(), "opk-current-02");
-        assert_eq!(receipt.confirmation_id(), new_conf);
-        assert_eq!(receipt.policy_generation(), 1);
-
-        let old_conf = "local-rx-0123456789abcdef";
-        assert_eq!(
-            rx.verify_receipt(&claim("opk-legacy-01", old_conf)).err(),
-            Some("receiver_receipt_legacy_manual_reconcile")
-        );
-        assert_eq!(
-            rx.verify_receipt(&claim("opk-absent-03", new_conf)).err(),
-            Some("receiver_receipt_missing")
-        );
-    }
-
-    #[test]
-    fn legacy_v1_negative_formats_fail_closed() {
-        let dir = TempDir::new("mixed-neg");
-        let valid_current = current_json("opk-current-02", "fedcba9876543210", "02");
-        let new_conf = "local-rx-fedcba9876543210";
-        let base_legacy = legacy_json("opk-legacy-01", "0123456789abcdef", 0);
-
-        let mut extra: serde_json::Value = serde_json::from_str(&base_legacy).expect("parse");
-        extra["unexpected"] = serde_json::json!(1);
-
-        let mut missing_rev: serde_json::Value = serde_json::from_str(&base_legacy).expect("parse");
-        missing_rev
-            .as_object_mut()
-            .expect("obj")
-            .remove("revocation_epoch");
-
-        let mut bad_type: serde_json::Value = serde_json::from_str(&base_legacy).expect("parse");
-        bad_type["grant_version"] = serde_json::json!("1");
-
-        let mut zero_grant: serde_json::Value = serde_json::from_str(&base_legacy).expect("parse");
-        zero_grant["grant_version"] = serde_json::json!(0);
-
-        let mut zero_binding: serde_json::Value =
-            serde_json::from_str(&base_legacy).expect("parse");
-        zero_binding["binding_version"] = serde_json::json!(0);
-
-        let mut zero_policy: serde_json::Value = serde_json::from_str(&base_legacy).expect("parse");
-        zero_policy["policy_generation"] = serde_json::json!(0);
-
-        let mut bad_body: serde_json::Value = serde_json::from_str(&base_legacy).expect("parse");
-        bad_body["body_sha256"] = serde_json::json!("not-a-sha256");
-
-        let mut bad_path: serde_json::Value = serde_json::from_str(&base_legacy).expect("parse");
-        bad_path["path"] = serde_json::json!("relative/path");
-
-        let mut empty_origin: serde_json::Value =
-            serde_json::from_str(&base_legacy).expect("parse");
-        empty_origin["origin"] = serde_json::json!("");
-
-        let mut upper_conf: serde_json::Value = serde_json::from_str(&base_legacy).expect("parse");
-        upper_conf["confirmation_id"] = serde_json::json!("local-rx-0123456789ABCDEF");
-
-        let mut short_conf: serde_json::Value = serde_json::from_str(&base_legacy).expect("parse");
-        short_conf["confirmation_id"] = serde_json::json!("local-rx-0123456789abcde");
-
-        let mut long_conf: serde_json::Value = serde_json::from_str(&base_legacy).expect("parse");
-        long_conf["confirmation_id"] = serde_json::json!("local-rx-0123456789abcdef0");
-
-        let mut prefix_conf: serde_json::Value = serde_json::from_str(&base_legacy).expect("parse");
-        prefix_conf["confirmation_id"] = serde_json::json!("other-rx-0123456789abcdef");
-
-        let dup_key = format!("{{\"usd_micros\":1,{}", &base_legacy[1..]);
-        let bad_current = serde_json::json!({ "attempt_id": "att-bad" }).to_string();
-
-        let bad_lines = [
-            extra.to_string(),
-            missing_rev.to_string(),
-            bad_type.to_string(),
-            zero_grant.to_string(),
-            zero_binding.to_string(),
-            zero_policy.to_string(),
-            bad_body.to_string(),
-            bad_path.to_string(),
-            empty_origin.to_string(),
-            upper_conf.to_string(),
-            short_conf.to_string(),
-            long_conf.to_string(),
-            prefix_conf.to_string(),
-            dup_key,
-            bad_current,
-            r#"{"format":"unknown","v":2}"#.to_owned(),
-            "[]".to_owned(),
-        ];
-
-        let rx = dir.receiver();
-        for (idx, bad) in bad_lines.iter().enumerate() {
-            dir.write_lines(&[bad.clone(), valid_current.clone()]);
-            assert_eq!(
-                rx.verify_receipt(&claim("opk-current-02", new_conf)).err(),
-                Some("receiver_log_corrupt"),
-                "case {idx} must reject corrupt line: {bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn legacy_v1_counts_toward_uniqueness_full_scan_and_record_limit() {
-        let dir = TempDir::new("mixed-lim");
-        let rx = dir.receiver();
-
-        // 1. Legacy + current sharing operation_key -> ambiguous.
-        dir.write_lines(&[
-            legacy_json("opk-same-01", "1111111111111111", 0),
-            current_json("opk-same-01", "2222222222222222", "01"),
-        ]);
-        assert_eq!(
-            rx.verify_receipt(&claim("opk-same-01", "local-rx-2222222222222222"))
-                .err(),
-            Some("receiver_log_ambiguous")
-        );
-
-        // 2. Legacy + current sharing confirmation_id -> ambiguous.
-        dir.write_lines(&[
-            legacy_json("opk-old-01", "3333333333333333", 0),
-            current_json("opk-new-02", "3333333333333333", "02"),
-        ]);
-        assert_eq!(
-            rx.verify_receipt(&claim("opk-new-02", "local-rx-3333333333333333"))
-                .err(),
-            Some("receiver_log_ambiguous")
-        );
-
-        // 3. Two legacy records sharing confirmation_id or operation_key -> ambiguous.
-        dir.write_lines(&[
-            legacy_json("opk-old-01", "4444444444444444", 0),
-            legacy_json("opk-old-02", "4444444444444444", 0),
-            current_json("opk-new-03", "5555555555555555", "03"),
-        ]);
-        assert_eq!(
-            rx.verify_receipt(&claim("opk-new-03", "local-rx-5555555555555555"))
-                .err(),
-            Some("receiver_log_ambiguous")
-        );
-
-        // 4. Corrupt line after a matching legacy line is still detected.
-        dir.write_lines(&[
-            legacy_json("opk-old-01", "6666666666666666", 0),
-            r#"{"corrupt":true}"#.to_owned(),
-        ]);
-        assert_eq!(
-            rx.verify_receipt(&claim("opk-old-01", "local-rx-6666666666666666"))
-                .err(),
-            Some("receiver_log_corrupt")
-        );
-
-        // 5. Byte limit MAX_RECEIVER_LOG_BYTES (256 KiB) fails closed for legacy + current logs.
-        // 1024 valid `legacy_json` lines already exceed MAX_RECEIVER_LOG_BYTES (~400 KiB > 256 KiB),
-        // so this test hits only `file_len > MAX_RECEIVER_LOG_BYTES` and does not reach the
-        // `line_count > MAX_RECEIVER_RECORDS` branch.
-        let mut lines = Vec::with_capacity(MAX_RECEIVER_RECORDS + 1);
-        for i in 0..MAX_RECEIVER_RECORDS {
-            lines.push(legacy_json(
-                &format!("opk-l-{i:04}"),
-                &format!("{i:016x}"),
-                0,
-            ));
-        }
-        lines.push(current_json("opk-last", "abcdef0123456789", "last"));
-        dir.write_lines(&lines);
-        assert_eq!(
-            rx.verify_receipt(&claim("opk-last", "local-rx-abcdef0123456789"))
-                .err(),
-            Some("receiver_log_too_large")
-        );
-    }
-
-    #[test]
-    fn write_receiver_line_uses_nonblock_and_propagates_dir_fsync_error() {
-        let dir = TempDir::new("write-hard");
-        let path = dir.rx_path();
-        let line = b"{\"ok\":true}\n";
-
-        // 1. FIFO without reader returns false immediately under O_NONBLOCK.
-        let c_path = CString::new(path.as_os_str().as_bytes()).expect("c path");
-        // SAFETY: `c_path` is a valid NUL-terminated path and mode 0o600 is valid.
-        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo");
-        assert!(!write_receiver_line(&path, &dir.0, line));
-        std::fs::remove_file(&path).expect("remove fifo");
-
-        // 2. Symlink rejected by O_NOFOLLOW.
-        let target = dir.0.join("target.jsonl");
-        std::fs::write(&target, b"").expect("write target");
-        symlink(&target, &path).expect("symlink");
-        assert!(!write_receiver_line(&path, &dir.0, line));
-        std::fs::remove_file(&path).expect("remove symlink");
-
-        // 3. Missing parent dir causes sync_receiver_dir failure; error MUST NOT be ignored.
-        let missing_dir = dir.0.join("missing-dir");
-        assert!(!write_receiver_line(&path, &missing_dir, line));
-        assert!(path.exists());
-
-        // 4. Valid write into existing dir succeeds.
-        assert!(write_receiver_line(&path, &dir.0, line));
-    }
-}
+mod tests;
