@@ -2045,8 +2045,7 @@ impl WriterCommand for AtomicCommand {
             Self::CleanupOutbox { ctx, .. } => ctx
                 .owner_id()
                 .len()
-                .checked_add(ctx.profile_id().as_str().len())
-                .unwrap_or(usize::MAX),
+                .saturating_add(ctx.profile_id().as_str().len()),
             #[cfg(test)]
             Self::Snapshot => 0,
         }
