@@ -2122,15 +2122,20 @@ fn stream_vs_burst_default_calibration_and_metrics_privacy() {
     let pid_stream = ProfileId::new("prof-stream").unwrap();
     let pid_burst = ProfileId::new("prof-burst").unwrap();
     let peer = SourceId::peer("peer-load").unwrap();
+    let core_gate = SourceId::trusted_core("burst-gate").unwrap();
     let secret_marker = "SYNTH_WRITER_SECRET_PAYLOAD_DO_NOT_LEAK_9F3A";
+    let entry_bytes = ENTRY_OVERHEAD_BYTES + secret_marker.len();
 
     let count = 24usize;
+    let count_u64 = u64::try_from(count).expect("count fits u64");
     let service_delay = Duration::from_millis(3);
-    // Real SQLCipher COMMIT (synchronous = FULL) adds ~3.5 ms per ADR-0007 model; 12 ms spacing
-    // keeps stream utilization below saturation (ρ ≈ 0.54) so burst vs stream stays stable.
+    let service_delay_ns = u64::try_from(service_delay.as_nanos()).expect("delay fits u64");
+    // Stream enforces both actual completion of each previous command and >= 12 ms spacing
+    // between sends, keeping queue depth non-accumulating even when SQLCipher COMMIT
+    // (`synchronous = FULL`) varies across machines/CI runners.
     let interval = Duration::from_millis(12);
 
-    // 1. Steady stream with default WriterConfig bounds (count=24 < per-source cap 64).
+    // 1. Steady stream with default WriterConfig bounds (count=24 < per-source cap 32).
     let (w_stream, _) = open_test_writer(
         &db_stream,
         &pid_stream,
@@ -2141,9 +2146,9 @@ fn stream_vs_burst_default_calibration_and_metrics_privacy() {
     );
     let hs = w_stream.handle();
     init_schema(&hs, &pid_stream);
-    let mut stream_handles = Vec::with_capacity(count);
     for i in 0..count {
-        stream_handles.push(submit_ok(
+        let send_started = Instant::now();
+        let sh = submit_ok(
             &hs,
             spec(
                 &pid_stream,
@@ -2157,30 +2162,54 @@ fn stream_vs_burst_default_calibration_and_metrics_privacy() {
                 payload: secret_marker.as_bytes().to_vec(),
                 service_delay,
             },
-        ));
-        if i + 1 < count {
-            thread::sleep(interval);
-        }
-    }
-    for sh in stream_handles {
+        );
         assert!(matches!(
             sh.wait_timeout(TEST_WAIT),
             SubmitOutcome::Committed { .. }
         ));
+        let mid = hs.metrics();
+        let mid_nc = *mid.class(WorkClass::NewCommand);
+        assert_eq!(mid_nc.depth, 0);
+        assert_eq!(mid_nc.in_flight, 0);
+        assert_eq!(mid_nc.reserved_commands, 0);
+        assert_eq!(mid_nc.bytes, 0);
+        assert_eq!(mid.profile_total_commands, 0);
+        assert_eq!(mid.profile_total_bytes, 0);
+        if i + 1 < count {
+            thread::sleep(interval.saturating_sub(send_started.elapsed()));
+        }
     }
     let m_stream = hs.metrics();
 
     // 2. Simultaneous burst of the exact same command count and service delay.
+    // Hold the writer with a separate Control blocker so all `count` NewCommand entries are
+    // queued simultaneously without polluting NewCommand class metrics.
+    let burst_stall = StallGate::default();
     let (w_burst, _) = open_test_writer(
         &db_burst,
         &pid_burst,
         OpenMode::CreateNew,
         WriterConfig::default(),
-        StallGate::default(),
+        burst_stall.clone(),
         Arc::new(Mutex::new(Vec::new())),
     );
+    let _burst_release = AutoReleaseGuard(burst_stall.clone());
     let hb = w_burst.handle();
     init_schema(&hb, &pid_burst);
+
+    let g_blk = burst_stall.arm_for_key("burst-gate");
+    let blocker = submit_ok(
+        &hb,
+        spec(&pid_burst, core_gate, WorkClass::Control, "burst-gate"),
+        TestCmd::WriteOp {
+            op_key: "burst-gate".to_owned(),
+            tag: "gate".to_owned(),
+            payload: Vec::new(),
+            service_delay: Duration::ZERO,
+        },
+    );
+    burst_stall.wait_entered(g_blk, TEST_WAIT);
+
     let mut burst_handles = Vec::with_capacity(count);
     for i in 0..count {
         burst_handles.push(submit_ok(
@@ -2199,6 +2228,31 @@ fn stream_vs_burst_default_calibration_and_metrics_privacy() {
             },
         ));
     }
+
+    let m_burst_queued = hb.metrics();
+    let cb_queued = *m_burst_queued.class(WorkClass::NewCommand);
+    assert_eq!(cb_queued.depth, count);
+    assert_eq!(cb_queued.in_flight, 0);
+    assert_eq!(cb_queued.reserved_commands, 0);
+    assert_eq!(cb_queued.bytes, count * entry_bytes);
+    assert_eq!(cb_queued.admitted_total, count_u64);
+    assert_eq!(cb_queued.sample_count, 0);
+    assert_eq!(cb_queued.total_wait_observations, 0);
+    assert_eq!(m_burst_queued.class(WorkClass::Control).in_flight, 1);
+    assert_eq!(m_burst_queued.profile_total_commands, count + 1);
+    assert_eq!(m_burst_queued.peak_total_commands, count + 1);
+    assert_eq!(
+        m_burst_queued.peak_total_bytes,
+        ENTRY_OVERHEAD_BYTES + count * entry_bytes
+    );
+    assert_eq!(m_burst_queued.pre_admission_total.total_rejected, 0);
+
+    burst_stall.release();
+    burst_stall.wait_exited(g_blk, TEST_WAIT);
+    assert!(matches!(
+        blocker.wait_timeout(TEST_WAIT),
+        SubmitOutcome::Committed { .. }
+    ));
     for sh in burst_handles {
         assert!(matches!(
             sh.wait_timeout(TEST_WAIT),
@@ -2209,48 +2263,103 @@ fn stream_vs_burst_default_calibration_and_metrics_privacy() {
 
     let cs = *m_stream.class(WorkClass::NewCommand);
     let cb = *m_burst.class(WorkClass::NewCommand);
-    assert_eq!(cs.sample_count, count);
-    assert_eq!(cb.sample_count, count);
-    assert!(cs.wait_p50_ns <= cs.wait_p95_ns && cs.wait_p95_ns <= cs.wait_p99_ns);
-    assert!(cb.wait_p50_ns <= cb.wait_p95_ns && cb.wait_p95_ns <= cb.wait_p99_ns);
-    assert!(cb.wait_p99_ns <= cb.wait_max_ns);
+    let queued_count = cb_queued.depth;
+    assert_eq!(m_stream.class(WorkClass::Control).completed_committed, 1);
+    assert_eq!(m_burst.class(WorkClass::Control).completed_committed, 2);
+    assert_eq!(m_stream.peak_total_commands, 1);
+    assert_eq!(m_stream.peak_total_bytes, entry_bytes);
+    assert_eq!(m_stream.profile_total_commands, 0);
+    assert_eq!(m_stream.profile_total_bytes, 0);
+    assert_eq!(m_stream.active_sources, 0);
+    assert_eq!(m_burst.profile_total_commands, 0);
+    assert_eq!(m_burst.profile_total_bytes, 0);
+    assert_eq!(m_burst.active_sources, 0);
+    assert_eq!(m_burst.peak_total_commands, queued_count + 1);
     assert!(
         m_burst.peak_total_commands > m_stream.peak_total_commands,
         "burst peak ({}) must exceed stream peak ({})",
         m_burst.peak_total_commands,
         m_stream.peak_total_commands
     );
+
+    for cs in [cs, cb] {
+        assert_eq!(cs.depth, 0);
+        assert_eq!(cs.in_flight, 0);
+        assert_eq!(cs.reserved_commands, 0);
+        assert_eq!(cs.bytes, 0);
+        assert_eq!(cs.oldest_wait_ns, 0);
+        assert_eq!(cs.admitted_total, count_u64);
+        assert_eq!(cs.completed_committed, count_u64);
+        assert_eq!(cs.sample_count, count);
+        assert_eq!(cs.total_wait_observations, count_u64);
+        assert_eq!(cs.timeouts, 0);
+        assert_eq!(
+            cs.overrun_ratio,
+            Some(cs.overruns as f64 / cs.total_wait_observations as f64)
+        );
+        assert!(cs.wait_p50_ns.is_some());
+        assert!(cs.wait_p50_ns <= cs.wait_p95_ns && cs.wait_p95_ns <= cs.wait_p99_ns);
+        assert!(cs.wait_p99_ns <= cs.wait_max_ns);
+    }
+    // Deterministic wait lower bounds from `service_delay` and the simultaneously queued count.
+    // Every burst item was admitted before `burst_stall.release()`, so for any dispatch order the
+    // item at 1-based nearest rank `r` waited through at least `r - 1` prior sleeps.
+    // Do not assert ordering between two independent wall-clock runs (PR #145 Linux CI failure:
+    // burst p95 76.6 ms < un-awaited stream p95 109.1 ms).
+    let min_wait_ns = |pct: u8| {
+        let rank = (queued_count as u128 * u128::from(pct)).div_ceil(100);
+        let prior = u64::try_from(rank.saturating_sub(1)).expect("rank fits u64");
+        prior.saturating_mul(service_delay_ns)
+    };
+    let min_p50_ns = min_wait_ns(50);
+    let min_p95_ns = min_wait_ns(95);
+    let min_p99_ns = min_wait_ns(99);
+    let burst_p50_ns = cb.wait_p50_ns.expect("burst p50 present");
+    let burst_p95_ns = cb.wait_p95_ns.expect("burst p95 present");
+    let burst_p99_ns = cb.wait_p99_ns.expect("burst p99 present");
     assert!(
-        cb.wait_p95_ns.unwrap() > cs.wait_p95_ns.unwrap(),
-        "burst p95 ({:?}) must exceed stream p95 ({:?})",
-        cb.wait_p95_ns,
-        cs.wait_p95_ns
+        burst_p50_ns >= min_p50_ns,
+        "burst p50 ({burst_p50_ns}) below bound ({min_p50_ns}) for queued={queued_count}"
     );
-    assert_eq!(
-        cb.overrun_ratio,
-        Some(cb.overruns as f64 / cb.total_wait_observations as f64)
+    assert!(
+        burst_p95_ns >= min_p95_ns,
+        "burst p95 ({burst_p95_ns}) below bound ({min_p95_ns}) for queued={queued_count}"
     );
-    assert!(cb.max_gap_ns > 0);
+    assert!(
+        burst_p99_ns >= min_p99_ns,
+        "burst p99 ({burst_p99_ns}) below bound ({min_p99_ns}) for queued={queued_count}"
+    );
+    assert!(
+        cb.max_gap_ns >= service_delay_ns,
+        "burst max_gap_ns ({}) below service_delay ({service_delay_ns})",
+        cb.max_gap_ns
+    );
+    assert_eq!(m_stream.pre_admission_total.total_rejected, 0);
     assert_eq!(m_burst.pre_admission_total.total_rejected, 0);
 
-    // Zero payload bodies or secret markers in metrics Debug output.
-    let dbg = format!("{m_burst:?}");
-    assert!(!dbg.contains(secret_marker));
-    assert!(!dbg.contains("b-0"));
-    assert!(!dbg.contains("peer-load"));
+    // Zero payload bodies, keys, source ids, or secret markers in metrics Debug output.
+    for dbg in [format!("{m_stream:?}"), format!("{m_burst:?}")] {
+        assert!(!dbg.contains(secret_marker));
+        assert!(!dbg.contains("s-0"));
+        assert!(!dbg.contains("b-0"));
+        assert!(!dbg.contains("peer-load"));
+        assert!(!dbg.contains("burst-gate"));
+    }
 
     // Print sanitized summary for calibration records under --nocapture.
     println!(
         "WRITER_STREAM_VS_BURST count={count} service_ms=3 stream_interval_ms=12 \
          stream_peak={} stream_p50_ns={:?} stream_p95_ns={:?} stream_p99_ns={:?} stream_max_ns={:?} \
-         burst_peak={} burst_p50_ns={:?} burst_p95_ns={:?} burst_p99_ns={:?} burst_max_ns={:?} \
-         burst_max_gap_ns={}",
+         burst_peak={} burst_queued_depth={} burst_p50_ns={:?} burst_p95_ns={:?} \
+         burst_p99_ns={:?} burst_max_ns={:?} burst_min_p50_ns={min_p50_ns} \
+         burst_min_p95_ns={min_p95_ns} burst_min_p99_ns={min_p99_ns} burst_max_gap_ns={}",
         m_stream.peak_total_commands,
         cs.wait_p50_ns,
         cs.wait_p95_ns,
         cs.wait_p99_ns,
         cs.wait_max_ns,
         m_burst.peak_total_commands,
+        queued_count,
         cb.wait_p50_ns,
         cb.wait_p95_ns,
         cb.wait_p99_ns,

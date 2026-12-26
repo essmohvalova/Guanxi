@@ -80,7 +80,7 @@
 6. `background_coalescing_never_evicts_committed_or_inflight_and_rejects_non_background`
 7. `admission_gate_fast_stop_disk_full_commit_fail_repeated_stop_and_restart`
 8. `writer_panic_marks_faulted_returns_uncertain_and_drains_queued`
-9. `stream_vs_burst_default_calibration_and_metrics_privacy` (интервал потока `12 мс` при `3 мс` задержки и оценке `~3,5 мс` `COMMIT` SQLCipher `synchronous = FULL`, `ρ ≈ 0,54`)
+9. `stream_vs_burst_default_calibration_and_metrics_privacy` (поток: ожидание завершения каждой предыдущей команды и интервал не менее `12 мс` между отправками; пик: одновременная очередь через `StallGate` на отдельной служебной команде `Control` без засорения `NewCommand`; проверяются детерминированные границы глубины, учёта байтов, минимальной задержки пика из `service_delay` и фактически поставленных команд, сохранность метрик и приватность)
 10. `on_committed_panic_and_persist_stop_panic_fail_closed`
 11. `source_quota_too_many_sources_reserve_caps_and_large_wait_timeout`
 12. `waiter_source_and_pool_quotas_protect_trusted_pools_and_release_exactly_once`
@@ -133,3 +133,14 @@ git diff --check main HEAD
 23 декабря 2026 года на том же Mac, версия кода `24ef3a6217fd0af165a1e9ae8d4729abb3a4e848`. Весь `cargo test --locked -p guanxid` прошёл, 104 теста. Все 13 сценариев `writer_queue` прошли в основном прогоне и ещё восемь раз попеременно с 8 и 1 тестовыми потоками. Отдельно проверены освобождение места при панике чтения метаданных, возраст фоновой команды после объединения и пределы по источнику. Свежий независимый критик не нашёл P0/P1. К результатам этого прогона затем добавлена правка блокировки хранилища из #79.
 
 Показатели p50, p95 и p99 относятся к последнему окну наблюдений. Максимум и доля превышений относятся ко всему времени работы писателя. Сравнение распределений между запусками требует одинаковых окон. Длительная нагрузка остаётся в #113.
+
+### Уточнение теста `stream_vs_burst_default_calibration_and_metrics_privacy` (после падения PR #145)
+
+На GitHub Linux в PR #145 исходный вариант теста упал с `burst p95 (76558200) must exceed stream p95 (109077325)`: фиксированный сон `12 мс` без ожидания завершения предыдущей команды не гарантирует отсутствие накопления при `synchronous = FULL`, а прямое сравнение двух независимых измерений времени не является детерминированным.
+
+Исходная таблица замеров на Mac выше сохранена без переименования. В `crates/guanxid/tests/writer_queue.rs` (без изменения production-кода и SLA):
+- для потока выполняется фактическое ожидание `Committed` каждой предыдущей команды с выдержкой не менее `12 мс` между отправками и проверкой нулевого остатка в `NewCommand` и профиле;
+- для пика писатель удерживается через существующий `StallGate` на отдельной команде класса `Control` (`SourceId::trusted_core("burst-gate")`), поэтому все `24` команды `NewCommand` одновременно оказываются в очереди без засорения метрик целевого класса (`peak_total_commands = 25` с учётом служебной `Control`, глубина `NewCommand = 24`);
+- вместо случайного порядка между `stream p95` и `burst p95` проверяются детерминированные нижние границы ожидания пика (nearest-rank `ceil(p * N) - 1` умножить на `service_delay = 3 мс`: `33 / 66 / 69 мс` для `p50 / p95 / p99` при `24` одновременно поставленных командах), `max_gap_ns >= service_delay`, монотонность процентилей внутри каждой серии, нулевые отказы до приёма, точное освобождение счётчиков и отсутствие тел команд/ключей/секретов в `Debug`-выводе метрик.
+
+Повторить измерение можно командой `cargo test --locked -p guanxid --test writer_queue stream_vs_burst -- --nocapture`.
