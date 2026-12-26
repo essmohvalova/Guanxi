@@ -3414,4 +3414,45 @@ mod persistence_and_compat {
         );
         assert_ready_failure(&mut partial_open, EXIT_TIMEOUT);
     }
+
+    #[test]
+    fn stage3_expired_meta_mismatch_fails_closed_before_ready_or_reconcile() {
+        let profile = TestProfile::new("s3expf");
+        let hmac = hmac_key_for(&profile, "hmac-s3expf");
+        let (mut init, _ready) = spawn_v3_ready(&profile, &hmac, V3Opts::create_new(Some(SUBJECT)));
+        shutdown_authorized(init.client(), 1);
+        assert!(init.wait_exit(EXIT_TIMEOUT).success());
+
+        // Age only local_test_protected_meta past 24h without matching domain_trust_bindings
+        // HMAC-authenticated policy_sha256/verified_at_ms/expires_at_ms: subprocess must fail
+        // closed without emitting either "ready" or "reconcile_only".
+        let mut storage = open_profile_db(&profile);
+        storage
+            .with_transaction(|tx| {
+                let t0 = tx
+                    .query_row(
+                        "SELECT fixture_t0_ms FROM local_test_protected_meta WHERE singleton_id = 1;",
+                        &[],
+                    )?
+                    .get_i64(0)?;
+                let aged_t0 = t0.saturating_sub(25 * 3_600_000).max(60_001);
+                tx.execute(
+                    "UPDATE local_test_protected_meta SET fixture_t0_ms = ?1 WHERE singleton_id = 1;",
+                    &[guanxid::storage::SqlValue::Integer(aged_t0)],
+                )?;
+                Ok(())
+            })
+            .expect("age protected meta");
+        storage.close().expect("close DB");
+
+        let mut reopen = spawn_v3(&profile, &hmac, V3Opts::open_existing(Some(SUBJECT)));
+        assert_ready_failure(&mut reopen, EXIT_TIMEOUT);
+        assert!(
+            !reopen
+                .stderr_text()
+                .contains("\"status\":\"reconcile_only\""),
+            "must not emit reconcile_only on metadata mismatch: {}",
+            reopen.stderr_text()
+        );
+    }
 }

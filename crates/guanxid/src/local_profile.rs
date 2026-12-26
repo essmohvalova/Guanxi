@@ -271,37 +271,43 @@ mod imp {
 
     struct LocalTestExecutor {
         evaluator: Option<DecisionPolicyEvaluator>,
+        subject_confirmed: bool,
+        governor_paused: bool,
         started_at: Instant,
         atomic_replay_enabled: bool,
     }
 
     impl LocalTestExecutor {
         fn new(
-            policy: &LocalPolicy,
+            policy: Option<&LocalPolicy>,
             subject: Option<&str>,
             profile_id: &ProfileId,
             atomic_replay_enabled: bool,
         ) -> Self {
-            let evaluator = subject.map(|subject_id| {
-                let owner = OwnerContext {
-                    user_id: subject_id.to_owned(),
-                    profile_id: profile_id.as_str().to_owned(),
-                    project_id: Some(SYNTHETIC_PROJECT_ID.to_owned()),
-                    membership_revision: 1,
-                    peer_id: None,
-                    is_owner_local: true,
-                };
-                build_evaluator(Arc::clone(&policy.authorizer), &owner)
+            let evaluator = policy.and_then(|p| {
+                subject.map(|subject_id| {
+                    let owner = OwnerContext {
+                        user_id: subject_id.to_owned(),
+                        profile_id: profile_id.as_str().to_owned(),
+                        project_id: Some(SYNTHETIC_PROJECT_ID.to_owned()),
+                        membership_revision: 1,
+                        peer_id: None,
+                        is_owner_local: true,
+                    };
+                    build_evaluator(Arc::clone(&p.authorizer), &owner)
+                })
             });
             Self {
                 evaluator,
+                subject_confirmed: subject.is_some(),
+                governor_paused: policy.is_none(),
                 started_at: Instant::now(),
                 atomic_replay_enabled,
             }
         }
 
         fn subject_confirmed(&self) -> bool {
-            self.evaluator.is_some()
+            self.subject_confirmed
         }
 
         fn health(&self) -> HealthResponse {
@@ -310,7 +316,7 @@ mod imp {
                 mock_mode: false,
                 contract_version: CONTRACT_VERSION.to_owned(),
                 schema_namespace: SCHEMA_NAMESPACE.to_owned(),
-                governor_paused: false,
+                governor_paused: self.governor_paused,
                 uptime_ms: u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
             }
         }
@@ -346,10 +352,12 @@ mod imp {
                         ));
                     }
                     let Some(evaluator) = self.evaluator.as_ref() else {
-                        return reply.error(PortError::new(
-                            RpcErrorCode::POLICY_DENIED,
-                            "no confirmed local test subject",
-                        ));
+                        let msg = if self.subject_confirmed {
+                            "policy evaluation unavailable in reconcile-only mode"
+                        } else {
+                            "no confirmed local test subject"
+                        };
+                        return reply.error(PortError::new(RpcErrorCode::POLICY_DENIED, msg));
                     };
                     if envelope != fixed_synthetic_envelope() {
                         return reply.error(PortError::new(
@@ -1149,25 +1157,39 @@ mod imp {
         Ok(())
     }
 
-    fn format_ready_json(
-        policy: &LocalPolicy,
+    pub(super) fn format_ready_json(
+        policy: Option<&LocalPolicy>,
         subject_confirmed: bool,
         atomic_enabled: bool,
         protected: Option<&ProtectedReadyInfo>,
     ) -> String {
+        let reconcile_only = protected.is_some_and(|info| info.reconcile_only);
+        let status = if reconcile_only {
+            "reconcile_only"
+        } else {
+            "ready"
+        };
+        let policy_version = policy
+            .map(|p| p.bundle_version.as_str())
+            .unwrap_or(LOCAL_TEST_POLICY_VERSION);
         let mut value = serde_json::json!({
-            "status": "ready",
+            "status": status,
             "mode": LOCAL_TEST_MODE,
             "mock_mode": false,
             "contract_version": CONTRACT_VERSION,
-            "policy_version": policy.bundle_version,
-            "policy_generation": policy.generation,
+            "policy_version": policy_version,
             "subject_confirmed": subject_confirmed,
             "transport": "inherited-unix-socketpair",
             "pid": std::process::id(),
             "warning": "test-only local profile; trust boundary is the inherited parent process, not production identity",
         });
         if let Some(obj) = value.as_object_mut() {
+            if let Some(p) = policy {
+                obj.insert(
+                    "policy_generation".to_owned(),
+                    serde_json::json!(p.generation),
+                );
+            }
             if atomic_enabled {
                 obj.insert("atomic_enabled".to_owned(), serde_json::Value::Bool(true));
                 obj.insert(
@@ -1197,6 +1219,11 @@ mod imp {
                     serde_json::json!(info.recovered_events),
                 );
                 obj.insert("settlement_ready".to_owned(), serde_json::Value::Bool(true));
+                if info.reconcile_only {
+                    obj.insert("reconcile_only".to_owned(), serde_json::Value::Bool(true));
+                    obj.insert("policy_expired".to_owned(), serde_json::Value::Bool(true));
+                    obj.insert("execution_ready".to_owned(), serde_json::Value::Bool(false));
+                }
             }
         }
         value.to_string()
@@ -1384,10 +1411,14 @@ mod imp {
                 &paths.profile_id,
                 protected_opts,
             )?;
-            let executor =
-                LocalTestExecutor::new(&policy, subject.as_deref(), &paths.profile_id, false);
+            let executor = LocalTestExecutor::new(
+                policy.as_ref(),
+                subject.as_deref(),
+                &paths.profile_id,
+                false,
+            );
             let ready = format_ready_json(
-                &policy,
+                policy.as_ref(),
                 executor.subject_confirmed(),
                 false,
                 Some(&ready_info),
@@ -1402,7 +1433,7 @@ mod imp {
         }
         let policy = build_policy()?;
         let mut executor =
-            LocalTestExecutor::new(&policy, subject.as_deref(), &paths.profile_id, false);
+            LocalTestExecutor::new(Some(&policy), subject.as_deref(), &paths.profile_id, false);
         if atomic.enabled {
             let mut atomic_session = AtomicSession::start(
                 profile,
@@ -1413,7 +1444,7 @@ mod imp {
                 atomic,
             )?;
             executor.atomic_replay_enabled = true;
-            let ready = format_ready_json(&policy, executor.subject_confirmed(), true, None);
+            let ready = format_ready_json(Some(&policy), executor.subject_confirmed(), true, None);
             write_ready_line(&ready)?;
             let serve_result =
                 serve_local_rpc(&mut stream, &executor, Some(&mut atomic_session), None);
@@ -1422,7 +1453,7 @@ mod imp {
             close_result?;
             return Ok(());
         }
-        let ready = format_ready_json(&policy, executor.subject_confirmed(), false, None);
+        let ready = format_ready_json(Some(&policy), executor.subject_confirmed(), false, None);
         write_ready_line(&ready)?;
         let serve_result = serve_local_rpc(&mut stream, &executor, None, None);
         let close_result = profile
