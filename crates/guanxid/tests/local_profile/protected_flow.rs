@@ -3982,13 +3982,33 @@ mod legacy_receiver_compat {
         fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).expect("chmod profile.db");
     }
 
+    fn assert_no_binding_account(profile: &TestProfile) {
+        // The pre-submit database has no binding budget account yet. A failed
+        // admission must leave it absent, not create a zero-spend row.
+        let mut storage = open_profile_db(profile);
+        let count = storage
+            .with_transaction(|tx| {
+                tx.query_row(
+                    "SELECT COUNT(*) FROM _guanxi_budget_accounts
+                 WHERE account_kind = 'binding' AND account_id = ?1;",
+                    &[guanxid::storage::SqlValue::Text(
+                        PROTECTED_BINDING_ID.to_owned(),
+                    )],
+                )?
+                .get_i64(0)
+            })
+            .expect("count binding accounts");
+        storage.close().expect("close DB");
+        assert_eq!(count, 0);
+    }
+
     #[test]
-    fn stage3_sender_db_snapshot_restore_preserves_receiver_log_and_allows_distinct_submit() {
+    fn stage3_sender_db_snapshot_restore_k1_first_blocks_unaccounted_effects() {
         for (tag, use_legacy_rx) in [("cur", false), ("leg", true)] {
             let profile = TestProfile::new(tag);
             let hmac = hmac_key_for(&profile, &format!("hmac-{tag}"));
 
-            // 1. Create profile, shut down cleanly, and snapshot DB BEFORE the first submit(K).
+            // 1. Create profile, shut down cleanly, and snapshot DB BEFORE the first submit(K1).
             let (mut init, _ready) =
                 spawn_v3_ready(&profile, &hmac, V3Opts::create_new(Some(SUBJECT)));
             shutdown_authorized(init.client(), 1);
@@ -4023,14 +4043,22 @@ mod legacy_receiver_compat {
             // 3. Restore ONLY sender DB from snapshot, preserving independent receiver.jsonl.
             restore_db_only_keep_receiver(&profile, &snap);
 
-            // 4. Reopen with the same active binding/epoch and repeat submit(OP_PROTECTED_1).
-            let (mut replayed, _ready) =
+            // 4. Reopen: startup snapshot reconciliation detects the missing operation and blocks
+            //    new admissions early (no evt:N collision, no held reserve, no receiver append).
+            let (mut replayed, ready) =
                 spawn_v3_ready(&profile, &hmac, V3Opts::open_existing(Some(SUBJECT)));
+            assert_eq!(ready["admission_blocked"], true);
+            assert_eq!(
+                ready["admission_block_reason"],
+                "receiver_snapshot_missing_operation"
+            );
+            assert_eq!(ready["execution_ready"], false);
+
             let dup = send_rpc_value(
                 &mut replayed,
                 &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
             );
-            assert_error(&dup, 1, RpcErrorCode::INTERNAL_ERROR);
+            assert_error(&dup, 1, RpcErrorCode::FENCING_CONFLICT);
             assert!(dup.get("result").is_none());
             assert!(dup["error"].get("data").is_none());
             assert_eq!(
@@ -4039,7 +4067,6 @@ mod legacy_receiver_compat {
                 "duplicate submit must not append to or alter receiver.jsonl ({tag})"
             );
 
-            // Blind retry after uncertain outcome stays fenced with no write to receiver.jsonl.
             let fenced = send_rpc_value(
                 &mut replayed,
                 &submit_req(json!(2), OP_PROTECTED_1, valid_params()),
@@ -4050,29 +4077,28 @@ mod legacy_receiver_compat {
                 rx_before
             );
 
-            // Legacy receipt is never auto-confirmed and stays on manual reconciliation.
+            // Legacy receipt stays on manual reconciliation; current receipt cannot settle an
+            // operation missing from sender DB.
+            let ack = send_rpc_value(
+                &mut replayed,
+                &settle_ack_req(json!(3), OP_PROTECTED_1, &conf_1, REQ_USD_MICROS),
+            );
             if use_legacy_rx {
-                let leg_ack = send_rpc_value(
-                    &mut replayed,
-                    &settle_ack_req(json!(3), OP_PROTECTED_1, &conf_1, REQ_USD_MICROS),
-                );
-                assert_error(&leg_ack, 3, RpcErrorCode::FENCING_CONFLICT);
-                assert!(leg_ack.get("result").is_none());
-                assert!(leg_ack["error"].get("data").is_none());
+                assert_error(&ack, 3, RpcErrorCode::FENCING_CONFLICT);
+            } else {
+                assert_error(&ack, 3, RpcErrorCode::POLICY_DENIED);
             }
+            assert!(ack.get("result").is_none());
+            assert!(ack["error"].get("data").is_none());
 
-            // A new submit with a distinct key still obtains a verified ACK and settles once.
+            // Distinct key K2 is also refused early without creating a stuck reserve or losing K1.
             let second = send_rpc_value(
                 &mut replayed,
                 &submit_req(json!(4), OP_PROTECTED_2, valid_params()),
             );
-            assert!(
-                second.get("error").is_none(),
-                "distinct submit failed after duplicate ({tag}): {second}"
-            );
-            assert_eq!(second["result"]["status"], "delivered");
-            assert_eq!(second["result"]["settlement_status"], "settled");
-            assert_eq!(second["result"]["replayed"], false);
+            assert_error(&second, 4, RpcErrorCode::FENCING_CONFLICT);
+            assert!(second.get("result").is_none());
+            assert!(second["error"].get("data").is_none());
             shutdown_authorized(replayed.client(), 5);
             assert!(replayed.wait_exit(EXIT_TIMEOUT).success());
 
@@ -4081,8 +4107,8 @@ mod legacy_receiver_compat {
                 serde_json::from_str::<Value>(line).is_ok_and(|value| {
                     value["event"] == "protected_denied"
                         && value["method"] == PROTECTED_SUBMIT_METHOD
-                        && value["reason"] == "uncertain_after_send"
-                        && value["post_commit_held"] == true
+                        && value["reason"] == "receiver_snapshot_missing_operation"
+                        && value["post_commit_held"] == false
                 })
             }));
             if use_legacy_rx {
@@ -4104,45 +4130,219 @@ mod legacy_receiver_compat {
                 assert!(!stderr.contains(forbidden), "sensitive field in stderr");
             }
 
-            let rx_after = read_receiver_records(&profile);
-            assert_eq!(rx_after.len(), 2);
-            let first_before: Value =
-                serde_json::from_slice(&rx_before).expect("parse original record");
-            assert_eq!(rx_after[0], first_before);
-            assert_eq!(rx_after[1]["operation_key"], OP_PROTECTED_2);
-
             assert_eq!(
-                inspect_dispatch_state(&profile, OP_PROTECTED_1),
-                (
-                    "manual_reconcile".to_owned(),
-                    "held".to_owned(),
-                    "unknown".to_owned(),
-                )
-            );
-            assert_eq!(
-                inspect_reservation_state(&profile, OP_PROTECTED_1).0,
-                "possible_send"
-            );
-            assert_eq!(
-                inspect_dispatch_state(&profile, OP_PROTECTED_2),
-                (
-                    "acknowledged".to_owned(),
-                    "settled".to_owned(),
-                    "acknowledged".to_owned(),
-                )
+                fs::read(&rx_path).expect("read receiver.jsonl after restore session"),
+                rx_before
             );
             let counts = inspect_protected_counts(&profile);
-            assert_eq!(counts.dispatch_events, 2);
-            assert_eq!(counts.dispatch_settlements, 1);
-            assert_eq!(
-                inspect_binding_spend(&profile),
-                (
-                    REQ_USD_MICROS as i64,
-                    REQ_TOKENS as i64,
-                    REQ_STEPS as i64,
-                    0
-                )
-            );
+            assert_eq!(counts.dispatch_events, 0);
+            assert_eq!(counts.dispatch_attempts, 0);
+            assert_eq!(counts.dispatch_settlements, 0);
+            assert_eq!(counts.reservations, 0);
+            assert_no_binding_account(&profile);
         }
+    }
+
+    #[test]
+    fn stage3_sender_db_snapshot_restore_k2_first_blocks_new_admissions() {
+        for (tag, use_legacy_rx) in [("k2cur", false), ("k2leg", true)] {
+            let profile = TestProfile::new(tag);
+            let hmac = hmac_key_for(&profile, &format!("hmac-{tag}"));
+
+            // 1. Create profile and snapshot DB BEFORE first submit(K1).
+            let (mut init, _ready) =
+                spawn_v3_ready(&profile, &hmac, V3Opts::create_new(Some(SUBJECT)));
+            shutdown_authorized(init.client(), 1);
+            assert!(init.wait_exit(EXIT_TIMEOUT).success());
+            let snap = fs::read(profile.db_path()).expect("read closed profile snapshot");
+
+            // 2. Deliver K1 (10_000 usd_micros) and preserve receiver.jsonl.
+            let (mut first_run, _ready) =
+                spawn_v3_ready(&profile, &hmac, V3Opts::open_existing(Some(SUBJECT)));
+            let first = send_rpc_value(
+                &mut first_run,
+                &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+            );
+            assert_eq!(first["result"]["status"], "delivered");
+            assert_eq!(first["result"]["settlement_status"], "settled");
+            let conf_1 = first["result"]["confirmation_id"]
+                .as_str()
+                .expect("confirmation_id")
+                .to_owned();
+            shutdown_authorized(first_run.client(), 2);
+            assert!(first_run.wait_exit(EXIT_TIMEOUT).success());
+
+            if use_legacy_rx {
+                let recs = read_receiver_records(&profile);
+                assert_eq!(recs.len(), 1);
+                rewrite_receiver_records(&profile, &[to_legacy_e23d462_record(&recs[0])]);
+            }
+            let rx_path = profile.dir.join("receiver.jsonl");
+            let rx_before = fs::read(&rx_path).expect("read receiver.jsonl before restore");
+
+            // 3. Roll back ONLY sender DB; receiver.jsonl still contains K1 (10_000).
+            restore_db_only_keep_receiver(&profile, &snap);
+
+            // 4. Reopen and send K2 FIRST (without K1), then 9 more distinct keys (10 new keys
+            //    would otherwise reach 110_000 > binding max 100_000 on legacy logs, or hang K2
+            //    without receipt on current logs).
+            let (mut reopened, ready) =
+                spawn_v3_ready(&profile, &hmac, V3Opts::open_existing(Some(SUBJECT)));
+            assert_eq!(ready["admission_blocked"], true);
+            assert_eq!(
+                ready["admission_block_reason"],
+                "receiver_snapshot_missing_operation"
+            );
+            assert_eq!(ready["execution_ready"], false);
+
+            let k2 = send_rpc_value(
+                &mut reopened,
+                &submit_req(json!(1), OP_PROTECTED_2, valid_params()),
+            );
+            assert_error(&k2, 1, RpcErrorCode::FENCING_CONFLICT);
+            assert!(k2.get("result").is_none());
+            assert!(k2["error"].get("data").is_none());
+
+            for i in 2..=10u64 {
+                let op_key = format!("opk-prot-post-{i:010}");
+                let resp = send_rpc_value(
+                    &mut reopened,
+                    &submit_req(json!(i), &op_key, valid_params()),
+                );
+                assert_error(&resp, i, RpcErrorCode::FENCING_CONFLICT);
+                assert!(resp.get("result").is_none());
+                assert!(resp["error"].get("data").is_none());
+            }
+
+            let create_blocked = send_rpc_value(
+                &mut reopened,
+                &create_req(json!(11), "opk-prot-task-000001", "t-snap-blk", "blocked"),
+            );
+            assert_error(&create_blocked, 11, RpcErrorCode::FENCING_CONFLICT);
+            assert!(create_blocked.get("result").is_none());
+            assert!(create_blocked["error"].get("data").is_none());
+
+            // Existing late-ACK reconciliation path remains reachable.
+            let ack = send_rpc_value(
+                &mut reopened,
+                &settle_ack_req(json!(12), OP_PROTECTED_1, &conf_1, REQ_USD_MICROS),
+            );
+            if use_legacy_rx {
+                assert_error(&ack, 12, RpcErrorCode::FENCING_CONFLICT);
+            } else {
+                assert_error(&ack, 12, RpcErrorCode::POLICY_DENIED);
+            }
+            shutdown_authorized(reopened.client(), 13);
+            assert!(reopened.wait_exit(EXIT_TIMEOUT).success());
+
+            assert_eq!(
+                fs::read(&rx_path).expect("read receiver.jsonl after K2-first"),
+                rx_before,
+                "receiver.jsonl must remain unchanged at 10_000 ({tag})"
+            );
+            let counts = inspect_protected_counts(&profile);
+            assert_eq!(counts.dispatch_events, 0);
+            assert_eq!(counts.dispatch_attempts, 0);
+            assert_eq!(counts.dispatch_settlements, 0);
+            assert_eq!(counts.reservations, 0);
+            assert_no_binding_account(&profile);
+
+            let stderr = reopened.stderr_text();
+            assert!(stderr.lines().any(|line| {
+                serde_json::from_str::<Value>(line).is_ok_and(|value| {
+                    value["event"] == "protected_denied"
+                        && value["method"] == PROTECTED_SUBMIT_METHOD
+                        && value["reason"] == "receiver_snapshot_missing_operation"
+                        && value["post_commit_held"] == false
+                })
+            }));
+            if use_legacy_rx {
+                assert!(has_settle_event_reason(
+                    &stderr,
+                    "receiver_receipt_legacy_manual_reconcile",
+                    true
+                ));
+            }
+            let key_hex = to_lower_hex(&profile.key);
+            let hmac_hex = to_lower_hex(&hmac);
+            for forbidden in [
+                key_hex.as_str(),
+                hmac_hex.as_str(),
+                OP_PROTECTED_1,
+                OP_PROTECTED_2,
+                conf_1.as_str(),
+            ] {
+                assert!(!stderr.contains(forbidden), "sensitive field in stderr");
+            }
+
+            // Revocation still applies on the rolled-back profile and takes precedence over the
+            // snapshot block (no oracle leak to revoked callers).
+            let mut rev_opts = V3Opts::open_existing(Some(SUBJECT));
+            rev_opts.flags |= FLAG_REVOKE_BINDING;
+            let (mut revoked, rev_ready) = spawn_v3_ready(&profile, &hmac, rev_opts);
+            assert_eq!(rev_ready["admission_blocked"], true);
+            let rev_submit = send_rpc_value(
+                &mut revoked,
+                &submit_req(json!(1), OP_PROTECTED_2, valid_params()),
+            );
+            assert_error(&rev_submit, 1, RpcErrorCode::POLICY_DENIED);
+            shutdown_authorized(revoked.client(), 2);
+            assert!(revoked.wait_exit(EXIT_TIMEOUT).success());
+            assert!(has_denied_reason(&revoked.stderr_text(), "revoked"));
+            assert_eq!(inspect_binding_state(&profile).2, 1);
+            assert_eq!(inspect_protected_counts(&profile).dispatch_events, 0);
+        }
+    }
+
+    #[test]
+    fn stage3_corrupt_receiver_at_open_blocks_new_submit_without_reserve() {
+        let profile = TestProfile::new("s3crpt");
+        let hmac = hmac_key_for(&profile, "hmac-s3crpt");
+        let (mut init, _ready) = spawn_v3_ready(&profile, &hmac, V3Opts::create_new(Some(SUBJECT)));
+        shutdown_authorized(init.client(), 1);
+        assert!(init.wait_exit(EXIT_TIMEOUT).success());
+
+        let corrupt = b"{\"corrupt\":true}\n";
+        rewrite_receiver_bytes(&profile, corrupt);
+
+        let (mut reopened, ready) =
+            spawn_v3_ready(&profile, &hmac, V3Opts::open_existing(Some(SUBJECT)));
+        assert_eq!(ready["admission_blocked"], true);
+        assert_eq!(ready["admission_block_reason"], "receiver_log_corrupt");
+        assert_eq!(ready["execution_ready"], false);
+
+        let blocked = send_rpc_value(
+            &mut reopened,
+            &submit_req(json!(1), OP_PROTECTED_2, valid_params()),
+        );
+        assert_error(&blocked, 1, RpcErrorCode::FENCING_CONFLICT);
+        assert!(blocked.get("result").is_none());
+        assert!(blocked["error"].get("data").is_none());
+
+        let ack = send_rpc_value(
+            &mut reopened,
+            &settle_ack_req(
+                json!(2),
+                OP_PROTECTED_1,
+                "local-rx-0123456789abcdef",
+                REQ_USD_MICROS,
+            ),
+        );
+        assert_error(&ack, 2, RpcErrorCode::FENCING_CONFLICT);
+        shutdown_authorized(reopened.client(), 3);
+        assert!(reopened.wait_exit(EXIT_TIMEOUT).success());
+
+        assert_eq!(
+            fs::read(profile.dir.join("receiver.jsonl")).expect("read corrupt rx"),
+            corrupt
+        );
+        let counts = inspect_protected_counts(&profile);
+        assert_eq!(counts.dispatch_events, 0);
+        assert_eq!(counts.reservations, 0);
+        assert!(has_settle_event_reason(
+            &reopened.stderr_text(),
+            "receiver_log_corrupt",
+            true
+        ));
     }
 }

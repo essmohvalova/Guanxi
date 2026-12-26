@@ -956,6 +956,7 @@ pub(super) enum SubmitOutcomeKind {
         error_class: &'static str,
         raw_allow_suppressed: bool,
     },
+    AdmissionBlocked(&'static str),
     UncertainAfterSend(&'static str),
     UncertainBeforeSend,
 }
@@ -1303,6 +1304,7 @@ enum ProtectedOutput {
         code: FinalDenyCode,
         post_commit_held: bool,
     },
+    AdmissionBlocked(&'static str),
     Aborted(AbortDecision),
     Outcome(OutcomeDecision),
     Settled(SettleOutcomeKind),
@@ -1326,6 +1328,7 @@ struct ProtectedHandler {
     leases: Arc<Mutex<LeaseState>>,
     authorizer: Arc<CedarAuthorizer>,
     admission_gate: AdmissionGate,
+    admission_block_reason: Option<&'static str>,
     clock: Arc<dyn PolicyClock>,
 }
 
@@ -1514,6 +1517,9 @@ impl ProtectedHandler {
                 generation_epoch: input.expected_generation_epoch,
             }),
         )?;
+        if let Some(reason) = self.admission_block_reason {
+            return Ok(ProtectedOutput::AdmissionBlocked(reason));
+        }
         let meta = {
             let cmd_req = CommandRequest {
                 ctx: &input.ctx,
@@ -2488,6 +2494,24 @@ impl ProtectedDispatchService {
         hmac_resolver: Arc<dyn DestinationTrustHmacKeyResolver + Send + Sync>,
         clock: Arc<dyn PolicyClock>,
     ) -> Result<Self, StorageError> {
+        Self::new_with_admission_block(
+            storage,
+            policy_store,
+            audit_sink,
+            hmac_resolver,
+            clock,
+            None,
+        )
+    }
+
+    pub(super) fn new_with_admission_block(
+        storage: ProfileStorage,
+        policy_store: Arc<PolicyStore>,
+        audit_sink: Arc<dyn AuditSink>,
+        hmac_resolver: Arc<dyn DestinationTrustHmacKeyResolver + Send + Sync>,
+        clock: Arc<dyn PolicyClock>,
+        admission_block_reason: Option<&'static str>,
+    ) -> Result<Self, StorageError> {
         let profile_id = storage.profile_id().clone();
         let admission_gate = AdmissionGate::new();
         let control_revocations = Arc::new(ControlRevocationBarrier::default());
@@ -2500,6 +2524,7 @@ impl ProtectedDispatchService {
             leases: Arc::clone(&leases),
             authorizer,
             admission_gate: admission_gate.clone(),
+            admission_block_reason,
             clock: Arc::clone(&clock),
         };
         let writer = ProfileWriter::spawn(
@@ -2789,6 +2814,12 @@ impl ProtectedDispatchService {
                         code,
                         post_commit_held,
                     };
+                }
+                SubmitOutcome::Committed {
+                    value: ProtectedOutput::AdmissionBlocked(reason),
+                    ..
+                } => {
+                    return SubmitOutcomeKind::AdmissionBlocked(reason);
                 }
                 SubmitOutcome::Committed {
                     value:
@@ -3237,6 +3268,7 @@ pub(super) fn submit_and_mark_direct_for_test(
         leases: Arc::new(Mutex::new(LeaseState::default())),
         authorizer,
         admission_gate: AdmissionGate::new(),
+        admission_block_reason: None,
         clock: Arc::new(crate::authorization::SystemPolicyClock),
     };
     storage.with_transaction(|tx| {

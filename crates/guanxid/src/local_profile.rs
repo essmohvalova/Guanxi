@@ -1224,6 +1224,17 @@ mod imp {
                     obj.insert("policy_expired".to_owned(), serde_json::Value::Bool(true));
                     obj.insert("execution_ready".to_owned(), serde_json::Value::Bool(false));
                 }
+                if let Some(reason) = info.admission_block_reason {
+                    obj.insert(
+                        "admission_blocked".to_owned(),
+                        serde_json::Value::Bool(true),
+                    );
+                    obj.insert(
+                        "admission_block_reason".to_owned(),
+                        serde_json::json!(reason),
+                    );
+                    obj.insert("execution_ready".to_owned(), serde_json::Value::Bool(false));
+                }
             }
         }
         value.to_string()

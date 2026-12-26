@@ -93,9 +93,7 @@ struct LegacyReceiverRecordV1 {
     binding_version: u64,
     usd_micros: u64,
     tokens: u64,
-    // Require a typed field, but never use a legacy record for settlement.
-    #[serde(rename = "steps")]
-    _steps: u32,
+    steps: u32,
     policy_generation: u64,
     revocation_epoch: u64,
     confirmation_id: String,
@@ -391,15 +389,65 @@ impl ReceiverLogIndex {
     }
 }
 
+pub(super) struct CurrentReceiverSnapshot {
+    pub(super) evidence: ReceiptEvidence,
+    pub(super) owner_id: String,
+    pub(super) profile_id: String,
+    pub(super) rpc_method: String,
+    pub(super) event_id: String,
+    pub(super) attempt_id: String,
+    pub(super) attempt_no: u64,
+    pub(super) executor_id: String,
+    pub(super) fencing_epoch: u64,
+    pub(super) reservation_id: String,
+    pub(super) action_sha256: [u8; 32],
+    pub(super) effect_key: String,
+    pub(super) billing_key: String,
+}
+
+/// Shared facts used to check coverage. Never sufficient to authorize a settlement.
+pub(super) struct ReceiptEvidence {
+    pub(super) operation_key: String,
+    pub(super) recipient: String,
+    pub(super) grant_id: String,
+    pub(super) grant_version: u64,
+    pub(super) binding_id: String,
+    pub(super) binding_version: u64,
+    pub(super) policy_generation: u64,
+    pub(super) usd_micros: u64,
+    pub(super) tokens: u64,
+    pub(super) steps: u64,
+    pub(super) confirmation_id: String,
+}
+
+pub(super) enum ReceiverSnapshotEntry {
+    Current(Box<CurrentReceiverSnapshot>),
+    Legacy(ReceiptEvidence),
+}
+
+pub(super) enum ReceiverSnapshot {
+    Absent,
+    Loaded(Vec<ReceiverSnapshotEntry>),
+}
+
 struct ScannedReceiverLog {
     index: ReceiverLogIndex,
     matched: Option<(ReceiverRecord, [u8; 32])>,
     legacy_matched: bool,
+    entries: Vec<ReceiverSnapshotEntry>,
 }
 
 fn scan_locked_receiver_log(
     locked: &mut LockedReceiverFile,
     target_op_key: Option<&str>,
+) -> Result<ScannedReceiverLog, &'static str> {
+    scan_locked_receiver_log_inner(locked, target_op_key, false)
+}
+
+fn scan_locked_receiver_log_inner(
+    locked: &mut LockedReceiverFile,
+    target_op_key: Option<&str>,
+    collect_entries: bool,
 ) -> Result<ScannedReceiverLog, &'static str> {
     if locked.len > MAX_RECEIVER_LOG_BYTES {
         return Err("receiver_log_too_large");
@@ -409,6 +457,7 @@ fn scan_locked_receiver_log(
             index: ReceiverLogIndex::default(),
             matched: None,
             legacy_matched: false,
+            entries: Vec::new(),
         });
     }
     locked
@@ -432,6 +481,7 @@ fn scan_locked_receiver_log(
     let mut index = ReceiverLogIndex::default();
     let mut matched = None;
     let mut legacy_matched = false;
+    let mut entries = Vec::new();
     for line in body.split('\n') {
         index.line_count += 1;
         if index.line_count > MAX_RECEIVER_RECORDS {
@@ -449,7 +499,39 @@ fn scan_locked_receiver_log(
                 serde_json::from_value(value).map_err(|_| "receiver_log_corrupt")?;
             let action_sha256 = record.validate()?;
             index.insert_current(&record)?;
-            if target_op_key == Some(record.operation_key.as_str()) {
+            let is_match = target_op_key == Some(record.operation_key.as_str());
+            if collect_entries {
+                entries.push(ReceiverSnapshotEntry::Current(Box::new(
+                    CurrentReceiverSnapshot {
+                        evidence: ReceiptEvidence {
+                            operation_key: record.operation_key.clone(),
+                            recipient: record.recipient.clone(),
+                            grant_id: record.grant_id.clone(),
+                            grant_version: record.grant_version,
+                            binding_id: record.binding_id.clone(),
+                            binding_version: record.binding_version,
+                            policy_generation: record.policy_generation,
+                            usd_micros: record.usd_micros,
+                            tokens: record.tokens,
+                            steps: u64::from(record.steps),
+                            confirmation_id: record.confirmation_id.clone(),
+                        },
+                        owner_id: record.owner_id.clone(),
+                        profile_id: record.profile_id.clone(),
+                        rpc_method: record.rpc_method.clone(),
+                        event_id: record.event_id.clone(),
+                        attempt_id: record.attempt_id.clone(),
+                        attempt_no: record.attempt_no,
+                        executor_id: record.executor_id.clone(),
+                        fencing_epoch: record.fencing_epoch,
+                        reservation_id: record.reservation_id.clone(),
+                        action_sha256,
+                        effect_key: record.effect_key.clone(),
+                        billing_key: record.billing_key.clone(),
+                    },
+                )));
+            }
+            if is_match {
                 matched = Some((record, action_sha256));
             }
         } else {
@@ -460,12 +542,28 @@ fn scan_locked_receiver_log(
             if target_op_key == Some(legacy.operation_key.as_str()) {
                 legacy_matched = true;
             }
+            if collect_entries {
+                entries.push(ReceiverSnapshotEntry::Legacy(ReceiptEvidence {
+                    operation_key: legacy.operation_key,
+                    recipient: format!("{}{}", legacy.origin, legacy.path),
+                    grant_id: legacy.grant_id,
+                    grant_version: legacy.grant_version,
+                    binding_id: legacy.binding_id,
+                    binding_version: legacy.binding_version,
+                    policy_generation: legacy.policy_generation,
+                    usd_micros: legacy.usd_micros,
+                    tokens: legacy.tokens,
+                    steps: u64::from(legacy.steps),
+                    confirmation_id: legacy.confirmation_id,
+                }));
+            }
         }
     }
     Ok(ScannedReceiverLog {
         index,
         matched,
         legacy_matched,
+        entries,
     })
 }
 
@@ -708,6 +806,19 @@ impl LocalFileReceiver {
         let mut locked = open_locked_receiver_file(&self.path, false)?;
         let scanned = scan_locked_receiver_log(&mut locked, Some(claim.operation_key))?;
         verify_scanned_receipt(scanned, claim)
+    }
+
+    /// Reads and validates the entire controlled receiver log outside any SQLCipher transaction
+    /// for startup snapshot reconciliation. A missing file (`NotFound`) is a valid pre-delivery
+    /// state; all lock, metadata, limit, parse, and uniqueness errors fail closed.
+    pub(super) fn load_snapshot(&self) -> Result<ReceiverSnapshot, &'static str> {
+        let mut locked = match open_locked_receiver_file(&self.path, false) {
+            Ok(locked) => locked,
+            Err("receiver_receipt_missing") => return Ok(ReceiverSnapshot::Absent),
+            Err(tag) => return Err(tag),
+        };
+        let scanned = scan_locked_receiver_log_inner(&mut locked, None, true)?;
+        Ok(ReceiverSnapshot::Loaded(scanned.entries))
     }
 }
 

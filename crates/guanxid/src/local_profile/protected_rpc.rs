@@ -74,6 +74,7 @@ use super::imp::{
     POLICY_KEY_ID, PROFILE_ID_PREFIX,
 };
 mod receiver;
+mod snapshot_reconcile;
 
 pub(super) use self::receiver::VerifiedReceiverReceipt;
 use self::receiver::{
@@ -276,6 +277,7 @@ pub(super) struct ProtectedReadyInfo {
     pub(super) dispatch_generation: u64,
     pub(super) recovered_events: u32,
     pub(super) reconcile_only: bool,
+    pub(super) admission_block_reason: Option<&'static str>,
 }
 
 pub(super) fn parse_bootstrap_v3_tail(
@@ -405,6 +407,7 @@ pub(super) struct ProtectedSession {
     policy_store: Arc<PolicyStore>,
     policy_binding: Option<PolicyBinding>,
     reconcile_only: bool,
+    admission_block_reason: Option<&'static str>,
     fixture_t0_ms: u64,
     restore_generation_epoch: u64,
     anchor_binding_version: u64,
@@ -1666,6 +1669,7 @@ impl ProtectedSession {
             dispatch_generation,
             recovered_events,
             reconcile_only: true,
+            admission_block_reason: None,
         };
         Ok((
             Self {
@@ -1677,6 +1681,7 @@ impl ProtectedSession {
                 policy_store,
                 policy_binding: None,
                 reconcile_only: true,
+                admission_block_reason: None,
                 fixture_t0_ms: meta.fixture_t0_ms,
                 restore_generation_epoch: restore_epoch,
                 anchor_binding_version: options.anchor_binding_version,
@@ -1962,6 +1967,7 @@ impl ProtectedSession {
                     dispatch_generation,
                     recovered_events,
                     reconcile_only: false,
+                    admission_block_reason: None,
                 };
                 Ok((
                     Self {
@@ -1973,6 +1979,7 @@ impl ProtectedSession {
                         policy_store,
                         policy_binding: Some(policy_binding),
                         reconcile_only: false,
+                        admission_block_reason: None,
                         fixture_t0_ms,
                         restore_generation_epoch: restore_epoch,
                         anchor_binding_version,
@@ -2259,6 +2266,7 @@ impl ProtectedSession {
                         dispatch_generation,
                         recovered_events: 0,
                         reconcile_only: false,
+                        admission_block_reason: None,
                     };
                     return Ok((
                         Self {
@@ -2270,6 +2278,7 @@ impl ProtectedSession {
                             policy_store,
                             policy_binding: Some(policy_binding),
                             reconcile_only: false,
+                            admission_block_reason: None,
                             fixture_t0_ms: meta.fixture_t0_ms,
                             restore_generation_epoch: restore_epoch,
                             anchor_binding_version,
@@ -2283,6 +2292,27 @@ impl ProtectedSession {
                         ready_info,
                     ));
                 }
+                // Reconcile the independent receiver log against sender SQLCipher state before
+                // accepting new admissions. External file I/O runs strictly outside any DB tx;
+                // mismatches/read errors block new admissions without guessing spend or breaking
+                // late-ACK reconciliation and revocation paths.
+                let rx_snapshot = receiver.load_snapshot();
+                let admission_block_reason = match rx_snapshot {
+                    Ok(snapshot) => match storage.with_transaction(|tx| {
+                        snapshot_reconcile::verify_receiver_snapshot_tx(
+                            tx, owner_id, profile_id, &snapshot,
+                        )
+                    }) {
+                        Ok(reason) => reason,
+                        Err(err) => {
+                            let _ = storage.close();
+                            return Err(fail(format!(
+                                "failed to reconcile receiver snapshot: {err}"
+                            )));
+                        }
+                    },
+                    Err(reason) => Some(reason),
+                };
                 if newly_revoked {
                     if let Err(err) = policy_store.revoke(RevocationTarget::Action(
                         PROTECTED_REVOKED_ACTION.to_owned(),
@@ -2293,12 +2323,13 @@ impl ProtectedSession {
                         )));
                     }
                 }
-                let service = ProtectedDispatchService::new(
+                let service = ProtectedDispatchService::new_with_admission_block(
                     storage,
                     Arc::clone(&policy_store),
                     Arc::new(InMemoryAuditSink::default()),
                     hmac_resolver,
                     Arc::new(SystemPolicyClock),
+                    admission_block_reason,
                 )
                 .map_err(|err| {
                     fail(format!("failed to start protected dispatch service: {err}"))
@@ -2339,6 +2370,7 @@ impl ProtectedSession {
                     dispatch_generation,
                     recovered_events,
                     reconcile_only: false,
+                    admission_block_reason,
                 };
                 Ok((
                     Self {
@@ -2350,6 +2382,7 @@ impl ProtectedSession {
                         policy_store,
                         policy_binding: Some(policy_binding),
                         reconcile_only: false,
+                        admission_block_reason,
                         fixture_t0_ms: meta.fixture_t0_ms,
                         restore_generation_epoch: restore_epoch,
                         anchor_binding_version,
@@ -2893,6 +2926,15 @@ fn handle_submit(
                 None,
             ))
         }
+        SubmitOutcomeKind::AdmissionBlocked(reason) => {
+            log_protected_event(reason, false);
+            Some(encode_error_frame(
+                resp_id,
+                RpcErrorCode::FENCING_CONFLICT,
+                "operation requires reconciliation".to_owned(),
+                None,
+            ))
+        }
         SubmitOutcomeKind::UncertainAfterSend(reason) => {
             log_protected_event(reason, true);
             Some(encode_error_frame(
@@ -3150,6 +3192,17 @@ fn handle_task_method(
             msg.to_owned(),
             None,
         ));
+    }
+    if matches!(method, ATOMIC_METHOD_CREATE | ATOMIC_METHOD_APPEND_JOURNAL) {
+        if let Some(reason) = session.admission_block_reason {
+            log_protected_method_event(method, reason, false);
+            return Some(encode_error_frame(
+                resp_id,
+                RpcErrorCode::FENCING_CONFLICT,
+                "operation requires reconciliation".to_owned(),
+                None,
+            ));
+        }
     }
     let Ok(ctx) = TrustedContext::new(channel.owner.user_id.clone(), channel.profile_id.clone(), 1)
     else {

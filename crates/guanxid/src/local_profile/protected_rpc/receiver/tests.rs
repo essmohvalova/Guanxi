@@ -528,3 +528,70 @@ fn append_receiver_record_uses_nonblock_and_propagates_dir_fsync_error() {
     // 6. Valid append into existing dir succeeds.
     assert!(append_record(&dir, &dir.0, &rec).is_ok());
 }
+
+#[test]
+fn load_snapshot_covers_absent_empty_mixed_and_read_errors() {
+    let dir = TempDir::new("snap-load");
+    let rx = dir.receiver();
+
+    // 1. Missing receiver.jsonl is a valid pre-delivery state.
+    assert!(matches!(rx.load_snapshot(), Ok(ReceiverSnapshot::Absent)));
+
+    // 2. Empty file loads zero entries.
+    dir.write_lines(&[]);
+    assert!(matches!(
+        rx.load_snapshot(),
+        Ok(ReceiverSnapshot::Loaded(entries)) if entries.is_empty()
+    ));
+
+    // 3. Valid mixed legacy + current entries are returned intact.
+    let legacy = legacy_json("opk-legacy-01", "0123456789abcdef", 0);
+    let current = current_json("opk-current-02", "fedcba9876543210", "02");
+    dir.write_lines(&[legacy, current]);
+    let loaded = rx.load_snapshot().expect("load mixed snapshot");
+    match loaded {
+        ReceiverSnapshot::Loaded(entries) => {
+            assert_eq!(entries.len(), 2);
+            assert!(matches!(
+                &entries[0],
+                ReceiverSnapshotEntry::Legacy(leg)
+                    if leg.operation_key == "opk-legacy-01"
+                        && leg.confirmation_id == "local-rx-0123456789abcdef"
+                        && leg.usd_micros == 10_000
+                        && leg.tokens == 1_000
+                        && leg.steps == 1
+            ));
+            assert!(matches!(
+                &entries[1],
+                ReceiverSnapshotEntry::Current(cur)
+                    if cur.evidence.operation_key == "opk-current-02"
+                        && cur.event_id == "evt-02"
+                        && cur.attempt_id == "att-02"
+                        && cur.evidence.confirmation_id == "local-rx-fedcba9876543210"
+                        && cur.evidence.usd_micros == 10_000
+            ));
+        }
+        ReceiverSnapshot::Absent => panic!("expected Loaded"),
+    }
+
+    // 4. Corrupt line fails closed.
+    dir.write_lines(&[r#"{"bad":true}"#.to_owned()]);
+    assert_eq!(rx.load_snapshot().err(), Some("receiver_log_corrupt"));
+
+    // 5. Duplicate operation_key across legacy + current fails closed.
+    dir.write_lines(&[
+        legacy_json("opk-dup-01", "1111111111111111", 0),
+        current_json("opk-dup-01", "2222222222222222", "01"),
+    ]);
+    assert_eq!(rx.load_snapshot().err(), Some("receiver_log_ambiguous"));
+
+    // 6. Busy lock fails closed without blocking.
+    dir.write_lines(&[current_json("opk-busy-01", "3333333333333333", "01")]);
+    let lock_holder = std::fs::OpenOptions::new()
+        .read(true)
+        .open(dir.rx_path())
+        .expect("open lock holder");
+    lock_holder.try_lock().expect("acquire exclusive lock");
+    assert_eq!(rx.load_snapshot().err(), Some("receiver_log_busy"));
+    drop(lock_holder);
+}
