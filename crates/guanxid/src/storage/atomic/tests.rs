@@ -35,14 +35,16 @@ use crate::rpc::{
 use crate::storage::{
     AdmissionGate, CoalescePolicy, OpenMode, OperationKey, ProfileId, ProfileResolver,
     ProfileStorage, QueueError, ResolvedProfile, SourceId, SqlValue, StorageConfig, StorageError,
-    StorageKey, UncertaintyReason, WorkClass, WorkSpec, WriterConfig, ENTRY_OVERHEAD_BYTES,
+    StorageKey, UncertaintyReason, WorkClass, WorkSpec, WriterConfig,
+    DEFAULT_PER_SOURCE_NORMAL_MAX_BYTES, ENTRY_OVERHEAD_BYTES,
 };
 
 use super::{
-    migrate, prepare_append_journal_frame, prepare_get_receipt_frame, seed_task_state,
-    set_authority, set_budget_remaining, snapshot_profile, AtomicError, AtomicFaultHook,
-    AtomicLimits, AtomicOutcome, AtomicProfile, AtomicSnapshot, FaultPoint, PreparedAppendJournal,
-    TaskSeed, TrustedContext, ATOMIC_METHOD_APPEND_JOURNAL, ATOMIC_SCHEMA_VERSION,
+    migrate, prepare_append_journal_frame, prepare_create_task_frame, prepare_get_receipt_frame,
+    seed_task_state, set_authority, set_budget_remaining, snapshot_profile, AtomicError,
+    AtomicFaultHook, AtomicLimits, AtomicOutcome, AtomicProfile, AtomicSnapshot, FaultPoint,
+    PreparedAppendJournal, TaskSeed, TrustedContext, ATOMIC_METHOD_APPEND_JOURNAL,
+    ATOMIC_METHOD_CREATE, ATOMIC_SCHEMA_VERSION,
 };
 
 const KEY_BYTE: u8 = 0x52;
@@ -2493,6 +2495,283 @@ fn prepare_frame_negative_checks_and_spoofed_identity_ignored() {
     }
 }
 
+#[test]
+fn append_journal_rejects_malformed_shape_without_effects() {
+    let (_tmp, db, pid) = create_seeded_db("append-bad-shape", AtomicLimits::default(), true);
+    let profile = start_profile(&db, &pid);
+    let ctx = trusted_ctx(&pid);
+    let baseline = profile.snapshot().expect("baseline snapshot");
+
+    let bad_cases = [
+        (
+            "opk-bad-role-obj-000000001",
+            json!({ "executor": null }),
+            Value::Null,
+        ),
+        (
+            "opk-bad-role-arr-000000001",
+            json!(["executor"]),
+            Value::Null,
+        ),
+        ("opk-bad-role-num-000000001", json!(1), Value::Null),
+        (
+            "opk-bad-verdict-enum-00001",
+            json!("executor"),
+            json!({ "outcome": { "pass": null }, "reason": "ok" }),
+        ),
+        (
+            "opk-bad-verdict-arr-000001",
+            json!("executor"),
+            json!(["pass"]),
+        ),
+    ];
+    for (op_key, actor_role, verdict) in bad_cases {
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": ATOMIC_METHOD_APPEND_JOURNAL,
+            "params": {
+                "entry_id": "j-bad-shape",
+                "task_id": TASK_ID,
+                "step_index": 1,
+                "fencing_epoch": 1,
+                "actor_role": actor_role,
+                "summary": SUMMARY,
+                "verdict": verdict,
+                "timestamp_ms": 1_734_437_215_000_u64,
+                "expected_task_version": 1,
+            },
+            "operation_key": op_key,
+            "params_schema_version": 1,
+        })
+        .to_string();
+        let err = prepare_append_journal_frame(frame.as_bytes(), ctx.clone())
+            .expect_err("malformed TaskJournalEntry shape must be rejected");
+        assert_eq!(
+            err,
+            AtomicError::InvalidParams("invalid TaskJournalEntry shape")
+        );
+    }
+
+    assert_eq!(
+        profile.snapshot().expect("snapshot after bad shapes"),
+        baseline
+    );
+    profile.shutdown_drain().expect("shutdown");
+}
+
+#[test]
+fn cleanup_preserves_other_domain_topics_and_canonical_payload() {
+    let (_tmp, db, pid) = create_seeded_db("cleanup-domains", AtomicLimits::default(), true);
+    let trust_method = "vault.grant_domain_binding";
+    let trust_op = "opk-domain-trust-grant-001";
+    let trust_canonical = b"trust-canonical-v1".to_vec();
+    let dispatch_method = "vault.use_domain_binding";
+    let dispatch_op = "opk-domain-dispatch-use-01";
+    let dispatch_canonical = b"dispatch-canonical-v1".to_vec();
+
+    let profile = start_profile(&db, &pid);
+    let first = append_frame(json!(1), OP_KEY, &entry_file(TASK_ID, "j-1", 1), Some(1));
+    let second = append_frame(
+        json!(2),
+        "opk-own-unacked-event-0001",
+        &entry_file(TASK_ID, "j-2", 2),
+        Some(2),
+    );
+    committed_ack(submit_frame(&profile, &pid, &first));
+    committed_ack(submit_frame(&profile, &pid, &second));
+    match profile.acknowledge_outbox(trusted_ctx(&pid), "evt:1".to_owned()) {
+        AtomicOutcome::Committed { .. } => {}
+        other => panic!("own ack failed: {other:?}"),
+    }
+    profile
+        .shutdown_drain()
+        .expect("shutdown before seeding domain rows");
+
+    let own_canonical_before = {
+        let mut storage = open_storage(&db, &pid, OpenMode::OpenExisting);
+        let own_blob = storage
+            .with_transaction(|tx| {
+                let owner = SqlValue::Text(OWNER.to_owned());
+                let profile_val = SqlValue::Text(pid.as_str().to_owned());
+                for (seq, event_id, topic, method, op_key, canonical) in [
+                    (
+                        200_i64,
+                        "evt:trust-1",
+                        "domain_trust.binding_changed",
+                        trust_method,
+                        trust_op,
+                        trust_canonical.as_slice(),
+                    ),
+                    (
+                        201_i64,
+                        "evt:dispatch-1",
+                        "domain_trust.dispatch_requested",
+                        dispatch_method,
+                        dispatch_op,
+                        dispatch_canonical.as_slice(),
+                    ),
+                ] {
+                    tx.execute(
+                        "INSERT INTO atomic_outbox (
+                            event_seq, event_id, owner_id, profile_id, topic,
+                            payload_json, payload_bytes, delivery_state
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, '{}', 2, 'acked');",
+                        &[
+                            SqlValue::Integer(seq),
+                            SqlValue::Text(event_id.to_owned()),
+                            owner.clone(),
+                            profile_val.clone(),
+                            SqlValue::Text(topic.to_owned()),
+                        ],
+                    )?;
+                    let canonical_len =
+                        i64::try_from(canonical.len()).expect("canonical len fits i64");
+                    tx.execute(
+                        "INSERT INTO atomic_receipts (
+                            owner_id, profile_id, method, operation_key,
+                            params_schema_version, canonical_payload, canonical_payload_len,
+                            result_json, receipt_state, delivery_state, outbox_event_id
+                         ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, '{}', 'committed', 'acked', ?7);",
+                        &[
+                            owner.clone(),
+                            profile_val.clone(),
+                            SqlValue::Text(method.to_owned()),
+                            SqlValue::Text(op_key.to_owned()),
+                            SqlValue::Blob(canonical.to_vec()),
+                            SqlValue::Integer(canonical_len),
+                            SqlValue::Text(event_id.to_owned()),
+                        ],
+                    )?;
+                }
+                tx.execute(
+                    "UPDATE _guanxi_atomic_meta SET used_bytes = used_bytes + 4
+                     WHERE singleton_id = 1;",
+                    &[],
+                )?;
+                let row = tx.query_row(
+                    "SELECT canonical_payload FROM atomic_receipts
+                     WHERE owner_id = ?1 AND profile_id = ?2 AND method = ?3
+                       AND operation_key = ?4;",
+                    &[
+                        owner,
+                        profile_val,
+                        SqlValue::Text(ATOMIC_METHOD_APPEND_JOURNAL.to_owned()),
+                        SqlValue::Text(OP_KEY.to_owned()),
+                    ],
+                )?;
+                match row.get(0) {
+                    Some(SqlValue::Blob(bytes)) => Ok(bytes.clone()),
+                    _ => Err(StorageError::TransactionFailed(
+                        "missing canonical_payload blob".to_owned(),
+                    )),
+                }
+            })
+            .expect("seed domain outbox rows");
+        storage.close().expect("close after domain seed");
+        own_blob
+    };
+
+    let profile = start_profile(&db, &pid);
+    let snap_before = profile.snapshot().expect("snapshot before cleanup");
+    let evt1_bytes = snap_before
+        .outbox
+        .iter()
+        .find(|row| row.event_id == "evt:1")
+        .expect("evt:1 present before cleanup")
+        .payload_bytes;
+    match profile.cleanup_confirmed_outbox(trusted_ctx(&pid), 10) {
+        AtomicOutcome::Committed { value, .. } => assert_eq!(value, 1),
+        other => panic!("expected cleanup of only evt:1, got {other:?}"),
+    }
+    match profile.cleanup_confirmed_outbox(trusted_ctx(&pid), 10) {
+        AtomicOutcome::Committed { value, .. } => assert_eq!(value, 0),
+        other => panic!("second cleanup must not delete domain rows: {other:?}"),
+    }
+    let snap_after = profile.snapshot().expect("snapshot after cleanup");
+    assert_eq!(snap_after.used_bytes, snap_before.used_bytes - evt1_bytes);
+    assert!(!snap_after.outbox.iter().any(|row| row.event_id == "evt:1"));
+    assert!(snap_after.outbox.iter().any(|row| row.event_id == "evt:2"
+        && row.topic == "task.journal.appended"
+        && row.delivery_state == DeliveryState::NotSent));
+    assert!(snap_after
+        .outbox
+        .iter()
+        .any(|row| row.event_id == "evt:trust-1"
+            && row.topic == "domain_trust.binding_changed"
+            && row.delivery_state == DeliveryState::Acked));
+    assert!(snap_after
+        .outbox
+        .iter()
+        .any(|row| row.event_id == "evt:dispatch-1"
+            && row.topic == "domain_trust.dispatch_requested"
+            && row.delivery_state == DeliveryState::Acked));
+
+    // Replay conflict detection and idempotent replay remain intact after cleanup.
+    let mut changed_entry = entry_file(TASK_ID, "j-1", 1);
+    changed_entry.summary = "mutated after cleanup".to_owned();
+    let conflict_frame = append_frame(json!(3), OP_KEY, &changed_entry, Some(1));
+    assert_eq!(
+        refused_error(submit_frame(&profile, &pid, &conflict_frame)),
+        AtomicError::IdempotencyConflict
+    );
+    let replay_frame = append_frame(json!(4), OP_KEY, &entry_file(TASK_ID, "j-1", 1), Some(1));
+    let (_ack, replayed) = committed_ack(submit_frame(&profile, &pid, &replay_frame));
+    assert!(replayed);
+    assert_eq!(
+        profile.snapshot().expect("snapshot after replay"),
+        snap_after
+    );
+    profile.shutdown_drain().expect("shutdown after cleanup");
+
+    let mut storage = open_storage(&db, &pid, OpenMode::OpenExisting);
+    storage
+        .with_transaction(|tx| {
+            let owner = SqlValue::Text(OWNER.to_owned());
+            let profile_val = SqlValue::Text(pid.as_str().to_owned());
+            for (method, op_key, expected) in [
+                (
+                    ATOMIC_METHOD_APPEND_JOURNAL,
+                    OP_KEY,
+                    own_canonical_before.as_slice(),
+                ),
+                (trust_method, trust_op, trust_canonical.as_slice()),
+                (dispatch_method, dispatch_op, dispatch_canonical.as_slice()),
+            ] {
+                let row = tx.query_row(
+                    "SELECT canonical_payload FROM atomic_receipts
+                     WHERE owner_id = ?1 AND profile_id = ?2 AND method = ?3
+                       AND operation_key = ?4;",
+                    &[
+                        owner.clone(),
+                        profile_val.clone(),
+                        SqlValue::Text(method.to_owned()),
+                        SqlValue::Text(op_key.to_owned()),
+                    ],
+                )?;
+                match row.get(0) {
+                    Some(SqlValue::Blob(bytes)) => assert_eq!(bytes.as_slice(), expected),
+                    _ => panic!("missing canonical_payload for {method}"),
+                }
+            }
+            let own_row = tx.query_row(
+                "SELECT result_json FROM atomic_receipts
+                 WHERE owner_id = ?1 AND profile_id = ?2 AND method = ?3
+                   AND operation_key = ?4;",
+                &[
+                    owner,
+                    profile_val,
+                    SqlValue::Text(ATOMIC_METHOD_APPEND_JOURNAL.to_owned()),
+                    SqlValue::Text(OP_KEY.to_owned()),
+                ],
+            )?;
+            assert!(!own_row.get_text(0)?.contains(SUMMARY));
+            Ok(())
+        })
+        .expect("verify canonical payloads preserved");
+    storage.close().expect("close final");
+}
+
 const MAX_SAFE_PLUS_ONE: u64 = 9_007_199_254_740_992;
 
 struct StagedAppend {
@@ -2790,4 +3069,133 @@ fn closed_admission_blocks_mutation_but_settlement_ack_persists() {
         Some(DeliveryState::Acked)
     );
     storage.close().expect("close reopened");
+}
+
+#[test]
+fn create_task_accounts_all_spec_buffers_and_enforces_exact_byte_cap() {
+    let (_tmp, db, pid) = create_seeded_db("create-size-cap", AtomicLimits::default(), false);
+    {
+        let mut storage = open_storage(&db, &pid, OpenMode::OpenExisting);
+        set_authority(&mut storage, OWNER, &pid, ATOMIC_METHOD_CREATE, 1, false)
+            .expect("seed create authority");
+        storage.close().expect("close seeded");
+    }
+    let ctx = trusted_ctx(&pid);
+    let created_at_ms = 1_734_437_215_000_u64;
+    let make_create =
+        |task_id: &str, op_key: &str, goal: &str, criteria: &[&str], cons: &[&str]| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": ATOMIC_METHOD_CREATE,
+                "params": {
+                    "task_id": task_id,
+                    "parent_task_id": "parent-task-01",
+                    "goal": goal,
+                    "acceptance_criteria": criteria,
+                    "constraints": cons,
+                    "budget": {
+                        "max_usd_micros": 1000,
+                        "max_tokens": 100,
+                        "max_wall_time_ms": 5000,
+                        "max_steps": 5
+                    },
+                    "locality": "local_bound",
+                    "lease_scope": "LocalSingleNode"
+                },
+                "operation_key": op_key,
+                "params_schema_version": 1,
+            })
+            .to_string()
+        };
+
+    // Every variable stored buffer in TaskSpec is counted alongside canonical_payload.
+    let small_op = "opk-create-size-base-0001";
+    let base_frame = make_create("task-sz-base", small_op, "g", &["ac-1"], &["co-1"]);
+    let base_prepared =
+        prepare_create_task_frame(base_frame.as_bytes(), ctx.clone(), created_at_ms)
+            .expect("prepare base create");
+    let expected_base = base_prepared.canonical_payload.len()
+        + "task-sz-base".len()
+        + "parent-task-01".len()
+        + "g".len()
+        + "ac-1".len()
+        + "co-1".len()
+        + (base_prepared.spec.acceptance_criteria.capacity()
+            + base_prepared.spec.constraints.capacity())
+            * size_of::<String>()
+        + small_op.len()
+        + ctx.owner_id().len()
+        + ctx.profile_id().as_str().len();
+    assert_eq!(base_prepared.declared_payload_bytes(), expected_base);
+
+    // Growing goal by 64 bytes grows declared_payload_bytes by 128 (canonical + spec.goal).
+    let grown_frame = make_create(
+        "task-sz-base",
+        small_op,
+        &"g".repeat(65),
+        &["ac-1"],
+        &["co-1"],
+    );
+    let grown_prepared =
+        prepare_create_task_frame(grown_frame.as_bytes(), ctx.clone(), created_at_ms)
+            .expect("prepare grown create");
+    assert_eq!(grown_prepared.declared_payload_bytes(), expected_base + 128);
+
+    // Exact per-source byte cap commits; cap + 1 rejects pre-admission with zero DB writes.
+    let limit = DEFAULT_PER_SOURCE_NORMAL_MAX_BYTES - ENTRY_OVERHEAD_BYTES;
+    let delta_goal = (limit - base_prepared.declared_payload_bytes()) / 2;
+    let rem = (limit - base_prepared.declared_payload_bytes()) % 2;
+    let ok_op = format!("{small_op}{}", "x".repeat(rem));
+    let ok_goal = "g".repeat(1 + delta_goal);
+    let ok_frame = make_create("task-sz-base", &ok_op, &ok_goal, &["ac-1"], &["co-1"]);
+    let ok_prepared = prepare_create_task_frame(ok_frame.as_bytes(), ctx.clone(), created_at_ms)
+        .expect("prepare exact-limit create");
+    assert_eq!(ok_prepared.declared_payload_bytes(), limit);
+
+    // Wire bytes alone fit; the retained arrays exceed the source budget.
+    let slots = vec![""; 12_000];
+    let sparse = make_create("task-many", "opk-create-sparse-0001", "g", &slots, &slots);
+    assert!(sparse.len() < limit);
+    let many = prepare_create_task_frame(sparse.as_bytes(), ctx.clone(), created_at_ms).unwrap();
+    assert!(many.declared_payload_bytes() > limit);
+
+    let over_op = format!("{ok_op}z");
+    let over_frame = make_create("task-sz-base", &over_op, &ok_goal, &["ac-1"], &["co-1"]);
+    let over_prepared = prepare_create_task_frame(over_frame.as_bytes(), ctx, created_at_ms)
+        .expect("prepare limit+1 create");
+    assert_eq!(over_prepared.declared_payload_bytes(), limit + 1);
+
+    let profile = start_profile(&db, &pid);
+    let ok_spec = work_spec(&pid, ok_prepared.operation_key());
+    assert!(matches!(
+        profile.submit_create_task(ok_spec, ok_prepared, budget(1)),
+        AtomicOutcome::Committed { .. }
+    ));
+    let after_ok = profile
+        .snapshot()
+        .expect("snapshot after exact-limit create");
+
+    let over_spec = work_spec(&pid, over_prepared.operation_key());
+    match profile.submit_create_task(over_spec, over_prepared, budget(1)) {
+        AtomicOutcome::Refused {
+            error: AtomicError::Queue(QueueError::SourceLimitExceeded),
+            ..
+        } => {}
+        other => panic!("expected SourceLimitExceeded at limit+1, got {other:?}"),
+    }
+    let many_spec = work_spec(&pid, many.operation_key());
+    assert!(matches!(
+        profile.submit_create_task(many_spec, many, budget(1)),
+        AtomicOutcome::Refused {
+            error: AtomicError::Queue(QueueError::SourceLimitExceeded),
+            ..
+        }
+    ));
+    let after_over = profile.snapshot().expect("snapshot after limit+1 refusal");
+    assert_eq!(after_over, after_ok);
+    assert_eq!(after_over.tasks.len(), 2);
+    assert_eq!(after_over.receipts.len(), 1);
+    assert_eq!(after_over.outbox.len(), 0);
+    profile.shutdown_drain().expect("shutdown size cap profile");
 }
