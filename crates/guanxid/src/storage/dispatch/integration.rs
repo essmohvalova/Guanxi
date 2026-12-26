@@ -55,8 +55,8 @@ use crate::storage::restore::{
 };
 use crate::storage::trust::{
     self, DestinationTrustAccessRequest, DestinationTrustHmacKey, DestinationTrustHmacKeyResolver,
-    DomainTrustCommandAction, DomainTrustCommandOutcome, TrustAccessContext, TrustCommandEnvelope,
-    TrustFreshness, TRUST_METHOD_USE,
+    DomainTrustCommandAction, DomainTrustCommandOutcome, PendingRecoveryConsent,
+    TrustAccessContext, TrustCommandEnvelope, TrustFreshness, TRUST_METHOD_USE,
 };
 use crate::storage::{
     AdmissionGate, CoalescePolicy, OperationKey, OrderingKey, ProfileId, ProfileStorage,
@@ -649,6 +649,7 @@ pub(crate) struct RealDispatchGuard<'a> {
     cancel_proof: Option<StagedCancelProof>,
     pending_marker: Option<PendingMarker>,
     pending_coverage: Option<PendingCoverage>,
+    pending_recovery_consent: Option<PendingRecoveryConsent>,
     committed_admission: Option<CommittedAdmission>,
     budget_disputed: bool,
 }
@@ -673,6 +674,7 @@ impl<'a> RealDispatchGuard<'a> {
             cancel_proof: None,
             pending_marker: None,
             pending_coverage: None,
+            pending_recovery_consent: None,
             committed_admission: None,
             budget_disputed: false,
         }
@@ -697,6 +699,7 @@ impl<'a> RealDispatchGuard<'a> {
             cancel_proof: None,
             pending_marker: None,
             pending_coverage: None,
+            pending_recovery_consent: None,
             committed_admission: None,
             budget_disputed: false,
         }
@@ -721,6 +724,7 @@ impl<'a> RealDispatchGuard<'a> {
             cancel_proof,
             pending_marker: None,
             pending_coverage: None,
+            pending_recovery_consent: None,
             committed_admission: None,
             budget_disputed: false,
         }
@@ -728,6 +732,10 @@ impl<'a> RealDispatchGuard<'a> {
 
     fn take_committed_admission(&mut self) -> Option<CommittedAdmission> {
         self.committed_admission.take()
+    }
+
+    fn take_pending_recovery_consent(&mut self) -> Option<PendingRecoveryConsent> {
+        self.pending_recovery_consent.take()
     }
 
     fn is_budget_disputed(&self) -> bool {
@@ -968,14 +976,14 @@ impl<'a> RealDispatchGuard<'a> {
             active_policy_sha256: req.expected_policy.bundle_sha256.clone(),
             now_ms,
         };
-        let binding_rec = match trust::verify_domain_binding_record(
+        let (binding_rec, pending_consent) = match trust::verify_domain_binding_record_deferred(
             tx,
             &trust_access,
             input.hmac_key,
             &trust_req,
             input.freshness,
         ) {
-            Ok(rec) => rec,
+            Ok(pair) => pair,
             Err(err) => {
                 return match classify_retry_deny_error(&err) {
                     Some(tag) => Ok(Verification::Denied(tag)),
@@ -1218,6 +1226,7 @@ impl<'a> RealDispatchGuard<'a> {
             is_outbox_retry: true,
             chain_sha256: admitted.chain_sha256(),
         };
+        self.pending_recovery_consent = pending_consent;
         self.committed_admission = Some(CommittedAdmission::new_verified(
             action,
             deadlines,
@@ -1238,6 +1247,7 @@ impl DispatchGuard for RealDispatchGuard<'_> {
     ) -> Result<Verification, StorageError> {
         self.pending_marker = None;
         self.pending_coverage = None;
+        self.pending_recovery_consent = None;
         self.committed_admission = None;
         let pre_now = self.clock.now_ms();
         if pre_now < facts.now_ms {
@@ -1838,6 +1848,9 @@ impl ProfileTxHandler for RealDispatchHandler {
                 }
                 let committed = match &decision {
                     AttemptDecision::Marked(attempt) => {
+                        if let Some(pending) = guard.inner_mut().take_pending_recovery_consent() {
+                            trust::consume_pending_recovery_consent(tx, pending)?;
+                        }
                         let admitted = guard
                             .inner_mut()
                             .take_committed_admission()

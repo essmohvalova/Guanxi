@@ -1638,14 +1638,56 @@ fn get_verified_binding(
         .ok_or_else(|| trust_err("domain trust binding not found"))
 }
 
-fn authorize_binding_record(
+/// Fresh L4 re-confirmation pair checked against `domain_trust_consumed_consents` and deferred
+/// until the enclosing transaction confirms an admission (`AttemptDecision::Marked`).
+///
+/// Non-cloneable and redacted in `Debug` so identifiers never leak or get consumed twice.
+pub(crate) struct PendingRecoveryConsent {
+    owner_id: String,
+    profile_id: String,
+    binding_id: String,
+    binding_version: u64,
+    recovery_id: String,
+    approval_id: String,
+    consumed_at_ms: u64,
+}
+
+impl PendingRecoveryConsent {
+    fn as_entry(&self) -> recovery::RecoveryConsumption<'_> {
+        recovery::RecoveryConsumption {
+            owner_id: &self.owner_id,
+            profile_id: &self.profile_id,
+            binding_id: &self.binding_id,
+            binding_version: self.binding_version,
+            recovery_id: &self.recovery_id,
+            approval_id: &self.approval_id,
+            consumed_at_ms: self.consumed_at_ms,
+        }
+    }
+}
+
+impl fmt::Debug for PendingRecoveryConsent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingRecoveryConsent")
+            .field("owner_id", &REDACTED)
+            .field("profile_id", &REDACTED)
+            .field("binding_id", &REDACTED)
+            .field("binding_version", &self.binding_version)
+            .field("recovery_id", &REDACTED)
+            .field("approval_id", &REDACTED)
+            .field("consumed_at_ms", &self.consumed_at_ms)
+            .finish()
+    }
+}
+
+fn authorize_binding_record_deferred(
     tx: &mut StorageTx<'_>,
     owner: &OwnerContext,
     verified: &VerifiedOwner<'_>,
     key: &DestinationTrustHmacKey,
     request: &DestinationTrustAccessRequest,
     freshness: TrustFreshness,
-) -> Result<StoredDomainTrustBinding, StorageError> {
+) -> Result<(StoredDomainTrustBinding, Option<PendingRecoveryConsent>), StorageError> {
     if !is_clean_identifier(&request.binding_id, 256) {
         return Err(trust_err("invalid domain trust binding identifier"));
     }
@@ -1717,19 +1759,48 @@ fn authorize_binding_record(
         request.now_ms,
     )
     .map_err(deny_to_storage_error)?;
-    if let Some((recovery_id, approval_id)) = pending_consumption {
-        let entry = recovery::RecoveryConsumption {
-            owner_id: &record.owner_id,
-            profile_id: &record.profile_id,
-            binding_id: &record.binding.binding_id,
+    let pending = if let Some((recovery_id, approval_id)) = pending_consumption {
+        let pending = PendingRecoveryConsent {
+            owner_id: record.owner_id.clone(),
+            profile_id: record.profile_id.clone(),
+            binding_id: record.binding.binding_id.clone(),
             binding_version: record.version,
-            recovery_id: &recovery_id,
-            approval_id: &approval_id,
+            recovery_id,
+            approval_id,
             consumed_at_ms: request.now_ms,
         };
-        recovery::consume_recovery_consent(tx, &entry)?;
+        recovery::ensure_recovery_consent_consumable(tx, &pending.as_entry())?;
+        Some(pending)
+    } else {
+        None
+    };
+    Ok((record, pending))
+}
+
+fn authorize_binding_record(
+    tx: &mut StorageTx<'_>,
+    owner: &OwnerContext,
+    verified: &VerifiedOwner<'_>,
+    key: &DestinationTrustHmacKey,
+    request: &DestinationTrustAccessRequest,
+    freshness: TrustFreshness,
+) -> Result<StoredDomainTrustBinding, StorageError> {
+    let (record, pending) =
+        authorize_binding_record_deferred(tx, owner, verified, key, request, freshness)?;
+    if let Some(pending) = pending {
+        consume_pending_recovery_consent(tx, pending)?;
     }
     Ok(record)
+}
+
+/// Atomically records a previously verified [`PendingRecoveryConsent`] pair inside `tx`.
+///
+/// Re-checks uniqueness and historical `approval_id`s before inserting both rows.
+pub(crate) fn consume_pending_recovery_consent(
+    tx: &mut StorageTx<'_>,
+    pending: PendingRecoveryConsent,
+) -> Result<(), StorageError> {
+    recovery::consume_recovery_consent(tx, &pending.as_entry())
 }
 
 /// Creates `domain_trust_bindings`, `domain_trust_journal`, and `domain_trust_consumed_consents`
@@ -2063,6 +2134,34 @@ pub fn verify_domain_binding_record(
         owner_user_id: record.owner_id,
         profile_id: record.profile_id,
     })
+}
+
+/// Same checks as [`verify_domain_binding_record`], but defers inserting `NewConsent`
+/// identifiers until the caller commits an admission via [`consume_pending_recovery_consent`].
+///
+/// Used by `#107` retry admission so refusals that still commit `manual_reconcile` diagnostics
+/// never burn the recovery confirmation.
+pub(crate) fn verify_domain_binding_record_deferred(
+    tx: &mut StorageTx<'_>,
+    access: &TrustAccessContext<'_>,
+    key: &DestinationTrustHmacKey,
+    request: &DestinationTrustAccessRequest,
+    freshness: TrustFreshness,
+) -> Result<(DomainBindingRecord, Option<PendingRecoveryConsent>), StorageError> {
+    let verified = verify_trusted_identity(access.owner, access.ctx, access.profile_id)?;
+    let _meta = verify_command_access(tx, access.ctx, TRUST_METHOD_USE)?;
+    migrate_domain_trust_bindings(tx)?;
+    let (record, pending) =
+        authorize_binding_record_deferred(tx, access.owner, &verified, key, request, freshness)?;
+    Ok((
+        DomainBindingRecord {
+            binding: record.binding,
+            cumulative_spent: request.cumulative_spent,
+            owner_user_id: record.owner_id,
+            profile_id: record.profile_id,
+        },
+        pending,
+    ))
 }
 
 #[cfg(test)]

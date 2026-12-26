@@ -1516,7 +1516,6 @@ impl ProtectedHandler {
                 generation_epoch: input.expected_generation_epoch,
             }),
         )?;
-        ensure_distinct_op_key(tx, &input.ctx, TRUST_METHOD_USE, &op_key_str)?;
         let meta = {
             let cmd_req = CommandRequest {
                 ctx: &input.ctx,
@@ -1529,7 +1528,10 @@ impl ProtectedHandler {
                 CommandStart::Replay(stored) => {
                     return self.exec_replay(tx, &input, &stored.result_json, now_ms);
                 }
-                CommandStart::Fresh(meta) => meta,
+                CommandStart::Fresh(meta) => {
+                    ensure_distinct_op_key(tx, &input.ctx, TRUST_METHOD_USE, &op_key_str)?;
+                    meta
+                }
             }
         };
 

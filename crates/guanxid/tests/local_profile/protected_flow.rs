@@ -3456,3 +3456,263 @@ mod persistence_and_compat {
         );
     }
 }
+
+#[test]
+fn stage3_key_collision_under_stale_anchor_preserves_replay_after_recovery() {
+    let assert_conflict = |resp: &Value, id: u64| {
+        assert_error(resp, id, RpcErrorCode::IDEMPOTENCY_CONFLICT);
+        assert!(resp.get("result").is_none(), "result leaked: {resp}");
+        assert!(
+            resp["error"].get("data").is_none(),
+            "error data leaked: {resp}"
+        );
+    };
+
+    // Case A: submit(K) + stale-anchor task.create(K, new task_id), then normal restart.
+    let profile_a = TestProfile::new("s3col1");
+    let hmac_a = hmac_key_for(&profile_a, "hmac-s3col1");
+    let (mut a1, _ready) = spawn_v3_ready(&profile_a, &hmac_a, V3Opts::create_new(Some(SUBJECT)));
+    let a_submit = send_rpc_value(
+        &mut a1,
+        &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+    );
+    assert_eq!(a_submit["result"]["status"], "delivered");
+    let a_conf = a_submit["result"]["confirmation_id"]
+        .as_str()
+        .expect("confirmation_id")
+        .to_owned();
+    let a_event = a_submit["result"]["event_id"]
+        .as_str()
+        .expect("event_id")
+        .to_owned();
+    shutdown_authorized(a1.client(), 2);
+    assert!(a1.wait_exit(EXIT_TIMEOUT).success());
+
+    let mut stale_a = V3Opts::open_existing(Some(SUBJECT));
+    stale_a.flags |= FLAG_STALE_BINDING_ANCHOR;
+    let (mut a2, _ready) = spawn_v3_ready(&profile_a, &hmac_a, stale_a);
+    let stale_create = send_rpc_value(
+        &mut a2,
+        &create_req(json!(1), OP_PROTECTED_1, "stale-colliding-task", "stale"),
+    );
+    assert!(
+        stale_create.get("error").is_none(),
+        "stale-anchor task.create failed: {stale_create}"
+    );
+    shutdown_authorized(a2.client(), 2);
+    assert!(a2.wait_exit(EXIT_TIMEOUT).success());
+
+    let (mut a3, _ready) =
+        spawn_v3_ready(&profile_a, &hmac_a, V3Opts::open_existing(Some(SUBJECT)));
+    let re_create = send_rpc_value(
+        &mut a3,
+        &create_req(json!(1), OP_PROTECTED_1, "stale-colliding-task", "stale"),
+    );
+    assert!(
+        re_create.get("error").is_none(),
+        "task.create replay failed after anchor recovery: {re_create}"
+    );
+    assert_eq!(re_create["result"], stale_create["result"]);
+
+    let re_submit = send_rpc_value(
+        &mut a3,
+        &submit_req(json!(2), OP_PROTECTED_1, valid_params()),
+    );
+    assert_eq!(re_submit["result"]["status"], "delivered");
+    assert_eq!(re_submit["result"]["replayed"], true);
+    assert_eq!(re_submit["result"]["confirmation_id"], a_conf);
+
+    // Own-method payload mismatch and fresh cross-method reuse still return IDEMPOTENCY_CONFLICT.
+    assert_conflict(
+        &send_rpc_value(
+            &mut a3,
+            &create_req(json!(3), OP_PROTECTED_1, "other-colliding-task", "stale"),
+        ),
+        3,
+    );
+    let mut mutated = valid_params();
+    mutated["amount_usd_micros"] = json!(REQ_USD_MICROS + 1);
+    assert_conflict(
+        &send_rpc_value(&mut a3, &submit_req(json!(4), OP_PROTECTED_1, mutated)),
+        4,
+    );
+    assert_conflict(
+        &send_rpc_value(
+            &mut a3,
+            &append_req(
+                json!(5),
+                OP_PROTECTED_1,
+                "stale-colliding-task",
+                "j-col-1",
+                1,
+                1,
+                1,
+                "colliding append",
+            ),
+        ),
+        5,
+    );
+
+    let r_trust = send_rpc_value(
+        &mut a3,
+        &receipt_req(json!(6), "vault.use_domain_binding", OP_PROTECTED_1),
+    );
+    assert_eq!(r_trust["result"]["receipt_state"], "committed");
+    assert_eq!(r_trust["result"]["result"]["event_id"], a_event);
+    let r_create = send_rpc_value(
+        &mut a3,
+        &receipt_req(json!(7), "task.create", OP_PROTECTED_1),
+    );
+    assert_eq!(r_create["result"]["receipt_state"], "committed");
+    assert_eq!(r_create["result"]["result"], stale_create["result"]);
+    shutdown_authorized(a3.client(), 8);
+    assert!(a3.wait_exit(EXIT_TIMEOUT).success());
+
+    assert_eq!(read_receiver_records(&profile_a).len(), 1);
+    let counts_a = inspect_protected_counts(&profile_a);
+    assert_eq!(counts_a.reservations, 1);
+    assert_eq!(counts_a.dispatch_events, 1);
+    assert_eq!(counts_a.dispatch_settlements, 1);
+    assert_eq!(counts_a.receipts, 2);
+
+    // Case B: submit(K) + stale-anchor task.append_journal(K, ...), then normal restart.
+    let profile_b = TestProfile::new("s3col2");
+    let hmac_b = hmac_key_for(&profile_b, "hmac-s3col2");
+    let (mut b1, _ready) = spawn_v3_ready(&profile_b, &hmac_b, V3Opts::create_new(Some(SUBJECT)));
+    assert!(send_rpc_value(
+        &mut b1,
+        &create_req(json!(1), K_CREATE, TASK_ID, "append collision task")
+    )
+    .get("error")
+    .is_none());
+    let b_submit = send_rpc_value(
+        &mut b1,
+        &submit_req(json!(2), OP_PROTECTED_1, valid_params()),
+    );
+    assert_eq!(b_submit["result"]["status"], "delivered");
+    let b_conf = b_submit["result"]["confirmation_id"]
+        .as_str()
+        .expect("confirmation_id")
+        .to_owned();
+    shutdown_authorized(b1.client(), 3);
+    assert!(b1.wait_exit(EXIT_TIMEOUT).success());
+
+    let mut stale_b = V3Opts::open_existing(Some(SUBJECT));
+    stale_b.flags |= FLAG_STALE_BINDING_ANCHOR;
+    let (mut b2, _ready) = spawn_v3_ready(&profile_b, &hmac_b, stale_b);
+    let stale_append = send_rpc_value(
+        &mut b2,
+        &append_req(
+            json!(1),
+            OP_PROTECTED_1,
+            TASK_ID,
+            "j-stale-1",
+            1,
+            1,
+            1,
+            "stale append",
+        ),
+    );
+    assert!(
+        stale_append.get("error").is_none(),
+        "stale-anchor task.append_journal failed: {stale_append}"
+    );
+    shutdown_authorized(b2.client(), 2);
+    assert!(b2.wait_exit(EXIT_TIMEOUT).success());
+
+    let (mut b3, _ready) =
+        spawn_v3_ready(&profile_b, &hmac_b, V3Opts::open_existing(Some(SUBJECT)));
+    let re_append = send_rpc_value(
+        &mut b3,
+        &append_req(
+            json!(1),
+            OP_PROTECTED_1,
+            TASK_ID,
+            "j-stale-1",
+            1,
+            1,
+            1,
+            "stale append",
+        ),
+    );
+    assert!(
+        re_append.get("error").is_none(),
+        "task.append_journal replay failed after anchor recovery: {re_append}"
+    );
+    assert_eq!(re_append["result"], stale_append["result"]);
+
+    let re_submit_b = send_rpc_value(
+        &mut b3,
+        &submit_req(json!(2), OP_PROTECTED_1, valid_params()),
+    );
+    assert_eq!(re_submit_b["result"]["status"], "delivered");
+    assert_eq!(re_submit_b["result"]["replayed"], true);
+    assert_eq!(re_submit_b["result"]["confirmation_id"], b_conf);
+
+    assert_conflict(
+        &send_rpc_value(
+            &mut b3,
+            &append_req(
+                json!(3),
+                OP_PROTECTED_1,
+                TASK_ID,
+                "j-stale-2",
+                1,
+                1,
+                1,
+                "mutated append",
+            ),
+        ),
+        3,
+    );
+    let mut mutated_b = valid_params();
+    mutated_b["amount_usd_micros"] = json!(REQ_USD_MICROS + 1);
+    assert_conflict(
+        &send_rpc_value(&mut b3, &submit_req(json!(4), OP_PROTECTED_1, mutated_b)),
+        4,
+    );
+    assert_conflict(
+        &send_rpc_value(
+            &mut b3,
+            &create_req(json!(5), OP_PROTECTED_1, "other-after-append", "bad"),
+        ),
+        5,
+    );
+
+    // Subsequent distinct append advances task version cleanly (2 -> 3) with zero duplicate entry.
+    let next_append = send_rpc_value(
+        &mut b3,
+        &append_req(
+            json!(6),
+            K_APPEND_1,
+            TASK_ID,
+            "j-after-2",
+            2,
+            1,
+            2,
+            "next append",
+        ),
+    );
+    assert!(
+        next_append.get("error").is_none(),
+        "next append after recovery failed: {next_append}"
+    );
+    let handoff = send_rpc_value(&mut b3, &handoff_req(json!(7), TASK_ID));
+    assert_eq!(handoff["result"]["to_cycle"], 2);
+    assert_eq!(
+        handoff["result"]["confirmed_progress"],
+        json!([
+            "seq=1:step=1:entry=j-stale-1",
+            "seq=2:step=2:entry=j-after-2"
+        ])
+    );
+    shutdown_authorized(b3.client(), 8);
+    assert!(b3.wait_exit(EXIT_TIMEOUT).success());
+
+    assert_eq!(read_receiver_records(&profile_b).len(), 1);
+    let counts_b = inspect_protected_counts(&profile_b);
+    assert_eq!(counts_b.reservations, 1);
+    assert_eq!(counts_b.dispatch_events, 1);
+    assert_eq!(counts_b.dispatch_settlements, 1);
+    assert_eq!(counts_b.receipts, 4);
+}

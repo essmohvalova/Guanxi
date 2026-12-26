@@ -504,6 +504,7 @@ struct IntEnv {
     policy_store: Arc<PolicyStore>,
     policy: PolicyBinding,
     clock: Arc<MutableClock>,
+    binding: DomainTrustBinding,
     binding_version: u64,
     binding_row_seq: u64,
     ops: Vec<SeededOp>,
@@ -527,7 +528,7 @@ impl IntEnv {
         let trust_ctx =
             TrustedContext::new(owner.user_id.clone(), profile_id.clone(), 1).expect("trust ctx");
 
-        let (binding_version, binding_row_seq, ops) = storage
+        let (binding, binding_version, binding_row_seq, ops) = storage
             .with_transaction(|tx| {
                 for method in [
                     TRUST_METHOD_GRANT,
@@ -578,7 +579,7 @@ impl IntEnv {
                     &GrantDomainTrustBindingRequest {
                         expected_version: 0,
                         new_version: 1,
-                        binding,
+                        binding: binding.clone(),
                     },
                     &consent,
                     T0,
@@ -635,7 +636,7 @@ impl IntEnv {
                         event_id: plan.event_id,
                     });
                 }
-                Ok((granted.version, granted.row_sequence, ops))
+                Ok((binding, granted.version, granted.row_sequence, ops))
             })
             .expect("seed integration env");
         storage.close().expect("close seeded sender");
@@ -649,6 +650,7 @@ impl IntEnv {
             policy_store,
             policy,
             clock,
+            binding,
             binding_version,
             binding_row_seq,
             ops,
@@ -719,6 +721,52 @@ impl IntEnv {
             )
             .expect("freshness"),
         )
+    }
+
+    fn new_consent_freshness(
+        &self,
+        recovery_id: &str,
+        approval_id: &str,
+        decided_at_ms: u64,
+    ) -> TrustFreshness {
+        let consent = L4GrantConsent::synthetic_recovery_for_test(
+            OWNER_USER,
+            self.profile_id.as_str(),
+            self.binding_version,
+            &self.binding,
+            recovery_id,
+            approval_id,
+            decided_at_ms,
+        )
+        .expect("synthetic recovery consent");
+        TrustFreshness::NewConsent {
+            consent,
+            recovery_id: recovery_id.to_owned(),
+        }
+    }
+
+    fn consumed_consent_count(&self) -> i64 {
+        let mut storage = open_db(
+            &self.sender_db,
+            &self.profile_id,
+            OpenMode::OpenExisting,
+            SENDER_KEY,
+        );
+        let count = storage
+            .with_transaction(|tx| {
+                tx.query_row(
+                    "SELECT COUNT(*) FROM domain_trust_consumed_consents
+                     WHERE owner_id = ?1 AND profile_id = ?2;",
+                    &[
+                        SqlValue::Text(OWNER_USER.to_owned()),
+                        SqlValue::Text(self.profile_id.as_str().to_owned()),
+                    ],
+                )?
+                .get_i64(0)
+            })
+            .expect("count consumed consents");
+        storage.close().expect("close");
+        count
     }
 
     fn request(&self, op_key: &str, amount_usd: u64) -> FinalAdmissionRequest {
@@ -3807,7 +3855,7 @@ fn real_integration_expired_lease_retry_denials_commit_manual_reconcile() {
                 env.ctx(),
                 env.mark_req(&spec, "exec-2", 1, 1, 500, T0 + 600),
                 req,
-                env.freshness(),
+                env.new_consent_freshness("rec-er-grant-1", "appr-er-grant-1", T0 + 600),
                 Some(retry_facts()),
                 Some(T0 + 5_000),
                 true,
@@ -3818,6 +3866,7 @@ fn real_integration_expired_lease_retry_denials_commit_manual_reconcile() {
         assert_manual_reconcile_persisted(&env, &svc, &spec, "revoked");
         receiver.close();
         shutdown(svc);
+        assert_eq!(env.consumed_consent_count(), 0);
     }
 
     // 3. Tampered binding HMAC across restart transitions to manual_reconcile.
@@ -4022,6 +4071,208 @@ fn real_integration_expired_lease_retry_denials_commit_manual_reconcile() {
         receiver.close();
         shutdown(svc);
     }
+}
+
+#[test]
+fn real_integration_expired_lease_new_consent_deferred_until_marked() {
+    fn seed_op(
+        env: &IntEnv,
+        svc: &RealDispatchService,
+        receiver: &mut ControlledReceiver,
+        op_idx: usize,
+        chain_id: &str,
+        effect_key: &str,
+        dedup_window_ms: u64,
+    ) -> (OwnedEventSpec, FinalAdmissionRequest) {
+        let op = &env.ops[op_idx];
+        let req = env.request(&op.op_key, 2);
+        let spec = env.event_spec(op, chain_id, 1, effect_key, &req, 1, 1, dedup_window_ms);
+        assert_eq!(
+            svc.register_event(env.ctx(), clone_spec(&spec))
+                .expect("reg"),
+            RegistrationOutcome::Registered
+        );
+        let outcome = svc.mark_and_deliver(
+            env.ctx(),
+            env.mark_req(&spec, "exec-1", 0, 1, 400, T0 + 100),
+            req.clone(),
+            env.freshness(),
+            None,
+            None,
+            true,
+            |view| match receiver.receive(view, T0 + 100, spec.dedup_window_ms, 2, false) {
+                RecvResult::Applied(_) => SendObservation::Ambiguous {
+                    code: "in_flight_active",
+                },
+                _ => panic!("expected applied"),
+            },
+        );
+        assert!(matches!(outcome, RealDeliveryOutcome::Observed { .. }));
+        (spec, req)
+    }
+
+    let retry = || OutboxRetryFacts {
+        idempotency_confirmed: true,
+        budget_envelope: Some(budget(2, 10, 1_000, 1)),
+        budget_expires_at_ms: Some(T0 + 5_000),
+    };
+
+    // 1. Locked budget account denial after expired lease keeps NewConsent unconsumed across reopen.
+    {
+        let env = IntEnv::new("nc-lock", &["op-nc-lock-1"], budget(10, 100, 60_000, 10));
+        let mut receiver = ControlledReceiver::create(&env.recv_db, env.recv_profile_id.clone(), 1);
+        env.clock.set(T0 + 100);
+        let svc = env.start_service();
+        let (spec, req) = seed_op(
+            &env,
+            &svc,
+            &mut receiver,
+            0,
+            "ch-nc-lock",
+            "eff-nc-lock",
+            10_000,
+        );
+        shutdown(svc);
+        let mut storage = open_db(
+            &env.sender_db,
+            &env.profile_id,
+            OpenMode::OpenExisting,
+            SENDER_KEY,
+        );
+        storage
+            .with_transaction(|tx| {
+                tx.execute(
+                    "UPDATE _guanxi_budget_accounts SET locked = 1, lock_reason = 'disputed'
+                     WHERE profile_id = ?1 AND account_kind = 'binding' AND account_id = ?2;",
+                    &[
+                        SqlValue::Text(env.profile_id.as_str().to_owned()),
+                        SqlValue::Text(BINDING_ID.to_owned()),
+                    ],
+                )?;
+                Ok(())
+            })
+            .expect("lock binding budget account");
+        storage.close().expect("close");
+        env.clock.set(T0 + 600);
+        let svc = env.start_service();
+        assert!(matches!(
+            svc.mark_and_deliver(
+                env.ctx(),
+                env.mark_req(&spec, "exec-2", 1, 1, 500, T0 + 600),
+                req,
+                env.new_consent_freshness("rec-nc-lock-1", "appr-nc-lock-1", T0 + 600),
+                Some(retry()),
+                Some(T0 + 5_000),
+                true,
+                |_| panic!("locked budget account must not transmit"),
+            ),
+            RealDeliveryOutcome::Refused("account_locked")
+        ));
+        let st = env.status(&svc, &spec.event_id);
+        assert_eq!(st.state, "manual_reconcile");
+        assert_eq!(st.last_error_code, "account_locked");
+        assert_eq!(st.reservation_state, "held");
+        assert_eq!(st.current_attempt_state.as_deref(), Some("maybe_sent"));
+        receiver.close();
+        shutdown(svc);
+        assert_eq!(env.consumed_consent_count(), 0);
+    }
+
+    // 2. Post-check_coverage dedup denial leaves NewConsent unconsumed across reopen; the exact
+    //    same pair then succeeds on an eligible retry and cannot be replayed after Marked commits.
+    let env = IntEnv::new(
+        "nc-lifecycle",
+        &["op-nc-1", "op-nc-2", "op-nc-3", "op-nc-4"],
+        budget(20, 200, 60_000, 20),
+    );
+    let mut receiver = ControlledReceiver::create(&env.recv_db, env.recv_profile_id.clone(), 1);
+    env.clock.set(T0 + 100);
+    let svc = env.start_service();
+    let (spec1, req1) = seed_op(&env, &svc, &mut receiver, 0, "ch-nc-1", "eff-nc-1", 2_000);
+    let (spec2, req2) = seed_op(&env, &svc, &mut receiver, 1, "ch-nc-2", "eff-nc-2", 10_000);
+    let (spec3, req3) = seed_op(&env, &svc, &mut receiver, 2, "ch-nc-3", "eff-nc-3", 10_000);
+    let (spec4, req4) = seed_op(&env, &svc, &mut receiver, 3, "ch-nc-4", "eff-nc-4", 10_000);
+    let deliveries_after_seed = receiver.counters().3;
+    assert_eq!(deliveries_after_seed, 4);
+
+    // Trigger post-check_coverage `coverage_expired` in dispatch::mark_attempt_tx
+    // (`dedup_until_ms = T0 + 5_000 > created_ms + dedup_window_ms = T0 + 2_000`).
+    env.clock.set(T0 + 600);
+    assert!(matches!(
+        svc.mark_and_deliver(
+            env.ctx(),
+            env.mark_req(&spec1, "exec-2", 1, 1, 500, T0 + 600),
+            req1,
+            env.new_consent_freshness("rec-shared-1", "appr-shared-1", T0 + 600),
+            Some(retry()),
+            Some(T0 + 5_000),
+            true,
+            |_| panic!("coverage_expired must not transmit"),
+        ),
+        RealDeliveryOutcome::Refused("coverage_expired")
+    ));
+    let st1 = env.status(&svc, &spec1.event_id);
+    assert_eq!(st1.state, "manual_reconcile");
+    assert_eq!(st1.last_error_code, "coverage_expired");
+    assert_eq!(st1.reservation_state, "held");
+    assert_eq!(st1.current_attempt_state.as_deref(), Some("maybe_sent"));
+    shutdown(svc);
+    assert_eq!(env.consumed_consent_count(), 0);
+
+    // Reopen service and reuse the exact same (recovery_id, approval_id) on an eligible retry.
+    let svc = env.start_service();
+    let ok_outcome = svc.mark_and_deliver(
+        env.ctx(),
+        env.mark_req(&spec2, "exec-2", 1, 1, 500, T0 + 600),
+        req2,
+        env.new_consent_freshness("rec-shared-1", "appr-shared-1", T0 + 600),
+        Some(retry()),
+        Some(T0 + 5_000),
+        true,
+        |view| match receiver.receive(view, T0 + 600, spec2.dedup_window_ms, 2, false) {
+            RecvResult::Duplicate(_) => SendObservation::Ambiguous { code: "dup_ack" },
+            _ => panic!("expected idempotent duplicate"),
+        },
+    );
+    assert!(matches!(
+        ok_outcome,
+        RealDeliveryOutcome::Observed { attempt_no: 2, .. }
+    ));
+    assert_eq!(receiver.counters().1, 4);
+    assert_eq!(receiver.counters().3, 5);
+    shutdown(svc);
+    assert_eq!(env.consumed_consent_count(), 2);
+
+    // Reopen again: reusing either recovery_id or approval_id must fail without sending.
+    env.clock.set(T0 + 650);
+    let svc = env.start_service();
+    for (spec, req, rec_id, appr_id) in [
+        (spec3, req3, "rec-shared-1", "appr-fresh-3"),
+        (spec4, req4, "rec-fresh-4", "appr-shared-1"),
+    ] {
+        assert!(matches!(
+            svc.mark_and_deliver(
+                env.ctx(),
+                env.mark_req(&spec, "exec-2", 1, 1, 500, T0 + 650),
+                req,
+                env.new_consent_freshness(rec_id, appr_id, T0 + 600),
+                Some(retry()),
+                Some(T0 + 5_000),
+                true,
+                |_| panic!("reused NewConsent must not transmit"),
+            ),
+            RealDeliveryOutcome::Refused("hmac_or_binding_invalid")
+        ));
+        let st = env.status(&svc, &spec.event_id);
+        assert_eq!(st.state, "manual_reconcile");
+        assert_eq!(st.last_error_code, "hmac_or_binding_invalid");
+        assert_eq!(st.reservation_state, "held");
+        assert_eq!(st.current_attempt_state.as_deref(), Some("maybe_sent"));
+    }
+    assert_eq!(receiver.counters().3, 5);
+    receiver.close();
+    shutdown(svc);
+    assert_eq!(env.consumed_consent_count(), 2);
 }
 
 #[test]

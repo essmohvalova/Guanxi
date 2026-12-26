@@ -189,15 +189,15 @@ fn insert_consumed_pair(
     }
 }
 
-/// Atomically verifies uniqueness and records both `recovery_id` and `approval_id` on
-/// `(owner_id, profile_id)` inside the caller-owned `StorageTx`.
+/// Validates identifier bounds and checks uniqueness of both `recovery_id` and `approval_id`
+/// (including historical grant `approval_id`s in `domain_trust_bindings` and
+/// `domain_trust_journal`) without writing to `domain_trust_consumed_consents`.
 ///
-/// Pre-checks both identifiers (and historical grant `approval_id`s in `domain_trust_bindings`
-/// and `domain_trust_journal`) before inserting either row so a rejected call never writes a
-/// partial pair even before transaction rollback. Must be called ONLY after all authorization,
-/// integrity, freshness, policy, and dispatch checks have passed.
-pub(super) fn consume_recovery_consent(
-    tx: &mut StorageTx<'_>,
+/// Used by callers that need to defer durable consumption until a later commit decision inside
+/// the same transaction (for example `#107` retry admission, which commits `manual_reconcile` on
+/// refusal).
+pub(super) fn ensure_recovery_consent_consumable(
+    tx: &StorageTx<'_>,
     entry: &RecoveryConsumption<'_>,
 ) -> Result<(), StorageError> {
     if !is_clean_identifier(entry.owner_id, 256)
@@ -229,6 +229,21 @@ pub(super) fn consume_recovery_consent(
         APPROVAL_REUSED_DETAIL,
     )?;
     ensure_approval_not_in_history(tx, entry.owner_id, entry.profile_id, entry.approval_id)?;
+    Ok(())
+}
+
+/// Atomically verifies uniqueness and records both `recovery_id` and `approval_id` on
+/// `(owner_id, profile_id)` inside the caller-owned `StorageTx`.
+///
+/// Pre-checks both identifiers (and historical grant `approval_id`s in `domain_trust_bindings`
+/// and `domain_trust_journal`) before inserting either row so a rejected call never writes a
+/// partial pair even before transaction rollback. Must be called ONLY after all authorization,
+/// integrity, freshness, policy, and dispatch checks have passed.
+pub(super) fn consume_recovery_consent(
+    tx: &mut StorageTx<'_>,
+    entry: &RecoveryConsumption<'_>,
+) -> Result<(), StorageError> {
+    ensure_recovery_consent_consumable(tx, entry)?;
     insert_consumed_pair(tx, entry)?;
     Ok(())
 }

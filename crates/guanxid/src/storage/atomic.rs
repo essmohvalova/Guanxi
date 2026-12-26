@@ -1194,6 +1194,14 @@ pub(crate) fn begin_command(
     tx: &mut StorageTx<'_>,
     request: &CommandRequest<'_>,
 ) -> Result<CommandStart, StorageError> {
+    check_command_start(tx, request, true)
+}
+
+fn check_command_start(
+    tx: &mut StorageTx<'_>,
+    request: &CommandRequest<'_>,
+    check_schema_version_on_fresh: bool,
+) -> Result<CommandStart, StorageError> {
     if !is_clean_rpc_method_name(request.method) {
         return Err(refuse(AtomicError::InvalidParams("invalid command method")));
     }
@@ -1213,7 +1221,7 @@ pub(crate) fn begin_command(
             result_json: row.result_json,
         }));
     }
-    if request.params_schema_version != 1 {
+    if check_schema_version_on_fresh && request.params_schema_version != 1 {
         return Err(refuse(AtomicError::InvalidParams(
             "unsupported params_schema_version",
         )));
@@ -2261,25 +2269,10 @@ impl AtomicHandler {
             canonical_payload: &canonical_payload,
         };
         #[cfg(unix)]
-        if protected_generation.is_some() {
-            verify_command_access(tx, &ctx, ATOMIC_METHOD_CREATE)?;
-            if check_trust_method_key {
-                ensure_distinct_protected_task_operation_key(
-                    tx,
-                    &ctx,
-                    ATOMIC_METHOD_CREATE,
-                    operation_key.as_str(),
-                )?;
-            } else {
-                ensure_distinct_task_operation_key(
-                    tx,
-                    &ctx,
-                    ATOMIC_METHOD_CREATE,
-                    operation_key.as_str(),
-                )?;
-            }
-        }
-        let meta = match begin_command(tx, &request)? {
+        let check_schema_version_on_fresh = protected_generation.is_none();
+        #[cfg(not(unix))]
+        let check_schema_version_on_fresh = true;
+        let meta = match check_command_start(tx, &request, check_schema_version_on_fresh)? {
             CommandStart::Replay(stored) => {
                 let record: TaskRecord =
                     serde_json::from_str(&stored.result_json).map_err(|_| {
@@ -2298,6 +2291,26 @@ impl AtomicHandler {
         #[cfg(unix)]
         if let Some(expected_generation) = protected_generation {
             verify_protected_generation_tx(tx, &ctx, expected_generation)?;
+            if check_trust_method_key {
+                ensure_distinct_protected_task_operation_key(
+                    tx,
+                    &ctx,
+                    ATOMIC_METHOD_CREATE,
+                    operation_key.as_str(),
+                )?;
+            } else {
+                ensure_distinct_task_operation_key(
+                    tx,
+                    &ctx,
+                    ATOMIC_METHOD_CREATE,
+                    operation_key.as_str(),
+                )?;
+            }
+            if params_schema_version != 1 {
+                return Err(refuse(AtomicError::InvalidParams(
+                    "unsupported params_schema_version",
+                )));
+            }
         } else {
             ensure_distinct_task_operation_key(
                 tx,
@@ -2490,25 +2503,10 @@ impl AtomicHandler {
             canonical_payload: &canonical_payload,
         };
         #[cfg(unix)]
-        if protected_generation.is_some() {
-            verify_command_access(tx, &ctx, ATOMIC_METHOD_APPEND_JOURNAL)?;
-            if check_trust_method_key {
-                ensure_distinct_protected_task_operation_key(
-                    tx,
-                    &ctx,
-                    ATOMIC_METHOD_APPEND_JOURNAL,
-                    operation_key.as_str(),
-                )?;
-            } else {
-                ensure_distinct_task_operation_key(
-                    tx,
-                    &ctx,
-                    ATOMIC_METHOD_APPEND_JOURNAL,
-                    operation_key.as_str(),
-                )?;
-            }
-        }
-        let meta = match begin_command(tx, &request)? {
+        let check_schema_version_on_fresh = protected_generation.is_none();
+        #[cfg(not(unix))]
+        let check_schema_version_on_fresh = true;
+        let meta = match check_command_start(tx, &request, check_schema_version_on_fresh)? {
             CommandStart::Replay(stored) => {
                 let ack: AppendJournalAck =
                     serde_json::from_str(&stored.result_json).map_err(|_| {
@@ -2527,6 +2525,26 @@ impl AtomicHandler {
         #[cfg(unix)]
         if let Some(expected_generation) = protected_generation {
             verify_protected_generation_tx(tx, &ctx, expected_generation)?;
+            if check_trust_method_key {
+                ensure_distinct_protected_task_operation_key(
+                    tx,
+                    &ctx,
+                    ATOMIC_METHOD_APPEND_JOURNAL,
+                    operation_key.as_str(),
+                )?;
+            } else {
+                ensure_distinct_task_operation_key(
+                    tx,
+                    &ctx,
+                    ATOMIC_METHOD_APPEND_JOURNAL,
+                    operation_key.as_str(),
+                )?;
+            }
+            if params_schema_version != 1 {
+                return Err(refuse(AtomicError::InvalidParams(
+                    "unsupported params_schema_version",
+                )));
+            }
         } else {
             ensure_distinct_task_operation_key(
                 tx,
