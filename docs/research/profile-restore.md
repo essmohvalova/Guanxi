@@ -31,15 +31,27 @@
   совпадать с каноническим JSON соответствующего поля манифеста; произвольные пути из
   манифеста не принимаются (`deny_unknown_fields`, фиксированный тип частей).
 - Объекты публикуются отдельно от SQL в `<trusted_root>/restore-objects/<profile_id>/<sha256>`
-  без перезаписи: временный файл `0600`, `fsync`, атомарная публикация `hard_link` без
-  перезаписи, удаление временного имени и синхронизация каталога (на Unix). При ошибке
-  внешней SQL-транзакции файлы не откатываются и остаются неиспользуемыми неизменяемыми
-  объектами; активная и последняя проверенная версии не меняются.
-- Ограничение окна краха публикации: если процесс аварийно завершился между `hard_link` и
-  удалением временного файла, остаются два имени одного inode (`nlink = 2`). Проверка файлов
-  отклоняет hardlinked-объект, поэтому повтор `prepare_tx` по этому digest не проходит до
-  доверенной ручной очистки лишнего имени. Автоматическая «безопасная» чистка временных
-  файлов не реализуется, запрет hardlink не ослабляется.
+  без перезаписи: временный файл `0600` (`O_NOFOLLOW | O_CLOEXEC`) с проверкой `(dev, ino)` и
+  `fsync`, затем на Apple (`renameatx_np` с `RENAME_EXCL`) и Linux (`renameat2` с
+  `RENAME_NOREPLACE`) атомарное переименование без замены через проверенный `dirfd` каталога
+  (`O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`) и синхронизация каталога — `nlink` остаётся `1`, окно
+  краха `hard_link → remove_file` устранено, при ошибке системного вызова отката на `hard_link`
+  нет (fail closed). На остальных Unix-платформах без этих API (и на Windows) сохраняется
+  `hard_link` с no-clobber-семантикой и проверкой идентичности временного файла перед удалением
+  (на Unix). При ошибке внешней SQL-транзакции файлы не откатываются и остаются неиспользуемыми
+  неизменяемыми объектами; активная и последняя проверенная версии не меняются.
+- Отказ при `nlink != 1` и отсутствие автоматической очистки hardlink:
+  `guard::verify_private_unix_meta` строго отклоняет `nlink != 1` (`artifact_unsafe`) на Unix при
+  любом чтении и публикации (`read_artifact`, `prepare_tx`, `switch_tx`, `boot_begin_tx`,
+  `confirm_boot_tx`, `load_confirmed_tx`) без изменения или удаления ссылок. Автоматическая
+  очистка чужих или предположительно собственных унаследованных hardlink (включая распознавание
+  временных имён `.restore-tmp-*` и `try_recover_own_temp_hardlink`) полностью исключена, так как
+  по имени нельзя доказать принадлежность ссылки. Ограничение fallback-платформ: на Unix без
+  `renameatx_np`/`renameat2` прерывание между `hard_link` и удалением свежесозданного временного
+  файла может оставить `nlink = 2`, из-за чего последующее чтение и подготовка этого объекта
+  будут отклоняться до ручной/внешней очистки. На Windows сохраняется `hard_link` no-clobber
+  fallback; прерывание до удаления временного файла может оставить лишний временный файл (без
+  Unix-проверки `nlink`).
 - Чтение отклоняет символические ссылки, hardlink/посторонние права (Unix), неверный размер,
   смену inode между `lstat` и открытием, нехватку и несовпадение SHA-256. Возвращается только
   собственное проверенное содержимое (`VerifiedGeneration`), без выдачи сырых путей. Нет
@@ -198,14 +210,19 @@ cargo fmt --check
 - `RestoreProfile` и зарезервированный диспетчер `RestoreControlDispatcher` направляют откат
   поколения (`profile.restore.switch`) строго в очередь `ProfileWriter` по классу
   `WorkClass::Control` с доверенным `SourceId::trusted_core(...)` без обходных путей.
-- В одной SQLCipher-транзакции выполняются `atomic::begin_command`, проверка владельца,
-  профиля, схемы и `metadata_rollback`, проверка актуальной политики Cedar через
+- В одной SQLCipher-транзакции выполняются проверка актуальной политики Cedar через
   `RestorePolicyGate` (`PolicyStore::active_snapshot_for_scope` и `is_request_revoked`, только
-  чтение без отката Cedar), повтор по квитанции либо `switch_tx_with_build`, запись
-  `restore_journal` (append-only, `UNIQUE(operation_key)`, `UNIQUE(outbox_event_id)`,
-  `UNIQUE(new_epoch)`), `atomic::plan_command_usage`, `atomic::write_command_receipt`,
-  `atomic::plan_outbox_event`/`atomic::write_outbox_event` (`profile.generation.switched`,
-  `not_sent`) и `atomic::commit_command_usage`.
+  чтение без отката Cedar) и `schema::load_state` (профиль, схема и владелец) **до**
+  `atomic::begin_command` (что исключает оракул существования ключа, конфликта нагрузки и версии
+  схемы при отозванной политике, отозванном `atomic_authority` или чужом владельце), затем
+  `atomic::begin_command`, проверка `metadata_rollback`, повтор по квитанции либо
+  `switch_tx_with_build`, запись `restore_journal` (append-only, `UNIQUE(operation_key)`,
+  `UNIQUE(outbox_event_id)`, `UNIQUE(new_epoch)`), `atomic::plan_command_usage`,
+  `atomic::write_command_receipt`, `atomic::plan_outbox_event`/`atomic::write_outbox_event`
+  (`profile.generation.switched`, `not_sent`) и `atomic::commit_command_usage`. Непосредственно
+  перед возвратом результата в обеих ветках (`Replay` и `Fresh`) повторно проверяются
+  `verify_command_access` и `RestorePolicyGate::verify_policy` (при отказе на ветке `Fresh`
+  транзакция откатывается целиком).
 - Откат не откатывает `atomic_budget`, открытые резервы, отзывы `atomic_authority`, прежние
   `atomic_receipts`/`atomic_outbox`/`atomic_journal`, внешний `emergency_block` и `PolicyStore`.
   После свежего отката, повтора или неясного `COMMIT` допуск не открывается
@@ -220,7 +237,10 @@ cargo fmt --check
   `migrate_journal_tx` / при запуске `RestoreProfile::start`.
 - Новые автотесты в `crates/guanxid/tests/restore/atomic_rollback.rs` и
   `crates/guanxid/tests/restore/queue_measure.rs` (подключены в `tests/restore.rs`; исходные 22
-  теста не менялись). Команда замера с очередью:
+  теста не менялись; в `crates/guanxid/tests/restore/rejections.rs` оставлены 2 Unix-теста:
+  проверка `nlink = 1` без оставшихся временных файлов и отказ при temp-именованной второй
+  ссылке на теме зафиксированной сборки `A` при подготовке новой доверенной `B` с той же темой
+  без удаления ссылки). Команда замера с очередью:
 
 ```bash
 cargo test -p guanxid --test restore measure_queued_rollback_normal_and_concurrent_strict_lt_1s -- --nocapture
