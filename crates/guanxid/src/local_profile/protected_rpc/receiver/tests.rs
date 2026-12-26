@@ -1,23 +1,10 @@
+use super::super::tests::TestProfileDir as TempDir;
 use super::*;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(tag: &str) -> Self {
-        let pid = std::process::id();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        let dir = std::env::temp_dir().join(format!("gx-rx-unit-{tag}-{pid}-{nanos}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp receiver dir");
-        Self(dir)
-    }
-
     fn rx_path(&self) -> PathBuf {
         self.0.join(RECEIVER_FILE_NAME)
     }
@@ -37,12 +24,6 @@ impl TempDir {
         std::fs::write(&path, out).expect("write receiver.jsonl");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
             .expect("chmod receiver.jsonl");
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

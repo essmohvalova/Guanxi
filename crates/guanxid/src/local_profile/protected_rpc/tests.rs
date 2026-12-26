@@ -1,18 +1,21 @@
 use super::*;
 use crate::storage::{ProfileResolver, ResolvedProfile, StorageConfig, StorageKey};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 
-struct TestProfileDir(PathBuf);
+pub(super) struct TestProfileDir(pub(super) PathBuf);
 
 impl TestProfileDir {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         let pid = std::process::id();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
-        let dir = std::env::temp_dir().join(format!("gx-pd-unit-{tag}-{pid}-{nanos}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create unit profile dir");
+        let dir = std::env::temp_dir().join(format!("gx-rpc-unit-{tag}-{pid}-{nanos}"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("create private test profile dir");
         Self(dir)
     }
 }
