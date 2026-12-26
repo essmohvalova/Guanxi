@@ -315,7 +315,7 @@ fn subprocess_helper_entry() {
                 StorageConfig::default(),
             )
             .expect("helper open_existing");
-            println!("LOCK_HELD");
+            println!("\nLOCK_HELD");
             let _ = std::io::stdout().flush();
             let mut buf = String::new();
             let _ = std::io::stdin().read_line(&mut buf);
@@ -460,7 +460,7 @@ fn subprocess_helper_entry() {
                     "INSERT INTO synthetic_items (id, payload) VALUES (2, ?1);",
                     &[SqlValue::Text(marker.clone())],
                 )?;
-                println!("UNCOMMITTED_READY");
+                println!("\nUNCOMMITTED_READY");
                 let _ = std::io::stdout().flush();
                 // Wait indefinitely until parent kills this process prior to COMMIT.
                 let mut wait = String::new();
@@ -486,7 +486,7 @@ fn subprocess_helper_entry() {
                     Ok(())
                 })
                 .expect("commit before crash");
-            println!("COMMITTED_READY");
+            println!("\nCOMMITTED_READY");
             let _ = std::io::stdout().flush();
             // Wait indefinitely until parent kills this process without graceful close().
             let mut wait = String::new();
