@@ -9,13 +9,13 @@
 - **Архитектурные решения:** [ADR-0006](../adrs/ADR-0006-gate1-rpc-and-contract-hardening.md) (бюджет ответа до мутации), [ADR-0007](../adrs/ADR-0007-core-persistence-and-delivery.md) (локальная транзакция, устойчивый маркер `MaybeSent` до первого байта, безопасный повтор), [ADR-0008](../adrs/ADR-0008-sessions-and-delegated-context.md) (оркестратор без SQL-доступа, `task_id`/`run_id`/`previous_run_id`), [ADR-0009](../adrs/ADR-0009-authority-and-profile-recovery.md) (отмена до допуска, поздний ACK после отзыва, защита от отката снимка `A → B → A`), [ADR-0010](../adrs/ADR-0010-runtime-measurement-and-c7.md) (непустая выборка, честные знаменатели и воспроизводимость).
 - **Стыковка с контрактом (`v0.9.0`, без правок `crates/guanxi-contract/`):**
   - ориентиры типов: `FencingEpoch`, `LeaseScope`, `QuotaEntryState` в [mesh_ops.rs](../../crates/guanxi-contract/src/mesh_ops.rs); `TaskId`, `HandoffEnvelope` в [task_handoff.rs](../../crates/guanxi-contract/src/task_handoff.rs); `RpcErrorCode` (`-32700`, `-32601`, `-32603`, `-32001`, `-32003`, `-32006`, `-32007`) в [rpc/mod.rs](../../crates/guanxi-contract/src/rpc/mod.rs); `VersionResponse` в [dtos.rs](../../crates/guanxi-contract/src/rpc/dtos.rs); строгий `result ^ error` в [envelopes.rs](../../crates/guanxi-contract/src/rpc/envelopes.rs);
-  - проект соглашения `#84` (`docs/architecture/rpc-replay.md`, вне текущего worktree): ключ `(trusted_owner_user_id, trusted_profile_id, method, operation_key)`, `(params_schema_version, request_digest)`, код конфликта `-32008` (`IDEMPOTENCY_CONFLICT`, **запланирован** в `#35`/`#97`), read-only `operation.get_receipt` и флаг `rpc_replay_v1` (**запланированы** в `#97`);
+  - спецификация `#84` ([rpc-replay.md](../architecture/rpc-replay.md)): ключ `(trusted_owner_user_id, trusted_profile_id, method, operation_key)`, `(params_schema_version, request_digest)`, аддитивный срез `#97` в [replay.rs](../../crates/guanxi-contract/src/rpc/replay.rs) (константы `IDEMPOTENCY_CONFLICT` `-32008`, `OPERATION_GET_RECEIPT_METHOD` = `operation.get_receipt`, `RPC_REPLAY_V1_CAPABILITY` = `rpc_replay_v1`, `VersionCapabilitiesResponse`; runtime-покрытие минимального среза ограничено `task.create`, `task.append_journal` и `operation.get_receipt`, полная матрица 21 метода не покрыта; заморозка `Contract v1.0` в `#35` не объявлена);
   - контекст и смежные документы: [gate1-deep-audit-review-log.md](gate1-deep-audit-review-log.md) (п. 3.5), [evals-methodology-and-budget.md](../experiments/evals-methodology-and-budget.md), [bench/README.md](../../bench/README.md).
 - **Честные ограничения модели:**
   1. Это локальный pure-`std` стенд на временных файлах без сети, реальных платежей, пользовательских данных и демона `guanxid`.
   2. Принудительная остановка дочернего процесса (`Child::kill`, `SIGKILL` на Unix) **не заменяет** проверку потери питания и поведения ФС/диска.
   3. Успешный тестовый получатель с атомарной проверкой ключа **не переносится** автоматически на произвольный внешний сервис.
-  4. Для компактности дайджеста параметров в модели используется `canon-v1` + `fnv1a64` (ключи отсортированы в `BTreeMap`, транспортные поля исключены, дубли ключей и числа `> MAX_SAFE_JS_INT` отклоняются с `-32700`). В боевом `#35`/`#97` запланирован криптографический SHA-256 над каноническим JSON.
+  4. Для компактности дайджеста параметров в модели используется `canon-v1` + `fnv1a64` (ключи отсортированы в `BTreeMap`, транспортные поля исключены, дубли ключей и числа `> MAX_SAFE_JS_INT` отклоняются с `-32700`). В текущем срезе `#102` ([atomic.rs](../../crates/guanxid/src/storage/atomic.rs)) `atomic_receipts.canonical_payload` хранит и сравнивает напрямую канонические байты JSON из `canonicalize_replay_request_payload` без отдельного хеш-столбца; криптографический SHA-256 не заявляется как уже внедрённый для квитанций `#102`.
 
 ## 2. Идентификаторы, файлы и инварианты
 
@@ -145,7 +145,7 @@ cargo test -p guanxid --test outbox_model -- --nocapture
 }
 ```
 
-Это **схема ожидаемого вывода**, а не лог выполненного прогона: фактическое значение `digest` и статус зелёного прогона фиксируются после реального выполнения команды. Потребители (`#44`, `#49`) проверяют:
+Это **схема вывода** для машинопроверяемой части теста. Фактический прогон `#92` от 23 декабря 2026 года на коммите `837bd75a15a7f6e05e27b07a4ccc9bd882092dfe` (`7/7`, `digest = fnv1a64-c69cf8f3fbe58969`) зафиксирован выше в §5 («Фактический результат»); повторные прогоны на других ревизиях фиксируются отдельно. Потребители (`#44`, `#49`) проверяют:
 
 1. `samples > 0` и `fault_points == 6`;
 2. `dup_control_detected == true` (если стенд не поймал дубль в негативном контроле `2/2`, прогон недействителен);
@@ -153,7 +153,7 @@ cargo test -p guanxid --test outbox_model -- --nocapture
 
 ## 7. Что перенести на боевой `guanxid` (`#44`, `#49`, `#79`, `#100`, `#102`, `#107`)
 
-- Заменить тестовые файлы на одну транзакцию SQLCipher (`locking_mode=EXCLUSIVE` до WAL, `temp_store=MEMORY`) с реальным SHA-256 `request_digest` и CSPRNG `operation_key >= 128` бит.
+- Заменить тестовые файлы на одну транзакцию SQLCipher (`locking_mode=EXCLUSIVE` до WAL, `temp_store=MEMORY`) и CSPRNG `operation_key >= 128` бит (в `#102` [atomic.rs](../../crates/guanxid/src/storage/atomic.rs) используется одна SQLCipher-транзакция с прямым байтовым сравнением `atomic_receipts.canonical_payload`, без отдельного SHA-256 столбца).
 - Повторить все 6 точек сбоя на реальном процессе `guanxid` и с отдельным локальным HTTP/IPC-приёмником (включая проверку потери питания на отдельной машине или VM, а не только `SIGKILL`).
 - Подтвердить перепроверку `permission_revision`, отзывов и `fencing_epoch` на последней точке допуска, удержание резерва при истечении TTL квитанции/окна дедупликации и независимый монотонный ориентир против отката `A → B → A`.
-- Дополнить проверку очередью с ограниченными слотами/байтами (`#100`), реальным кодом `-32008` и `operation.get_receipt` (`#97`/`#35`).
+- Дополнить проверку очередью с ограниченными слотами/байтами (`#100`), полным покрытием матрицы `#84` сверх среза `#97` (`-32008` `IDEMPOTENCY_CONFLICT` и `operation.get_receipt` уже определены в [replay.rs](../../crates/guanxi-contract/src/rpc/replay.rs) и используются в `#102`), заморозкой `Contract v1.0` (`#35`) и интеграционными этапами `#33`–`#53`.

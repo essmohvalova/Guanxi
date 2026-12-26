@@ -280,3 +280,45 @@ fn paused_handler_does_not_serialize_other_dispatches() {
     assert!(first.join().unwrap().frame.is_some());
     second.join().unwrap();
 }
+
+#[tokio::test]
+async fn consecutive_requests_with_same_id_execute_both_commands() {
+    // Direct dispatcher path (#83): reusing JSON-RPC `id` must never suppress a command.
+    let probe = Probe::default();
+    for _ in 0..2 {
+        let out = dispatch_frame_encoded(&probe, REQUEST);
+        assert!(!out.shutdown_requested);
+        let frame: Value = serde_json::from_slice(&out.frame.unwrap()).unwrap();
+        assert_eq!(
+            frame,
+            json!({"jsonrpc":"2.0","id":42,"result":{"paused":false,"resumed_at_ms":17}})
+        );
+    }
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+
+    // Same connection stream path (#83): two consecutive frames with identical `id` both run.
+    timeout(Duration::from_secs(3), async {
+        let conn_probe = Arc::new(Probe::default());
+        let (mut client, server) = duplex(1024);
+        let (read, write) = split(server);
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(serve_connection(read, write, conn_probe.clone(), tx, rx));
+
+        let mut reader = BufReader::new(&mut client);
+        for _ in 0..2 {
+            reader.get_mut().write_all(REQUEST).await.unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(
+                frame,
+                json!({"jsonrpc":"2.0","id":42,"result":{"paused":false,"resumed_at_ms":17}})
+            );
+        }
+        drop(client);
+        task.await.unwrap();
+        assert_eq!(conn_probe.calls.load(Ordering::SeqCst), 2);
+    })
+    .await
+    .expect("two consecutive requests with identical id failed to complete");
+}
