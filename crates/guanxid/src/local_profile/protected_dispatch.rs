@@ -24,13 +24,16 @@ use guanxi_contract::rpc::{
 use guanxi_contract::task_handoff::HandoffEnvelope;
 use serde_json::Value;
 
+use super::protected_rpc::{
+    verify_receiver_ack_tx, CurrentReceiverSnapshot, LocalFileReceiver, VerifiedReceiverReceipt,
+};
 use crate::authorization::{
     sha256_bytes, to_lower_hex, AuditSink, CedarAuthorizer, OwnerContext, PolicyClock, PolicyStore,
 };
 use crate::rpc::fits_result_budget_with;
 use crate::storage::atomic::{
-    append_journal_in_protected_tx, begin_command, commit_command_usage,
-    create_task_in_protected_tx, get_handoff_in_protected_tx, plan_command_usage,
+    append_journal_in_protected_tx_with_key_scope, begin_command, commit_command_usage,
+    create_task_in_protected_tx_with_key_scope, get_handoff_in_protected_tx, plan_command_usage,
     plan_outbox_event, verify_command_access, write_command_receipt, write_outbox_event,
     AtomicError, CommandRequest, CommandStart, PreparedAppendJournal, PreparedCreateTask,
     PreparedGetHandoff, TrustedContext, ATOMIC_METHOD_APPEND_JOURNAL, ATOMIC_METHOD_CREATE,
@@ -57,8 +60,8 @@ use crate::storage::finalgate::{
 };
 use crate::storage::grants::{self, PolicyBinding, RevokeGrantRequest, TrustedAuthority};
 use crate::storage::restore::{
-    admit_with_epoch_in_tx, EpochCheckedDispatchGuard, ExpectedGeneration,
-    TrustedChannel as RestoreChannel,
+    admit_with_epoch_in_tx, verify_admission_epoch_tx, EpochCheckedDispatchGuard,
+    ExpectedGeneration, TrustedChannel as RestoreChannel,
 };
 use crate::storage::trust::{
     self, DestinationTrustHmacKey, DestinationTrustHmacKeyResolver, DomainTrustCommandAction,
@@ -75,6 +78,85 @@ const BUDGET_DISPUTED_TAG: &str = "budget_disputed";
 const DISPATCH_LEASE_MS: u64 = 5_000;
 const DISPATCH_DEDUP_WINDOW_MS: u64 = 2 * 3_600_000;
 const DISPATCH_EXECUTOR_ID: &str = "local-test-executor-1";
+
+pub(super) const fn reservation_state_str(
+    state: Option<budgets::ReservationState>,
+) -> &'static str {
+    match state {
+        Some(budgets::ReservationState::Reserved) => "reserved",
+        Some(budgets::ReservationState::PossibleSend) => "possible_send",
+        Some(budgets::ReservationState::Settled) => "settled",
+        Some(budgets::ReservationState::Cancelled) => "cancelled",
+        Some(budgets::ReservationState::Disputed) => "disputed",
+        None => "unknown",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReconciliationPath {
+    SettleAck,
+    ManualReconcile,
+}
+
+impl ReconciliationPath {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::SettleAck => "local_test.protected.settle_ack",
+            Self::ManualReconcile => "manual_reconcile",
+        }
+    }
+
+    pub(super) const fn guidance(self) -> &'static str {
+        match self {
+            Self::SettleAck => {
+                "reconcile via operation.get_receipt for vault.use_domain_binding and local_test.protected.settle_ack"
+            }
+            Self::ManualReconcile => {
+                "manual reconciliation required; inspect via operation.get_receipt for vault.use_domain_binding"
+            }
+        }
+    }
+}
+
+pub(super) fn reconciliation_path(
+    reservation_state: Option<budgets::ReservationState>,
+    disputed: bool,
+    has_evidence: impl FnOnce() -> bool,
+) -> ReconciliationPath {
+    if !disputed
+        && reservation_state == Some(budgets::ReservationState::PossibleSend)
+        && has_evidence()
+    {
+        ReconciliationPath::SettleAck
+    } else {
+        ReconciliationPath::ManualReconcile
+    }
+}
+
+const fn is_held_or_unknown(state: Option<budgets::ReservationState>) -> bool {
+    matches!(
+        state,
+        Some(
+            budgets::ReservationState::PossibleSend
+                | budgets::ReservationState::Reserved
+                | budgets::ReservationState::Disputed
+        ) | None
+    )
+}
+
+fn lookup_reservation_state(
+    tx: &mut StorageTx<'_>,
+    ctx: &TrustedContext,
+    operation_key: &str,
+) -> Result<Option<budgets::ReservationState>, StorageError> {
+    let lookup = OperationLookup {
+        owner_id: ctx.owner_id().to_owned(),
+        profile_id: ctx.profile_id().as_str().to_owned(),
+        method: TRUST_METHOD_USE.to_owned(),
+        operation_key: operation_key.to_owned(),
+    };
+    Ok(budgets::reservation_status(tx, &lookup)?.map(|status| status.state))
+}
 
 fn not_sent_evidence_id(attempt_id: &str) -> String {
     format!("ns:{}", to_lower_hex(&sha256_bytes(attempt_id.as_bytes())))
@@ -936,6 +1018,13 @@ pub(super) struct SubmitInput {
     pub expected_generation_epoch: u64,
 }
 
+pub(super) struct CedarFaultReport {
+    pub error_class: &'static str,
+    pub raw_allow_suppressed: bool,
+}
+
+pub(super) type CedarFaultHook = Arc<dyn Fn() -> Option<CedarFaultReport> + Send + Sync>;
+
 pub(super) enum SubmitOutcomeKind {
     Delivered {
         result: Value,
@@ -943,8 +1032,17 @@ pub(super) enum SubmitOutcomeKind {
     Denied {
         code: FinalDenyCode,
         post_commit_held: bool,
+        reservation_state: Option<budgets::ReservationState>,
     },
-    UncertainAfterSend(&'static str),
+    CedarFault {
+        error_class: &'static str,
+        raw_allow_suppressed: bool,
+    },
+    AdmissionBlocked(&'static str),
+    UncertainAfterSend {
+        reason: &'static str,
+        reservation_state: Option<budgets::ReservationState>,
+    },
     UncertainBeforeSend,
 }
 
@@ -959,13 +1057,8 @@ pub(super) enum SettleOutcomeKind {
     Denied(&'static str),
 }
 
-pub(super) enum ReceiverDelivery {
-    Delivered {
-        confirmation_id: String,
-        actual_usage: BudgetUsage,
-    },
-    ResponseLost,
-}
+pub(super) struct ResponseLost;
+pub(super) type ReceiverDelivery = Result<VerifiedReceiverReceipt, ResponseLost>;
 
 enum ProtectedCommand {
     SubmitAndMark {
@@ -995,9 +1088,7 @@ enum ProtectedCommand {
     },
     SettleAck {
         ctx: TrustedContext,
-        operation_key: String,
-        confirmation_id: String,
-        actual: BudgetUsage,
+        receipt: Box<VerifiedReceiverReceipt>,
         now_ms: u64,
     },
     Recover {
@@ -1005,6 +1096,8 @@ enum ProtectedCommand {
         now_ms: u64,
     },
     RevokeGrant {
+        ctx: TrustedContext,
+        operation_key: OperationKey,
         authority: TrustedAuthority,
         request: RevokeGrantRequest,
         policy: PolicyBinding,
@@ -1023,11 +1116,13 @@ enum ProtectedCommand {
         prepared: Box<PreparedCreateTask>,
         expected_generation_id: String,
         expected_generation_epoch: u64,
+        protected_access: Option<Box<ResolvedProtectedAccess>>,
     },
     TaskAppend {
         prepared: Box<PreparedAppendJournal>,
         expected_generation_id: String,
         expected_generation_epoch: u64,
+        protected_access: Option<Box<ResolvedProtectedAccess>>,
     },
     TaskGetHandoff {
         prepared: Box<PreparedGetHandoff>,
@@ -1035,8 +1130,11 @@ enum ProtectedCommand {
     GetReceipt {
         ctx: TrustedContext,
         request: GetOperationReceiptRequest,
-        result_budget: Option<usize>,
         protected_access: Option<Box<ResolvedProtectedAccess>>,
+    },
+    CheckReceiver {
+        ctx: TrustedContext,
+        entry: Box<CurrentReceiverSnapshot>,
     },
 }
 
@@ -1077,6 +1175,18 @@ impl SizeAcc {
         self.add_str(&anchor.owner_id);
         self.add_str(&anchor.profile_id);
         self.add_str(&anchor.binding_id);
+    }
+
+    fn add_access(&mut self, access: Option<&ResolvedProtectedAccess>) {
+        if let Some(access) = access {
+            self.add(std::mem::size_of::<ResolvedProtectedAccess>());
+            self.add_owner(&access.owner);
+            self.add_str(&access.grant_id);
+            self.add_str(&access.binding_id);
+            self.add_str(&access.expected_policy.bundle_sha256);
+            self.add_str(&access.action_id);
+            self.add_anchor(&access.anchor);
+        }
     }
 
     fn finish(self) -> Option<usize> {
@@ -1189,25 +1299,23 @@ impl ProtectedCommand {
                 acc.add_str(attempt_id);
                 acc.add_str(code);
             }
-            Self::SettleAck {
-                ctx,
-                operation_key,
-                confirmation_id,
-                ..
-            } => {
+            Self::SettleAck { ctx, receipt, .. } => {
                 acc.add_ctx(ctx);
-                acc.add_str(operation_key);
-                acc.add_str(confirmation_id);
+                acc.add(receipt.retained_bytes()?);
             }
             Self::Recover { ctx, .. } => {
                 acc.add_ctx(ctx);
             }
             Self::RevokeGrant {
+                ctx,
+                operation_key,
                 authority,
                 request,
                 policy,
                 ..
             } => {
+                acc.add_ctx(ctx);
+                acc.add_str(operation_key.as_str());
                 acc.add_str(authority.profile_id());
                 acc.add_str(&request.grant_id);
                 acc.add_str(&request.reason_code);
@@ -1228,16 +1336,20 @@ impl ProtectedCommand {
             Self::TaskCreate {
                 prepared,
                 expected_generation_id,
+                protected_access,
                 ..
             } => {
+                acc.add_access(protected_access.as_deref());
                 acc.add(prepared.declared_payload_bytes());
                 acc.add_str(expected_generation_id);
             }
             Self::TaskAppend {
                 prepared,
                 expected_generation_id,
+                protected_access,
                 ..
             } => {
+                acc.add_access(protected_access.as_deref());
                 acc.add(prepared.declared_payload_bytes());
                 acc.add_str(expected_generation_id);
             }
@@ -1253,14 +1365,11 @@ impl ProtectedCommand {
                 acc.add_ctx(ctx);
                 acc.add_str(&request.method);
                 acc.add_str(request.operation_key.as_str());
-                if let Some(access) = protected_access {
-                    acc.add_owner(&access.owner);
-                    acc.add_str(&access.grant_id);
-                    acc.add_str(&access.binding_id);
-                    acc.add_str(&access.expected_policy.bundle_sha256);
-                    acc.add_str(&access.action_id);
-                    acc.add_anchor(&access.anchor);
-                }
+                acc.add_access(protected_access.as_deref());
+            }
+            Self::CheckReceiver { ctx, entry } => {
+                acc.add_ctx(ctx);
+                acc.add(entry.retained_bytes()?);
             }
         }
         acc.finish()
@@ -1286,12 +1395,20 @@ enum ProtectedOutput {
     ReplayDenied {
         code: FinalDenyCode,
         post_commit_held: bool,
+        reservation_state: Option<budgets::ReservationState>,
     },
-    Aborted(AbortDecision),
-    Outcome(OutcomeDecision),
+    AdmissionBlocked(&'static str),
+    Aborted {
+        decision: AbortDecision,
+        reservation_state: Option<budgets::ReservationState>,
+    },
+    Outcome {
+        decision: OutcomeDecision,
+        reservation_state: Option<budgets::ReservationState>,
+    },
     Settled(SettleOutcomeKind),
     Recovered(u32),
-    RevokedGrant,
+    RevokedGrant(grants::GrantCommandReceipt<grants::GrantRevocation>),
     RevokedBinding,
     TaskCreated {
         record: TaskRecord,
@@ -1300,7 +1417,8 @@ enum ProtectedOutput {
         ack: AppendJournalAck,
     },
     Handoff(HandoffEnvelope),
-    Receipt(OperationReceipt),
+    Receipt(OperationReceipt, Option<budgets::ReservationState>),
+    ReceiverVerified(bool),
 }
 
 struct ProtectedHandler {
@@ -1310,6 +1428,7 @@ struct ProtectedHandler {
     leases: Arc<Mutex<LeaseState>>,
     authorizer: Arc<CedarAuthorizer>,
     admission_gate: AdmissionGate,
+    admission_block_reason: Option<&'static str>,
     clock: Arc<dyn PolicyClock>,
 }
 
@@ -1429,6 +1548,33 @@ impl ProtectedHandler {
         Ok(AccessCheckOutcome::Allowed)
     }
 
+    fn can_check_protected_key_scope(
+        &self,
+        tx: &mut StorageTx<'_>,
+        ctx: &TrustedContext,
+        protected_access: Option<ResolvedProtectedAccess>,
+    ) -> Result<bool, StorageError> {
+        let Some(access) = protected_access else {
+            return Ok(false);
+        };
+        let check = ProtectedAccessRef {
+            owner: &access.owner,
+            grant_id: &access.grant_id,
+            grant_version: access.grant_version,
+            binding_id: &access.binding_id,
+            expected_binding_version: access.expected_binding_version,
+            expected_policy: &access.expected_policy,
+            action_id: &access.action_id,
+            hmac_key: &access.hmac_key,
+            anchor: &access.anchor,
+            now_ms: access.now_ms,
+        };
+        Ok(matches!(
+            self.verify_protected_read_access(tx, ctx, &check)?,
+            AccessCheckOutcome::Allowed
+        ))
+    }
+
     fn exec_submit_and_mark(
         &mut self,
         tx: &mut StorageTx<'_>,
@@ -1436,10 +1582,51 @@ impl ProtectedHandler {
         hmac_key: DestinationTrustHmacKey,
         initial_bundle_version: String,
         initial_revocation_epoch: u64,
-        now_ms: u64,
+        submitted_ms: u64,
     ) -> Result<ProtectedOutput, StorageError> {
+        let now_ms = self.clock.now_ms();
+        if now_ms < submitted_ms {
+            return Err(crate::storage::finalgate::deny_err(
+                FinalDenyCode::DeadlineExpired,
+            ));
+        }
         let op_key_str = input.request.operation_key.as_str().to_owned();
-        ensure_distinct_op_key(tx, &input.ctx, TRUST_METHOD_USE, &op_key_str)?;
+        // Verify live access (owner/profile, atomic_authority, grant chain, control/policy
+        // revocations, HMAC/binding/anchor) and live `#108` restore epoch strictly before
+        // `ensure_distinct_op_key` / `begin_command` so revoked or stale callers cannot probe
+        // existing keys via `IDEMPOTENCY_CONFLICT` or read settled replays.
+        let access = ProtectedAccessRef {
+            owner: &input.request.channel.owner,
+            grant_id: &input.request.grant_id,
+            grant_version: input.request.expected_grant_version,
+            binding_id: &input.request.binding_id,
+            expected_binding_version: input.request.expected_binding_version,
+            expected_policy: &input.request.expected_policy,
+            action_id: &input.request.action_id,
+            hmac_key: &hmac_key,
+            anchor: &input.binding_anchor,
+            now_ms,
+        };
+        if let AccessCheckOutcome::Denied(code) =
+            self.verify_protected_read_access(tx, &input.ctx, &access)?
+        {
+            return Ok(ProtectedOutput::ReplayDenied {
+                code,
+                post_commit_held: false,
+                reservation_state: None,
+            });
+        }
+        verify_admission_epoch_tx(
+            tx,
+            &input.ctx,
+            Some(ExpectedGeneration {
+                generation_id: &input.expected_generation_id,
+                generation_epoch: input.expected_generation_epoch,
+            }),
+        )?;
+        if let Some(reason) = self.admission_block_reason {
+            return Ok(ProtectedOutput::AdmissionBlocked(reason));
+        }
         let meta = {
             let cmd_req = CommandRequest {
                 ctx: &input.ctx,
@@ -1450,9 +1637,12 @@ impl ProtectedHandler {
             };
             match begin_command(tx, &cmd_req)? {
                 CommandStart::Replay(stored) => {
-                    return self.exec_replay(tx, &input, &hmac_key, &stored.result_json, now_ms);
+                    return self.exec_replay(tx, &input, &stored.result_json, now_ms);
                 }
-                CommandStart::Fresh(meta) => meta,
+                CommandStart::Fresh(meta) => {
+                    ensure_distinct_op_key(tx, &input.ctx, TRUST_METHOD_USE, &op_key_str)?;
+                    meta
+                }
             }
         };
 
@@ -1625,34 +1815,12 @@ impl ProtectedHandler {
         &mut self,
         tx: &mut StorageTx<'_>,
         input: &SubmitInput,
-        hmac_key: &DestinationTrustHmacKey,
         stored_result_json: &str,
         now_ms: u64,
     ) -> Result<ProtectedOutput, StorageError> {
+        // Current access and live `#108` restore epoch were already verified in
+        // `exec_submit_and_mark` inside this same transaction before `begin_command`.
         let op_key_str = input.request.operation_key.as_str();
-        let access = ProtectedAccessRef {
-            owner: &input.request.channel.owner,
-            grant_id: &input.request.grant_id,
-            grant_version: input.request.expected_grant_version,
-            binding_id: &input.request.binding_id,
-            expected_binding_version: input.request.expected_binding_version,
-            expected_policy: &input.request.expected_policy,
-            action_id: &input.request.action_id,
-            hmac_key,
-            anchor: &input.binding_anchor,
-            now_ms,
-        };
-        if let AccessCheckOutcome::Denied(code) =
-            self.verify_protected_read_access(tx, &input.ctx, &access)?
-        {
-            let post_commit_held =
-                load_dispatch_event_ref(tx, &input.ctx, TRUST_METHOD_USE, op_key_str)?
-                    .is_some_and(|e| e.reservation_state == "held");
-            return Ok(ProtectedOutput::ReplayDenied {
-                code,
-                post_commit_held,
-            });
-        }
         let lookup = OperationLookup {
             owner_id: input.ctx.owner_id().to_owned(),
             profile_id: input.ctx.profile_id().as_str().to_owned(),
@@ -1664,9 +1832,16 @@ impl ProtectedHandler {
             return Ok(ProtectedOutput::ReplayDenied {
                 code: FinalDenyCode::ReservationNotActive,
                 post_commit_held: false,
+                reservation_state: None,
             });
         };
         if event.state == "acknowledged" && event.reservation_state == "settled" {
+            check_stop_and_deadline(
+                &self.admission_gate,
+                input.request.deadline_ms,
+                self.clock.now_ms(),
+            )
+            .map_err(crate::storage::finalgate::deny_err)?;
             let meta_val: Value = serde_json::from_str(stored_result_json).map_err(|_| {
                 StorageError::IntegrityCheckFailed {
                     detail: "invalid stored receipt result".to_owned(),
@@ -1682,6 +1857,7 @@ impl ProtectedHandler {
                 return Ok(ProtectedOutput::ReplayDenied {
                     code: FinalDenyCode::PolicyMismatchOrFault,
                     post_commit_held: false,
+                    reservation_state: None,
                 });
             }
             let status = budgets::reservation_status(tx, &lookup)?.ok_or_else(|| {
@@ -1693,6 +1869,7 @@ impl ProtectedHandler {
                 return Ok(ProtectedOutput::ReplayDenied {
                     code: FinalDenyCode::AlreadyMarkedReconciliationRequired,
                     post_commit_held: true,
+                    reservation_state: Some(budgets::ReservationState::Disputed),
                 });
             }
             if status.state != budgets::ReservationState::Settled {
@@ -1753,6 +1930,7 @@ impl ProtectedHandler {
             return Ok(ProtectedOutput::ReplaySettled(result));
         }
         if event.reservation_state == "held" {
+            let reservation_state = lookup_reservation_state(tx, &input.ctx, op_key_str)?;
             let inner = ProtectedDispatchGuard {
                 policy_store: &self.policy_store,
                 authorizer: &self.authorizer,
@@ -1792,16 +1970,18 @@ impl ProtectedHandler {
                         detail: "unexpected retry admission on held reservation".to_owned(),
                     });
                 }
-                AttemptDecision::Refused(tag) => deny_tag_to_code(tag),
+                AttemptDecision::Refused(_) => FinalDenyCode::AlreadyMarkedReconciliationRequired,
             };
             return Ok(ProtectedOutput::ReplayDenied {
                 code,
-                post_commit_held: true,
+                post_commit_held: is_held_or_unknown(reservation_state),
+                reservation_state,
             });
         }
         Ok(ProtectedOutput::ReplayDenied {
             code: FinalDenyCode::ReservationNotActive,
             post_commit_held: false,
+            reservation_state: None,
         })
     }
 
@@ -1809,11 +1989,18 @@ impl ProtectedHandler {
         &mut self,
         tx: &mut StorageTx<'_>,
         ctx: TrustedContext,
-        operation_key: String,
-        confirmation_id: String,
-        actual: BudgetUsage,
+        receipt: VerifiedReceiverReceipt,
         now_ms: u64,
     ) -> Result<ProtectedOutput, StorageError> {
+        let operation_key = receipt.operation_key().to_owned();
+        if receipt.owner_id() != ctx.owner_id()
+            || receipt.profile_id() != ctx.profile_id().as_str()
+            || receipt.rpc_method() != TRUST_METHOD_USE
+        {
+            return Ok(ProtectedOutput::Settled(SettleOutcomeKind::Disputed(
+                "receipt_scope_mismatch",
+            )));
+        }
         let Some(event) = load_dispatch_event_ref(tx, &ctx, TRUST_METHOD_USE, &operation_key)?
         else {
             return Ok(ProtectedOutput::Settled(SettleOutcomeKind::Denied(
@@ -1830,21 +2017,116 @@ impl ProtectedHandler {
                 "attempt_not_found",
             )));
         }
+        if receipt.event_id() != event.event_id
+            || receipt.attempt_no() != event.current_attempt
+            || receipt.fencing_epoch() != event.fencing_epoch
+            || receipt.reservation_id() != reservation_id
+            || receipt.recipient() != event.recipient
+            || receipt.action_sha256() != event.action_sha256
+            || receipt.effect_key() != event.effect_key
+            || receipt.billing_key() != event.billing_key
+        {
+            return Ok(ProtectedOutput::Settled(SettleOutcomeKind::Disputed(
+                "receipt_scope_mismatch",
+            )));
+        }
+        let att_scope = [
+            SqlValue::Text(ctx.owner_id().to_owned()),
+            SqlValue::Text(ctx.profile_id().as_str().to_owned()),
+            SqlValue::Text(event.event_id.clone()),
+            SqlValue::Integer(
+                i64::try_from(receipt.attempt_no())
+                    .map_err(|_| StorageError::InvalidConfig("attempt overflow"))?,
+            ),
+        ];
+        let att_count = tx
+            .query_row(
+                "SELECT COUNT(*) FROM dispatch_attempts
+                 WHERE owner_id = ?1 AND profile_id = ?2 AND event_id = ?3 AND attempt_no = ?4;",
+                &att_scope,
+            )?
+            .get_i64(0)?;
+        if att_count != 1 {
+            return Ok(ProtectedOutput::Settled(SettleOutcomeKind::Disputed(
+                "attempt_not_found",
+            )));
+        }
         let att_row = tx.query_row(
-            "SELECT attempt_id, executor_id FROM dispatch_attempts
+            "SELECT attempt_id, executor_id, method, operation_key, fencing_epoch,
+                    recipient, action_sha256, effect_key, billing_key, reservation_id
+             FROM dispatch_attempts
              WHERE owner_id = ?1 AND profile_id = ?2 AND event_id = ?3 AND attempt_no = ?4;",
-            &[
-                SqlValue::Text(ctx.owner_id().to_owned()),
-                SqlValue::Text(ctx.profile_id().as_str().to_owned()),
-                SqlValue::Text(event.event_id.clone()),
-                SqlValue::Integer(
-                    i64::try_from(event.current_attempt)
-                        .map_err(|_| StorageError::InvalidConfig("attempt overflow"))?,
-                ),
-            ],
+            &att_scope,
         )?;
         let attempt_id = att_row.get_text(0)?.to_owned();
         let executor_id = att_row.get_text(1)?.to_owned();
+        let att_method = att_row.get_text(2)?;
+        let att_op_key = att_row.get_text(3)?;
+        let att_fencing_epoch =
+            u64::try_from(att_row.get_i64(4)?).map_err(|_| StorageError::IntegrityCheckFailed {
+                detail: "invalid attempt fencing_epoch".to_owned(),
+            })?;
+        let att_recipient = att_row.get_text(5)?;
+        let Some(SqlValue::Blob(att_digest_bytes)) = att_row.get(6) else {
+            return Err(StorageError::IntegrityCheckFailed {
+                detail: "invalid attempt action_sha256".to_owned(),
+            });
+        };
+        if att_digest_bytes.len() != 32 {
+            return Err(StorageError::IntegrityCheckFailed {
+                detail: "invalid attempt action_sha256 length".to_owned(),
+            });
+        }
+        let mut att_action_sha256 = [0u8; 32];
+        att_action_sha256.copy_from_slice(att_digest_bytes);
+        let att_effect_key = att_row.get_text(7)?;
+        let att_billing_key = att_row.get_text(8)?;
+        let att_reservation_id = att_row.get_text(9)?;
+        if att_method != TRUST_METHOD_USE
+            || att_op_key != operation_key
+            || receipt.attempt_id() != attempt_id
+            || receipt.executor_id() != executor_id
+            || receipt.fencing_epoch() != att_fencing_epoch
+            || receipt.recipient() != att_recipient
+            || receipt.action_sha256() != att_action_sha256
+            || receipt.effect_key() != att_effect_key
+            || receipt.billing_key() != att_billing_key
+            || receipt.reservation_id() != att_reservation_id
+        {
+            return Ok(ProtectedOutput::Settled(SettleOutcomeKind::Disputed(
+                "receipt_scope_mismatch",
+            )));
+        }
+        let Some((receipt_json, _, outbox_event_id)) =
+            load_atomic_receipt_row(tx, &ctx, TRUST_METHOD_USE, &operation_key)?
+        else {
+            return Ok(ProtectedOutput::Settled(SettleOutcomeKind::Disputed(
+                "receipt_scope_mismatch",
+            )));
+        };
+        if outbox_event_id.as_deref() != Some(event.event_id.as_str()) {
+            return Ok(ProtectedOutput::Settled(SettleOutcomeKind::Disputed(
+                "receipt_scope_mismatch",
+            )));
+        }
+        let receipt_val: Value = serde_json::from_str(&receipt_json).map_err(|_| {
+            StorageError::IntegrityCheckFailed {
+                detail: "invalid stored receipt result".to_owned(),
+            }
+        })?;
+        let receipt_meta = parse_receipt_access_meta(&receipt_val)?;
+        if receipt.binding_id() != receipt_meta.binding_id
+            || receipt.binding_version() != receipt_meta.binding_version
+            || receipt.grant_id() != receipt_meta.grant_id
+            || receipt.grant_version() != receipt_meta.grant_version
+            || receipt.policy_generation() != receipt_meta.policy_generation
+        {
+            return Ok(ProtectedOutput::Settled(SettleOutcomeKind::Disputed(
+                "receipt_scope_mismatch",
+            )));
+        }
+        let confirmation_id = receipt.confirmation_id().to_owned();
+        let actual = receipt.actual();
         let actual_units = i64::try_from(actual.usd_micros)
             .map_err(|_| StorageError::InvalidConfig("actual_units overflow"))?;
         let result_sha256 = ack_result_sha256(&confirmation_id, &event.event_id, &attempt_id);
@@ -1969,7 +2251,6 @@ impl ProtectedHandler {
         tx: &mut StorageTx<'_>,
         ctx: TrustedContext,
         request: GetOperationReceiptRequest,
-        result_budget: Option<usize>,
         protected_access: Option<ResolvedProtectedAccess>,
     ) -> Result<ProtectedOutput, StorageError> {
         if !matches!(
@@ -2016,7 +2297,7 @@ impl ProtectedHandler {
                 "atomic-refusal:receipt_not_found".to_owned(),
             ));
         };
-        let result: Value =
+        let mut result: Value =
             serde_json::from_str(&result_json).map_err(|_| StorageError::IntegrityCheckFailed {
                 detail: "invalid stored receipt result".to_owned(),
             })?;
@@ -2044,6 +2325,38 @@ impl ProtectedHandler {
             outbox_event_id.as_deref(),
             base_delivery,
         )?;
+        let mut reconciliation = None;
+        if request.method == TRUST_METHOD_USE {
+            let reservation_state =
+                lookup_reservation_state(tx, &ctx, request.operation_key.as_str())?;
+            let Some(obj) = result.as_object_mut() else {
+                return Err(StorageError::IntegrityCheckFailed {
+                    detail: "stored receipt result must be a JSON object".to_owned(),
+                });
+            };
+            obj.insert(
+                "reservation_state".to_owned(),
+                Value::String(reservation_state_str(reservation_state).to_owned()),
+            );
+            let disputed = reservation_state == Some(budgets::ReservationState::Disputed);
+            if disputed || delivery_state == Some(DeliveryState::MaybeSent) {
+                let reason = if disputed {
+                    "settlement_disputed"
+                } else {
+                    "delivery_outcome_unknown"
+                };
+                obj.insert(
+                    "outcome_reason".to_owned(),
+                    Value::String(reason.to_owned()),
+                );
+                obj.insert("reconciliation_required".to_owned(), Value::Bool(true));
+                obj.insert(
+                    "reconciliation_path".to_owned(),
+                    Value::String(ReconciliationPath::ManualReconcile.as_str().to_owned()),
+                );
+                reconciliation = reservation_state;
+            }
+        }
         let receipt = OperationReceipt {
             receipt_state: OperationReceiptState::Committed,
             delivery_state,
@@ -2058,8 +2371,7 @@ impl ProtectedHandler {
             .map_err(|_| StorageError::IntegrityCheckFailed {
                 detail: "invalid receipt invariants".to_owned(),
             })?;
-        ensure_budget(result_budget, &receipt)?;
-        Ok(ProtectedOutput::Receipt(receipt))
+        Ok(ProtectedOutput::Receipt(receipt, reconciliation))
     }
 }
 
@@ -2117,13 +2429,19 @@ impl ProfileTxHandler for ProtectedHandler {
                     &mut inner,
                     now_ms,
                 )?;
-                if decision == AbortDecision::Cancelled {
+                let reservation_state = if decision == AbortDecision::Cancelled {
                     self.leases
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clear_attempt(&event_id, &attempt_id);
-                }
-                Ok(ProtectedOutput::Aborted(decision))
+                    Some(budgets::ReservationState::Cancelled)
+                } else {
+                    lookup_reservation_state(tx, &ctx, &operation_key)?
+                };
+                Ok(ProtectedOutput::Aborted {
+                    decision,
+                    reservation_state,
+                })
             }
             ProtectedCommand::RecordAmbiguous {
                 ctx,
@@ -2165,15 +2483,24 @@ impl ProfileTxHandler for ProtectedHandler {
                         .unwrap_or_else(|e| e.into_inner())
                         .clear_attempt(&event_id, &attempt_id);
                 }
-                Ok(ProtectedOutput::Outcome(decision))
+                let reservation_state = match decision {
+                    OutcomeDecision::Recorded
+                    | OutcomeDecision::AlreadyRecorded
+                    | OutcomeDecision::EvidenceOnly => {
+                        lookup_reservation_state(tx, &ctx, &operation_key)?
+                    }
+                    OutcomeDecision::Disputed(_) | OutcomeDecision::Denied(_) => None,
+                };
+                Ok(ProtectedOutput::Outcome {
+                    decision,
+                    reservation_state,
+                })
             }
             ProtectedCommand::SettleAck {
                 ctx,
-                operation_key,
-                confirmation_id,
-                actual,
+                receipt,
                 now_ms,
-            } => self.exec_settle_ack(tx, ctx, operation_key, confirmation_id, actual, now_ms),
+            } => self.exec_settle_ack(tx, ctx, *receipt, now_ms),
             ProtectedCommand::Recover { ctx, now_ms } => {
                 let recovered = recover_tx(tx, &ctx, now_ms, MAX_DISPATCH_BATCH)?;
                 self.leases
@@ -2183,14 +2510,24 @@ impl ProfileTxHandler for ProtectedHandler {
                 Ok(ProtectedOutput::Recovered(recovered))
             }
             ProtectedCommand::RevokeGrant {
+                ctx,
+                operation_key,
                 authority,
                 request,
                 policy,
                 now_ms,
             } => {
-                let rev = grants::revoke_grant(tx, &authority, &request, &policy, now_ms)?;
-                self.control_revocations.record_grant(&rev.grant_id);
-                Ok(ProtectedOutput::RevokedGrant)
+                let rev = grants::revoke_grant_with_context(
+                    tx,
+                    &ctx,
+                    &operation_key,
+                    &authority,
+                    &request,
+                    &policy,
+                    now_ms,
+                )?;
+                self.control_revocations.record_grant(&rev.value.grant_id);
+                Ok(ProtectedOutput::RevokedGrant(rev))
             }
             ProtectedCommand::RevokeBinding {
                 ctx,
@@ -2226,30 +2563,48 @@ impl ProfileTxHandler for ProtectedHandler {
                 prepared,
                 expected_generation_id,
                 expected_generation_epoch,
-            } => create_task_in_protected_tx(
-                tx,
-                &self.profile_id,
-                *prepared,
-                ExpectedGeneration {
-                    generation_id: &expected_generation_id,
-                    generation_epoch: expected_generation_epoch,
-                },
-            )
-            .map(|record| ProtectedOutput::TaskCreated { record }),
+                protected_access,
+            } => {
+                let check_trust_key = self.can_check_protected_key_scope(
+                    tx,
+                    prepared.trusted_context(),
+                    protected_access.map(|access| *access),
+                )?;
+                create_task_in_protected_tx_with_key_scope(
+                    tx,
+                    &self.profile_id,
+                    *prepared,
+                    ExpectedGeneration {
+                        generation_id: &expected_generation_id,
+                        generation_epoch: expected_generation_epoch,
+                    },
+                    check_trust_key,
+                )
+                .map(|record| ProtectedOutput::TaskCreated { record })
+            }
             ProtectedCommand::TaskAppend {
                 prepared,
                 expected_generation_id,
                 expected_generation_epoch,
-            } => append_journal_in_protected_tx(
-                tx,
-                &self.profile_id,
-                *prepared,
-                ExpectedGeneration {
-                    generation_id: &expected_generation_id,
-                    generation_epoch: expected_generation_epoch,
-                },
-            )
-            .map(|ack| ProtectedOutput::TaskAppended { ack }),
+                protected_access,
+            } => {
+                let check_trust_key = self.can_check_protected_key_scope(
+                    tx,
+                    prepared.trusted_context(),
+                    protected_access.map(|access| *access),
+                )?;
+                append_journal_in_protected_tx_with_key_scope(
+                    tx,
+                    &self.profile_id,
+                    *prepared,
+                    ExpectedGeneration {
+                        generation_id: &expected_generation_id,
+                        generation_epoch: expected_generation_epoch,
+                    },
+                    check_trust_key,
+                )
+                .map(|ack| ProtectedOutput::TaskAppended { ack })
+            }
             ProtectedCommand::TaskGetHandoff { prepared } => {
                 get_handoff_in_protected_tx(tx, &self.profile_id, *prepared)
                     .map(ProtectedOutput::Handoff)
@@ -2257,15 +2612,12 @@ impl ProfileTxHandler for ProtectedHandler {
             ProtectedCommand::GetReceipt {
                 ctx,
                 request,
-                result_budget,
                 protected_access,
-            } => self.exec_get_receipt(
-                tx,
-                ctx,
-                request,
-                result_budget,
-                protected_access.map(|access| *access),
-            ),
+            } => self.exec_get_receipt(tx, ctx, request, protected_access.map(|access| *access)),
+            ProtectedCommand::CheckReceiver { ctx, entry } => {
+                verify_receiver_ack_tx(tx, ctx.owner_id(), ctx.profile_id(), &entry)
+                    .map(ProtectedOutput::ReceiverVerified)
+            }
         }
     }
 }
@@ -2293,6 +2645,7 @@ pub(super) struct ProtectedDispatchService {
     admission_gate: AdmissionGate,
     hmac_resolver: Arc<dyn DestinationTrustHmacKeyResolver + Send + Sync>,
     clock: Arc<dyn PolicyClock>,
+    cedar_fault_hook: Mutex<Option<CedarFaultHook>>,
     cmd_seq: AtomicU64,
 }
 
@@ -2303,6 +2656,24 @@ impl ProtectedDispatchService {
         audit_sink: Arc<dyn AuditSink>,
         hmac_resolver: Arc<dyn DestinationTrustHmacKeyResolver + Send + Sync>,
         clock: Arc<dyn PolicyClock>,
+    ) -> Result<Self, StorageError> {
+        Self::new_with_admission_block(
+            storage,
+            policy_store,
+            audit_sink,
+            hmac_resolver,
+            clock,
+            None,
+        )
+    }
+
+    pub(super) fn new_with_admission_block(
+        storage: ProfileStorage,
+        policy_store: Arc<PolicyStore>,
+        audit_sink: Arc<dyn AuditSink>,
+        hmac_resolver: Arc<dyn DestinationTrustHmacKeyResolver + Send + Sync>,
+        clock: Arc<dyn PolicyClock>,
+        admission_block_reason: Option<&'static str>,
     ) -> Result<Self, StorageError> {
         let profile_id = storage.profile_id().clone();
         let admission_gate = AdmissionGate::new();
@@ -2316,6 +2687,7 @@ impl ProtectedDispatchService {
             leases: Arc::clone(&leases),
             authorizer,
             admission_gate: admission_gate.clone(),
+            admission_block_reason,
             clock: Arc::clone(&clock),
         };
         let writer = ProfileWriter::spawn(
@@ -2339,8 +2711,35 @@ impl ProtectedDispatchService {
             admission_gate,
             hmac_resolver,
             clock,
+            cedar_fault_hook: Mutex::new(None),
             cmd_seq: AtomicU64::new(1),
         })
+    }
+
+    pub(super) fn install_cedar_fault_hook(&self, hook: CedarFaultHook) {
+        let mut guard = self
+            .cedar_fault_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(hook);
+    }
+
+    pub(super) fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    #[cfg(test)]
+    pub(super) fn stop_admissions(&self) {
+        self.admission_gate.close_admissions();
+    }
+
+    fn check_cedar_fault(&self) -> Option<CedarFaultReport> {
+        let hook = self
+            .cedar_fault_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        hook()
     }
 
     fn submit(
@@ -2422,22 +2821,31 @@ impl ProtectedDispatchService {
 
     pub(super) fn revoke_grant(
         &self,
+        ctx: TrustedContext,
+        operation_key: OperationKey,
         authority: TrustedAuthority,
         request: RevokeGrantRequest,
         policy: PolicyBinding,
         now_ms: u64,
-    ) -> Result<(), StorageError> {
+    ) -> Result<grants::GrantCommandReceipt<grants::GrantRevocation>, StorageError> {
+        if ctx.profile_id() != &self.profile_id
+            || authority.profile_id() != self.profile_id.as_str()
+        {
+            return Err(StorageError::ProfileMismatch);
+        }
         match self.submit_tx(
             WorkClass::Control,
             "revoke-grant",
             ProtectedCommand::RevokeGrant {
+                ctx,
+                operation_key,
                 authority,
                 request,
                 policy,
                 now_ms,
             },
         )? {
-            ProtectedOutput::RevokedGrant => Ok(()),
+            ProtectedOutput::RevokedGrant(rev) => Ok(rev),
             _ => Err(StorageError::TransactionFailed(
                 "unexpected_output".to_owned(),
             )),
@@ -2488,15 +2896,17 @@ impl ProtectedDispatchService {
             return SubmitOutcomeKind::Denied {
                 code: FinalDenyCode::OwnerOrChannelMismatch,
                 post_commit_held: false,
+                reservation_state: None,
             };
         }
         let now_ms = self.clock.now_ms();
-        if let Err(code) =
-            check_stop_and_deadline(&self.admission_gate, input.request.deadline_ms, now_ms)
-        {
+        // The operation deadline gates fresh work and result disclosure. An authorized
+        // replay of a held reservation still needs reconciliation after that deadline.
+        if !self.admission_gate.is_open() || !self.admission_gate.snapshot().is_open {
             return SubmitOutcomeKind::Denied {
-                code,
+                code: FinalDenyCode::Stopped,
                 post_commit_held: false,
+                reservation_state: None,
             };
         }
         let initial_grants = [input.request.grant_id.clone()];
@@ -2508,6 +2918,7 @@ impl ProtectedDispatchService {
             return SubmitOutcomeKind::Denied {
                 code,
                 post_commit_held: false,
+                reservation_state: None,
             };
         }
         let initial_pin = match verify_policy_locked(
@@ -2525,15 +2936,23 @@ impl ProtectedDispatchService {
                 return SubmitOutcomeKind::Denied {
                     code,
                     post_commit_held: false,
+                    reservation_state: None,
                 };
             }
         };
+        if let Some(report) = self.check_cedar_fault() {
+            return SubmitOutcomeKind::CedarFault {
+                error_class: report.error_class,
+                raw_allow_suppressed: report.raw_allow_suppressed,
+            };
+        }
         let hmac_key = match self.hmac_resolver.resolve_hmac_key(&self.profile_id) {
             Ok(k) => k,
             Err(_) => {
                 return SubmitOutcomeKind::Denied {
                     code: FinalDenyCode::HmacUnavailable,
                     post_commit_held: false,
+                    reservation_state: None,
                 };
             }
         };
@@ -2565,13 +2984,21 @@ impl ProtectedDispatchService {
                         ProtectedOutput::ReplayDenied {
                             code,
                             post_commit_held,
+                            reservation_state,
                         },
                     ..
                 } => {
                     return SubmitOutcomeKind::Denied {
                         code,
                         post_commit_held,
+                        reservation_state,
                     };
+                }
+                SubmitOutcome::Committed {
+                    value: ProtectedOutput::AdmissionBlocked(reason),
+                    ..
+                } => {
+                    return SubmitOutcomeKind::AdmissionBlocked(reason);
                 }
                 SubmitOutcome::Committed {
                     value:
@@ -2609,6 +3036,7 @@ impl ProtectedDispatchService {
                     return SubmitOutcomeKind::Denied {
                         code,
                         post_commit_held: false,
+                        reservation_state: None,
                     };
                 }
                 SubmitOutcome::UncertainOutcome { .. } => {
@@ -2618,18 +3046,21 @@ impl ProtectedDispatchService {
                     return SubmitOutcomeKind::Denied {
                         code: FinalDenyCode::QueueRejected,
                         post_commit_held: false,
+                        reservation_state: None,
                     };
                 }
                 SubmitOutcome::CancelledBeforeStart { .. } => {
                     return SubmitOutcomeKind::Denied {
                         code: FinalDenyCode::CancelledBeforeStart,
                         post_commit_held: false,
+                        reservation_state: None,
                     };
                 }
                 SubmitOutcome::Committed { .. } => {
                     return SubmitOutcomeKind::Denied {
                         code: FinalDenyCode::StorageError,
                         post_commit_held: false,
+                        reservation_state: None,
                     };
                 }
             };
@@ -2650,18 +3081,15 @@ impl ProtectedDispatchService {
             clock: self.clock.as_ref(),
             denied_reason: None,
         };
-        let mut captured: Option<(String, BudgetUsage)> = None;
+        let mut captured: Option<VerifiedReceiverReceipt> = None;
         let delivery = deliver_marked_attempt(attempt, &mut barrier, |view| match deliver(view) {
-            ReceiverDelivery::Delivered {
-                confirmation_id,
-                actual_usage,
-            } => {
-                captured = Some((confirmation_id, actual_usage));
+            Ok(receipt) => {
+                captured = Some(receipt);
                 SendObservation::Ambiguous {
                     code: "ack_captured",
                 }
             }
-            ReceiverDelivery::ResponseLost => SendObservation::Ambiguous {
+            Err(ResponseLost) => SendObservation::Ambiguous {
                 code: "response_lost",
             },
         });
@@ -2683,38 +3111,33 @@ impl ProtectedDispatchService {
                         now_ms: abort_now,
                     },
                 ) {
-                    Ok(ProtectedOutput::Aborted(AbortDecision::Cancelled)) => {
-                        SubmitOutcomeKind::Denied {
-                            code: deny_code,
-                            post_commit_held: false,
-                        }
-                    }
-                    Ok(ProtectedOutput::Aborted(AbortDecision::Refused(tag))) => {
-                        SubmitOutcomeKind::Denied {
-                            code: deny_tag_to_code(tag),
-                            post_commit_held: true,
-                        }
-                    }
-                    Ok(_) => SubmitOutcomeKind::Denied {
-                        code: FinalDenyCode::StorageError,
-                        post_commit_held: true,
+                    Ok(ProtectedOutput::Aborted {
+                        decision: AbortDecision::Cancelled,
+                        ..
+                    }) => SubmitOutcomeKind::Denied {
+                        code: deny_code,
+                        post_commit_held: false,
+                        reservation_state: Some(budgets::ReservationState::Cancelled),
                     },
-                    Err(err) => SubmitOutcomeKind::Denied {
-                        code: decode_storage_error(err),
+                    Ok(ProtectedOutput::Aborted {
+                        decision: AbortDecision::Refused(_),
+                        reservation_state,
+                    }) => SubmitOutcomeKind::Denied {
+                        code: FinalDenyCode::AlreadyMarkedReconciliationRequired,
+                        post_commit_held: is_held_or_unknown(reservation_state),
+                        reservation_state,
+                    },
+                    Ok(_) | Err(_) => SubmitOutcomeKind::Denied {
+                        code: FinalDenyCode::AlreadyMarkedReconciliationRequired,
                         post_commit_held: true,
+                        reservation_state: None,
                     },
                 }
             }
             FirstByteDelivery::Observed(_) => {
                 let ack_now = self.clock.now_ms().max(now_ms);
-                if let Some((confirmation_id, actual_usage)) = captured {
-                    match self.settle_ack(
-                        ctx_for_post,
-                        op_key_str,
-                        confirmation_id,
-                        actual_usage,
-                        ack_now,
-                    ) {
+                if let Some(receipt) = captured {
+                    match self.settle_ack(ctx_for_post, receipt, ack_now) {
                         Ok(SettleOutcomeKind::Settled {
                             event_id: settled_ev,
                             confirmation_id: settled_conf,
@@ -2747,10 +3170,25 @@ impl ProtectedDispatchService {
                             });
                             SubmitOutcomeKind::Delivered { result }
                         }
-                        _ => SubmitOutcomeKind::UncertainAfterSend("uncertain_after_send"),
+                        Ok(SettleOutcomeKind::Disputed(BUDGET_DISPUTED_TAG)) => {
+                            SubmitOutcomeKind::UncertainAfterSend {
+                                reason: "settlement_disputed",
+                                reservation_state: Some(budgets::ReservationState::Disputed),
+                            }
+                        }
+                        Ok(SettleOutcomeKind::Disputed(_)) => {
+                            SubmitOutcomeKind::UncertainAfterSend {
+                                reason: "settlement_disputed",
+                                reservation_state: None,
+                            }
+                        }
+                        _ => SubmitOutcomeKind::UncertainAfterSend {
+                            reason: "uncertain_after_send",
+                            reservation_state: None,
+                        },
                     }
                 } else {
-                    let reason = match self.submit_tx(
+                    let (reason, reservation_state) = match self.submit_tx(
                         WorkClass::DeliveryAssign,
                         "outcome-ambiguous",
                         ProtectedCommand::RecordAmbiguous {
@@ -2764,17 +3202,23 @@ impl ProtectedDispatchService {
                             now_ms: ack_now,
                         },
                     ) {
-                        Ok(ProtectedOutput::Outcome(
-                            OutcomeDecision::Recorded
-                            | OutcomeDecision::AlreadyRecorded
-                            | OutcomeDecision::EvidenceOnly,
-                        )) => "uncertain_after_send",
-                        Ok(ProtectedOutput::Outcome(
-                            OutcomeDecision::Disputed(tag) | OutcomeDecision::Denied(tag),
-                        )) => tag,
-                        Ok(_) | Err(_) => "record_outcome_failed",
+                        Ok(ProtectedOutput::Outcome {
+                            decision:
+                                OutcomeDecision::Recorded
+                                | OutcomeDecision::AlreadyRecorded
+                                | OutcomeDecision::EvidenceOnly,
+                            reservation_state,
+                        }) => ("uncertain_after_send", reservation_state),
+                        Ok(ProtectedOutput::Outcome {
+                            decision: OutcomeDecision::Disputed(tag) | OutcomeDecision::Denied(tag),
+                            reservation_state,
+                        }) => (tag, reservation_state),
+                        Ok(_) | Err(_) => ("record_outcome_failed", None),
                     };
-                    SubmitOutcomeKind::UncertainAfterSend(reason)
+                    SubmitOutcomeKind::UncertainAfterSend {
+                        reason,
+                        reservation_state,
+                    }
                 }
             }
         }
@@ -2783,9 +3227,7 @@ impl ProtectedDispatchService {
     pub(super) fn settle_ack(
         &self,
         ctx: TrustedContext,
-        operation_key: String,
-        confirmation_id: String,
-        actual: BudgetUsage,
+        receipt: VerifiedReceiverReceipt,
         now_ms: u64,
     ) -> Result<SettleOutcomeKind, StorageError> {
         match self.submit_tx(
@@ -2793,9 +3235,7 @@ impl ProtectedDispatchService {
             "settle-ack",
             ProtectedCommand::SettleAck {
                 ctx,
-                operation_key,
-                confirmation_id,
-                actual,
+                receipt: Box::new(receipt),
                 now_ms,
             },
         )? {
@@ -2806,12 +3246,81 @@ impl ProtectedDispatchService {
         }
     }
 
+    fn resolve_protected_access(
+        &self,
+        ctx: &TrustedContext,
+        access: ProtectedReceiptAccess,
+    ) -> Result<Box<ResolvedProtectedAccess>, AtomicError> {
+        if ctx.profile_id() != &self.profile_id
+            || access.owner.profile_id != self.profile_id.as_str()
+        {
+            return Err(AtomicError::ProfileMismatch);
+        }
+        if ctx.owner_id() != access.owner.user_id.as_str() {
+            return Err(AtomicError::PolicyDenied);
+        }
+        let hmac_key = self
+            .hmac_resolver
+            .resolve_hmac_key(&self.profile_id)
+            .map_err(|_| AtomicError::PolicyDenied)?;
+        let now_ms = self.clock.now_ms();
+        Ok(Box::new(ResolvedProtectedAccess {
+            owner: access.owner,
+            grant_id: access.grant_id,
+            grant_version: access.grant_version,
+            binding_id: access.binding_id,
+            expected_binding_version: access.expected_binding_version,
+            expected_policy: access.expected_policy,
+            action_id: access.action_id,
+            hmac_key,
+            anchor: access.anchor,
+            now_ms,
+        }))
+    }
+
+    fn resolve_optional_protected_access(
+        &self,
+        ctx: &TrustedContext,
+        access: Option<ProtectedReceiptAccess>,
+    ) -> Result<Option<Box<ResolvedProtectedAccess>>, AtomicError> {
+        let Some(access) = access else {
+            return Ok(None);
+        };
+        if ctx.profile_id() != &self.profile_id
+            || access.owner.profile_id != self.profile_id.as_str()
+        {
+            return Err(AtomicError::ProfileMismatch);
+        }
+        if ctx.owner_id() != access.owner.user_id.as_str() {
+            return Err(AtomicError::PolicyDenied);
+        }
+        let Ok(hmac_key) = self.hmac_resolver.resolve_hmac_key(&self.profile_id) else {
+            return Ok(None);
+        };
+        let now_ms = self.clock.now_ms();
+        Ok(Some(Box::new(ResolvedProtectedAccess {
+            owner: access.owner,
+            grant_id: access.grant_id,
+            grant_version: access.grant_version,
+            binding_id: access.binding_id,
+            expected_binding_version: access.expected_binding_version,
+            expected_policy: access.expected_policy,
+            action_id: access.action_id,
+            hmac_key,
+            anchor: access.anchor,
+            now_ms,
+        })))
+    }
+
     pub(super) fn task_create(
         &self,
         prepared: PreparedCreateTask,
         expected_generation_id: String,
         expected_generation_epoch: u64,
+        protected_access: Option<ProtectedReceiptAccess>,
     ) -> Result<TaskRecord, AtomicError> {
+        let resolved_access =
+            self.resolve_optional_protected_access(prepared.trusted_context(), protected_access)?;
         match self.submit_tx(
             WorkClass::NewCommand,
             "task-create",
@@ -2819,6 +3328,7 @@ impl ProtectedDispatchService {
                 prepared: Box::new(prepared),
                 expected_generation_id,
                 expected_generation_epoch,
+                protected_access: resolved_access,
             },
         ) {
             Ok(ProtectedOutput::TaskCreated { record }) => Ok(record),
@@ -2834,7 +3344,10 @@ impl ProtectedDispatchService {
         prepared: PreparedAppendJournal,
         expected_generation_id: String,
         expected_generation_epoch: u64,
+        protected_access: Option<ProtectedReceiptAccess>,
     ) -> Result<AppendJournalAck, AtomicError> {
+        let resolved_access =
+            self.resolve_optional_protected_access(prepared.trusted_context(), protected_access)?;
         match self.submit_tx(
             WorkClass::NewCommand,
             "task-append",
@@ -2842,6 +3355,7 @@ impl ProtectedDispatchService {
                 prepared: Box::new(prepared),
                 expected_generation_id,
                 expected_generation_epoch,
+                protected_access: resolved_access,
             },
         ) {
             Ok(ProtectedOutput::TaskAppended { ack }) => Ok(ack),
@@ -2871,8 +3385,33 @@ impl ProtectedDispatchService {
         }
     }
 
+    pub(super) fn has_receiver_evidence(
+        &self,
+        receiver: &LocalFileReceiver,
+        ctx: &TrustedContext,
+        operation_key: &str,
+    ) -> bool {
+        // Only called after an authorized response. Release the receiver lock before
+        // submitting the read-only comparison to the profile writer.
+        let Some(entry) = receiver.current_entry(operation_key) else {
+            return false;
+        };
+        matches!(
+            self.submit_tx(
+                WorkClass::NewCommand,
+                "check-receiver",
+                ProtectedCommand::CheckReceiver {
+                    ctx: ctx.clone(),
+                    entry,
+                },
+            ),
+            Ok(ProtectedOutput::ReceiverVerified(true))
+        )
+    }
+
     pub(super) fn get_receipt(
         &self,
+        receiver: &LocalFileReceiver,
         ctx: TrustedContext,
         request: GetOperationReceiptRequest,
         result_budget: Option<usize>,
@@ -2882,50 +3421,47 @@ impl ProtectedDispatchService {
             let Some(access) = protected_access else {
                 return Err(AtomicError::PolicyDenied);
             };
-            if ctx.profile_id() != &self.profile_id
-                || access.owner.profile_id != self.profile_id.as_str()
-            {
-                return Err(AtomicError::ProfileMismatch);
-            }
-            if ctx.owner_id() != access.owner.user_id.as_str() {
-                return Err(AtomicError::PolicyDenied);
-            }
-            let hmac_key = self
-                .hmac_resolver
-                .resolve_hmac_key(&self.profile_id)
-                .map_err(|_| AtomicError::PolicyDenied)?;
-            let now_ms = self.clock.now_ms();
-            Some(Box::new(ResolvedProtectedAccess {
-                owner: access.owner,
-                grant_id: access.grant_id,
-                grant_version: access.grant_version,
-                binding_id: access.binding_id,
-                expected_binding_version: access.expected_binding_version,
-                expected_policy: access.expected_policy,
-                action_id: access.action_id,
-                hmac_key,
-                anchor: access.anchor,
-                now_ms,
-            }))
+            Some(self.resolve_protected_access(&ctx, access)?)
         } else {
             None
         };
-        match self.submit_tx(
-            WorkClass::NewCommand,
-            "get-receipt",
-            ProtectedCommand::GetReceipt {
-                ctx,
-                request,
-                result_budget,
-                protected_access: resolved_access,
-            },
-        ) {
-            Ok(ProtectedOutput::Receipt(r)) => Ok(r),
-            Ok(_) => Err(AtomicError::Storage(StorageError::TransactionFailed(
+        let operation_key = request.operation_key.clone();
+        let output = self
+            .submit_tx(
+                WorkClass::NewCommand,
+                "get-receipt",
+                ProtectedCommand::GetReceipt {
+                    ctx: ctx.clone(),
+                    request,
+                    protected_access: resolved_access,
+                },
+            )
+            .map_err(decode_atomic_err)?;
+        let ProtectedOutput::Receipt(mut receipt, reconciliation) = output else {
+            return Err(AtomicError::Storage(StorageError::TransactionFailed(
                 "unexpected_output".to_owned(),
-            ))),
-            Err(err) => Err(decode_atomic_err(err)),
+            )));
+        };
+        if reconciliation.is_some() {
+            let path = reconciliation_path(reconciliation, false, || {
+                self.has_receiver_evidence(receiver, &ctx, operation_key.as_str())
+            });
+            let result = receipt
+                .result
+                .as_mut()
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| {
+                    AtomicError::Storage(StorageError::IntegrityCheckFailed {
+                        detail: "missing protected receipt result".to_owned(),
+                    })
+                })?;
+            result.insert(
+                "reconciliation_path".to_owned(),
+                Value::String(path.as_str().to_owned()),
+            );
         }
+        ensure_budget(result_budget, &receipt).map_err(decode_atomic_err)?;
+        Ok(receipt)
     }
 
     pub(super) fn shutdown_drain(self) -> Result<(), StorageError> {
@@ -2961,599 +3497,47 @@ pub(super) fn protected_method_is_supported(method: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-    use std::fs;
-    use std::os::unix::fs::DirBuilderExt;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Arc;
-
-    use guanxi_contract::mesh_ops::FencingEpoch;
-    use guanxi_contract::policy::{BudgetEnvelope, EgressZone, TaintLevel, TrustLevel};
-    use guanxi_contract::task_handoff::{ActorRole, TaskId, TaskJournalEntry};
-    use guanxi_contract::vault_ipc::{DataSensitivityClass, PeerTrustScope, VaultRef};
-    use guanxi_contract::CONTRACT_VERSION;
-    use serde_json::json;
-
-    use crate::authorization::{InMemoryAuditSink, OwnerContext, PolicyStore, SystemPolicyClock};
-    use crate::storage::atomic::{
-        migrate as migrate_atomic, prepare_append_journal_frame, prepare_create_task_frame,
-        prepare_get_handoff_frame, set_authority_tx, AtomicLimits, TrustedContext,
-        ATOMIC_METHOD_APPEND_JOURNAL, ATOMIC_METHOD_CREATE, ATOMIC_METHOD_GET_HANDOFF,
+#[allow(clippy::too_many_arguments)]
+pub(super) fn submit_and_mark_direct_for_test(
+    storage: &mut ProfileStorage,
+    policy_store: Arc<PolicyStore>,
+    input: SubmitInput,
+    hmac_key: DestinationTrustHmacKey,
+    initial_bundle_version: String,
+    initial_revocation_epoch: u64,
+    now_ms: u64,
+) -> Result<&'static str, StorageError> {
+    let profile_id = storage.profile_id().clone();
+    let authorizer = Arc::new(CedarAuthorizer::new(
+        Arc::clone(&policy_store),
+        Arc::new(crate::authorization::InMemoryAuditSink::default()),
+    ));
+    let mut handler = ProtectedHandler {
+        profile_id,
+        policy_store,
+        control_revocations: Arc::new(ControlRevocationBarrier::default()),
+        leases: Arc::new(Mutex::new(LeaseState::default())),
+        authorizer,
+        admission_gate: AdmissionGate::new(),
+        admission_block_reason: None,
+        clock: Arc::new(crate::authorization::SystemPolicyClock),
     };
-    use crate::storage::budgets::{ensure_budget_schema, TrustedSource, TrustedTariff};
-    use crate::storage::dispatch::migrate_dispatch_tx;
-    use crate::storage::finalgate::{
-        DispatchTargetKind, ExpectedOperationFacts, FinalAdmissionRequest, PreparedExecutorRequest,
-        TrustedChannelFacts,
-    };
-    use crate::storage::grants::{ensure_grant_schema, PolicyBinding, TrustedActorBinding};
-    use crate::storage::restore::{
-        boot_begin_tx, canonical_artifact_bytes, canonical_envelope_sha256, confirm_boot_tx,
-        init_tx, ArtifactPart, BuildEnvelope, BuildKind, BuildManifest, DependencyVersion,
-        PreparedBuild, TrustedBuildPin, TrustedChannel as RestoreChannel, TrustedRecoveryAuthority,
-    };
-    use crate::storage::trust::{
-        migrate_domain_trust_bindings, DestinationTrustHmacKey, DestinationTrustHmacKeyResolver,
-        TrustFreshness,
-    };
-    use crate::storage::{
-        OpenMode, OperationKey, ProfileId, ProfileResolver, ProfileStorage, QueueError,
-        ResolvedProfile, StorageConfig, StorageError, StorageKey, SubmitOutcome, WorkClass,
-        WriterCommand, DEFAULT_PER_SOURCE_NORMAL_MAX_BYTES, ENTRY_OVERHEAD_BYTES,
-    };
-
-    use super::{BindingAnchor, ProtectedCommand, ProtectedDispatchService, SizeAcc, SubmitInput};
-
-    const OWNER: &str = "owner-pd-size-1";
-    const GEN_1: &str = "pd-gen-1";
-    const CREATED_AT_MS: u64 = 1_734_437_215_000;
-    const KEY_BYTE: u8 = 0x67;
-
-    static PD_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    struct TempDir {
-        path: PathBuf,
-    }
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let pid = std::process::id();
-            let base = std::env::temp_dir();
-            for _ in 0..64 {
-                let seq = PD_SEQ.fetch_add(1, Ordering::Relaxed);
-                let dir = base.join(format!("gx-pd-sz-{pid}-{seq}-{tag}"));
-                let mut builder = fs::DirBuilder::new();
-                builder.mode(0o700);
-                match builder.create(&dir) {
-                    Ok(()) => return Self { path: dir },
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(err) => panic!("create temp dir: {err}"),
-                }
-            }
-            panic!("exhausted temp dir attempts");
+    storage.with_transaction(|tx| {
+        match handler.exec_submit_and_mark(
+            tx,
+            input,
+            hmac_key,
+            initial_bundle_version,
+            initial_revocation_epoch,
+            now_ms,
+        )? {
+            ProtectedOutput::ReplaySettled(_) => Ok("replay_settled"),
+            ProtectedOutput::ReplayDenied { code, .. } => Ok(code.as_tag()),
+            ProtectedOutput::Marked { .. } => Ok("marked"),
+            _ => Ok("other"),
         }
-
-        fn path(&self) -> &Path {
-            &self.path
-        }
-
-        fn join(&self, name: &str) -> PathBuf {
-            self.path.join(name)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
-
-    struct StaticResolver {
-        path: PathBuf,
-    }
-
-    impl ProfileResolver for StaticResolver {
-        fn resolve(&self, _profile_id: &ProfileId) -> Result<ResolvedProfile, StorageError> {
-            Ok(ResolvedProfile {
-                path: self.path.clone(),
-                key: StorageKey::from_raw_bytes([KEY_BYTE; 32])?,
-            })
-        }
-    }
-
-    struct StaticHmacResolver;
-
-    impl DestinationTrustHmacKeyResolver for StaticHmacResolver {
-        fn resolve_hmac_key(
-            &self,
-            _profile_id: &ProfileId,
-        ) -> Result<DestinationTrustHmacKey, StorageError> {
-            DestinationTrustHmacKey::from_raw_bytes([0x68; 32])
-        }
-    }
-
-    fn build_test_build(
-        profile_id: &ProfileId,
-        schema_ver: u32,
-    ) -> (PreparedBuild, TrustedBuildPin) {
-        let mut deps = BTreeMap::new();
-        deps.insert(
-            "guanxi-pd-test".to_owned(),
-            DependencyVersion {
-                version: "1.0.0".to_owned(),
-                lock_sha256: "a".repeat(64),
-            },
-        );
-        let manifest = BuildManifest {
-            theme: json!({}),
-            layout: json!({}),
-            ui_components: Vec::new(),
-            features: Vec::new(),
-            plugins: Vec::new(),
-            dependency_versions: deps,
-            settings: json!({}),
-        };
-        let envelope = BuildEnvelope {
-            generation_id: GEN_1.to_owned(),
-            build_kind: BuildKind::BuiltinSafe,
-            built_at_ms: i64::try_from(CREATED_AT_MS).expect("timestamp fits i64"),
-            contract_version: CONTRACT_VERSION.to_owned(),
-            db_schema_min: 1,
-            db_schema_max: schema_ver,
-            build_metadata_version: 1,
-            manifest,
-        };
-        let mut artifacts = BTreeMap::new();
-        for part in ArtifactPart::ALL {
-            artifacts.insert(
-                part,
-                canonical_artifact_bytes(part, &envelope.manifest).expect("canonical artifact"),
-            );
-        }
-        let digest_sha256 = "b".repeat(64);
-        let envelope_sha256 = canonical_envelope_sha256(&envelope).expect("envelope sha256");
-        let pin = TrustedBuildPin::new(
-            profile_id.as_str(),
-            GEN_1,
-            &digest_sha256,
-            &envelope_sha256,
-            1,
-        )
-        .expect("build pin");
-        (
-            PreparedBuild {
-                digest_sha256,
-                envelope,
-                artifacts,
-            },
-            pin,
-        )
-    }
-
-    fn create_frame(task_id: &str, op_key: &str, goal: &str) -> Vec<u8> {
-        json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": ATOMIC_METHOD_CREATE,
-            "params": {
-                "task_id": task_id,
-                "goal": goal,
-                "budget": {
-                    "max_usd_micros": 1000,
-                    "max_tokens": 100,
-                    "max_wall_time_ms": 5000,
-                    "max_steps": 5
-                },
-                "locality": "local_bound",
-                "lease_scope": "LocalSingleNode"
-            },
-            "operation_key": op_key,
-            "params_schema_version": 1
-        })
-        .to_string()
-        .into_bytes()
-    }
-
-    fn append_frame(
-        task_id: &str,
-        op_key: &str,
-        entry_id: &str,
-        step_index: u64,
-        expected_task_version: u64,
-        summary: &str,
-    ) -> Vec<u8> {
-        let entry = TaskJournalEntry {
-            entry_id: entry_id.to_owned(),
-            task_id: TaskId::new(task_id).expect("task id"),
-            step_index,
-            fencing_epoch: FencingEpoch::new(1),
-            actor_role: ActorRole::Executor,
-            summary: summary.to_owned(),
-            artifacts: Vec::new(),
-            verdict: None,
-            timestamp_ms: CREATED_AT_MS,
-        };
-        let mut params = serde_json::to_value(entry).expect("serialize entry");
-        params["expected_task_version"] = json!(expected_task_version);
-        json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": ATOMIC_METHOD_APPEND_JOURNAL,
-            "params": params,
-            "operation_key": op_key,
-            "params_schema_version": 1
-        })
-        .to_string()
-        .into_bytes()
-    }
-
-    fn db_counts(db: &Path, pid: &ProfileId) -> (i64, i64, i64, i64, i64) {
-        let mut storage = ProfileStorage::open(
-            &StaticResolver {
-                path: db.to_path_buf(),
-            },
-            pid.clone(),
-            OpenMode::OpenExisting,
-            StorageConfig::default(),
-        )
-        .expect("reopen db");
-        let counts = storage
-            .with_transaction(|tx| {
-                let tasks = tx
-                    .query_row("SELECT COUNT(*) FROM atomic_tasks;", &[])?
-                    .get_i64(0)?;
-                let journal = tx
-                    .query_row("SELECT COUNT(*) FROM atomic_journal;", &[])?
-                    .get_i64(0)?;
-                let receipts = tx
-                    .query_row("SELECT COUNT(*) FROM atomic_receipts;", &[])?
-                    .get_i64(0)?;
-                let outbox = tx
-                    .query_row("SELECT COUNT(*) FROM atomic_outbox;", &[])?
-                    .get_i64(0)?;
-                let budget = tx
-                    .query_row(
-                        "SELECT remaining_units FROM atomic_budget WHERE singleton_id = 1;",
-                        &[],
-                    )?
-                    .get_i64(0)?;
-                Ok((tasks, journal, receipts, outbox, budget))
-            })
-            .expect("query counts");
-        storage.close().expect("close reopened db");
-        counts
-    }
-
-    #[test]
-    fn size_acc_overflow_fails_closed() {
-        let mut acc = SizeAcc::new();
-        acc.add(usize::MAX);
-        acc.add(1);
-        assert_eq!(acc.finish(), None);
-    }
-
-    #[test]
-    fn protected_command_accounts_variable_sizes_and_enforces_exact_limits() {
-        let tmp = TempDir::new("exact");
-        let db = tmp.join("pd.db");
-        let seq = PD_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = ProfileId::new(format!("prof-pd-sz-{seq}")).expect("profile id");
-        let ctx = TrustedContext::new(OWNER, pid.clone(), 1).expect("trusted context");
-
-        // 1. SubmitAndMark payload_bytes reflects canonical_payload, preview, and vault_refs.
-        let make_submit = |canonical_len: usize, preview: Option<&str>, refs: Vec<VaultRef>| {
-            let budget = BudgetEnvelope {
-                max_usd_micros: 100,
-                max_tokens: 10,
-                max_wall_time_ms: 1000,
-                max_steps: 1,
-            };
-            ProtectedCommand::SubmitAndMark {
-                input: Box::new(SubmitInput {
-                    ctx: ctx.clone(),
-                    canonical_payload: vec![b'x'; canonical_len],
-                    request: FinalAdmissionRequest {
-                        channel: TrustedChannelFacts {
-                            owner: OwnerContext {
-                                user_id: OWNER.to_owned(),
-                                profile_id: pid.as_str().to_owned(),
-                                project_id: None,
-                                membership_revision: 1,
-                                peer_id: None,
-                                is_owner_local: true,
-                            },
-                            profile_id: pid.clone(),
-                            node_id: "node-1".to_owned(),
-                            actor: TrustedActorBinding {
-                                owner_user_id: OWNER.to_owned(),
-                                profile_id: pid.as_str().to_owned(),
-                                project_id: None,
-                                session_id: "sess-1".to_owned(),
-                                task_id: "task-1".to_owned(),
-                                node_id: "node-1".to_owned(),
-                                area_id: "area-1".to_owned(),
-                                recipient_id: "rx-1".to_owned(),
-                                executor_id: "ex-1".to_owned(),
-                                executor_version: "1.0.0".to_owned(),
-                                artifact_sha256: "c".repeat(64),
-                            },
-                        },
-                        prepared: PreparedExecutorRequest {
-                            origin: "https://local-test.example".to_owned(),
-                            method: "POST".to_owned(),
-                            path: "/local-test/protected/submit".to_owned(),
-                            operation_intent: "submit:Synthetic".to_owned(),
-                            body_sha256: "d".repeat(64),
-                            target_kind: DispatchTargetKind::DomainHttp,
-                            vault_refs: refs,
-                            peer_scope: PeerTrustScope::OwnerLocalOnly,
-                            input_field_hint: None,
-                            input_text_preview: preview.map(str::to_owned),
-                        },
-                        expected: ExpectedOperationFacts {
-                            origin: "https://local-test.example".to_owned(),
-                            method: "POST".to_owned(),
-                            path: "/local-test/protected/submit".to_owned(),
-                            operation_intent: "submit:Synthetic".to_owned(),
-                            body_sha256: "d".repeat(64),
-                            sensitivity_class: Some(DataSensitivityClass::PersonalPii),
-                            taint_level: Some(TaintLevel::CleanUserIntent),
-                            taint_fact_present: true,
-                            web_tainted: false,
-                            peer_scope: PeerTrustScope::OwnerLocalOnly,
-                            target_kind: DispatchTargetKind::DomainHttp,
-                            required_trust: TrustLevel::L3,
-                            egress_zone: EgressZone::AllowlistedExternal,
-                        },
-                        action_id: "act-1".to_owned(),
-                        grant_id: "grant-1".to_owned(),
-                        expected_grant_version: 1,
-                        binding_id: "bind-1".to_owned(),
-                        expected_binding_version: 1,
-                        expected_policy: PolicyBinding {
-                            generation: 1,
-                            bundle_sha256: "e".repeat(64),
-                        },
-                        authority_revision: 1,
-                        operation_key: OperationKey::new("opk-pd-submit-0000000001").expect("key"),
-                        source: TrustedSource {
-                            source_id: "src-1".to_owned(),
-                            limit: budget,
-                            started_at_ms: CREATED_AT_MS,
-                            expires_at_ms: None,
-                        },
-                        tariff: TrustedTariff {
-                            tariff_id: "tar-1".to_owned(),
-                            tariff_version: 1,
-                            max_price: budget,
-                        },
-                        request_budget: budget,
-                        retry: None,
-                        preflight: None,
-                        deadline_ms: CREATED_AT_MS + 60_000,
-                    },
-                    freshness: TrustFreshness::Unverified,
-                    binding_anchor: BindingAnchor {
-                        owner_id: OWNER.to_owned(),
-                        profile_id: pid.as_str().to_owned(),
-                        binding_id: "bind-1".to_owned(),
-                        version: 1,
-                        row_sequence: 1,
-                        revoked: false,
-                        revoked_at_ms: None,
-                    },
-                    expected_generation_id: GEN_1.to_owned(),
-                    expected_generation_epoch: 1,
-                }),
-                hmac_key: DestinationTrustHmacKey::from_raw_bytes([0x69; 32]).expect("hmac"),
-                initial_bundle_version: "v1".to_owned(),
-                initial_revocation_epoch: 1,
-                now_ms: CREATED_AT_MS,
-            }
-        };
-        let base_submit = make_submit(10, None, Vec::new()).payload_bytes();
-        assert!(base_submit > 512);
-        let vref = VaultRef::parse("vault://svc/item").expect("vault ref");
-        let grown_submit = make_submit(110, Some("preview"), vec![vref.clone()]).payload_bytes();
-        assert_eq!(
-            grown_submit,
-            base_submit + 100 + "preview".len() + vref.as_str().len()
-        );
-
-        // 2. Task* commands reuse prepared.declared_payload_bytes() + expected_generation_id.
-        let handoff_frame = json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": ATOMIC_METHOD_GET_HANDOFF,
-            "params": { "task_id": "task-pd-small" }
-        })
-        .to_string()
-        .into_bytes();
-        let handoff_prep =
-            prepare_get_handoff_frame(&handoff_frame, ctx.clone()).expect("prepare handoff");
-        let handoff_expected = handoff_prep.declared_payload_bytes();
-        assert_eq!(
-            ProtectedCommand::TaskGetHandoff {
-                prepared: Box::new(handoff_prep)
-            }
-            .payload_bytes(),
-            handoff_expected
-        );
-
-        // 3. Real ProtectedDispatchService: exact limit commits, limit + 1 refuses with 0 writes.
-        let mut storage = ProfileStorage::open(
-            &StaticResolver { path: db.clone() },
-            pid.clone(),
-            OpenMode::CreateNew,
-            StorageConfig::default(),
-        )
-        .expect("create db");
-        let limits = AtomicLimits {
-            initial_budget_units: 10,
-            append_reserve_units: 1,
-            ..AtomicLimits::default()
-        };
-        migrate_atomic(&mut storage, limits).expect("migrate atomic");
-        let schema_ver = storage.build_info().schema_version;
-        let (build1, pin1) = build_test_build(&pid, schema_ver);
-        let authority = TrustedRecoveryAuthority::new(
-            1,
-            vec![pin1],
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        )
-        .expect("authority");
-        let channel = RestoreChannel::new(pid.clone(), OWNER).expect("restore channel");
-        storage
-            .with_transaction(|tx| {
-                migrate_domain_trust_bindings(tx)?;
-                ensure_grant_schema(tx)?;
-                ensure_budget_schema(tx, pid.as_str())?;
-                migrate_dispatch_tx(tx)?;
-                for method in [
-                    ATOMIC_METHOD_CREATE,
-                    ATOMIC_METHOD_APPEND_JOURNAL,
-                    ATOMIC_METHOD_GET_HANDOFF,
-                ] {
-                    set_authority_tx(tx, OWNER, &pid, method, 1, false)?;
-                }
-                init_tx(tx, &channel, tmp.path(), &build1, &authority)?;
-                let decision = boot_begin_tx(tx, &channel, tmp.path(), &authority)?;
-                let state = confirm_boot_tx(
-                    tx,
-                    &channel,
-                    tmp.path(),
-                    GEN_1,
-                    decision.attempt_epoch,
-                    decision.attempt_sequence,
-                    &authority,
-                )?;
-                assert_eq!(state.generation_epoch, 1);
-                Ok(())
-            })
-            .expect("seed protected db");
-
-        let service = ProtectedDispatchService::new(
-            storage,
-            Arc::new(PolicyStore::new_in_memory()),
-            Arc::new(InMemoryAuditSink::default()),
-            Arc::new(StaticHmacResolver),
-            Arc::new(SystemPolicyClock),
-        )
-        .expect("start protected service");
-
-        let limit = DEFAULT_PER_SOURCE_NORMAL_MAX_BYTES - ENTRY_OVERHEAD_BYTES;
-        let create_base_op = "opk-pd-create-size-0001";
-        let create_base = prepare_create_task_frame(
-            &create_frame("task-pd-large", create_base_op, "g"),
-            ctx.clone(),
-            CREATED_AT_MS,
-        )
-        .expect("prepare base create");
-        let c_base_total = create_base.declared_payload_bytes() + GEN_1.len();
-        let c_delta = (limit - c_base_total) / 2;
-        let c_rem = (limit - c_base_total) % 2;
-        let c_ok_op = format!("{create_base_op}{}", "x".repeat(c_rem));
-        let c_ok_goal = "g".repeat(1 + c_delta);
-        let c_ok = prepare_create_task_frame(
-            &create_frame("task-pd-large", &c_ok_op, &c_ok_goal),
-            ctx.clone(),
-            CREATED_AT_MS,
-        )
-        .expect("prepare exact create");
-        let c_ok_cmd = ProtectedCommand::TaskCreate {
-            prepared: Box::new(c_ok),
-            expected_generation_id: GEN_1.to_owned(),
-            expected_generation_epoch: 1,
-        };
-        assert_eq!(c_ok_cmd.payload_bytes(), limit);
-        assert!(matches!(
-            service.submit(WorkClass::NewCommand, "task-create-ok", None, c_ok_cmd),
-            SubmitOutcome::Committed { .. }
-        ));
-
-        let c_over_op = format!("{c_ok_op}z");
-        let c_over = prepare_create_task_frame(
-            &create_frame("task-pd-large", &c_over_op, &c_ok_goal),
-            ctx.clone(),
-            CREATED_AT_MS,
-        )
-        .expect("prepare over create");
-        let c_over_cmd = ProtectedCommand::TaskCreate {
-            prepared: Box::new(c_over),
-            expected_generation_id: GEN_1.to_owned(),
-            expected_generation_epoch: 1,
-        };
-        assert_eq!(c_over_cmd.payload_bytes(), limit + 1);
-        assert!(matches!(
-            service.submit(WorkClass::NewCommand, "task-create-over", None, c_over_cmd),
-            SubmitOutcome::RejectedPreAdmission(QueueError::SourceLimitExceeded)
-        ));
-
-        let small_create = prepare_create_task_frame(
-            &create_frame("task-pd-append", "opk-pd-create-small-001", "goal"),
-            ctx.clone(),
-            CREATED_AT_MS,
-        )
-        .expect("prepare small create");
-        service
-            .task_create(small_create, GEN_1.to_owned(), 1)
-            .expect("create append target");
-
-        let append_base_op = "opk-pd-append-size-0001";
-        let append_base = prepare_append_journal_frame(
-            &append_frame("task-pd-append", append_base_op, "e-large", 1, 1, "s"),
-            ctx.clone(),
-        )
-        .expect("prepare base append");
-        let a_base_total = append_base.declared_payload_bytes() + GEN_1.len();
-        let a_ok_summary = "s".repeat(1 + (limit - a_base_total));
-        let a_ok = prepare_append_journal_frame(
-            &append_frame(
-                "task-pd-append",
-                append_base_op,
-                "e-large",
-                1,
-                1,
-                &a_ok_summary,
-            ),
-            ctx.clone(),
-        )
-        .expect("prepare exact append");
-        let a_ok_cmd = ProtectedCommand::TaskAppend {
-            prepared: Box::new(a_ok),
-            expected_generation_id: GEN_1.to_owned(),
-            expected_generation_epoch: 1,
-        };
-        assert_eq!(a_ok_cmd.payload_bytes(), limit);
-        assert!(matches!(
-            service.submit(WorkClass::NewCommand, "task-append-ok", None, a_ok_cmd),
-            SubmitOutcome::Committed { .. }
-        ));
-
-        let a_over_op = format!("{append_base_op}z");
-        let a_over = prepare_append_journal_frame(
-            &append_frame("task-pd-append", &a_over_op, "e-over1", 2, 2, &a_ok_summary),
-            ctx,
-        )
-        .expect("prepare over append");
-        let a_over_cmd = ProtectedCommand::TaskAppend {
-            prepared: Box::new(a_over),
-            expected_generation_id: GEN_1.to_owned(),
-            expected_generation_epoch: 1,
-        };
-        assert_eq!(a_over_cmd.payload_bytes(), limit + 1);
-        assert!(matches!(
-            service.submit(WorkClass::NewCommand, "task-append-over", None, a_over_cmd),
-            SubmitOutcome::RejectedPreAdmission(QueueError::SourceLimitExceeded)
-        ));
-
-        service.shutdown_drain().expect("shutdown service");
-        // Only the two committed creates and the single exact-limit append persisted.
-        assert_eq!(db_counts(&db, &pid), (2, 1, 3, 0, 9));
-    }
+    })
 }
+
+#[cfg(test)]
+mod tests;

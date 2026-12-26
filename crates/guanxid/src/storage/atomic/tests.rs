@@ -3199,3 +3199,104 @@ fn create_task_accounts_all_spec_buffers_and_enforces_exact_byte_cap() {
     assert_eq!(after_over.outbox.len(), 0);
     profile.shutdown_drain().expect("shutdown size cap profile");
 }
+
+#[test]
+fn plan_revocation_usage_allows_reserve_only_for_pinned_revoke_methods() {
+    use crate::storage::grants::{
+        GRANT_METHOD_MINT_ROOT, GRANT_METHOD_MINT_SUBGRANT, GRANT_METHOD_REVOKE,
+    };
+    use crate::storage::trust::{TRUST_METHOD_GRANT, TRUST_METHOD_REVOKE, TRUST_METHOD_USE};
+
+    use super::{
+        decode_refusal, plan_command_usage, plan_revocation_usage, read_meta, CommandMeta,
+        CommandRequest, ATOMIC_METHOD_GET_HANDOFF,
+    };
+
+    let (_tmp, db, pid) = create_seeded_db("revoke-reserve", AtomicLimits::default(), false);
+    let mut storage = open_storage(&db, &pid, OpenMode::OpenExisting);
+    let seeded = storage
+        .with_transaction(|tx| read_meta(tx))
+        .expect("read seeded atomic meta");
+    storage.close().expect("close seeded storage");
+
+    let reserve = 1024_i64;
+    let normal_cap = 2048_i64;
+    let meta_with = |used_bytes, logical_max_bytes, completion_reserve_logical_bytes| CommandMeta {
+        logical_max_bytes,
+        completion_reserve_logical_bytes,
+        max_journal_entries_per_task: seeded.max_journal_entries_per_task,
+        append_reserve_units: seeded.append_reserve_units,
+        used_bytes,
+        next_event_seq: seeded.next_event_seq,
+    };
+    let at_normal_cap = meta_with(normal_cap, normal_cap + reserve, reserve);
+
+    let ctx = trusted_ctx(&pid);
+    let op_key = OperationKey::new(OP_KEY).expect("op key");
+    let make_req = |method| CommandRequest {
+        ctx: &ctx,
+        method,
+        operation_key: &op_key,
+        params_schema_version: 1,
+        canonical_payload: b"{}",
+    };
+
+    // Normal command cannot touch the completion reserve even by 1 byte.
+    let normal_err =
+        plan_command_usage(&at_normal_cap, 1).expect_err("normal command must keep reserve");
+    assert_eq!(
+        decode_refusal(&normal_err),
+        AtomicError::CapacityLimitExceeded("capacity limit exceeded")
+    );
+
+    // Non-revocation methods are rejected by plan_revocation_usage even with free normal quota.
+    let with_headroom = meta_with(0, normal_cap + reserve, reserve);
+    for method in [
+        ATOMIC_METHOD_CREATE,
+        ATOMIC_METHOD_APPEND_JOURNAL,
+        ATOMIC_METHOD_GET_HANDOFF,
+        GRANT_METHOD_MINT_ROOT,
+        GRANT_METHOD_MINT_SUBGRANT,
+        TRUST_METHOD_GRANT,
+        TRUST_METHOD_USE,
+    ] {
+        let req = make_req(method);
+        let err = plan_revocation_usage(&with_headroom, &req, 1)
+            .expect_err("non-revoke method must not use revocation reserve");
+        assert_eq!(decode_refusal(&err), AtomicError::PolicyDenied);
+    }
+
+    // Both pinned revocation methods may use the completion reserve up to logical_max_bytes,
+    // including the exact upper boundary, and fail closed at logical_max_bytes + 1.
+    for method in [GRANT_METHOD_REVOKE, TRUST_METHOD_REVOKE] {
+        let req = make_req(method);
+        let exact = plan_revocation_usage(&at_normal_cap, &req, reserve as usize)
+            .expect("revocation fits exact completion reserve");
+        assert_eq!(exact.new_used_bytes, at_normal_cap.logical_max_bytes);
+
+        let over = plan_revocation_usage(&at_normal_cap, &req, (reserve + 1) as usize)
+            .expect_err("revocation must not exceed logical_max_bytes");
+        assert_eq!(
+            decode_refusal(&over),
+            AtomicError::CapacityLimitExceeded("capacity limit exceeded")
+        );
+
+        let exhausted = meta_with(normal_cap + reserve, normal_cap + reserve, reserve);
+        let full_err = plan_revocation_usage(&exhausted, &req, 1)
+            .expect_err("fully exhausted profile must reject revocation");
+        assert_eq!(
+            decode_refusal(&full_err),
+            AtomicError::CapacityLimitExceeded("capacity limit exceeded")
+        );
+    }
+
+    // Invalid metadata (completion_reserve_logical_bytes > logical_max_bytes) fails closed.
+    let invalid_meta = meta_with(normal_cap, normal_cap + reserve, normal_cap + reserve + 1);
+    let grant_req = make_req(GRANT_METHOD_REVOKE);
+    let invalid_err = plan_revocation_usage(&invalid_meta, &grant_req, 1)
+        .expect_err("invalid reserve metadata must fail");
+    assert!(matches!(
+        invalid_err,
+        StorageError::IntegrityCheckFailed { .. }
+    ));
+}

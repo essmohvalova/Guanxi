@@ -7,7 +7,9 @@
 //! checks (`#85` `target_guard`) run inside the caller's transaction. Aggregate budget
 //! reservation/settlement/hold (`#105`), the final pre-effect revocation recheck (`#106`), and
 //! `AtomicProfile`/`operation.get_receipt` grant dispatch (`#102`/`#109`) are deliberately
-//! external and not duplicated here.
+//! external and not duplicated here. Internal control-path revocations route through
+//! [`revoke_grant_with_context`] ([`revoke_grant_atomic`]) so revocation state, domain audit,
+//! shared receipt, and outbox event commit together.
 //!
 //! Callers MUST propagate domain errors with `?` inside their own transaction closure so a failed
 //! mint/revoke/admit rolls back every write and never commits partial state. Admission or issuance
@@ -16,6 +18,7 @@
 
 mod command;
 
+pub(crate) use self::command::revoke_grant_with_context;
 pub use self::command::{
     mint_child_grant_atomic, mint_root_grant_atomic, revoke_grant_atomic, GrantCommandContext,
     GrantCommandReceipt, GRANT_METHOD_MINT_ROOT, GRANT_METHOD_MINT_SUBGRANT, GRANT_METHOD_REVOKE,

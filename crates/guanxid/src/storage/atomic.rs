@@ -17,9 +17,10 @@
 //!
 //! Reusable intra-crate command primitives ([`CommandRequest`], [`begin_command`],
 //! [`write_command_receipt`], [`plan_outbox_event`], [`write_outbox_event`],
-//! [`plan_command_usage`], [`commit_command_usage`]) are exposed to neighboring `storage/*.rs`
-//! modules. They take an open [`StorageTx`] and never open/commit transactions, create a second
-//! queue, use dynamic SQL, or accept closures from callers. They are not bound to `TaskId`.
+//! [`plan_command_usage`], [`plan_revocation_usage`], [`commit_command_usage`]) are exposed to
+//! neighboring `storage/*.rs` modules. They take an open [`StorageTx`] and never open/commit
+//! transactions, create a second queue, use dynamic SQL, or accept closures from callers. They are
+//! not bound to `TaskId`.
 //!
 //! `expected_task_version` is an internal precondition of this test slice, not part of the
 //! accepted `#97` schema and not a public RPC contract.
@@ -50,8 +51,10 @@ use guanxi_contract::{is_clean_identifier, is_js_safe_u64, parse_json_unique, MA
 use serde::Serialize;
 
 use crate::rpc::{fits_result_budget_with, ok_result_byte_budget};
+use crate::storage::grants::GRANT_METHOD_REVOKE;
 #[cfg(unix)]
 use crate::storage::restore::{verify_admission_epoch_tx, ExpectedGeneration};
+use crate::storage::trust::TRUST_METHOD_REVOKE;
 #[cfg(unix)]
 use crate::storage::trust::TRUST_METHOD_USE;
 use crate::storage::{
@@ -454,6 +457,11 @@ impl PreparedCreateTask {
         &self.operation_key
     }
 
+    #[cfg(unix)]
+    pub(crate) fn trusted_context(&self) -> &TrustedContext {
+        &self.ctx
+    }
+
     pub(crate) fn declared_payload_bytes(&self) -> usize {
         self.payload_bytes
     }
@@ -519,6 +527,11 @@ impl PreparedAppendJournal {
 
     pub fn task_id(&self) -> &TaskId {
         &self.task_id
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn trusted_context(&self) -> &TrustedContext {
+        &self.ctx
     }
 
     pub(crate) fn declared_payload_bytes(&self) -> usize {
@@ -1153,6 +1166,7 @@ pub(crate) struct OutboxEventPlan<'a> {
 }
 
 /// Planned logical volume charge for one command.
+#[cfg_attr(test, derive(Debug))]
 pub(crate) struct CommandUsage {
     new_used_bytes: i64,
 }
@@ -1184,6 +1198,14 @@ pub(crate) fn begin_command(
     tx: &mut StorageTx<'_>,
     request: &CommandRequest<'_>,
 ) -> Result<CommandStart, StorageError> {
+    check_command_start(tx, request, true)
+}
+
+fn check_command_start(
+    tx: &mut StorageTx<'_>,
+    request: &CommandRequest<'_>,
+    check_schema_version_on_fresh: bool,
+) -> Result<CommandStart, StorageError> {
     if !is_clean_rpc_method_name(request.method) {
         return Err(refuse(AtomicError::InvalidParams("invalid command method")));
     }
@@ -1203,7 +1225,7 @@ pub(crate) fn begin_command(
             result_json: row.result_json,
         }));
     }
-    if request.params_schema_version != 1 {
+    if check_schema_version_on_fresh && request.params_schema_version != 1 {
         return Err(refuse(AtomicError::InvalidParams(
             "unsupported params_schema_version",
         )));
@@ -1323,10 +1345,16 @@ pub(crate) fn write_outbox_event(
     Ok(())
 }
 
-/// Checks the logical profile volume limit (with completion reserve) before staging a command.
-pub(crate) fn plan_command_usage(
+#[derive(Clone, Copy)]
+enum UsageLimitKind {
+    NormalWithCompletionReserve,
+    RevocationCompletionReserve,
+}
+
+fn plan_usage_with_limit(
     meta: &CommandMeta,
     cost_bytes: usize,
+    limit_kind: UsageLimitKind,
 ) -> Result<CommandUsage, StorageError> {
     if meta.logical_max_bytes <= 0
         || meta.completion_reserve_logical_bytes < 0
@@ -1338,12 +1366,19 @@ pub(crate) fn plan_command_usage(
             detail: "invalid atomic limits or metadata".to_owned(),
         });
     }
-    let allowed = meta
-        .logical_max_bytes
-        .checked_sub(meta.completion_reserve_logical_bytes)
-        .ok_or_else(|| StorageError::IntegrityCheckFailed {
-            detail: "invalid atomic limits".to_owned(),
-        })?;
+    let (allowed, exhausted_msg) = match limit_kind {
+        UsageLimitKind::NormalWithCompletionReserve => (
+            meta.logical_max_bytes
+                .checked_sub(meta.completion_reserve_logical_bytes)
+                .ok_or_else(|| StorageError::IntegrityCheckFailed {
+                    detail: "invalid atomic limits".to_owned(),
+                })?,
+            "logical profile volume or completion reserve exhausted",
+        ),
+        UsageLimitKind::RevocationCompletionReserve => {
+            (meta.logical_max_bytes, "logical profile volume exhausted")
+        }
+    };
     let cost = u64_i64(
         u64::try_from(cost_bytes)
             .map_err(|_| StorageError::TransactionFailed("operation size overflow".to_owned()))?,
@@ -1355,13 +1390,44 @@ pub(crate) fn plan_command_usage(
                 detail: "used_bytes overflow".to_owned(),
             })?;
     if next_used > allowed {
-        return Err(refuse(AtomicError::CapacityLimitExceeded(
-            "logical profile volume or completion reserve exhausted",
-        )));
+        return Err(refuse(AtomicError::CapacityLimitExceeded(exhausted_msg)));
     }
     Ok(CommandUsage {
         new_used_bytes: next_used,
     })
+}
+
+/// Checks the logical profile volume limit (with completion reserve) before staging a command.
+pub(crate) fn plan_command_usage(
+    meta: &CommandMeta,
+    cost_bytes: usize,
+) -> Result<CommandUsage, StorageError> {
+    plan_usage_with_limit(
+        meta,
+        cost_bytes,
+        UsageLimitKind::NormalWithCompletionReserve,
+    )
+}
+
+/// Checks the logical profile volume limit for a TCB-pinned revocation command, allowing use of
+/// the completion reserve up to `logical_max_bytes` while never exceeding it.
+///
+/// Rejects any method outside [`GRANT_METHOD_REVOKE`] and [`TRUST_METHOD_REVOKE`] with
+/// `PolicyDenied` so non-revocation commands cannot consume the completion reserve even from
+/// inside the crate.
+pub(crate) fn plan_revocation_usage(
+    meta: &CommandMeta,
+    request: &CommandRequest<'_>,
+    cost_bytes: usize,
+) -> Result<CommandUsage, StorageError> {
+    if !matches!(request.method, GRANT_METHOD_REVOKE | TRUST_METHOD_REVOKE) {
+        return Err(refuse(AtomicError::PolicyDenied));
+    }
+    plan_usage_with_limit(
+        meta,
+        cost_bytes,
+        UsageLimitKind::RevocationCompletionReserve,
+    )
 }
 
 /// Updates metadata (`used_bytes`, optional monotonic `next_event_seq`) in the current
@@ -2141,6 +2207,8 @@ impl ProfileTxHandler for AtomicHandler {
                     *prepared,
                     #[cfg(unix)]
                     None,
+                    #[cfg(unix)]
+                    false,
                 )
             }
             AtomicCommand::AppendJournal { prepared } => {
@@ -2151,6 +2219,8 @@ impl ProfileTxHandler for AtomicHandler {
                     *prepared,
                     #[cfg(unix)]
                     None,
+                    #[cfg(unix)]
+                    false,
                 )
             }
             AtomicCommand::GetHandoff { prepared } => {
@@ -2227,6 +2297,7 @@ impl AtomicHandler {
         tx: &mut StorageTx<'_>,
         prepared: PreparedCreateTask,
         #[cfg(unix)] protected_generation: Option<ExpectedGeneration<'_>>,
+        #[cfg(unix)] check_trust_method_key: bool,
     ) -> Result<AtomicOutput, StorageError> {
         let PreparedCreateTask {
             ctx,
@@ -2246,16 +2317,10 @@ impl AtomicHandler {
             canonical_payload: &canonical_payload,
         };
         #[cfg(unix)]
-        if protected_generation.is_some() {
-            verify_command_access(tx, &ctx, ATOMIC_METHOD_CREATE)?;
-            ensure_distinct_protected_task_operation_key(
-                tx,
-                &ctx,
-                ATOMIC_METHOD_CREATE,
-                operation_key.as_str(),
-            )?;
-        }
-        let meta = match begin_command(tx, &request)? {
+        let check_schema_version_on_fresh = protected_generation.is_none();
+        #[cfg(not(unix))]
+        let check_schema_version_on_fresh = true;
+        let meta = match check_command_start(tx, &request, check_schema_version_on_fresh)? {
             CommandStart::Replay(stored) => {
                 let record: TaskRecord =
                     serde_json::from_str(&stored.result_json).map_err(|_| {
@@ -2274,6 +2339,26 @@ impl AtomicHandler {
         #[cfg(unix)]
         if let Some(expected_generation) = protected_generation {
             verify_protected_generation_tx(tx, &ctx, expected_generation)?;
+            if check_trust_method_key {
+                ensure_distinct_protected_task_operation_key(
+                    tx,
+                    &ctx,
+                    ATOMIC_METHOD_CREATE,
+                    operation_key.as_str(),
+                )?;
+            } else {
+                ensure_distinct_task_operation_key(
+                    tx,
+                    &ctx,
+                    ATOMIC_METHOD_CREATE,
+                    operation_key.as_str(),
+                )?;
+            }
+            if params_schema_version != 1 {
+                return Err(refuse(AtomicError::InvalidParams(
+                    "unsupported params_schema_version",
+                )));
+            }
         } else {
             ensure_distinct_task_operation_key(
                 tx,
@@ -2443,6 +2528,7 @@ impl AtomicHandler {
         tx: &mut StorageTx<'_>,
         prepared: PreparedAppendJournal,
         #[cfg(unix)] protected_generation: Option<ExpectedGeneration<'_>>,
+        #[cfg(unix)] check_trust_method_key: bool,
     ) -> Result<AtomicOutput, StorageError> {
         let PreparedAppendJournal {
             ctx,
@@ -2465,16 +2551,10 @@ impl AtomicHandler {
             canonical_payload: &canonical_payload,
         };
         #[cfg(unix)]
-        if protected_generation.is_some() {
-            verify_command_access(tx, &ctx, ATOMIC_METHOD_APPEND_JOURNAL)?;
-            ensure_distinct_protected_task_operation_key(
-                tx,
-                &ctx,
-                ATOMIC_METHOD_APPEND_JOURNAL,
-                operation_key.as_str(),
-            )?;
-        }
-        let meta = match begin_command(tx, &request)? {
+        let check_schema_version_on_fresh = protected_generation.is_none();
+        #[cfg(not(unix))]
+        let check_schema_version_on_fresh = true;
+        let meta = match check_command_start(tx, &request, check_schema_version_on_fresh)? {
             CommandStart::Replay(stored) => {
                 let ack: AppendJournalAck =
                     serde_json::from_str(&stored.result_json).map_err(|_| {
@@ -2493,6 +2573,26 @@ impl AtomicHandler {
         #[cfg(unix)]
         if let Some(expected_generation) = protected_generation {
             verify_protected_generation_tx(tx, &ctx, expected_generation)?;
+            if check_trust_method_key {
+                ensure_distinct_protected_task_operation_key(
+                    tx,
+                    &ctx,
+                    ATOMIC_METHOD_APPEND_JOURNAL,
+                    operation_key.as_str(),
+                )?;
+            } else {
+                ensure_distinct_task_operation_key(
+                    tx,
+                    &ctx,
+                    ATOMIC_METHOD_APPEND_JOURNAL,
+                    operation_key.as_str(),
+                )?;
+            }
+            if params_schema_version != 1 {
+                return Err(refuse(AtomicError::InvalidParams(
+                    "unsupported params_schema_version",
+                )));
+            }
         } else {
             ensure_distinct_task_operation_key(
                 tx,
@@ -3342,20 +3442,49 @@ fn row_delivery_state(row: &SqlRow, index: usize) -> Result<Option<DeliveryState
 /// Runs `task.create` through the shared `#102` [`AtomicHandler`] path inside an existing
 /// caller-owned transaction without spawning a second writer or session.
 ///
-/// Preserves `#109` v3 invariants: cross-method key uniqueness (`task.create`,
-/// `task.append_journal`, `vault.use_domain_binding`), pre-mutation `#108` epoch verification for
-/// fresh commands only, and authority re-check on replay.
+/// Defaults to checking cross-method key uniqueness within `task.create` and
+/// `task.append_journal` only, so callers without verified access to `vault.use_domain_binding`
+/// cannot probe protected keys. Callers that have already verified live protected access in the
+/// same transaction must use [`create_task_in_protected_tx_with_key_scope`].
 #[cfg(unix)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn create_task_in_protected_tx(
     tx: &mut StorageTx<'_>,
     expected_profile_id: &ProfileId,
     prepared: PreparedCreateTask,
     expected_generation: ExpectedGeneration<'_>,
 ) -> Result<TaskRecord, StorageError> {
+    create_task_in_protected_tx_with_key_scope(
+        tx,
+        expected_profile_id,
+        prepared,
+        expected_generation,
+        false,
+    )
+}
+
+/// Runs `task.create` inside a caller-owned protected transaction with explicit key-scope check.
+///
+/// `check_trust_method_key` must be `true` only after the caller has verified live access to
+/// `vault.use_domain_binding` in the same transaction; otherwise `task.create` checks only
+/// `task.create` and `task.append_journal` to avoid cross-method idempotency oracles.
+#[cfg(unix)]
+pub(crate) fn create_task_in_protected_tx_with_key_scope(
+    tx: &mut StorageTx<'_>,
+    expected_profile_id: &ProfileId,
+    prepared: PreparedCreateTask,
+    expected_generation: ExpectedGeneration<'_>,
+    check_trust_method_key: bool,
+) -> Result<TaskRecord, StorageError> {
     let handler = protected_handler(expected_profile_id);
     let ctx_profile = prepared.ctx.profile_id().clone();
     handler.verify_profile(tx, Some(&ctx_profile))?;
-    match handler.exec_create_task(tx, prepared, Some(expected_generation))? {
+    match handler.exec_create_task(
+        tx,
+        prepared,
+        Some(expected_generation),
+        check_trust_method_key,
+    )? {
         AtomicOutput::Create { record, .. } => Ok(record),
         _ => Err(StorageError::TransactionFailed(
             "unexpected atomic output".to_owned(),
@@ -3366,20 +3495,50 @@ pub(crate) fn create_task_in_protected_tx(
 /// Runs `task.append_journal` through the shared `#102` [`AtomicHandler`] path inside an existing
 /// caller-owned transaction without spawning a second writer or session.
 ///
-/// Preserves `#109` v3 invariants: cross-method key uniqueness (`task.create`,
-/// `task.append_journal`, `vault.use_domain_binding`), pre-mutation `#108` epoch verification for
-/// fresh commands only, and authority re-check on replay.
+/// Defaults to checking cross-method key uniqueness within `task.create` and
+/// `task.append_journal` only, so callers without verified access to `vault.use_domain_binding`
+/// cannot probe protected keys. Callers that have already verified live protected access in the
+/// same transaction must use [`append_journal_in_protected_tx_with_key_scope`].
 #[cfg(unix)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn append_journal_in_protected_tx(
     tx: &mut StorageTx<'_>,
     expected_profile_id: &ProfileId,
     prepared: PreparedAppendJournal,
     expected_generation: ExpectedGeneration<'_>,
 ) -> Result<AppendJournalAck, StorageError> {
+    append_journal_in_protected_tx_with_key_scope(
+        tx,
+        expected_profile_id,
+        prepared,
+        expected_generation,
+        false,
+    )
+}
+
+/// Runs `task.append_journal` inside a caller-owned protected transaction with explicit key-scope
+/// check.
+///
+/// `check_trust_method_key` must be `true` only after the caller has verified live access to
+/// `vault.use_domain_binding` in the same transaction; otherwise `task.append_journal` checks
+/// only `task.create` and `task.append_journal` to avoid cross-method idempotency oracles.
+#[cfg(unix)]
+pub(crate) fn append_journal_in_protected_tx_with_key_scope(
+    tx: &mut StorageTx<'_>,
+    expected_profile_id: &ProfileId,
+    prepared: PreparedAppendJournal,
+    expected_generation: ExpectedGeneration<'_>,
+    check_trust_method_key: bool,
+) -> Result<AppendJournalAck, StorageError> {
     let handler = protected_handler(expected_profile_id);
     let ctx_profile = prepared.ctx.profile_id().clone();
     handler.verify_profile(tx, Some(&ctx_profile))?;
-    match handler.exec_append(tx, prepared, Some(expected_generation))? {
+    match handler.exec_append(
+        tx,
+        prepared,
+        Some(expected_generation),
+        check_trust_method_key,
+    )? {
         AtomicOutput::Append { ack, .. } => Ok(ack),
         _ => Err(StorageError::TransactionFailed(
             "unexpected atomic output".to_owned(),
@@ -3741,7 +3900,8 @@ mod protected_seam_tests {
     };
 
     use super::{
-        append_journal_in_protected_tx, create_task_in_protected_tx, decode_refusal,
+        append_journal_in_protected_tx, append_journal_in_protected_tx_with_key_scope,
+        create_task_in_protected_tx, create_task_in_protected_tx_with_key_scope, decode_refusal,
         get_handoff_in_protected_tx, migrate, prepare_append_journal_frame,
         prepare_create_task_frame, prepare_get_handoff_frame, set_authority_tx, AtomicError,
         AtomicLimits, PreparedAppendJournal, PreparedCreateTask, TrustedContext,
@@ -4126,7 +4286,8 @@ mod protected_seam_tests {
             .expect_err("payload conflict must fail");
         assert_eq!(decode_refusal(&err), AtomicError::IdempotencyConflict);
 
-        // Reuse vault.use_domain_binding key in task.create and task.append_journal (schema v2).
+        // Reuse vault.use_domain_binding key in task.create and task.append_journal (schema v2)
+        // when the caller explicitly passes `check_trust_method_key = true` (live trust access).
         let trust_create = prepare_create_task_frame(
             &create_frame(json!(4), OP_TRUST, 2, "goal-c"),
             good_ctx.clone(),
@@ -4134,8 +4295,10 @@ mod protected_seam_tests {
         )
         .expect("prepare trust create conflict");
         let err = storage
-            .with_transaction(|tx| create_task_in_protected_tx(tx, &pid, trust_create, gen1))
-            .expect_err("trust->create key conflict must fail");
+            .with_transaction(|tx| {
+                create_task_in_protected_tx_with_key_scope(tx, &pid, trust_create, gen1, true)
+            })
+            .expect_err("trust->create key conflict must fail when authorized");
         assert_eq!(decode_refusal(&err), AtomicError::IdempotencyConflict);
 
         let trust_append = prepare_append_journal_frame(
@@ -4144,9 +4307,58 @@ mod protected_seam_tests {
         )
         .expect("prepare trust append conflict");
         let err = storage
-            .with_transaction(|tx| append_journal_in_protected_tx(tx, &pid, trust_append, gen1))
-            .expect_err("trust->append key conflict must fail");
+            .with_transaction(|tx| {
+                append_journal_in_protected_tx_with_key_scope(tx, &pid, trust_append, gen1, true)
+            })
+            .expect_err("trust->append key conflict must fail when authorized");
         assert_eq!(decode_refusal(&err), AtomicError::IdempotencyConflict);
+
+        // Without trust access (`check_trust_method_key = false`), task.create and
+        // task.append_journal must not leak the existence of a `vault.use_domain_binding` key.
+        let mut missing_append_trust = append_frame(json!(7), OP_TRUST, 1, "e-miss-1", 1, 1);
+        let mut missing_append_trust_val: Value =
+            serde_json::from_slice(&missing_append_trust).expect("parse append frame");
+        missing_append_trust_val["params"]["task_id"] = json!("missing-task-id");
+        missing_append_trust = missing_append_trust_val.to_string().into_bytes();
+        let mut missing_append_unknown_val = missing_append_trust_val;
+        missing_append_unknown_val["id"] = json!(8);
+        missing_append_unknown_val["operation_key"] = json!(OP_APPEND_2);
+        let missing_append_unknown = missing_append_unknown_val.to_string().into_bytes();
+        let prep_miss_trust = prepare_append_journal_frame(&missing_append_trust, good_ctx.clone())
+            .expect("prepare missing append with trust key");
+        let prep_miss_unknown =
+            prepare_append_journal_frame(&missing_append_unknown, good_ctx.clone())
+                .expect("prepare missing append with unknown key");
+        let err_miss_trust = storage
+            .with_transaction(|tx| append_journal_in_protected_tx(tx, &pid, prep_miss_trust, gen1))
+            .expect_err("missing task append with trust key must fail");
+        let err_miss_unknown = storage
+            .with_transaction(|tx| {
+                append_journal_in_protected_tx(tx, &pid, prep_miss_unknown, gen1)
+            })
+            .expect_err("missing task append with unknown key must fail");
+        assert_eq!(decode_refusal(&err_miss_trust), AtomicError::NotFound);
+        assert_eq!(err_miss_trust, err_miss_unknown);
+
+        let dup_create_trust = prepare_create_task_frame(
+            &create_frame(json!(9), OP_TRUST, 1, "goal-a"),
+            good_ctx.clone(),
+            CREATED_AT_MS,
+        )
+        .expect("prepare duplicate task create with trust key");
+        let dup_create_unknown = prepare_create_task_frame(
+            &create_frame(json!(10), OP_CREATE_ALT, 1, "goal-a"),
+            good_ctx.clone(),
+            CREATED_AT_MS,
+        )
+        .expect("prepare duplicate task create with unknown key");
+        let err_dup_trust = storage
+            .with_transaction(|tx| create_task_in_protected_tx(tx, &pid, dup_create_trust, gen1))
+            .expect_err("duplicate task create with trust key must fail");
+        let err_dup_unknown = storage
+            .with_transaction(|tx| create_task_in_protected_tx(tx, &pid, dup_create_unknown, gen1))
+            .expect_err("duplicate task create with unknown key must fail");
+        assert_eq!(err_dup_trust, err_dup_unknown);
 
         // Writer profile mismatch is rejected inside the seam.
         let other_pid = ProfileId::new("prof-seam-other").expect("other profile id");

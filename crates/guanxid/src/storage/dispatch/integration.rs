@@ -55,8 +55,8 @@ use crate::storage::restore::{
 };
 use crate::storage::trust::{
     self, DestinationTrustAccessRequest, DestinationTrustHmacKey, DestinationTrustHmacKeyResolver,
-    DomainTrustCommandAction, DomainTrustCommandOutcome, TrustAccessContext, TrustCommandEnvelope,
-    TrustFreshness, TRUST_METHOD_USE,
+    DomainTrustCommandAction, DomainTrustCommandOutcome, PendingRecoveryConsent,
+    TrustAccessContext, TrustCommandEnvelope, TrustFreshness, TRUST_METHOD_USE,
 };
 use crate::storage::{
     AdmissionGate, CoalescePolicy, OperationKey, OrderingKey, ProfileId, ProfileStorage,
@@ -141,8 +141,33 @@ struct ActiveLease {
 
 #[derive(Clone, Copy)]
 struct AuthorityFloor {
+    /// Highest authority revision observed (pre-`COMMIT` or confirmed).
     min_revision: u64,
-    revoked: bool,
+    /// Highest revision at which a revocation (`revoked = true`) was observed.
+    /// A confirmed `SetAuthority(revoked = false)` at revision `R` can only allow `R`
+    /// when `R > max_revoked_revision`.
+    max_revoked_revision: Option<u64>,
+    /// True while a `SetAuthority(revoked = false)` at `min_revision` has not yet been
+    /// confirmed by `ProfileTxHandler::on_committed` (pre-`COMMIT` or uncertain `COMMIT`).
+    unconfirmed_unrevoke: bool,
+}
+
+fn check_authority_floor(
+    floor: Option<AuthorityFloor>,
+    expected_authority_revision: u64,
+) -> Result<(), &'static str> {
+    if let Some(floor) = floor {
+        let revoked = floor.max_revoked_revision.is_some_and(|rev_at| {
+            rev_at >= floor.min_revision || expected_authority_revision <= rev_at
+        });
+        if revoked || floor.unconfirmed_unrevoke {
+            return Err("authority_revoked");
+        }
+        if expected_authority_revision < floor.min_revision {
+            return Err("stale_authority_revision");
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -273,7 +298,14 @@ impl LeaseEpochBarrier {
         }
     }
 
-    fn record_authority(
+    /// Pre-`COMMIT` authority barrier update: strictly monotonic denial.
+    ///
+    /// - `revoked = true` immediately blocks all revisions `<= max(prev, revision)`.
+    /// - `revoked = false` never clears `max_revoked_revision` or widens access before
+    ///   `COMMIT` is confirmed via `ProfileTxHandler::on_committed`; when advancing past
+    ///   `min_revision` (or when no prior entry exists), it sets `unconfirmed_unrevoke = true`
+    ///   so any pre-`COMMIT` or uncertain `COMMIT` outcome stays conservatively denied.
+    fn record_authority_pre_commit(
         &self,
         owner_id: &str,
         profile_id: &str,
@@ -287,22 +319,129 @@ impl LeaseEpochBarrier {
             profile_id.to_owned(),
             method.to_owned(),
         );
-        let next = match guard.authority.get(&key).copied() {
-            Some(prev) if revision > prev.min_revision => AuthorityFloor {
-                min_revision: revision,
-                revoked,
-            },
-            Some(prev) if revision == prev.min_revision => AuthorityFloor {
-                min_revision: prev.min_revision,
-                revoked: prev.revoked || revoked,
-            },
-            Some(prev) => prev,
-            None => AuthorityFloor {
-                min_revision: revision,
-                revoked,
-            },
+        let prev = guard.authority.get(&key).copied();
+        let next = if revoked {
+            match prev {
+                Some(prev) => AuthorityFloor {
+                    min_revision: prev.min_revision.max(revision),
+                    max_revoked_revision: Some(
+                        prev.max_revoked_revision
+                            .map_or(revision, |r| r.max(revision)),
+                    ),
+                    unconfirmed_unrevoke: if revision >= prev.min_revision {
+                        false
+                    } else {
+                        prev.unconfirmed_unrevoke
+                    },
+                },
+                None => AuthorityFloor {
+                    min_revision: revision,
+                    max_revoked_revision: Some(revision),
+                    unconfirmed_unrevoke: false,
+                },
+            }
+        } else {
+            match prev {
+                Some(prev) if revision > prev.min_revision => AuthorityFloor {
+                    min_revision: revision,
+                    max_revoked_revision: prev.max_revoked_revision,
+                    unconfirmed_unrevoke: true,
+                },
+                Some(prev) => prev,
+                None => AuthorityFloor {
+                    min_revision: revision,
+                    max_revoked_revision: None,
+                    unconfirmed_unrevoke: true,
+                },
+            }
         };
         guard.authority.insert(key, next);
+    }
+
+    /// Post-`COMMIT` authority barrier update invoked strictly from `ProfileTxHandler::on_committed`.
+    ///
+    /// A confirmed `revoked = false` at `revision` clears `unconfirmed_unrevoke` only if
+    /// `revision >= min_revision` and no revocation has been observed at `>= revision`.
+    fn commit_authority(
+        &self,
+        owner_id: &str,
+        profile_id: &str,
+        method: &str,
+        revision: u64,
+        revoked: bool,
+    ) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (
+            owner_id.to_owned(),
+            profile_id.to_owned(),
+            method.to_owned(),
+        );
+        let prev = guard.authority.get(&key).copied();
+        let next = if revoked {
+            match prev {
+                Some(prev) => AuthorityFloor {
+                    min_revision: prev.min_revision.max(revision),
+                    max_revoked_revision: Some(
+                        prev.max_revoked_revision
+                            .map_or(revision, |r| r.max(revision)),
+                    ),
+                    unconfirmed_unrevoke: if revision >= prev.min_revision {
+                        false
+                    } else {
+                        prev.unconfirmed_unrevoke
+                    },
+                },
+                None => AuthorityFloor {
+                    min_revision: revision,
+                    max_revoked_revision: Some(revision),
+                    unconfirmed_unrevoke: false,
+                },
+            }
+        } else {
+            match prev {
+                Some(prev) if revision < prev.min_revision => prev,
+                Some(prev)
+                    if prev
+                        .max_revoked_revision
+                        .is_some_and(|rev_at| rev_at >= revision) =>
+                {
+                    prev
+                }
+                Some(prev) => AuthorityFloor {
+                    min_revision: revision,
+                    max_revoked_revision: prev.max_revoked_revision,
+                    unconfirmed_unrevoke: false,
+                },
+                None => AuthorityFloor {
+                    min_revision: revision,
+                    max_revoked_revision: None,
+                    unconfirmed_unrevoke: false,
+                },
+            }
+        };
+        guard.authority.insert(key, next);
+    }
+
+    #[cfg(test)]
+    fn check_authority(
+        &self,
+        owner_id: &str,
+        profile_id: &str,
+        method: &str,
+        expected_authority_revision: u64,
+    ) -> Result<(), &'static str> {
+        let Ok(guard) = self.state.lock() else {
+            return Err("barrier_fault");
+        };
+        let key = (
+            owner_id.to_owned(),
+            profile_id.to_owned(),
+            method.to_owned(),
+        );
+        check_authority_floor(
+            guard.authority.get(&key).copied(),
+            expected_authority_revision,
+        )
     }
 
     fn verify_before_first_byte(
@@ -375,14 +514,10 @@ impl LeaseEpochBarrier {
             action.profile_id.clone(),
             method.to_owned(),
         );
-        if let Some(floor) = guard.authority.get(&auth_key) {
-            if floor.revoked {
-                return Err("authority_revoked");
-            }
-            if expected_authority_revision < floor.min_revision {
-                return Err("stale_authority_revision");
-            }
-        }
+        check_authority_floor(
+            guard.authority.get(&auth_key).copied(),
+            expected_authority_revision,
+        )?;
         let Some(active) = guard.active_leases.get(view.event_id) else {
             return Err("lease_ownership_lost");
         };
@@ -514,6 +649,7 @@ pub(crate) struct RealDispatchGuard<'a> {
     cancel_proof: Option<StagedCancelProof>,
     pending_marker: Option<PendingMarker>,
     pending_coverage: Option<PendingCoverage>,
+    pending_recovery_consent: Option<PendingRecoveryConsent>,
     committed_admission: Option<CommittedAdmission>,
     budget_disputed: bool,
 }
@@ -538,6 +674,7 @@ impl<'a> RealDispatchGuard<'a> {
             cancel_proof: None,
             pending_marker: None,
             pending_coverage: None,
+            pending_recovery_consent: None,
             committed_admission: None,
             budget_disputed: false,
         }
@@ -562,6 +699,7 @@ impl<'a> RealDispatchGuard<'a> {
             cancel_proof: None,
             pending_marker: None,
             pending_coverage: None,
+            pending_recovery_consent: None,
             committed_admission: None,
             budget_disputed: false,
         }
@@ -586,6 +724,7 @@ impl<'a> RealDispatchGuard<'a> {
             cancel_proof,
             pending_marker: None,
             pending_coverage: None,
+            pending_recovery_consent: None,
             committed_admission: None,
             budget_disputed: false,
         }
@@ -595,10 +734,95 @@ impl<'a> RealDispatchGuard<'a> {
         self.committed_admission.take()
     }
 
+    fn take_pending_recovery_consent(&mut self) -> Option<PendingRecoveryConsent> {
+        self.pending_recovery_consent.take()
+    }
+
     fn is_budget_disputed(&self) -> bool {
         self.budget_disputed
     }
+}
 
+// `restore::verify_admission_epoch_tx`, `trust::verify_domain_binding_record`, and
+// `budgets::check_coverage` currently return `StorageError::TransactionFailed` without exported
+// typed error enums. Reuse `finalgate::decode_storage_error` for shared mappings and cover only
+// the remaining module-specific retry denials (`restore:*` mirrors `epoch_link::map_epoch_err_to_tag`).
+fn classify_retry_deny_error(err: &StorageError) -> Option<&'static str> {
+    if let StorageError::TransactionFailed(msg) = err {
+        match msg.as_str() {
+            "restore:fencing_conflict" => return Some("fencing_conflict"),
+            "restore:admission_closed" => return Some("admission_closed"),
+            "restore:protected_mode" => return Some("protected_mode"),
+            // Emitted by `trust.rs` for `DomainDenyCode::BindingMissing` (distinct from
+            // `"domain trust binding not found"` in `finalgate::decode_storage_error`).
+            "domain trust binding missing" => {
+                return Some(FinalDenyCode::HmacOrBindingInvalid.as_tag());
+            }
+            "budget invariant: trusted time moved backwards" => return None,
+            "budget invariant: reservation is not active for budget coverage"
+            | "budget invariant: unknown budget reservation" => {
+                return Some(FinalDenyCode::ReservationNotActive.as_tag());
+            }
+            "budget invariant: fresh context does not match reserved material" => {
+                return Some(FinalDenyCode::IdempotencyConflict.as_tag());
+            }
+            "budget invariant: reservation account set does not match normalized context" => {
+                return Some(FinalDenyCode::BudgetMismatch.as_tag());
+            }
+            _ => {}
+        }
+    }
+    match decode_storage_error(err.clone()) {
+        FinalDenyCode::StorageError | FinalDenyCode::ForcedFault => None,
+        other => Some(other.as_tag()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn classify_retry_deny_error_maps_domain_and_preserves_rollback() {
+    let cases = [
+        ("restore:fencing_conflict", Some("fencing_conflict")),
+        ("restore:admission_closed", Some("admission_closed")),
+        ("restore:protected_mode", Some("protected_mode")),
+        ("restore:state_corrupt", None),
+        (
+            "domain trust binding missing",
+            Some(FinalDenyCode::HmacOrBindingInvalid.as_tag()),
+        ),
+        (
+            "domain trust binding not found",
+            Some(FinalDenyCode::HmacOrBindingInvalid.as_tag()),
+        ),
+        ("budget invariant: trusted time moved backwards", None),
+        (
+            "budget invariant: reservation is not active for budget coverage",
+            Some(FinalDenyCode::ReservationNotActive.as_tag()),
+        ),
+        (
+            "budget invariant: unknown budget reservation",
+            Some(FinalDenyCode::ReservationNotActive.as_tag()),
+        ),
+        (
+            "budget invariant: fresh context does not match reserved material",
+            Some(FinalDenyCode::IdempotencyConflict.as_tag()),
+        ),
+        (
+            "budget invariant: reservation account set does not match normalized context",
+            Some(FinalDenyCode::BudgetMismatch.as_tag()),
+        ),
+        (
+            "budget invariant: operation starts before fixed ancestor start",
+            None,
+        ),
+    ];
+    for (msg, expected) in cases {
+        let err = StorageError::TransactionFailed(msg.to_owned());
+        assert_eq!(classify_retry_deny_error(&err), expected, "msg={msg}");
+    }
+}
+
+impl<'a> RealDispatchGuard<'a> {
     fn verify_retry_in_tx(
         &mut self,
         tx: &mut StorageTx<'_>,
@@ -690,14 +914,30 @@ impl<'a> RealDispatchGuard<'a> {
             }
         }
 
-        let trust_ctx = TrustedContext::new(
+        let trust_ctx = match TrustedContext::new(
             req.channel.owner.user_id.clone(),
             req.channel.profile_id.clone(),
             req.authority_revision,
-        )
-        .map_err(|_| deny_err(FinalDenyCode::OwnerOrChannelMismatch))?;
-        let _meta = atomic::verify_command_access(tx, &trust_ctx, TRUST_METHOD_USE)?;
-        verify_admission_epoch_tx(tx, &trust_ctx, None)?;
+        ) {
+            Ok(ctx) => ctx,
+            Err(_) => {
+                return Ok(Verification::Denied(
+                    FinalDenyCode::OwnerOrChannelMismatch.as_tag(),
+                ));
+            }
+        };
+        if let Err(err) = atomic::verify_command_access(tx, &trust_ctx, TRUST_METHOD_USE) {
+            return match classify_retry_deny_error(&err) {
+                Some(tag) => Ok(Verification::Denied(tag)),
+                None => Err(err),
+            };
+        }
+        if let Err(err) = verify_admission_epoch_tx(tx, &trust_ctx, None) {
+            return match classify_retry_deny_error(&err) {
+                Some(tag) => Ok(Verification::Denied(tag)),
+                None => Err(err),
+            };
+        }
 
         budgets::ensure_budget_schema(tx, req.channel.profile_id.as_str())?;
         let lookup = OperationLookup {
@@ -707,8 +947,20 @@ impl<'a> RealDispatchGuard<'a> {
             operation_key: req.operation_key.as_str().to_owned(),
         };
         let binding_usage_before =
-            budgets::binding_usage_excluding_self(tx, &lookup, &req.binding_id)?;
-        let cumulative_spent = usage_to_envelope(binding_usage_before).map_err(deny_err)?;
+            match budgets::binding_usage_excluding_self(tx, &lookup, &req.binding_id) {
+                Ok(usage) => usage,
+                Err(err) => {
+                    return match classify_retry_deny_error(&err) {
+                        Some(tag) => Ok(Verification::Denied(tag)),
+                        None => Err(err),
+                    };
+                }
+            };
+        let cumulative_spent = match usage_to_envelope(binding_usage_before) {
+            Ok(env) => env,
+            Err(FinalDenyCode::StorageError) => return Err(deny_err(FinalDenyCode::StorageError)),
+            Err(code) => return Ok(Verification::Denied(code.as_tag())),
+        };
 
         let trust_access = TrustAccessContext {
             ctx: &trust_ctx,
@@ -724,15 +976,23 @@ impl<'a> RealDispatchGuard<'a> {
             active_policy_sha256: req.expected_policy.bundle_sha256.clone(),
             now_ms,
         };
-        let binding_rec = trust::verify_domain_binding_record(
+        let (binding_rec, pending_consent) = match trust::verify_domain_binding_record_deferred(
             tx,
             &trust_access,
             input.hmac_key,
             &trust_req,
             input.freshness,
-        )?;
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                return match classify_retry_deny_error(&err) {
+                    Some(tag) => Ok(Verification::Denied(tag)),
+                    None => Err(err),
+                };
+            }
+        };
         if !binding_allows_strict_path(&binding_rec.binding, &req.prepared.path) {
-            return Err(deny_err(FinalDenyCode::InvalidPath));
+            return Ok(Verification::Denied(FinalDenyCode::InvalidPath.as_tag()));
         }
 
         let grant_action = TrustedActionRequest {
@@ -759,14 +1019,22 @@ impl<'a> RealDispatchGuard<'a> {
             requested_budget: Some(req.request_budget),
             action_sha256: validated.action_sha256.clone(),
         };
-        let admitted = admit_grant_action_with_domain(
+        let admitted = match admit_grant_action_with_domain(
             tx,
             self.authorizer,
             &grant_action,
             &req.expected_policy,
             now_ms,
             Some((&binding_rec, &validated.dispatch)),
-        )?;
+        ) {
+            Ok(admitted) => admitted,
+            Err(err) => {
+                return match classify_retry_deny_error(&err) {
+                    Some(tag) => Ok(Verification::Denied(tag)),
+                    None => Err(err),
+                };
+            }
+        };
         if admitted.grant_id() != req.grant_id
             || admitted.grant_version() != req.expected_grant_version
             || admitted.policy() != &req.expected_policy
@@ -774,7 +1042,7 @@ impl<'a> RealDispatchGuard<'a> {
             || admitted.egress_zone() != EgressZone::AllowlistedExternal
             || admitted.action_sha256() != validated.action_sha256
         {
-            return Err(deny_err(FinalDenyCode::GrantDenied));
+            return Ok(Verification::Denied(FinalDenyCode::GrantDenied.as_tag()));
         }
         let grant_chain_ids: Vec<String> = admitted
             .chain_limits()
@@ -782,26 +1050,38 @@ impl<'a> RealDispatchGuard<'a> {
             .map(|limit| limit.grant_id.clone())
             .collect();
 
-        let budget_ctx =
-            build_trusted_budget_context(req, &binding_rec.binding, &admitted).map_err(deny_err)?;
-        let coverage = budgets::check_coverage(
+        let budget_ctx = match build_trusted_budget_context(req, &binding_rec.binding, &admitted) {
+            Ok(ctx) => ctx,
+            Err(code) => return Ok(Verification::Denied(code.as_tag())),
+        };
+        let coverage = match budgets::check_coverage(
             tx,
             &MarkPossibleSendRequest {
                 context: budget_ctx,
                 now_ms,
             },
-        )?;
+        ) {
+            Ok(cov) => cov,
+            Err(err) => {
+                return match classify_retry_deny_error(&err) {
+                    Some(tag) => Ok(Verification::Denied(tag)),
+                    None => Err(err),
+                };
+            }
+        };
         if coverage.state != ReservationState::PossibleSend {
-            return Err(deny_err(FinalDenyCode::ReservationNotActive));
+            return Ok(Verification::Denied(
+                FinalDenyCode::ReservationNotActive.as_tag(),
+            ));
         }
         if coverage.binding_usage_excluding_self != Some(binding_usage_before) {
-            return Err(deny_err(FinalDenyCode::BudgetMismatch));
+            return Ok(Verification::Denied(FinalDenyCode::BudgetMismatch.as_tag()));
         }
         let Some(binding_deadline_ms) = coverage.binding_deadline_ms else {
-            return Err(deny_err(FinalDenyCode::BudgetMismatch));
+            return Ok(Verification::Denied(FinalDenyCode::BudgetMismatch.as_tag()));
         };
         let profile_id = req.channel.profile_id.as_str();
-        let stored_source_deadline_ms = budgets::account_balance(
+        let Some(source_bal) = budgets::account_balance(
             tx,
             profile_id,
             &BudgetAccountRef {
@@ -809,11 +1089,13 @@ impl<'a> RealDispatchGuard<'a> {
                 account_id: req.source.source_id.clone(),
             },
         )?
-        .ok_or_else(|| deny_err(FinalDenyCode::BudgetMismatch))?
-        .wall_deadline_ms;
+        else {
+            return Ok(Verification::Denied(FinalDenyCode::BudgetMismatch.as_tag()));
+        };
+        let stored_source_deadline_ms = source_bal.wall_deadline_ms;
         let mut stored_grant_deadline_ms: Option<u64> = None;
         for limit in admitted.chain_limits() {
-            let bal = budgets::account_balance(
+            let Some(bal) = budgets::account_balance(
                 tx,
                 profile_id,
                 &BudgetAccountRef {
@@ -821,44 +1103,54 @@ impl<'a> RealDispatchGuard<'a> {
                     account_id: limit.grant_id.clone(),
                 },
             )?
-            .ok_or_else(|| deny_err(FinalDenyCode::BudgetMismatch))?;
+            else {
+                return Ok(Verification::Denied(FinalDenyCode::BudgetMismatch.as_tag()));
+            };
             stored_grant_deadline_ms = Some(match stored_grant_deadline_ms {
                 Some(cur) => cur.min(bal.wall_deadline_ms),
                 None => bal.wall_deadline_ms,
             });
         }
-        let stored_grant_deadline_ms =
-            stored_grant_deadline_ms.ok_or_else(|| deny_err(FinalDenyCode::BudgetMismatch))?;
-        let mut deadlines = compute_admission_deadlines(
+        let Some(stored_grant_deadline_ms) = stored_grant_deadline_ms else {
+            return Ok(Verification::Denied(FinalDenyCode::BudgetMismatch.as_tag()));
+        };
+        let mut deadlines = match compute_admission_deadlines(
             req,
             binding_deadline_ms,
             stored_source_deadline_ms,
             stored_grant_deadline_ms,
             admitted.chain_limits(),
-        )
-        .map_err(deny_err)?;
+        ) {
+            Ok(d) => d,
+            Err(code) => return Ok(Verification::Denied(code.as_tag())),
+        };
         if let Some(retry) = effective_retry {
             let Some(retry_exp) = retry.budget_expires_at_ms else {
-                return Err(deny_err(FinalDenyCode::DeadlineExpired));
+                return Ok(Verification::Denied(
+                    FinalDenyCode::DeadlineExpired.as_tag(),
+                ));
             };
-            deadlines = deadlines
-                .with_budget_deadline_cap(retry_exp)
-                .map_err(deny_err)?;
+            deadlines = match deadlines.with_budget_deadline_cap(retry_exp) {
+                Ok(d) => d,
+                Err(code) => return Ok(Verification::Denied(code.as_tag())),
+            };
         }
 
         let final_now_ms = self.clock.now_ms();
         if final_now_ms < now_ms {
             return Err(deny_err(FinalDenyCode::DeadlineExpired));
         }
-        check_stop_and_deadlines(self.admission_gate, deadlines, final_now_ms).map_err(deny_err)?;
-        self.control_revocations
-            .check(
-                &grant_chain_ids,
-                &req.channel.owner.user_id,
-                &req.binding_id,
-            )
-            .map_err(deny_err)?;
-        let verified_pin = verify_policy_locked(
+        if let Err(code) = check_stop_and_deadlines(self.admission_gate, deadlines, final_now_ms) {
+            return Ok(Verification::Denied(code.as_tag()));
+        }
+        if let Err(code) = self.control_revocations.check(
+            &grant_chain_ids,
+            &req.channel.owner.user_id,
+            &req.binding_id,
+        ) {
+            return Ok(Verification::Denied(code.as_tag()));
+        }
+        let verified_pin = match verify_policy_locked(
             self.policy_store,
             &req.expected_policy,
             Some(pre_pin.bundle_version.as_str()),
@@ -867,22 +1159,28 @@ impl<'a> RealDispatchGuard<'a> {
             &req.action_id,
             req.channel.owner.peer_id.as_deref(),
             final_now_ms,
-        )
-        .map_err(deny_err)?;
+        ) {
+            Ok(pin) => pin,
+            Err(code) => return Ok(Verification::Denied(code.as_tag())),
+        };
 
         if facts.prior_outcome_ambiguous {
             let Some(declared_until) = input.declared_dedup_until_ms else {
-                return Err(deny_err(FinalDenyCode::MissingRequiredFact));
+                return Ok(Verification::Denied("coverage_missing"));
             };
             let Some(retry_exp) = effective_retry.and_then(|r| r.budget_expires_at_ms) else {
-                return Err(deny_err(FinalDenyCode::RetryDeniedBudgetInvalid));
+                return Ok(Verification::Denied(
+                    FinalDenyCode::RetryDeniedBudgetInvalid.as_tag(),
+                ));
             };
             let dedup_until_ms = declared_until
                 .min(retry_exp)
                 .min(deadlines.budget_deadline_ms())
                 .min(req.deadline_ms);
             if dedup_until_ms <= final_now_ms {
-                return Err(deny_err(FinalDenyCode::DeadlineExpired));
+                return Ok(Verification::Denied(
+                    FinalDenyCode::DeadlineExpired.as_tag(),
+                ));
             }
             self.pending_coverage = Some(PendingCoverage {
                 owner_id: facts.owner_id.to_owned(),
@@ -928,6 +1226,7 @@ impl<'a> RealDispatchGuard<'a> {
             is_outbox_retry: true,
             chain_sha256: admitted.chain_sha256(),
         };
+        self.pending_recovery_consent = pending_consent;
         self.committed_admission = Some(CommittedAdmission::new_verified(
             action,
             deadlines,
@@ -948,6 +1247,7 @@ impl DispatchGuard for RealDispatchGuard<'_> {
     ) -> Result<Verification, StorageError> {
         self.pending_marker = None;
         self.pending_coverage = None;
+        self.pending_recovery_consent = None;
         self.committed_admission = None;
         let pre_now = self.clock.now_ms();
         if pre_now < facts.now_ms {
@@ -1361,6 +1661,8 @@ enum DispatchCommand {
         now_ms: u64,
     },
     RevokeGrant {
+        ctx: TrustedContext,
+        operation_key: OperationKey,
         authority: TrustedAuthority,
         request: RevokeGrantRequest,
         policy: PolicyBinding,
@@ -1417,12 +1719,19 @@ enum DispatchOutput {
     Reconciled(ReconcileDecision),
     Recovered(u32),
     Epoch(EpochDecision),
-    RevokedGrant(grants::GrantRevocation),
+    RevokedGrant(grants::GrantCommandReceipt<grants::GrantRevocation>),
     RevokedBinding(DomainTrustCommandOutcome),
     AuthorityUpdated,
     Events(Vec<EventStatus>),
     BudgetStatus(Option<ReservationStatus>),
     AccountBalance(Option<BudgetAccountBalance>),
+}
+
+struct PendingAuthorityCommit {
+    owner_id: String,
+    method: String,
+    revision: u64,
+    revoked: bool,
 }
 
 struct RealDispatchHandler {
@@ -1433,6 +1742,7 @@ struct RealDispatchHandler {
     authorizer: Arc<CedarAuthorizer>,
     admission_gate: AdmissionGate,
     clock: Arc<dyn PolicyClock>,
+    pending_authority_commit: Option<PendingAuthorityCommit>,
     #[cfg(test)]
     fault_hook: Option<FinalAdmissionFaultHook>,
 }
@@ -1446,6 +1756,7 @@ impl ProfileTxHandler for RealDispatchHandler {
         tx: &mut StorageTx<'_>,
         cmd: DispatchCommand,
     ) -> Result<DispatchOutput, StorageError> {
+        self.pending_authority_commit = None;
         match cmd {
             DispatchCommand::Register { ctx, spec } => {
                 let borrowed = EventSpec {
@@ -1537,6 +1848,9 @@ impl ProfileTxHandler for RealDispatchHandler {
                 }
                 let committed = match &decision {
                     AttemptDecision::Marked(attempt) => {
+                        if let Some(pending) = guard.inner_mut().take_pending_recovery_consent() {
+                            trust::consume_pending_recovery_consent(tx, pending)?;
+                        }
                         let admitted = guard
                             .inner_mut()
                             .take_committed_admission()
@@ -1803,13 +2117,23 @@ impl ProfileTxHandler for RealDispatchHandler {
                 Ok(DispatchOutput::Epoch(decision))
             }
             DispatchCommand::RevokeGrant {
+                ctx,
+                operation_key,
                 authority,
                 request,
                 policy,
                 now_ms,
             } => {
-                let rev = grants::revoke_grant(tx, &authority, &request, &policy, now_ms)?;
-                self.control_revocations.record_grant(&rev.grant_id);
+                let rev = grants::revoke_grant_with_context(
+                    tx,
+                    &ctx,
+                    &operation_key,
+                    &authority,
+                    &request,
+                    &policy,
+                    now_ms,
+                )?;
+                self.control_revocations.record_grant(&rev.value.grant_id);
                 Ok(DispatchOutput::RevokedGrant(rev))
             }
             DispatchCommand::RevokeBinding {
@@ -1856,13 +2180,19 @@ impl ProfileTxHandler for RealDispatchHandler {
                     revision,
                     revoked,
                 )?;
-                self.lease_epoch_barrier.record_authority(
+                self.lease_epoch_barrier.record_authority_pre_commit(
                     &owner_id,
                     self.profile_id.as_str(),
                     &method,
                     revision,
                     revoked,
                 );
+                self.pending_authority_commit = Some(PendingAuthorityCommit {
+                    owner_id,
+                    method,
+                    revision,
+                    revoked,
+                });
                 Ok(DispatchOutput::AuthorityUpdated)
             }
             DispatchCommand::Inspect { ctx, limit } => {
@@ -1887,6 +2217,121 @@ impl ProfileTxHandler for RealDispatchHandler {
                 budgets::account_balance(tx, self.profile_id.as_str(), &account)?,
             )),
         }
+    }
+
+    fn on_committed(&mut self, _key: &OperationKey, work_class: WorkClass) {
+        let Some(pending) = self.pending_authority_commit.take() else {
+            return;
+        };
+        if work_class == WorkClass::Control {
+            self.lease_epoch_barrier.commit_authority(
+                &pending.owner_id,
+                self.profile_id.as_str(),
+                &pending.method,
+                pending.revision,
+                pending.revoked,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) struct TestAuthorityDriver {
+    handler: RealDispatchHandler,
+}
+
+#[cfg(test)]
+impl TestAuthorityDriver {
+    pub(super) fn new(
+        profile_id: ProfileId,
+        policy_store: Arc<PolicyStore>,
+        audit_sink: Arc<dyn AuditSink>,
+        clock: Arc<dyn PolicyClock>,
+    ) -> Self {
+        let control_revocations = Arc::new(ControlRevocationBarrier::default());
+        let lease_epoch_barrier = Arc::new(LeaseEpochBarrier::default());
+        let authorizer = Arc::new(CedarAuthorizer::new(Arc::clone(&policy_store), audit_sink));
+        Self {
+            handler: RealDispatchHandler {
+                profile_id,
+                policy_store,
+                control_revocations,
+                lease_epoch_barrier,
+                authorizer,
+                admission_gate: AdmissionGate::new(),
+                clock,
+                pending_authority_commit: None,
+                fault_hook: None,
+            },
+        }
+    }
+
+    pub(super) fn exec_set_authority_without_commit(
+        &mut self,
+        tx: &mut StorageTx<'_>,
+        owner_id: String,
+        method: String,
+        revision: u64,
+        revoked: bool,
+    ) -> Result<(), StorageError> {
+        match self.handler.execute_tx(
+            tx,
+            DispatchCommand::SetAuthority {
+                owner_id,
+                method,
+                revision,
+                revoked,
+            },
+        )? {
+            DispatchOutput::AuthorityUpdated => Ok(()),
+            _ => Err(integration_err("unexpected_output")),
+        }
+    }
+
+    pub(super) fn confirm_control_commit(&mut self) {
+        let key = OperationKey::new("test-auth-commit").expect("op key");
+        self.handler.on_committed(&key, WorkClass::Control);
+    }
+
+    pub(super) fn exec_inspect_and_commit_control(
+        &mut self,
+        tx: &mut StorageTx<'_>,
+        ctx: TrustedContext,
+    ) -> Result<(), StorageError> {
+        let _ = self
+            .handler
+            .execute_tx(tx, DispatchCommand::Inspect { ctx, limit: 1 })?;
+        let key = OperationKey::new("test-other-commit").expect("op key");
+        self.handler.on_committed(&key, WorkClass::Control);
+        Ok(())
+    }
+
+    pub(super) fn commit_authority_direct(
+        &self,
+        owner_id: &str,
+        profile_id: &str,
+        method: &str,
+        revision: u64,
+        revoked: bool,
+    ) {
+        self.handler
+            .lease_epoch_barrier
+            .commit_authority(owner_id, profile_id, method, revision, revoked);
+    }
+
+    pub(super) fn check_authority(
+        &self,
+        owner_id: &str,
+        profile_id: &str,
+        method: &str,
+        expected_revision: u64,
+    ) -> Result<(), &'static str> {
+        self.handler.lease_epoch_barrier.check_authority(
+            owner_id,
+            profile_id,
+            method,
+            expected_revision,
+        )
     }
 }
 
@@ -1980,6 +2425,7 @@ impl RealDispatchService {
             authorizer,
             admission_gate: admission_gate.clone(),
             clock: Arc::clone(&clock),
+            pending_authority_commit: None,
             #[cfg(test)]
             fault_hook,
         };
@@ -2411,16 +2857,25 @@ impl RealDispatchService {
 
     pub(crate) fn revoke_grant(
         &self,
+        ctx: TrustedContext,
+        operation_key: OperationKey,
         authority: TrustedAuthority,
         request: RevokeGrantRequest,
         policy: PolicyBinding,
         now_ms: u64,
-    ) -> Result<grants::GrantRevocation, StorageError> {
+    ) -> Result<grants::GrantCommandReceipt<grants::GrantRevocation>, StorageError> {
+        if ctx.profile_id() != &self.profile_id
+            || authority.profile_id() != self.profile_id.as_str()
+        {
+            return Err(StorageError::ProfileMismatch);
+        }
         let label = format!("rvk-g:{}:{now_ms}", request.grant_id);
         match self.submit_tx(
             WorkClass::Control,
             &label,
             DispatchCommand::RevokeGrant {
+                ctx,
+                operation_key,
                 authority,
                 request,
                 policy,

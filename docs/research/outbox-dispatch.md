@@ -31,6 +31,17 @@
   выполняются проверки `#106` + `budgets::check_coverage` без нового резерва и без повторного
   `mark_possible_send`; после неоднозначного исхода без `idempotency_confirmed == true` повтор
   отклоняется (`retry_not_idempotent`), событие уходит в `manual_reconcile`, резерв удерживается.
+  В `RealDispatchGuard::verify_retry_in_tx` ожидаемые предметные отказы (`atomic_authority`,
+  эпоха `restore`, привязка/HMAC/версия `domain_trust_bindings`, грант/Cedar, блокировка бюджета,
+  покрытие/дедлайн/политика) преобразуются через `classify_retry_deny_error` (поверх
+  `finalgate::decode_storage_error`, плюс пока не имеющие экспортируемых enum коды `restore:*`,
+  `DomainDenyCode::BindingMissing` -> `"domain trust binding missing"` и инварианты
+  `budgets::check_coverage`) в
+  `Ok(Verification::Denied(code))`, чтобы встроенное восстановление истёкшего lease
+  (`marked` -> `maybe_sent`) и переход события в `manual_reconcile` с удержанием `PossibleSend`
+  фиксировались в SQLCipher без вызова транспорта; реальные ошибки БД/схемы/целостности и откат
+  часов (`PolicyClock` и `budgets::ensure_monotonic` `"trusted time moved backwards"`)
+  по-прежнему возвращают `Err` с полным откатом транзакции.
   Регистрация `ActiveLease` в `LeaseEpochBarrier` выполняется внутри сериализованного
   обработчика `RealDispatchHandler::execute_tx` с уникальным `token` (при откате `COMMIT`
   снимается только собственная запись через `remove_lease_by_token`), а `DispatchCommand::Mark`
@@ -39,11 +50,25 @@
   `LeaseEpochBarrier`; завершение, отмена,
   сверка или восстановление истёкшего lease снимают активный lease и поднимают
   `closed_attempt_floor`, а `record_epoch` копирует минимум в локальный `u64` до обращения к
-  `active_leases`. После `COMMIT` `FinalFirstByteBarrier` под одним барьером проверяет
+  `active_leases`. Для `DispatchCommand::SetAuthority` обновление барьера разделено: до `COMMIT`
+  выполняется только монотонный запрет (`record_authority_pre_commit`, сохраняющий
+  `max_revoked_revision` и выставляющий `unconfirmed_unrevoke = true` при `revoked = false`), а
+  снятие `unconfirmed_unrevoke` и продвижение `revoked = false` происходят строго после
+  подтверждённого `COMMIT` в `ProfileTxHandler::on_committed` (`commit_authority`,
+  `PendingAuthorityCommit` сбрасывается в начале каждого `execute_tx`); при неопределённом или
+  неудавшемся `COMMIT` барьер остаётся в консервативно закрытом состоянии. После `COMMIT` `FinalFirstByteBarrier` под одним барьером проверяет
   совпадение неизменяемых фактов, владение/lease/epoch (включая `closed_attempt_floor`),
   ревизию и отзыв `atomic_authority`, доступность барьера эпохи получателя,
   дедлайн/`dedup_until_ms`, `AdmissionGate`, `ControlRevocationBarrier` и
-  `PolicyStore::with_active_snapshot_locked` до первого байта.
+  `PolicyStore::with_active_snapshot_locked` до первого байта. Управляющий отзыв гранта в
+  `RealDispatchService::revoke_grant` (и аналогично в `storage::finalgate` и
+  `local_profile::protected_dispatch`) проходит через общий адаптер
+  `grants::revoke_grant_with_context` (`grants::command::revoke_grant_atomic`) с доверенным
+  `TrustedContext`, устойчивым раздельным `OperationKey` и правом `grant.revoke` в
+  `atomic_authority`: состояние отзыва, очищенный аудит, общая квитанция `atomic_receipts` и
+  событие `grant.revoked` фиксируются в одной транзакции, повтор с тем же ключом и нагрузкой
+  идемпотентен без дублей, несовпадение даёт `idempotency_conflict` без побочных эффектов, а
+  `control_revocations.record_grant` сохраняет монотонный отказ до `COMMIT`.
   `settle_ack_checked_tx` вызывает `guard.confirm_usage` до мутации таблиц dispatch/atomic,
   поэтому спор/перерасход `#105` атомарно коммитится в той же SQLCipher-транзакции вместе с
   `dispatch_attempts.state = 'disputed'`, `dispatch_events.state = 'manual_reconcile'` (с
@@ -156,6 +181,16 @@ cargo test -p guanxid storage::dispatch
 синхронизации `LeaseEpochBarrier` при встроенном восстановлении истёкшего lease в `mark_attempt_tx`
 с отказом `Refused` и последующим откатом `PolicyClock`
 (`real_integration_inline_expiry_recovery_syncs_lease_barrier_on_clock_rollback`),
+`real_integration_expired_lease_retry_denials_commit_manual_reconcile` (два воркера, просроченная
+аренда + отзыв полномочий/гранта, подмена HMAC привязки, смена версии при отзыве привязки
+(`preflight_mismatch`), блокировка
+бюджета с переходом в `manual_reconcile`/`maybe_sent`/удержанием `PossibleSend`, и негативные
+контроли отката SQL на `"trusted time moved backwards"` и `schema_version = 99`),
+`real_integration_set_authority_barrier_monotonic_until_on_committed` (запрет расширения
+`SetAuthority(revoked=false)` до подтверждённого `on_committed`, сброс незафиксированного
+обновления при неопределённом `COMMIT` и сохранение `max_revoked_revision`),
+обновлённого `real_integration_retry_facts_budget_expiry_caps_deadline` (`Refused("deadline_expired")`
+и `manual_reconcile` вместо отката в `unknown`/`retry_wait`),
 и восстановления старого снимка).
 
 Проверяются: сквозной маркер/расчёт, проекция `maybe_sent` через реальный `get_receipt`,

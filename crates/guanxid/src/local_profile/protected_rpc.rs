@@ -10,30 +10,34 @@
 //! Does **not** touch `v1`, `v2`, CLI flags, `guanxi-contract`, or `--mock` Gate 1.
 
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use guanxi_contract::policy::{
-    ActionClass, BudgetEnvelope, EgressZone, PolicyEffect, TaintLevel, TrustLevel,
+    ActionClass, ActionEnvelope, BudgetEnvelope, EgressZone, PolicyEffect, PolicyRequestContext,
+    TaintLevel, TrustLevel,
 };
 use guanxi_contract::rpc::{
-    canonicalize_replay_request_payload, RpcErrorCode, RpcId, RpcRequestId, JSONRPC_VERSION,
-    MAX_FRAME_BYTES, OPERATION_GET_RECEIPT_METHOD,
+    canonicalize_replay_request_payload, OperationKey as ContractOperationKey, RpcErrorCode, RpcId,
+    RpcRequestId, JSONRPC_VERSION, MAX_FRAME_BYTES, OPERATION_GET_RECEIPT_METHOD,
 };
+use guanxi_contract::task_handoff::TaskId;
 use guanxi_contract::vault_ipc::{DataSensitivityClass, DomainTrustBinding, PeerTrustScope};
 use guanxi_contract::{is_clean_identifier, is_js_safe_u64, parse_json_unique, CONTRACT_VERSION};
 use serde::Serialize;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::authorization::{
-    sha256_bytes, stage_and_validate, standard_policy_bundle_candidate,
-    standard_trusted_policy_config, strictest_taint, to_lower_hex, CedarAuthorizer,
-    DecisionPolicyEvaluator, InMemoryAuditSink, OwnerContext, PolicyClock, PolicyStore,
-    RevocationTarget, SecretKey, SystemPolicyClock,
+    compute_bundle_sha256, compute_bundle_signature_hex, constant_time_eq, sha256_bytes,
+    stage_and_validate, standard_policy_bundle_candidate, standard_trusted_policy_config,
+    strictest_taint, to_lower_hex, AuthorizationMode, CedarAuthorizer, DecisionPolicyEvaluator,
+    EffectState, ExpectedDecision, InMemoryAuditSink, InMemoryRevocationPersistence, OwnerContext,
+    PolicyBundleCandidate, PolicyClock, PolicyDocument, PolicyErrorClass, PolicyEvalRequest,
+    PolicyExample, PolicyOutcomeCode, PolicyStore, RawDecisionKind, RevocationPersistence,
+    RevocationState, RevocationTarget, SchemaFormat, SecretKey, SystemPolicyClock,
+    STANDARD_SCHEMA_VERSION_V1,
 };
 use crate::rpc::{encode_error_frame, ok_result_byte_budget, BoundedVecWriter};
 use crate::storage::atomic::{
@@ -42,15 +46,15 @@ use crate::storage::atomic::{
     AtomicLimits, TrustedContext, ATOMIC_METHOD_APPEND_JOURNAL, ATOMIC_METHOD_CREATE,
     ATOMIC_METHOD_GET_HANDOFF,
 };
-use crate::storage::budgets::{self, BudgetUsage, TrustedSource, TrustedTariff};
-use crate::storage::dispatch::{self, AttemptView};
+use crate::storage::budgets::{self, ReservationState, TrustedSource, TrustedTariff};
+use crate::storage::dispatch;
 use crate::storage::finalgate::{
     DispatchTargetKind, ExpectedOperationFacts, FinalAdmissionRequest, FinalDenyCode,
     PreparedExecutorRequest, TrustedChannelFacts,
 };
 use crate::storage::grants::{
     self, GrantConstraints, PolicyBinding, RevocationKind, RevokeGrantRequest, RootGrantRequest,
-    TrustedActorBinding, TrustedAuthority,
+    TrustedActorBinding, TrustedAuthority, GRANT_METHOD_REVOKE,
 };
 use crate::storage::restore::{
     self, ArtifactPart, BuildEnvelope, BuildKind, BuildManifest, DependencyVersion,
@@ -69,9 +73,18 @@ use super::imp::{
     now_unix_ms, LocalPolicy, ProfileResult, LOCAL_TEST_POLICY_VERSION, POLICY_ISSUER,
     POLICY_KEY_ID, PROFILE_ID_PREFIX,
 };
+mod receiver;
+mod snapshot_reconcile;
+
+use self::receiver::{parse_lower_sha256_hex, ReceiverAckClaim, RECEIVER_FILE_NAME};
+pub(super) use self::receiver::{
+    CurrentReceiverSnapshot, LocalFileReceiver, VerifiedReceiverReceipt,
+};
+pub(super) use self::snapshot_reconcile::verify_receiver_ack_tx;
 use super::protected_dispatch::{
-    parse_get_receipt, protected_method_is_supported, BindingAnchor, ProtectedDispatchService,
-    ProtectedReceiptAccess, ReceiverDelivery, SettleOutcomeKind, SubmitInput, SubmitOutcomeKind,
+    parse_get_receipt, protected_method_is_supported, reconciliation_path, reservation_state_str,
+    BindingAnchor, CedarFaultReport, ProtectedDispatchService, ProtectedReceiptAccess,
+    SettleOutcomeKind, SubmitInput, SubmitOutcomeKind,
 };
 
 /// Internal test-only RPC methods accepted strictly under `bootstrap v3`.
@@ -84,12 +97,14 @@ const FLAG_REVOKE_GRANT: u8 = 0x04;
 const FLAG_CEDAR_FAULT: u8 = 0x08;
 const FLAG_REVOKE_BUILD: u8 = 0x10;
 const FLAG_STALE_BINDING_ANCHOR: u8 = 0x20;
+const FLAG_REVOKE_POLICY_ACTION: u8 = 0x40;
 const ALLOWED_FLAGS_MASK: u8 = FLAG_PROTECTED_ENABLE
     | FLAG_REVOKE_BINDING
     | FLAG_REVOKE_GRANT
     | FLAG_CEDAR_FAULT
     | FLAG_REVOKE_BUILD
-    | FLAG_STALE_BINDING_ANCHOR;
+    | FLAG_STALE_BINDING_ANCHOR
+    | FLAG_REVOKE_POLICY_ACTION;
 
 const FAULT_NONE: u8 = 0;
 const FAULT_EXIT_AFTER_DISPATCH_WRITE: u8 = 1;
@@ -100,7 +115,10 @@ const FAULT_EXIT_AFTER_TASK_COMMIT_BEFORE_REPLY: u8 = 5;
 const BOOTSTRAP_V3_TAIL_LEN: usize = 32 + 5;
 
 const PROTECTED_META_TABLE: &str = "local_test_protected_meta";
-const RECEIVER_FILE_NAME: &str = "receiver.jsonl";
+const PROTECTED_SCHEMA_TABLE: &str = "local_test_protected_schema";
+const PROTECTED_POLICY_REVOCATIONS_TABLE: &str = "local_test_policy_revocations";
+const PROTECTED_SCHEMA_VERSION_V2: i64 = 2;
+const PROTECTED_REVOKED_ACTION: &str = "domain.send";
 
 const PROTECTED_BINDING_ID: &str = "local-test-domain-binding-1";
 const PROTECTED_ROOT_GRANT_ID: &str = "local-test-root-grant-1";
@@ -124,6 +142,7 @@ const PROTECTED_APPROVAL_ID: &str = "local-test-consent-1";
 const PROTECTED_APPROVED_BY: &str = "local-test-profile-fixture";
 const PROTECTED_GRANT_OP_KEY: &str = "local-test-grant-binding-1";
 const PROTECTED_REVOKE_BINDING_OP_KEY: &str = "local-test-revoke-binding-1";
+const PROTECTED_REVOKE_GRANT_OP_KEY: &str = "local-test-revoke-grant-1";
 const PROTECTED_GENERATION_ID: &str = "local-test-gen-1";
 const PROTECTED_INDEX_METADATA_VERSION: u64 = 1;
 const PROTECTED_ARTIFACT_TAG: &[u8] = b"guanxi-local-test-artifact-v1";
@@ -246,6 +265,7 @@ pub(super) struct ProtectedBootstrapOptions {
     cedar_fault: bool,
     revoke_build: bool,
     stale_binding_anchor: bool,
+    revoke_policy_action: bool,
     fault_code: u8,
     expected_restore_epoch: u64,
     anchor_binding_version: u64,
@@ -257,6 +277,8 @@ pub(super) struct ProtectedReadyInfo {
     pub(super) restore_mode: &'static str,
     pub(super) dispatch_generation: u64,
     pub(super) recovered_events: u32,
+    pub(super) reconcile_only: bool,
+    pub(super) admission_block_reason: Option<&'static str>,
 }
 
 pub(super) fn parse_bootstrap_v3_tail(
@@ -334,6 +356,7 @@ pub(super) fn parse_bootstrap_v3_tail(
         cedar_fault: (flags & FLAG_CEDAR_FAULT) != 0,
         revoke_build: (flags & FLAG_REVOKE_BUILD) != 0,
         stale_binding_anchor: (flags & FLAG_STALE_BINDING_ANCHOR) != 0,
+        revoke_policy_action: (flags & FLAG_REVOKE_POLICY_ACTION) != 0,
         fault_code,
         expected_restore_epoch,
         anchor_binding_version: if anchor_binding_version == 0 {
@@ -370,111 +393,6 @@ impl DestinationTrustHmacKeyResolver for FixedHmacResolver {
     }
 }
 
-struct LocalFileReceiver {
-    path: PathBuf,
-    dir: PathBuf,
-    exit_after_write: bool,
-    lose_ack_after_write: bool,
-}
-
-#[derive(Serialize)]
-struct ReceiverRecord<'a> {
-    operation_key: &'a str,
-    origin: &'a str,
-    method: &'a str,
-    path: &'a str,
-    intent: &'a str,
-    body_sha256: &'a str,
-    grant_id: &'a str,
-    grant_version: u64,
-    binding_id: &'a str,
-    binding_version: u64,
-    usd_micros: u64,
-    tokens: u64,
-    steps: u32,
-    policy_generation: u64,
-    revocation_epoch: u64,
-    confirmation_id: &'a str,
-}
-
-impl LocalFileReceiver {
-    fn deliver(
-        &self,
-        view: &AttemptView<'_>,
-        request: &FinalAdmissionRequest,
-        binding_version: u64,
-        revocation_epoch: u64,
-    ) -> ReceiverDelivery {
-        let action_hex = to_lower_hex(&view.action_sha256);
-        let confirmation_id = format!("local-rx-{}", &action_hex[..16]);
-        let record = ReceiverRecord {
-            operation_key: request.operation_key.as_str(),
-            origin: &request.prepared.origin,
-            method: &request.prepared.method,
-            path: &request.prepared.path,
-            intent: &request.prepared.operation_intent,
-            body_sha256: &request.prepared.body_sha256,
-            grant_id: &request.grant_id,
-            grant_version: request.expected_grant_version,
-            binding_id: &request.binding_id,
-            binding_version,
-            usd_micros: request.request_budget.max_usd_micros,
-            tokens: request.request_budget.max_tokens,
-            steps: request.request_budget.max_steps,
-            policy_generation: request.expected_policy.generation,
-            revocation_epoch,
-            confirmation_id: &confirmation_id,
-        };
-        let Ok(mut line) = serde_json::to_vec(&record) else {
-            return ReceiverDelivery::ResponseLost;
-        };
-        line.push(b'\n');
-
-        let open_res = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&self.path);
-        let Ok(mut file) = open_res else {
-            return ReceiverDelivery::ResponseLost;
-        };
-        let Ok(meta) = file.metadata() else {
-            return ReceiverDelivery::ResponseLost;
-        };
-        // SAFETY: `geteuid()` takes no pointers and cannot fail.
-        let euid = unsafe { libc::geteuid() };
-        if !meta.file_type().is_file()
-            || meta.nlink() != 1
-            || meta.uid() != euid
-            || (meta.mode() & 0o077) != 0
-        {
-            return ReceiverDelivery::ResponseLost;
-        }
-        if file.write_all(&line).is_err() || file.sync_all().is_err() {
-            return ReceiverDelivery::ResponseLost;
-        }
-        if let Ok(dir_file) = File::open(&self.dir) {
-            let _ = dir_file.sync_all();
-        }
-        if self.exit_after_write {
-            std::process::exit(86);
-        }
-        if self.lose_ack_after_write {
-            return ReceiverDelivery::ResponseLost;
-        }
-        ReceiverDelivery::Delivered {
-            confirmation_id,
-            actual_usage: BudgetUsage {
-                usd_micros: request.request_budget.max_usd_micros,
-                tokens: request.request_budget.max_tokens,
-                wall_time_ms: 100,
-                steps: u64::from(request.request_budget.max_steps),
-            },
-        }
-    }
-}
-
 struct ProtectedMeta {
     owner_id: String,
     fixture_t0_ms: u64,
@@ -486,8 +404,11 @@ pub(super) struct ProtectedSession {
     closed_storage: Option<ProfileStorage>,
     channel: Option<TrustedChannelFacts>,
     evaluator: Option<DecisionPolicyEvaluator>,
+    cedar_fault_probe: Option<Arc<CedarFaultProbe>>,
     policy_store: Arc<PolicyStore>,
-    policy_binding: PolicyBinding,
+    policy_binding: Option<PolicyBinding>,
+    reconcile_only: bool,
+    admission_block_reason: Option<&'static str>,
     fixture_t0_ms: u64,
     restore_generation_epoch: u64,
     anchor_binding_version: u64,
@@ -496,6 +417,239 @@ pub(super) struct ProtectedSession {
     exit_after_settle_before_reply: bool,
     exit_after_task_commit_before_reply: bool,
     receiver: LocalFileReceiver,
+}
+
+/// Real Cedar 4.16.0 evaluation-fault probe used strictly by `bootstrap v3` `FLAG_CEDAR_FAULT`.
+///
+/// Validates and publishes an isolated bundle containing `permit_allow_clean`, `forbid_untrusted`,
+/// and `forbid_overflow_probe` (`context.probe_count + 1 < 0`). Evaluating with
+/// `probe_count = i64::MAX` produces a real Cedar `IntegerOverflow` diagnostic error alongside a
+/// raw `Decision::Allow`, which `CedarAuthorizer` suppresses to `PolicyOutcomeCode::EvaluationFault`
+/// with `allow_execution == false`.
+struct CedarFaultProbe {
+    authorizer: Arc<CedarAuthorizer>,
+    generation: u64,
+}
+
+impl CedarFaultProbe {
+    fn build(fixture_t0_ms: u64) -> ProfileResult<Self> {
+        const FAULT_BUNDLE_VERSION: &str = "local-test-cedar-fault-v1";
+        const FAULT_SCHEMA: &str = r#"
+namespace Guanxi {
+  entity Agent;
+  entity Resource;
+  action "domain.send" appliesTo {
+    principal: [Agent],
+    resource: [Resource],
+    context: {
+      effective_taint: String,
+      taint: Bool,
+      full_access: Bool,
+      trust_level: String,
+      action_class: String,
+      egress_zone: String,
+      target_resource: String,
+      probe_count: Long,
+    },
+  };
+}
+"#;
+        let now_ms = PolicyClock::now_ms(&SystemPolicyClock);
+        let secret = SecretKey::new(PROTECTED_POLICY_KEY_BYTES.to_vec())
+            .ok_or_else(|| fail("failed to initialize cedar fault policy key"))?;
+        let base_entities_json = serde_json::json!([
+            {
+                "uid": { "type": "Guanxi::Agent", "id": "probe-agent" },
+                "attrs": {},
+                "parents": []
+            },
+            {
+                "uid": { "type": "Guanxi::Resource", "id": "probe-resource" },
+                "attrs": {},
+                "parents": []
+            }
+        ]);
+        let example_ctx = |effective_taint: &str, taint: bool| {
+            serde_json::json!({
+                "effective_taint": effective_taint,
+                "taint": taint,
+                "full_access": false,
+                "trust_level": "L3",
+                "action_class": "external_write",
+                "egress_zone": "allowlisted_external",
+                "target_resource": PROTECTED_ORIGIN,
+                "probe_count": 1,
+            })
+        };
+        let mut candidate = PolicyBundleCandidate {
+            bundle_version: FAULT_BUNDLE_VERSION.to_owned(),
+            bundle_sequence: 1,
+            issuer: POLICY_ISSUER.to_owned(),
+            key_id: POLICY_KEY_ID.to_owned(),
+            issued_at_ms: fixture_t0_ms.saturating_sub(60_000),
+            expires_at_ms: fixture_t0_ms.saturating_add(DAY_MS),
+            schema_version: STANDARD_SCHEMA_VERSION_V1.to_owned(),
+            schema_format: SchemaFormat::CedarSchema,
+            schema_source: FAULT_SCHEMA.to_owned(),
+            scopes: vec!["egress".to_owned()],
+            policies: vec![
+                PolicyDocument {
+                    id: "permit_allow_clean".to_owned(),
+                    source: r#"permit(principal, action == Guanxi::Action::"domain.send", resource) when { context.effective_taint == "clean_user_intent" && !context.taint };"#.to_owned(),
+                },
+                PolicyDocument {
+                    id: "forbid_untrusted".to_owned(),
+                    source: r#"forbid(principal, action == Guanxi::Action::"domain.send", resource) when { context.effective_taint != "clean_user_intent" || context.taint };"#.to_owned(),
+                },
+                PolicyDocument {
+                    id: "forbid_overflow_probe".to_owned(),
+                    source: r#"forbid(principal, action == Guanxi::Action::"domain.send", resource) when { context.probe_count + 1 < 0 };"#.to_owned(),
+                },
+            ],
+            global_forbid_policy_ids: vec!["forbid_untrusted".to_owned()],
+            required_context_fields: vec![
+                "effective_taint".to_owned(),
+                "taint".to_owned(),
+                "probe_count".to_owned(),
+            ],
+            base_entities_json,
+            examples: vec![
+                PolicyExample {
+                    id: "allow_clean_probe".to_owned(),
+                    principal_type: "Guanxi::Agent".to_owned(),
+                    principal_id: "probe-agent".to_owned(),
+                    action_type: "Guanxi::Action".to_owned(),
+                    action_id: "domain.send".to_owned(),
+                    resource_type: "Guanxi::Resource".to_owned(),
+                    resource_id: "probe-resource".to_owned(),
+                    context_json: example_ctx("clean_user_intent", false),
+                    entities_json: None,
+                    expected_decision: ExpectedDecision::Allow,
+                    expected_reason_policy_ids: vec!["permit_allow_clean".to_owned()],
+                },
+                PolicyExample {
+                    id: "deny_tainted_probe".to_owned(),
+                    principal_type: "Guanxi::Agent".to_owned(),
+                    principal_id: "probe-agent".to_owned(),
+                    action_type: "Guanxi::Action".to_owned(),
+                    action_id: "domain.send".to_owned(),
+                    resource_type: "Guanxi::Resource".to_owned(),
+                    resource_id: "probe-resource".to_owned(),
+                    context_json: example_ctx("untrusted_web", true),
+                    entities_json: None,
+                    expected_decision: ExpectedDecision::Deny,
+                    expected_reason_policy_ids: vec!["forbid_untrusted".to_owned()],
+                },
+            ],
+            declared_sha256: String::new(),
+            origin_signature_hex: String::new(),
+        };
+        let digest = compute_bundle_sha256(&candidate);
+        candidate.declared_sha256 = to_lower_hex(&digest);
+        candidate.origin_signature_hex = compute_bundle_signature_hex(&secret, &digest);
+
+        let config = crate::authorization::TrustedPolicyConfig::new(
+            [STANDARD_SCHEMA_VERSION_V1.to_owned()],
+            48 * HOUR_MS,
+            now_ms,
+        )
+        .with_trusted_key(crate::authorization::TrustedKey {
+            key_id: POLICY_KEY_ID.to_owned(),
+            issuer: POLICY_ISSUER.to_owned(),
+            secret,
+            not_before_ms: None,
+            expires_at_ms: None,
+        })
+        .with_mandatory_forbids(["forbid_untrusted".to_owned()])
+        .with_required_actions([r#"Guanxi::Action::"domain.send""#.to_owned()]);
+        let validated = stage_and_validate(&config, candidate)
+            .map_err(|err| fail(format!("cedar fault bundle validation failed: {err}")))?;
+        let store = Arc::new(PolicyStore::new_in_memory());
+        let generation = store
+            .publish(validated, now_ms)
+            .map_err(|err| fail(format!("cedar fault bundle publish failed: {err}")))?;
+        let authorizer = Arc::new(CedarAuthorizer::new(
+            store,
+            Arc::new(InMemoryAuditSink::default()),
+        ));
+        Ok(Self {
+            authorizer,
+            generation: generation.generation,
+        })
+    }
+
+    fn evaluate(&self) -> CedarFaultReport {
+        let now_ms = PolicyClock::now_ms(&SystemPolicyClock);
+        let mut extra_context = serde_json::Map::new();
+        extra_context.insert("probe_count".to_owned(), serde_json::Value::from(i64::MAX));
+        let req = PolicyEvalRequest {
+            envelope: ActionEnvelope {
+                action_id: "domain.send".to_owned(),
+                task_id: TaskId::new(PROTECTED_TASK_ID).expect("static task id is valid"),
+                action_class: ActionClass::ExternalWrite,
+                required_trust: TrustLevel::L3,
+                target_resource: PROTECTED_ORIGIN.to_owned(),
+                vault_refs: Vec::new(),
+                context: PolicyRequestContext {
+                    grant_id: None,
+                    web_tainted: false,
+                    taint_level: TaintLevel::CleanUserIntent,
+                    egress_zone: EgressZone::AllowlistedExternal,
+                    worktree_path: None,
+                    canonical_target_path: None,
+                    peer_id: None,
+                    target_origin: None,
+                    sensitivity_class: None,
+                    input_field_hint: None,
+                    input_text_preview: None,
+                },
+                action_sha256: to_lower_hex(&sha256_bytes(
+                    b"guanxi-local-test-cedar-fault-probe-v1",
+                )),
+            },
+            scope: "egress".to_owned(),
+            principal_type: "Guanxi::Agent".to_owned(),
+            principal_id: "probe-agent".to_owned(),
+            action_type: "Guanxi::Action".to_owned(),
+            action_id: "domain.send".to_owned(),
+            resource_type: "Guanxi::Resource".to_owned(),
+            resource_id: "probe-resource".to_owned(),
+            extra_context,
+            entities_json: None,
+            taint_fact_present: true,
+            expected_generation: Some(self.generation),
+            deadline_ms: None,
+            mode: AuthorizationMode::Standard,
+            effect_state: EffectState::NotStarted,
+            human_approved: false,
+            model_vote_allow: false,
+        };
+        let outcome = self.authorizer.evaluate(&req, now_ms);
+        let error_class = outcome
+            .error_class
+            .map_or("engine_evaluation_error", PolicyErrorClass::as_str);
+        let raw_allow_suppressed = outcome.code == PolicyOutcomeCode::EvaluationFault
+            && !outcome.allow_execution
+            && outcome.cedar_raw_decision == Some(RawDecisionKind::Allow);
+        CedarFaultReport {
+            error_class,
+            raw_allow_suppressed,
+        }
+    }
+}
+
+fn install_cedar_fault_if_requested(
+    service: &ProtectedDispatchService,
+    fixture_t0_ms: u64,
+    options: &ProtectedBootstrapOptions,
+) -> ProfileResult<Option<Arc<CedarFaultProbe>>> {
+    if !options.cedar_fault {
+        return Ok(None);
+    }
+    let probe = Arc::new(CedarFaultProbe::build(fixture_t0_ms)?);
+    let hook_probe = Arc::clone(&probe);
+    service.install_cedar_fault_hook(Arc::new(move || Some(hook_probe.evaluate())));
+    Ok(Some(probe))
 }
 
 fn synthetic_body_sha256() -> String {
@@ -670,12 +824,28 @@ fn build_prepared_restore_build(
     ))
 }
 
-fn build_protected_policy(
+fn open_policy_store(
+    persisted_revocations: Option<&RevocationState>,
+) -> ProfileResult<Arc<PolicyStore>> {
+    let persistence = Arc::new(InMemoryRevocationPersistence::default());
+    if let Some(state) = persisted_revocations {
+        persistence
+            .save(state)
+            .map_err(|err| fail(format!("persisted policy revocations invalid: {err}")))?;
+    }
+    let (store, load_res) = PolicyStore::open(persistence);
+    load_res.map_err(|err| {
+        fail(format!(
+            "failed to load persisted policy revocations: {err}"
+        ))
+    })?;
+    Ok(Arc::new(store))
+}
+
+fn synthetic_policy_candidate(
     fixture_t0_ms: u64,
-) -> ProfileResult<(Arc<PolicyStore>, LocalPolicy, PolicyBinding)> {
-    let now_ms = PolicyClock::now_ms(&SystemPolicyClock);
-    let secret = SecretKey::new(PROTECTED_POLICY_KEY_BYTES.to_vec())
-        .ok_or_else(|| fail("failed to initialize local test policy signing key"))?;
+    secret: &SecretKey,
+) -> (PolicyBundleCandidate, u64, u64) {
     let issued_at_ms = fixture_t0_ms.saturating_sub(60_000);
     let expires_at_ms = fixture_t0_ms.saturating_add(DAY_MS);
     let candidate = standard_policy_bundle_candidate(
@@ -683,15 +853,71 @@ fn build_protected_policy(
         1,
         POLICY_ISSUER,
         POLICY_KEY_ID,
-        &secret,
+        secret,
         issued_at_ms,
         expires_at_ms,
     );
+    (candidate, issued_at_ms, expires_at_ms)
+}
+
+/// Verifies integrity and HMAC origin authenticity of an already-expired synthetic policy bundle
+/// strictly for `reconcile_only` late-ACK accounting. Never alters timestamps, never extends or
+/// reissues the bundle, and never publishes an active generation into `PolicyStore`.
+fn verify_expired_synthetic_policy(
+    fixture_t0_ms: u64,
+    now_ms: u64,
+    expected_policy_sha256: &str,
+    persisted_revocations: Option<&RevocationState>,
+) -> ProfileResult<Arc<PolicyStore>> {
+    let secret = SecretKey::new(PROTECTED_POLICY_KEY_BYTES.to_vec())
+        .ok_or_else(|| fail("failed to initialize local test policy signing key"))?;
+    let (candidate, issued_at_ms, expires_at_ms) =
+        synthetic_policy_candidate(fixture_t0_ms, &secret);
+    if !is_js_safe_u64(issued_at_ms)
+        || !is_js_safe_u64(expires_at_ms)
+        || expires_at_ms <= issued_at_ms
+        || expires_at_ms.saturating_sub(issued_at_ms) > 48 * HOUR_MS
+        || issued_at_ms > now_ms
+    {
+        return Err(fail("expired protected policy window is invalid"));
+    }
+    if now_ms < expires_at_ms {
+        return Err(fail("protected policy is not expired"));
+    }
+    let stored_digest = parse_lower_sha256_hex(expected_policy_sha256)
+        .ok_or_else(|| fail("protected policy bundle digest mismatch"))?;
+    let declared_digest = parse_lower_sha256_hex(&candidate.declared_sha256)
+        .ok_or_else(|| fail("protected policy bundle digest mismatch"))?;
+    let computed_digest = compute_bundle_sha256(&candidate);
+    if !constant_time_eq(&declared_digest, &computed_digest)
+        || !constant_time_eq(&stored_digest, &computed_digest)
+    {
+        return Err(fail("protected policy bundle digest mismatch"));
+    }
+    let declared_sig = parse_lower_sha256_hex(&candidate.origin_signature_hex)
+        .ok_or_else(|| fail("protected policy origin signature failed"))?;
+    let expected_sig =
+        parse_lower_sha256_hex(&compute_bundle_signature_hex(&secret, &computed_digest))
+            .ok_or_else(|| fail("protected policy origin signature failed"))?;
+    if !constant_time_eq(&declared_sig, &expected_sig) {
+        return Err(fail("protected policy origin signature failed"));
+    }
+    open_policy_store(persisted_revocations)
+}
+
+fn build_protected_policy(
+    fixture_t0_ms: u64,
+    persisted_revocations: Option<&RevocationState>,
+) -> ProfileResult<(Arc<PolicyStore>, LocalPolicy, PolicyBinding)> {
+    let now_ms = PolicyClock::now_ms(&SystemPolicyClock);
+    let secret = SecretKey::new(PROTECTED_POLICY_KEY_BYTES.to_vec())
+        .ok_or_else(|| fail("failed to initialize local test policy signing key"))?;
+    let (candidate, _, _) = synthetic_policy_candidate(fixture_t0_ms, &secret);
     let config =
         standard_trusted_policy_config(POLICY_ISSUER, POLICY_KEY_ID, secret, now_ms, 48 * HOUR_MS);
     let validated = stage_and_validate(&config, candidate)
         .map_err(|err| fail(format!("protected policy validation failed: {err}")))?;
-    let store = Arc::new(PolicyStore::new_in_memory());
+    let store = open_policy_store(persisted_revocations)?;
     let generation = store
         .publish(validated, now_ms)
         .map_err(|err| fail(format!("protected policy publish failed: {err}")))?;
@@ -816,6 +1042,307 @@ fn write_protected_meta(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtectedSchemaState {
+    LegacyV1,
+    CurrentV2,
+}
+
+struct PersistedPolicyRevocations {
+    max_epoch: u64,
+    targets: Vec<RevocationTarget>,
+}
+
+fn table_exists(tx: &crate::storage::StorageTx<'_>, name: &str) -> Result<bool, StorageError> {
+    Ok(tx
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = ?1;",
+            &[SqlValue::Text(name.to_owned())],
+        )?
+        .get_i64(0)?
+        == 1)
+}
+
+fn init_protected_schema_v2(tx: &mut crate::storage::StorageTx<'_>) -> Result<(), StorageError> {
+    let create_schema_sql = format!(
+        "CREATE TABLE {PROTECTED_SCHEMA_TABLE} (
+            singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+            version INTEGER NOT NULL CHECK (version >= 1)
+        ) STRICT;"
+    );
+    let insert_schema_sql =
+        format!("INSERT INTO {PROTECTED_SCHEMA_TABLE} (singleton_id, version) VALUES (1, ?1);");
+    let create_rev_sql = format!(
+        "CREATE TABLE {PROTECTED_POLICY_REVOCATIONS_TABLE} (
+            profile_id TEXT NOT NULL,
+            target_kind TEXT NOT NULL CHECK (target_kind IN ('grant', 'peer', 'action', 'scope', 'bundle')),
+            target_id TEXT NOT NULL,
+            revocation_epoch INTEGER NOT NULL CHECK (revocation_epoch >= 1),
+            PRIMARY KEY (profile_id, target_kind, target_id)
+        ) STRICT;"
+    );
+    let no_update_trigger = format!(
+        "CREATE TRIGGER {PROTECTED_POLICY_REVOCATIONS_TABLE}_no_update
+            BEFORE UPDATE ON {PROTECTED_POLICY_REVOCATIONS_TABLE}
+            BEGIN SELECT RAISE(ABORT, 'policy revocations are append-only'); END;"
+    );
+    let no_delete_trigger = format!(
+        "CREATE TRIGGER {PROTECTED_POLICY_REVOCATIONS_TABLE}_no_delete
+            BEFORE DELETE ON {PROTECTED_POLICY_REVOCATIONS_TABLE}
+            BEGIN SELECT RAISE(ABORT, 'policy revocations are append-only'); END;"
+    );
+    tx.execute(&create_schema_sql, &[])?;
+    tx.execute(
+        &insert_schema_sql,
+        &[SqlValue::Integer(PROTECTED_SCHEMA_VERSION_V2)],
+    )?;
+    tx.execute(&create_rev_sql, &[])?;
+    tx.execute(&no_update_trigger, &[])?;
+    tx.execute(&no_delete_trigger, &[])?;
+    Ok(())
+}
+
+fn inspect_protected_schema_state(
+    tx: &crate::storage::StorageTx<'_>,
+) -> Result<ProtectedSchemaState, StorageError> {
+    let has_schema = table_exists(tx, PROTECTED_SCHEMA_TABLE)?;
+    let has_rev = table_exists(tx, PROTECTED_POLICY_REVOCATIONS_TABLE)?;
+    match (has_schema, has_rev) {
+        (false, false) => Ok(ProtectedSchemaState::LegacyV1),
+        (false, true) => Err(StorageError::IntegrityCheckFailed {
+            detail: "protected schema version table missing".to_owned(),
+        }),
+        (true, false) => Err(StorageError::IntegrityCheckFailed {
+            detail: "protected policy revocation table missing".to_owned(),
+        }),
+        (true, true) => {
+            let count_sql = format!("SELECT COUNT(*) FROM {PROTECTED_SCHEMA_TABLE};");
+            if tx.query_row(&count_sql, &[])?.get_i64(0)? != 1 {
+                return Err(StorageError::IntegrityCheckFailed {
+                    detail: "invalid protected schema version row".to_owned(),
+                });
+            }
+            let ver_sql =
+                format!("SELECT version FROM {PROTECTED_SCHEMA_TABLE} WHERE singleton_id = 1;");
+            let version = tx.query_row(&ver_sql, &[])?.get_i64(0)?;
+            if version == PROTECTED_SCHEMA_VERSION_V2 {
+                Ok(ProtectedSchemaState::CurrentV2)
+            } else {
+                Err(StorageError::IntegrityCheckFailed {
+                    detail: "unsupported protected schema version".to_owned(),
+                })
+            }
+        }
+    }
+}
+
+/// One-shot migration from implicit `e23d462` `v1` to `v2`: creates version and durable policy
+/// revocation tables and inserts only the newly introduced `grant.revoke` authority if absent,
+/// preserving all existing authority rows and revocations. Never called for `CurrentV2`.
+fn migrate_legacy_v1_to_v2_tx(
+    tx: &mut crate::storage::StorageTx<'_>,
+    owner_id: &str,
+    profile_id: &ProfileId,
+) -> Result<(), StorageError> {
+    if inspect_protected_schema_state(tx)? != ProtectedSchemaState::LegacyV1 {
+        return Err(StorageError::IntegrityCheckFailed {
+            detail: "legacy protected schema migration precondition failed".to_owned(),
+        });
+    }
+    init_protected_schema_v2(tx)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO atomic_authority (owner_id, profile_id, method, revision, revoked)
+         VALUES (?1, ?2, ?3, 1, 0);",
+        &[
+            SqlValue::Text(owner_id.to_owned()),
+            SqlValue::Text(profile_id.as_str().to_owned()),
+            SqlValue::Text(GRANT_METHOD_REVOKE.to_owned()),
+        ],
+    )?;
+    Ok(())
+}
+
+fn load_policy_revocations_tx(
+    tx: &crate::storage::StorageTx<'_>,
+    expected_profile_id: &ProfileId,
+) -> Result<PersistedPolicyRevocations, StorageError> {
+    match inspect_protected_schema_state(tx)? {
+        ProtectedSchemaState::LegacyV1 => {
+            return Ok(PersistedPolicyRevocations {
+                max_epoch: 0,
+                targets: Vec::new(),
+            });
+        }
+        ProtectedSchemaState::CurrentV2 => {}
+    }
+    let foreign_sql = format!(
+        "SELECT COUNT(*) FROM {PROTECTED_POLICY_REVOCATIONS_TABLE} WHERE profile_id != ?1;"
+    );
+    let foreign = tx
+        .query_row(
+            &foreign_sql,
+            &[SqlValue::Text(expected_profile_id.as_str().to_owned())],
+        )?
+        .get_i64(0)?;
+    if foreign != 0 {
+        return Err(StorageError::IntegrityCheckFailed {
+            detail: "policy revocation profile mismatch".to_owned(),
+        });
+    }
+    let count_sql =
+        format!("SELECT COUNT(*) FROM {PROTECTED_POLICY_REVOCATIONS_TABLE} WHERE profile_id = ?1;");
+    let count = tx
+        .query_row(
+            &count_sql,
+            &[SqlValue::Text(expected_profile_id.as_str().to_owned())],
+        )?
+        .get_i64(0)?;
+    let count = usize::try_from(count).map_err(|_| StorageError::IntegrityCheckFailed {
+        detail: "invalid policy revocation count".to_owned(),
+    })?;
+    let select_sql = format!(
+        "SELECT target_kind, target_id, revocation_epoch
+         FROM {PROTECTED_POLICY_REVOCATIONS_TABLE}
+         WHERE profile_id = ?1
+         ORDER BY revocation_epoch ASC, target_kind ASC, target_id ASC
+         LIMIT 1 OFFSET ?2;"
+    );
+    let mut max_epoch = 0u64;
+    let mut targets = Vec::with_capacity(count);
+    for offset in 0..count {
+        let offset_i64 = i64::try_from(offset).map_err(|_| StorageError::IntegrityCheckFailed {
+            detail: "policy revocation offset overflow".to_owned(),
+        })?;
+        let row = tx.query_row(
+            &select_sql,
+            &[
+                SqlValue::Text(expected_profile_id.as_str().to_owned()),
+                SqlValue::Integer(offset_i64),
+            ],
+        )?;
+        let kind = row.get_text(0)?;
+        let target_id = row.get_text(1)?.to_owned();
+        let epoch =
+            u64::try_from(row.get_i64(2)?).map_err(|_| StorageError::IntegrityCheckFailed {
+                detail: "invalid policy revocation epoch".to_owned(),
+            })?;
+        if epoch == 0 || !is_js_safe_u64(epoch) || !is_clean_identifier(&target_id, 256) {
+            return Err(StorageError::IntegrityCheckFailed {
+                detail: "invalid policy revocation entry".to_owned(),
+            });
+        }
+        let target = match kind {
+            "grant" => RevocationTarget::Grant(target_id),
+            "peer" => RevocationTarget::Peer(target_id),
+            "action" => RevocationTarget::Action(target_id),
+            "scope" => RevocationTarget::Scope(target_id),
+            "bundle" => RevocationTarget::Bundle(target_id),
+            _ => {
+                return Err(StorageError::IntegrityCheckFailed {
+                    detail: "invalid policy revocation target kind".to_owned(),
+                });
+            }
+        };
+        max_epoch = max_epoch.max(epoch);
+        targets.push(target);
+    }
+    Ok(PersistedPolicyRevocations { max_epoch, targets })
+}
+
+fn persist_policy_revocation_tx(
+    tx: &mut crate::storage::StorageTx<'_>,
+    profile_id: &ProfileId,
+    target_kind: &str,
+    target_id: &str,
+) -> Result<bool, StorageError> {
+    if !is_clean_identifier(target_id, 256) {
+        return Err(StorageError::InvalidConfig(
+            "invalid policy revocation target",
+        ));
+    }
+    let exists_sql = format!(
+        "SELECT COUNT(*) FROM {PROTECTED_POLICY_REVOCATIONS_TABLE}
+         WHERE profile_id = ?1 AND target_kind = ?2 AND target_id = ?3;"
+    );
+    let exists = tx
+        .query_row(
+            &exists_sql,
+            &[
+                SqlValue::Text(profile_id.as_str().to_owned()),
+                SqlValue::Text(target_kind.to_owned()),
+                SqlValue::Text(target_id.to_owned()),
+            ],
+        )?
+        .get_i64(0)?;
+    if exists != 0 {
+        return Ok(false);
+    }
+    let max_sql = format!(
+        "SELECT COALESCE(MAX(revocation_epoch), 0)
+         FROM {PROTECTED_POLICY_REVOCATIONS_TABLE}
+         WHERE profile_id = ?1;"
+    );
+    let current_epoch = tx
+        .query_row(&max_sql, &[SqlValue::Text(profile_id.as_str().to_owned())])?
+        .get_i64(0)?;
+    let next_epoch = current_epoch
+        .checked_add(1)
+        .ok_or(StorageError::InvalidConfig(
+            "policy revocation epoch overflow",
+        ))?;
+    let insert_sql = format!(
+        "INSERT INTO {PROTECTED_POLICY_REVOCATIONS_TABLE}
+             (profile_id, target_kind, target_id, revocation_epoch)
+         VALUES (?1, ?2, ?3, ?4);"
+    );
+    let inserted = tx.execute(
+        &insert_sql,
+        &[
+            SqlValue::Text(profile_id.as_str().to_owned()),
+            SqlValue::Text(target_kind.to_owned()),
+            SqlValue::Text(target_id.to_owned()),
+            SqlValue::Integer(next_epoch),
+        ],
+    )?;
+    if inserted != 1 {
+        return Err(StorageError::TransactionFailed(
+            "policy revocation insert failed".to_owned(),
+        ));
+    }
+    Ok(true)
+}
+
+fn build_revocation_state(persisted: &PersistedPolicyRevocations) -> Option<RevocationState> {
+    if persisted.targets.is_empty() {
+        return None;
+    }
+    let mut state = RevocationState {
+        revocation_epoch: persisted.max_epoch,
+        ..RevocationState::default()
+    };
+    for target in &persisted.targets {
+        match target {
+            RevocationTarget::Grant(id) => {
+                state.revoked_grants.insert(id.clone());
+            }
+            RevocationTarget::Peer(id) => {
+                state.revoked_peers.insert(id.clone());
+            }
+            RevocationTarget::Action(id) => {
+                state.revoked_actions.insert(id.clone());
+            }
+            RevocationTarget::Scope(id) => {
+                state.revoked_scopes.insert(id.clone());
+            }
+            RevocationTarget::Bundle(id) => {
+                state.revoked_bundles.insert(id.clone());
+            }
+        }
+    }
+    state.reseal();
+    Some(state)
+}
+
 fn read_protected_meta(
     tx: &crate::storage::StorageTx<'_>,
     expected_profile_id: &ProfileId,
@@ -889,7 +1416,6 @@ fn build_task_evaluator(
 
 fn apply_post_start_options(
     service: &ProtectedDispatchService,
-    policy_store: &PolicyStore,
     policy_binding: &PolicyBinding,
     owner: &OwnerContext,
     profile_id: &ProfileId,
@@ -918,10 +1444,16 @@ fn apply_post_start_options(
         }
     }
     if options.revoke_grant {
+        let trust_ctx = TrustedContext::new(owner.user_id.clone(), profile_id.clone(), 1)
+            .map_err(|err| fail(format!("invalid revoke grant context: {err}")))?;
+        let op_key = OperationKey::new(PROTECTED_REVOKE_GRANT_OP_KEY)
+            .map_err(|err| fail(format!("invalid revoke grant op key: {err}")))?;
         let authority = TrustedAuthority::bind(profile_id.as_str())
             .map_err(|err| fail(format!("invalid grant authority: {err}")))?;
         service
             .revoke_grant(
+                trust_ctx,
+                op_key,
                 authority,
                 RevokeGrantRequest {
                     grant_id: PROTECTED_ROOT_GRANT_ID.to_owned(),
@@ -934,30 +1466,272 @@ fn apply_post_start_options(
             )
             .map_err(|err| fail(format!("failed to revoke local test grant: {err}")))?;
     }
-    if options.cedar_fault {
-        policy_store
-            .revoke(RevocationTarget::Action("domain.send".to_owned()))
-            .map_err(|err| fail(format!("failed to apply cedar revocation fault: {err}")))?;
-    }
     Ok(())
 }
 
 impl ProtectedSession {
+    #[allow(clippy::too_many_arguments)]
+    fn start_expired_reconcile_only(
+        mut storage: ProfileStorage,
+        meta: ProtectedMeta,
+        schema_state: ProtectedSchemaState,
+        persisted_rev_state: Option<&RevocationState>,
+        subject: Option<&str>,
+        profile_id: &ProfileId,
+        hmac_resolver: Arc<FixedHmacResolver>,
+        options: ProtectedBootstrapOptions,
+        receiver: LocalFileReceiver,
+        now_ms: u64,
+    ) -> ProfileResult<(Self, Option<LocalPolicy>, ProtectedReadyInfo)> {
+        let Some(owner_id) = subject else {
+            let _ = storage.close();
+            return Err(fail(
+                "expired protected policy requires confirmed subject for reconciliation",
+            ));
+        };
+        if owner_id != meta.owner_id {
+            let _ = storage.close();
+            return Err(fail("protected profile owner mismatch"));
+        }
+        if options.cedar_fault || options.fault_code != FAULT_NONE {
+            let _ = storage.close();
+            return Err(fail(
+                "fault options are not permitted in expired policy reconciliation mode",
+            ));
+        }
+        if options.revoke_build {
+            let _ = storage.close();
+            return Err(fail("restore build revoked or entered protected mode"));
+        }
+        if options.revoke_policy_action && schema_state != ProtectedSchemaState::CurrentV2 {
+            let _ = storage.close();
+            return Err(fail(
+                "policy action revocation requires migrated protected schema in reconcile-only mode",
+            ));
+        }
+        let policy_store = match verify_expired_synthetic_policy(
+            meta.fixture_t0_ms,
+            now_ms,
+            &meta.policy_sha256,
+            persisted_rev_state,
+        ) {
+            Ok(store) => store,
+            Err(err) => {
+                let _ = storage.close();
+                return Err(err);
+            }
+        };
+        let channel = build_channel(owner_id, profile_id);
+        let restore_channel = match RestoreChannel::new(profile_id.clone(), owner_id) {
+            Ok(ch) => ch,
+            Err(err) => {
+                let _ = storage.close();
+                return Err(fail(format!("invalid restore channel: {err}")));
+            }
+        };
+        let hmac_key = match hmac_resolver.resolve_hmac_key(profile_id) {
+            Ok(key) => key,
+            Err(err) => {
+                let _ = storage.close();
+                return Err(fail(format!("hmac key unavailable: {err}")));
+            }
+        };
+        let trust_ctx = match TrustedContext::new(owner_id, profile_id.clone(), 1) {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                let _ = storage.close();
+                return Err(fail(format!("invalid trust context: {err}")));
+            }
+        };
+        let expected_binding_expiry = meta.fixture_t0_ms.saturating_add(DAY_MS);
+        let check_res = storage.with_transaction(|tx| {
+            let rstate = restore::state_tx(tx, &restore_channel)?;
+            if rstate.mode == RestoreMode::Protected {
+                return Err(StorageError::TransactionFailed(
+                    "restore:protected_mode".to_owned(),
+                ));
+            }
+            if options.expected_restore_epoch != rstate.generation_epoch
+                || rstate.active_generation_id != PROTECTED_GENERATION_ID
+            {
+                return Err(StorageError::TransactionFailed(
+                    "restore:fencing_conflict".to_owned(),
+                ));
+            }
+            dispatch::inspect_events_tx(tx, &trust_ctx, 1)?;
+            let dispatch_gen_raw = tx
+                .query_row(
+                    "SELECT generation FROM _guanxi_dispatch_meta WHERE singleton_id = 1;",
+                    &[],
+                )?
+                .get_i64(0)?;
+            let dispatch_gen = u64::try_from(dispatch_gen_raw)
+                .ok()
+                .filter(|&g| g >= 1)
+                .ok_or_else(|| {
+                    StorageError::TransactionFailed("restore:state_corrupt".to_owned())
+                })?;
+            if dispatch_gen > rstate.generation_epoch {
+                return Err(StorageError::TransactionFailed(
+                    "restore:state_corrupt".to_owned(),
+                ));
+            }
+            let access = TrustAccessContext {
+                ctx: &trust_ctx,
+                owner: &channel.owner,
+                profile_id,
+            };
+            let stored = trust::get_domain_binding(tx, &access, &hmac_key, PROTECTED_BINDING_ID)?;
+            if stored.binding.policy_sha256.as_deref() != Some(meta.policy_sha256.as_str())
+                || stored.binding.verified_at_ms != meta.fixture_t0_ms
+                || stored.binding.expires_at_ms != Some(expected_binding_expiry)
+            {
+                return Err(StorageError::IntegrityCheckFailed {
+                    detail: "expired policy binding metadata mismatch".to_owned(),
+                });
+            }
+            let mut newly_revoked = false;
+            if options.revoke_policy_action {
+                newly_revoked = persist_policy_revocation_tx(
+                    tx,
+                    profile_id,
+                    "action",
+                    PROTECTED_REVOKED_ACTION,
+                )?;
+            }
+            Ok((
+                rstate.generation_epoch,
+                rstate.mode.as_str(),
+                dispatch_gen,
+                (stored.version, stored.binding.revoked),
+                newly_revoked,
+            ))
+        });
+        drop(hmac_key);
+        let (restore_epoch, restore_mode, dispatch_generation, stored_binding_state, newly_revoked) =
+            match check_res {
+                Ok(values) => values,
+                Err(err) => {
+                    let _ = storage.close();
+                    return Err(fail(format!(
+                        "failed to verify expired protected profile: {err}"
+                    )));
+                }
+            };
+        if let Err(err) = storage.verify_integrity() {
+            let _ = storage.close();
+            return Err(fail(format!("protected profile integrity failed: {err}")));
+        }
+        if newly_revoked {
+            if let Err(err) = policy_store.revoke(RevocationTarget::Action(
+                PROTECTED_REVOKED_ACTION.to_owned(),
+            )) {
+                let _ = storage.close();
+                return Err(fail(format!(
+                    "failed to apply policy action revocation: {err}"
+                )));
+            }
+        }
+        let service = ProtectedDispatchService::new(
+            storage,
+            Arc::clone(&policy_store),
+            Arc::new(InMemoryAuditSink::default()),
+            hmac_resolver,
+            Arc::new(SystemPolicyClock),
+        )
+        .map_err(|err| fail(format!("failed to start protected dispatch service: {err}")))?;
+        let recovered_events = match service.recover(trust_ctx, now_ms) {
+            Ok(n) => n,
+            Err(err) => {
+                let _ = service.shutdown_drain();
+                return Err(fail(format!("failed to recover dispatch state: {err}")));
+            }
+        };
+        // Local audit binding only for monotonic `revoke_grant`; never stored as a live policy
+        // binding on `ProtectedSession`.
+        let audit_policy_binding = PolicyBinding {
+            generation: 1,
+            bundle_sha256: meta.policy_sha256,
+        };
+        if let Err(err) = apply_post_start_options(
+            &service,
+            &audit_policy_binding,
+            &channel.owner,
+            profile_id,
+            Some(stored_binding_state),
+            &options,
+        ) {
+            let _ = service.shutdown_drain();
+            return Err(err);
+        }
+        let ready_info = ProtectedReadyInfo {
+            restore_generation_epoch: restore_epoch,
+            restore_mode,
+            dispatch_generation,
+            recovered_events,
+            reconcile_only: true,
+            admission_block_reason: None,
+        };
+        Ok((
+            Self {
+                service: Some(service),
+                closed_storage: None,
+                channel: Some(channel),
+                evaluator: None,
+                cedar_fault_probe: None,
+                policy_store,
+                policy_binding: None,
+                reconcile_only: true,
+                admission_block_reason: None,
+                fixture_t0_ms: meta.fixture_t0_ms,
+                restore_generation_epoch: restore_epoch,
+                anchor_binding_version: options.anchor_binding_version,
+                anchor_row_seq: options.anchor_row_seq,
+                exit_after_commit_before_first_byte: false,
+                exit_after_settle_before_reply: false,
+                exit_after_task_commit_before_reply: false,
+                receiver,
+            },
+            None,
+            ready_info,
+        ))
+    }
+
     pub(super) fn start(
+        storage: ProfileStorage,
+        mode: OpenMode,
+        profile_dir: &Path,
+        subject: Option<&str>,
+        profile_id: &ProfileId,
+        options: ProtectedBootstrapOptions,
+    ) -> ProfileResult<(Self, Option<LocalPolicy>, ProtectedReadyInfo)> {
+        Self::start_with_clock(
+            storage,
+            mode,
+            profile_dir,
+            subject,
+            profile_id,
+            options,
+            Arc::new(SystemPolicyClock),
+        )
+    }
+
+    fn start_with_clock(
         mut storage: ProfileStorage,
         mode: OpenMode,
         profile_dir: &Path,
         subject: Option<&str>,
         profile_id: &ProfileId,
         options: ProtectedBootstrapOptions,
-    ) -> ProfileResult<(Self, LocalPolicy, ProtectedReadyInfo)> {
+        clock: Arc<dyn PolicyClock>,
+    ) -> ProfileResult<(Self, Option<LocalPolicy>, ProtectedReadyInfo)> {
         let db_schema_version = storage.build_info().schema_version;
-        let receiver = LocalFileReceiver {
-            path: profile_dir.join(RECEIVER_FILE_NAME),
-            dir: profile_dir.to_path_buf(),
-            exit_after_write: options.fault_code == FAULT_EXIT_AFTER_DISPATCH_WRITE,
-            lose_ack_after_write: options.fault_code == FAULT_LOSE_ACK_AFTER_WRITE,
-        };
+        let receiver = LocalFileReceiver::new(
+            profile_dir.join(RECEIVER_FILE_NAME),
+            profile_dir.to_path_buf(),
+            options.fault_code == FAULT_EXIT_AFTER_DISPATCH_WRITE,
+            options.fault_code == FAULT_LOSE_ACK_AFTER_WRITE,
+        );
         let exit_after_commit_before_first_byte =
             options.fault_code == FAULT_EXIT_AFTER_COMMIT_BEFORE_FIRST_BYTE;
         let exit_after_settle_before_reply =
@@ -981,7 +1755,7 @@ impl ProtectedSession {
                     .ok_or_else(|| fail("protected CreateNew requires confirmed subject"))?;
                 let fixture_t0_ms = current_unix_u64_ms()?;
                 let (policy_store, local_policy, policy_binding) =
-                    build_protected_policy(fixture_t0_ms)?;
+                    build_protected_policy(fixture_t0_ms, None)?;
                 let (prepared_build, recovery_authority) = build_prepared_restore_build(
                     profile_id,
                     fixture_t0_ms,
@@ -1040,6 +1814,15 @@ impl ProtectedSession {
                             fixture_t0_ms,
                             &policy_binding.bundle_sha256,
                         )?;
+                        init_protected_schema_v2(tx)?;
+                        if options.revoke_policy_action {
+                            persist_policy_revocation_tx(
+                                tx,
+                                profile_id,
+                                "action",
+                                PROTECTED_REVOKED_ACTION,
+                            )?;
+                        }
                         trust::migrate_domain_trust_bindings(tx)?;
                         grants::ensure_grant_schema(tx)?;
                         budgets::ensure_budget_schema(tx, profile_id.as_str())?;
@@ -1049,6 +1832,7 @@ impl ProtectedSession {
                             TRUST_METHOD_REVOKE,
                             TRUST_METHOD_LIST,
                             TRUST_METHOD_USE,
+                            GRANT_METHOD_REVOKE,
                             ATOMIC_METHOD_CREATE,
                             ATOMIC_METHOD_APPEND_JOURNAL,
                             ATOMIC_METHOD_GET_HANDOFF,
@@ -1151,12 +1935,22 @@ impl ProtectedSession {
                 storage
                     .verify_integrity()
                     .map_err(|err| fail(format!("protected profile integrity failed: {err}")))?;
+                if options.revoke_policy_action {
+                    if let Err(err) = policy_store.revoke(RevocationTarget::Action(
+                        PROTECTED_REVOKED_ACTION.to_owned(),
+                    )) {
+                        let _ = storage.close();
+                        return Err(fail(format!(
+                            "failed to apply policy action revocation: {err}"
+                        )));
+                    }
+                }
                 let service = ProtectedDispatchService::new(
                     storage,
                     Arc::clone(&policy_store),
                     Arc::new(InMemoryAuditSink::default()),
                     hmac_resolver,
-                    Arc::new(SystemPolicyClock),
+                    clock,
                 )
                 .map_err(|err| {
                     fail(format!("failed to start protected dispatch service: {err}"))
@@ -1170,7 +1964,6 @@ impl ProtectedSession {
                 };
                 if let Err(err) = apply_post_start_options(
                     &service,
-                    &policy_store,
                     &policy_binding,
                     &channel.owner,
                     profile_id,
@@ -1180,12 +1973,22 @@ impl ProtectedSession {
                     let _ = service.shutdown_drain();
                     return Err(err);
                 }
+                let cedar_fault_probe =
+                    match install_cedar_fault_if_requested(&service, fixture_t0_ms, &options) {
+                        Ok(probe) => probe,
+                        Err(err) => {
+                            let _ = service.shutdown_drain();
+                            return Err(err);
+                        }
+                    };
                 let evaluator = build_task_evaluator(&local_policy, owner_id, profile_id);
                 let ready_info = ProtectedReadyInfo {
                     restore_generation_epoch: restore_epoch,
                     restore_mode: RestoreMode::SafeMode.as_str(),
                     dispatch_generation,
                     recovered_events,
+                    reconcile_only: false,
+                    admission_block_reason: None,
                 };
                 Ok((
                     Self {
@@ -1193,8 +1996,11 @@ impl ProtectedSession {
                         closed_storage: None,
                         channel: Some(channel),
                         evaluator: Some(evaluator),
+                        cedar_fault_probe,
                         policy_store,
-                        policy_binding,
+                        policy_binding: Some(policy_binding),
+                        reconcile_only: false,
+                        admission_block_reason: None,
                         fixture_t0_ms,
                         restore_generation_epoch: restore_epoch,
                         anchor_binding_version,
@@ -1204,21 +2010,40 @@ impl ProtectedSession {
                         exit_after_task_commit_before_reply,
                         receiver,
                     },
-                    local_policy,
+                    Some(local_policy),
                     ready_info,
                 ))
             }
             OpenMode::OpenExisting => {
                 verify_migrated_for_local_test(&mut storage)
                     .map_err(|err| fail(format!("protected atomic schema check failed: {err}")))?;
-                let meta = storage
+                let (meta, schema_state, persisted_revocations) = storage
                     .with_transaction(|tx| {
                         verify_required_tables(tx)?;
-                        read_protected_meta(tx, profile_id)
+                        let meta = read_protected_meta(tx, profile_id)?;
+                        let schema_state = inspect_protected_schema_state(tx)?;
+                        let persisted = load_policy_revocations_tx(tx, profile_id)?;
+                        Ok((meta, schema_state, persisted))
                     })
                     .map_err(|err| fail(format!("protected profile schema check failed: {err}")))?;
+                let persisted_rev_state = build_revocation_state(&persisted_revocations);
+                let now_ms = current_unix_u64_ms()?;
+                if now_ms >= meta.fixture_t0_ms.saturating_add(DAY_MS) {
+                    return Self::start_expired_reconcile_only(
+                        storage,
+                        meta,
+                        schema_state,
+                        persisted_rev_state.as_ref(),
+                        subject,
+                        profile_id,
+                        hmac_resolver,
+                        options,
+                        receiver,
+                        now_ms,
+                    );
+                }
                 let (policy_store, local_policy, policy_binding) =
-                    build_protected_policy(meta.fixture_t0_ms)?;
+                    build_protected_policy(meta.fixture_t0_ms, persisted_rev_state.as_ref())?;
                 if policy_binding.bundle_sha256 != meta.policy_sha256 {
                     return Err(fail("protected policy bundle digest mismatch"));
                 }
@@ -1240,10 +2065,12 @@ impl ProtectedSession {
                 let channel = build_channel(owner_id, profile_id);
                 let restore_channel = RestoreChannel::new(profile_id.clone(), owner_id)
                     .map_err(|err| fail(format!("invalid restore channel: {err}")))?;
-                let now_ms = current_unix_u64_ms()?;
 
                 if subject.is_none()
-                    && (options.revoke_binding || options.revoke_grant || options.cedar_fault)
+                    && (options.revoke_binding
+                        || options.revoke_grant
+                        || options.revoke_policy_action
+                        || options.cedar_fault)
                 {
                     let _ = storage.close();
                     return Err(fail("protected revocation flags require confirmed subject"));
@@ -1360,7 +2187,10 @@ impl ProtectedSession {
                     return Err(fail("restore build revoked or entered protected mode"));
                 }
                 if subject.is_none()
-                    && (options.revoke_binding || options.revoke_grant || options.cedar_fault)
+                    && (options.revoke_binding
+                        || options.revoke_grant
+                        || options.revoke_policy_action
+                        || options.cedar_fault)
                 {
                     let _ = storage.close();
                     return Err(fail("protected revocation flags require confirmed subject"));
@@ -1370,58 +2200,82 @@ impl ProtectedSession {
                     .map_err(|err| fail(format!("hmac key unavailable: {err}")))?;
                 let trust_ctx = TrustedContext::new(owner_id, profile_id.clone(), 1)
                     .map_err(|err| fail(format!("invalid trust context: {err}")))?;
-                let (restore_epoch, dispatch_generation, stored_binding_state) = storage
-                    .with_transaction(|tx| {
-                        let rstate = restore::confirm_boot_tx(
-                            tx,
-                            &restore_channel,
-                            profile_dir,
-                            PROTECTED_GENERATION_ID,
-                            decision.attempt_epoch,
-                            decision.attempt_sequence,
-                            &recovery_authority,
-                        )?;
-                        restore::check_epoch_tx(
-                            tx,
-                            &restore_channel,
-                            PROTECTED_GENERATION_ID,
-                            options.expected_restore_epoch,
-                        )?;
-                        dispatch::inspect_events_tx(tx, &trust_ctx, 1)?;
-                        if subject.is_some() {
-                            restore::sync_dispatch_generation_if_present_tx(
-                                tx, &trust_ctx, now_ms,
+                let (restore_epoch, dispatch_generation, stored_binding_state, newly_revoked) =
+                    storage
+                        .with_transaction(|tx| {
+                            let rstate = restore::confirm_boot_tx(
+                                tx,
+                                &restore_channel,
+                                profile_dir,
+                                PROTECTED_GENERATION_ID,
+                                decision.attempt_epoch,
+                                decision.attempt_sequence,
+                                &recovery_authority,
                             )?;
-                        }
-                        let verified_epoch = restore::verify_admission_epoch_tx(
-                            tx,
-                            &trust_ctx,
-                            Some(ExpectedGeneration {
-                                generation_id: PROTECTED_GENERATION_ID,
-                                generation_epoch: rstate.generation_epoch,
-                            }),
-                        )?
-                        .ok_or_else(|| {
-                            StorageError::TransactionFailed("restore:not_initialized".to_owned())
+                            restore::check_epoch_tx(
+                                tx,
+                                &restore_channel,
+                                PROTECTED_GENERATION_ID,
+                                options.expected_restore_epoch,
+                            )?;
+                            dispatch::inspect_events_tx(tx, &trust_ctx, 1)?;
+                            if subject.is_some() {
+                                restore::sync_dispatch_generation_if_present_tx(
+                                    tx, &trust_ctx, now_ms,
+                                )?;
+                            }
+                            let verified_epoch = restore::verify_admission_epoch_tx(
+                                tx,
+                                &trust_ctx,
+                                Some(ExpectedGeneration {
+                                    generation_id: PROTECTED_GENERATION_ID,
+                                    generation_epoch: rstate.generation_epoch,
+                                }),
+                            )?
+                            .ok_or_else(|| {
+                                StorageError::TransactionFailed(
+                                    "restore:not_initialized".to_owned(),
+                                )
+                            })?;
+                            // Ensure additive domain trust schema updates (including
+                            // `domain_trust_consumed_consents` once updated in `storage::trust`)
+                            // are applied before publishing readiness.
+                            trust::migrate_domain_trust_bindings(tx)?;
+                            let access = TrustAccessContext {
+                                ctx: &trust_ctx,
+                                owner: &channel.owner,
+                                profile_id,
+                            };
+                            let stored = trust::get_domain_binding(
+                                tx,
+                                &access,
+                                &hmac_key,
+                                PROTECTED_BINDING_ID,
+                            )?;
+                            let mut newly_revoked = false;
+                            if subject.is_some() {
+                                if schema_state == ProtectedSchemaState::LegacyV1 {
+                                    migrate_legacy_v1_to_v2_tx(tx, owner_id, profile_id)?;
+                                }
+                                if options.revoke_policy_action {
+                                    newly_revoked = persist_policy_revocation_tx(
+                                        tx,
+                                        profile_id,
+                                        "action",
+                                        PROTECTED_REVOKED_ACTION,
+                                    )?;
+                                }
+                            }
+                            Ok((
+                                rstate.generation_epoch,
+                                verified_epoch,
+                                (stored.version, stored.binding.revoked),
+                                newly_revoked,
+                            ))
+                        })
+                        .map_err(|err| {
+                            fail(format!("failed to verify protected profile: {err}"))
                         })?;
-                        let access = TrustAccessContext {
-                            ctx: &trust_ctx,
-                            owner: &channel.owner,
-                            profile_id,
-                        };
-                        let stored = trust::get_domain_binding(
-                            tx,
-                            &access,
-                            &hmac_key,
-                            PROTECTED_BINDING_ID,
-                        )?;
-                        Ok((
-                            rstate.generation_epoch,
-                            verified_epoch,
-                            (stored.version, stored.binding.revoked),
-                        ))
-                    })
-                    .map_err(|err| fail(format!("failed to verify protected profile: {err}")))?;
                 drop(hmac_key);
                 storage
                     .verify_integrity()
@@ -1432,6 +2286,8 @@ impl ProtectedSession {
                         restore_mode: RestoreMode::SafeMode.as_str(),
                         dispatch_generation,
                         recovered_events: 0,
+                        reconcile_only: false,
+                        admission_block_reason: None,
                     };
                     return Ok((
                         Self {
@@ -1439,8 +2295,11 @@ impl ProtectedSession {
                             closed_storage: Some(storage),
                             channel: None,
                             evaluator: None,
+                            cedar_fault_probe: None,
                             policy_store,
-                            policy_binding,
+                            policy_binding: Some(policy_binding),
+                            reconcile_only: false,
+                            admission_block_reason: None,
                             fixture_t0_ms: meta.fixture_t0_ms,
                             restore_generation_epoch: restore_epoch,
                             anchor_binding_version,
@@ -1450,16 +2309,48 @@ impl ProtectedSession {
                             exit_after_task_commit_before_reply,
                             receiver,
                         },
-                        local_policy,
+                        Some(local_policy),
                         ready_info,
                     ));
                 }
-                let service = ProtectedDispatchService::new(
+                // Reconcile the independent receiver log against sender SQLCipher state before
+                // accepting new admissions. External file I/O runs strictly outside any DB tx;
+                // mismatches/read errors block new admissions without guessing spend or breaking
+                // late-ACK reconciliation and revocation paths.
+                let rx_snapshot = receiver.load_snapshot();
+                let admission_block_reason = match rx_snapshot {
+                    Ok(snapshot) => match storage.with_transaction(|tx| {
+                        snapshot_reconcile::verify_receiver_snapshot_tx(
+                            tx, owner_id, profile_id, &snapshot,
+                        )
+                    }) {
+                        Ok(reason) => reason,
+                        Err(err) => {
+                            let _ = storage.close();
+                            return Err(fail(format!(
+                                "failed to reconcile receiver snapshot: {err}"
+                            )));
+                        }
+                    },
+                    Err(reason) => Some(reason),
+                };
+                if newly_revoked {
+                    if let Err(err) = policy_store.revoke(RevocationTarget::Action(
+                        PROTECTED_REVOKED_ACTION.to_owned(),
+                    )) {
+                        let _ = storage.close();
+                        return Err(fail(format!(
+                            "failed to apply policy action revocation: {err}"
+                        )));
+                    }
+                }
+                let service = ProtectedDispatchService::new_with_admission_block(
                     storage,
                     Arc::clone(&policy_store),
                     Arc::new(InMemoryAuditSink::default()),
                     hmac_resolver,
-                    Arc::new(SystemPolicyClock),
+                    clock,
+                    admission_block_reason,
                 )
                 .map_err(|err| {
                     fail(format!("failed to start protected dispatch service: {err}"))
@@ -1473,7 +2364,6 @@ impl ProtectedSession {
                 };
                 if let Err(err) = apply_post_start_options(
                     &service,
-                    &policy_store,
                     &policy_binding,
                     &channel.owner,
                     profile_id,
@@ -1483,12 +2373,25 @@ impl ProtectedSession {
                     let _ = service.shutdown_drain();
                     return Err(err);
                 }
+                let cedar_fault_probe = match install_cedar_fault_if_requested(
+                    &service,
+                    meta.fixture_t0_ms,
+                    &options,
+                ) {
+                    Ok(probe) => probe,
+                    Err(err) => {
+                        let _ = service.shutdown_drain();
+                        return Err(err);
+                    }
+                };
                 let evaluator = build_task_evaluator(&local_policy, owner_id, profile_id);
                 let ready_info = ProtectedReadyInfo {
                     restore_generation_epoch: restore_epoch,
                     restore_mode: RestoreMode::SafeMode.as_str(),
                     dispatch_generation,
                     recovered_events,
+                    reconcile_only: false,
+                    admission_block_reason,
                 };
                 Ok((
                     Self {
@@ -1496,8 +2399,11 @@ impl ProtectedSession {
                         closed_storage: None,
                         channel: Some(channel),
                         evaluator: Some(evaluator),
+                        cedar_fault_probe,
                         policy_store,
-                        policy_binding,
+                        policy_binding: Some(policy_binding),
+                        reconcile_only: false,
+                        admission_block_reason,
                         fixture_t0_ms: meta.fixture_t0_ms,
                         restore_generation_epoch: restore_epoch,
                         anchor_binding_version,
@@ -1507,7 +2413,7 @@ impl ProtectedSession {
                         exit_after_task_commit_before_reply,
                         receiver,
                     },
-                    local_policy,
+                    Some(local_policy),
                     ready_info,
                 ))
             }
@@ -1532,11 +2438,24 @@ impl ProtectedSession {
             log_protected_method_event(method, "no_confirmed_subject", false);
             return Err("no confirmed local test subject");
         };
+        if let Some(probe) = self.cedar_fault_probe.as_ref() {
+            let report = probe.evaluate();
+            log_protected_cedar_fault(method, report.error_class, report.raw_allow_suppressed);
+            return Err("policy denied");
+        }
         let eval = evaluator.evaluate_action(&fixed_synthetic_envelope());
         if eval.outcome.allow_execution && eval.decision.effect == PolicyEffect::Allow {
             return Ok(());
         }
-        log_protected_method_event(method, "cedar_denied", false);
+        if let Some(err_class) = eval.outcome.error_class {
+            log_protected_cedar_fault(
+                method,
+                err_class.as_str(),
+                eval.outcome.cedar_raw_decision == Some(RawDecisionKind::Allow),
+            );
+        } else {
+            log_protected_method_event(method, "cedar_denied", false);
+        }
         Err("policy denied")
     }
 }
@@ -1793,8 +2712,20 @@ fn handle_submit(
             None,
         ));
     }
-    let (Some(service), Some(channel)) = (session.service.as_ref(), session.channel.as_ref())
-    else {
+    if session.reconcile_only {
+        log_protected_event("policy_expired_reconcile_only", false);
+        return Some(encode_error_frame(
+            resp_id,
+            RpcErrorCode::POLICY_DENIED,
+            "policy denied".to_owned(),
+            None,
+        ));
+    }
+    let (Some(service), Some(channel), Some(policy_binding)) = (
+        session.service.as_ref(),
+        session.channel.as_ref(),
+        session.policy_binding.as_ref(),
+    ) else {
         log_protected_event("no_confirmed_subject", false);
         return Some(encode_error_frame(
             resp_id,
@@ -1803,6 +2734,13 @@ fn handle_submit(
             None,
         ));
     };
+
+    // New submissions must be readable via operation.get_receipt. Late ACKs can
+    // still reference earlier records with a storage-only key.
+    if ContractOperationKey::parse(operation_key.as_str()).is_err() {
+        log_protected_event("invalid_operation_key", false);
+        return Some(invalid_params(resp_id));
+    }
 
     let origin = match req_str(params, "origin") {
         Some(v) => v,
@@ -1907,7 +2845,7 @@ fn handle_submit(
         expected_grant_version: 1,
         binding_id: PROTECTED_BINDING_ID.to_owned(),
         expected_binding_version: session.anchor_binding_version,
-        expected_policy: session.policy_binding.clone(),
+        expected_policy: policy_binding.clone(),
         authority_revision: 1,
         operation_key,
         source: TrustedSource {
@@ -1959,7 +2897,7 @@ fn handle_submit(
     let req_for_rx = request.clone();
     let rev_epoch = session
         .policy_store
-        .active_snapshot(PolicyClock::now_ms(&SystemPolicyClock))
+        .active_snapshot(service.now_ms())
         .map_or(0, |s| s.revocations.revocation_epoch);
     let binding_version = session.anchor_binding_version;
     let binding_anchor = BindingAnchor {
@@ -1971,8 +2909,15 @@ fn handle_submit(
         revoked: false,
         revoked_at_ms: None,
     };
+    let has_evidence = || {
+        service.has_receiver_evidence(
+            &session.receiver,
+            &trust_ctx,
+            req_for_rx.operation_key.as_str(),
+        )
+    };
     let input = SubmitInput {
-        ctx: trust_ctx,
+        ctx: trust_ctx.clone(),
         canonical_payload: canonical_payload.into_bytes(),
         request,
         freshness,
@@ -1995,21 +2940,46 @@ fn handle_submit(
         SubmitOutcomeKind::Denied {
             code,
             post_commit_held,
+            reservation_state,
         } => {
             log_protected_event(code.as_tag(), post_commit_held);
             Some(encode_error_frame(
                 resp_id,
                 deny_code_to_rpc(code),
+                submit_denied_message(code, post_commit_held, reservation_state, has_evidence),
+                None,
+            ))
+        }
+        SubmitOutcomeKind::CedarFault {
+            error_class,
+            raw_allow_suppressed,
+        } => {
+            log_protected_cedar_fault(PROTECTED_SUBMIT_METHOD, error_class, raw_allow_suppressed);
+            Some(encode_error_frame(
+                resp_id,
+                RpcErrorCode::POLICY_DENIED,
                 "policy denied".to_owned(),
                 None,
             ))
         }
-        SubmitOutcomeKind::UncertainAfterSend(reason) => {
+        SubmitOutcomeKind::AdmissionBlocked(reason) => {
+            log_protected_event(reason, false);
+            Some(encode_error_frame(
+                resp_id,
+                RpcErrorCode::FENCING_CONFLICT,
+                "admission blocked (reason=admission_blocked, reservation_state=unknown). Do not retry. Manual reconciliation required. Inspect operation.get_receipt for vault.use_domain_binding.".to_owned(),
+                None,
+            ))
+        }
+        SubmitOutcomeKind::UncertainAfterSend {
+            reason,
+            reservation_state,
+        } => {
             log_protected_event(reason, true);
             Some(encode_error_frame(
                 resp_id,
                 RpcErrorCode::INTERNAL_ERROR,
-                "operation outcome uncertain".to_owned(),
+                submit_uncertain_message(reason, reservation_state, has_evidence),
                 None,
             ))
         }
@@ -2018,7 +2988,10 @@ fn handle_submit(
             Some(encode_error_frame(
                 resp_id,
                 RpcErrorCode::INTERNAL_ERROR,
-                "operation outcome uncertain".to_owned(),
+                format!(
+                    "operation outcome uncertain (reason=uncertain_before_send, reservation_state=unknown); do not retry automatically; {}",
+                    reconciliation_path(None, false, || false).guidance()
+                ),
                 None,
             ))
         }
@@ -2103,20 +3076,28 @@ fn handle_settle_ack(
             None,
         ));
     };
-    let now_ms = PolicyClock::now_ms(&SystemPolicyClock);
-    let actual = BudgetUsage {
-        usd_micros: actual_usd_micros,
-        tokens: actual_tokens,
-        wall_time_ms: 100,
-        steps: actual_steps,
+    let claim = ReceiverAckClaim {
+        owner_id: &channel.owner.user_id,
+        profile_id: channel.profile_id.as_str(),
+        operation_key: operation_key.as_str(),
+        confirmation_id: &confirmation_id,
+        actual_usd_micros,
+        actual_tokens,
+        actual_steps,
     };
-    match service.settle_ack(
-        trust_ctx,
-        operation_key.as_str().to_owned(),
-        confirmation_id,
-        actual,
-        now_ms,
-    ) {
+    let receipt = match session.receiver.verify_receipt(&claim) {
+        Ok(receipt) => receipt,
+        Err(tag) => {
+            log_protected_method_event(PROTECTED_SETTLE_ACK_METHOD, tag, true);
+            return Some(encode_error_frame(
+                resp_id,
+                RpcErrorCode::FENCING_CONFLICT,
+                "settlement disputed".to_owned(),
+                None,
+            ));
+        }
+    };
+    match service.settle_ack(trust_ctx, receipt, service.now_ms()) {
         Ok(SettleOutcomeKind::Settled {
             event_id,
             confirmation_id,
@@ -2163,6 +3144,31 @@ fn handle_settle_ack(
     }
 }
 
+fn build_protected_access(
+    session: &ProtectedSession,
+    channel: &TrustedChannelFacts,
+    policy_binding: &PolicyBinding,
+) -> ProtectedReceiptAccess {
+    ProtectedReceiptAccess {
+        owner: channel.owner.clone(),
+        grant_id: PROTECTED_ROOT_GRANT_ID.to_owned(),
+        grant_version: 1,
+        binding_id: PROTECTED_BINDING_ID.to_owned(),
+        expected_binding_version: session.anchor_binding_version,
+        expected_policy: policy_binding.clone(),
+        action_id: PROTECTED_ACTION_ID.to_owned(),
+        anchor: BindingAnchor {
+            owner_id: channel.owner.user_id.clone(),
+            profile_id: channel.profile_id.as_str().to_owned(),
+            binding_id: PROTECTED_BINDING_ID.to_owned(),
+            version: session.anchor_binding_version,
+            row_sequence: session.anchor_row_seq,
+            revoked: false,
+            revoked_at_ms: None,
+        },
+    }
+}
+
 fn handle_task_method(
     session: &ProtectedSession,
     method: &str,
@@ -2198,8 +3204,20 @@ fn handle_task_method(
             None,
         ));
     }
-    let (Some(service), Some(channel)) = (session.service.as_ref(), session.channel.as_ref())
-    else {
+    if session.reconcile_only {
+        log_protected_method_event(method, "policy_expired_reconcile_only", false);
+        return Some(encode_error_frame(
+            resp_id,
+            RpcErrorCode::POLICY_DENIED,
+            "policy denied".to_owned(),
+            None,
+        ));
+    }
+    let (Some(service), Some(channel), Some(policy_binding)) = (
+        session.service.as_ref(),
+        session.channel.as_ref(),
+        session.policy_binding.as_ref(),
+    ) else {
         log_protected_method_event(method, "no_confirmed_subject", false);
         return Some(encode_error_frame(
             resp_id,
@@ -2215,6 +3233,17 @@ fn handle_task_method(
             msg.to_owned(),
             None,
         ));
+    }
+    if matches!(method, ATOMIC_METHOD_CREATE | ATOMIC_METHOD_APPEND_JOURNAL) {
+        if let Some(reason) = session.admission_block_reason {
+            log_protected_method_event(method, reason, false);
+            return Some(encode_error_frame(
+                resp_id,
+                RpcErrorCode::FENCING_CONFLICT,
+                "operation requires reconciliation".to_owned(),
+                None,
+            ));
+        }
     }
     let Ok(ctx) = TrustedContext::new(channel.owner.user_id.clone(), channel.profile_id.clone(), 1)
     else {
@@ -2236,6 +3265,7 @@ fn handle_task_method(
                 prepared,
                 PROTECTED_GENERATION_ID.to_owned(),
                 session.restore_generation_epoch,
+                Some(build_protected_access(session, channel, policy_binding)),
             ) {
                 Ok(record) => {
                     if session.exit_after_task_commit_before_reply {
@@ -2255,6 +3285,7 @@ fn handle_task_method(
                 prepared,
                 PROTECTED_GENERATION_ID.to_owned(),
                 session.restore_generation_epoch,
+                Some(build_protected_access(session, channel, policy_binding)),
             ) {
                 Ok(ack) => {
                     if session.exit_after_task_commit_before_reply {
@@ -2281,26 +3312,10 @@ fn handle_task_method(
                 Ok(r) => r,
                 Err(err) => return Some(task_error_frame(method, resp_id, err)),
             };
-            let protected_access =
-                (req.method == TRUST_METHOD_USE).then(|| ProtectedReceiptAccess {
-                    owner: channel.owner.clone(),
-                    grant_id: PROTECTED_ROOT_GRANT_ID.to_owned(),
-                    grant_version: 1,
-                    binding_id: PROTECTED_BINDING_ID.to_owned(),
-                    expected_binding_version: session.anchor_binding_version,
-                    expected_policy: session.policy_binding.clone(),
-                    action_id: PROTECTED_ACTION_ID.to_owned(),
-                    anchor: BindingAnchor {
-                        owner_id: channel.owner.user_id.clone(),
-                        profile_id: channel.profile_id.as_str().to_owned(),
-                        binding_id: PROTECTED_BINDING_ID.to_owned(),
-                        version: session.anchor_binding_version,
-                        row_sequence: session.anchor_row_seq,
-                        revoked: false,
-                        revoked_at_ms: None,
-                    },
-                });
-            match service.get_receipt(ctx, req, result_budget, protected_access) {
+            let protected_access = (req.method == TRUST_METHOD_USE)
+                .then(|| build_protected_access(session, channel, policy_binding));
+            match service.get_receipt(&session.receiver, ctx, req, result_budget, protected_access)
+            {
                 Ok(receipt) => Some(encode_ok_value(resp_id, &receipt)),
                 Err(err) => Some(task_error_frame(method, resp_id, err)),
             }
@@ -2370,6 +3385,64 @@ fn deny_code_to_rpc(code: FinalDenyCode) -> RpcErrorCode {
         FinalDenyCode::IdempotencyConflict => RpcErrorCode::IDEMPOTENCY_CONFLICT,
         FinalDenyCode::AlreadyMarkedReconciliationRequired => RpcErrorCode::FENCING_CONFLICT,
         _ => RpcErrorCode::POLICY_DENIED,
+    }
+}
+
+fn submit_denied_message(
+    code: FinalDenyCode,
+    post_commit_held: bool,
+    reservation_state: Option<ReservationState>,
+    has_evidence: impl FnOnce() -> bool,
+) -> String {
+    match code {
+        FinalDenyCode::IdempotencyConflict => {
+            "idempotency conflict: operation key already used with different parameters".to_owned()
+        }
+        FinalDenyCode::AlreadyMarkedReconciliationRequired => {
+            let state = reservation_state_str(reservation_state);
+            let disputed = reservation_state == Some(ReservationState::Disputed);
+            let guidance =
+                reconciliation_path(reservation_state, disputed, has_evidence).guidance();
+            if disputed {
+                format!(
+                    "settlement disputed (reservation_state={state}); automatic retry blocked; {guidance}"
+                )
+            } else if post_commit_held {
+                format!(
+                    "operation outcome unknown (post_commit_held, reservation_state={state}); automatic retry blocked; {guidance}"
+                )
+            } else {
+                format!(
+                    "fencing conflict (reservation_state={state}); automatic retry blocked; {guidance}"
+                )
+            }
+        }
+        _ => "policy denied".to_owned(),
+    }
+}
+
+fn submit_uncertain_message(
+    reason: &str,
+    reservation_state: Option<ReservationState>,
+    has_evidence: impl FnOnce() -> bool,
+) -> String {
+    let safe_reason = match reason {
+        "settlement_disputed" => "settlement_disputed",
+        "record_outcome_failed" => "record_outcome_failed",
+        _ => "delivery_outcome_unknown",
+    };
+    let disputed = safe_reason == "settlement_disputed"
+        || reservation_state == Some(ReservationState::Disputed);
+    let state = reservation_state_str(reservation_state);
+    let guidance = reconciliation_path(reservation_state, disputed, has_evidence).guidance();
+    if disputed {
+        format!(
+            "settlement disputed (reason={safe_reason}, reservation_state={state}); automatic retry blocked; {guidance}"
+        )
+    } else {
+        format!(
+            "operation outcome uncertain (reason={safe_reason}, reservation_state={state}); do not retry automatically; {guidance}"
+        )
     }
 }
 
@@ -2487,3 +3560,20 @@ fn log_protected_method_event(method: &str, reason: &str, post_commit_held: bool
     let _ = writeln!(stderr, "{line}");
     let _ = stderr.flush();
 }
+
+fn log_protected_cedar_fault(method: &str, error_class: &str, raw_allow_suppressed: bool) {
+    let line = serde_json::json!({
+        "event": "protected_denied",
+        "method": method,
+        "reason": "cedar_evaluation_fault",
+        "error_class": error_class,
+        "raw_allow_suppressed": raw_allow_suppressed,
+        "post_commit_held": false,
+    });
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "{line}");
+    let _ = stderr.flush();
+}
+
+#[cfg(test)]
+mod tests;

@@ -109,6 +109,9 @@ mod imp {
     const PROFILE_FILE_NAME: &str = "profile.db";
     const MARKER_TABLE: &str = "_guanxi_local_test_profile";
     const MARKER_VALUE: &str = "guanxi-local-test-profile-v1";
+    const PROTECTED_MARKER_VALUE: &str = "guanxi-local-test-profile-v3";
+    const PROTECTED_DOWNGRADE_ERROR: &str =
+        "protected profile cannot be opened in non-protected mode";
 
     const SYNTHETIC_TASK_ID: &str = "local-test-task-1";
     pub(super) const SYNTHETIC_GRANT_ID: &str = "local-test-grant-1";
@@ -271,37 +274,43 @@ mod imp {
 
     struct LocalTestExecutor {
         evaluator: Option<DecisionPolicyEvaluator>,
+        subject_confirmed: bool,
+        governor_paused: bool,
         started_at: Instant,
         atomic_replay_enabled: bool,
     }
 
     impl LocalTestExecutor {
         fn new(
-            policy: &LocalPolicy,
+            policy: Option<&LocalPolicy>,
             subject: Option<&str>,
             profile_id: &ProfileId,
             atomic_replay_enabled: bool,
         ) -> Self {
-            let evaluator = subject.map(|subject_id| {
-                let owner = OwnerContext {
-                    user_id: subject_id.to_owned(),
-                    profile_id: profile_id.as_str().to_owned(),
-                    project_id: Some(SYNTHETIC_PROJECT_ID.to_owned()),
-                    membership_revision: 1,
-                    peer_id: None,
-                    is_owner_local: true,
-                };
-                build_evaluator(Arc::clone(&policy.authorizer), &owner)
+            let evaluator = policy.and_then(|p| {
+                subject.map(|subject_id| {
+                    let owner = OwnerContext {
+                        user_id: subject_id.to_owned(),
+                        profile_id: profile_id.as_str().to_owned(),
+                        project_id: Some(SYNTHETIC_PROJECT_ID.to_owned()),
+                        membership_revision: 1,
+                        peer_id: None,
+                        is_owner_local: true,
+                    };
+                    build_evaluator(Arc::clone(&p.authorizer), &owner)
+                })
             });
             Self {
                 evaluator,
+                subject_confirmed: subject.is_some(),
+                governor_paused: policy.is_none(),
                 started_at: Instant::now(),
                 atomic_replay_enabled,
             }
         }
 
         fn subject_confirmed(&self) -> bool {
-            self.evaluator.is_some()
+            self.subject_confirmed
         }
 
         fn health(&self) -> HealthResponse {
@@ -310,7 +319,7 @@ mod imp {
                 mock_mode: false,
                 contract_version: CONTRACT_VERSION.to_owned(),
                 schema_namespace: SCHEMA_NAMESPACE.to_owned(),
-                governor_paused: false,
+                governor_paused: self.governor_paused,
                 uptime_ms: u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
             }
         }
@@ -346,10 +355,12 @@ mod imp {
                         ));
                     }
                     let Some(evaluator) = self.evaluator.as_ref() else {
-                        return reply.error(PortError::new(
-                            RpcErrorCode::POLICY_DENIED,
-                            "no confirmed local test subject",
-                        ));
+                        let msg = if self.subject_confirmed {
+                            "policy evaluation unavailable in reconcile-only mode"
+                        } else {
+                            "no confirmed local test subject"
+                        };
+                        return reply.error(PortError::new(RpcErrorCode::POLICY_DENIED, msg));
                     };
                     if envelope != fixed_synthetic_envelope() {
                         return reply.error(PortError::new(
@@ -1033,6 +1044,7 @@ mod imp {
         paths: &DerivedProfile,
         mode: OpenMode,
         nonce: &str,
+        expect_protected: bool,
     ) -> ProfileResult<ProfileStorage> {
         match mode {
             OpenMode::CreateNew => prepare_new_profile_dir(paths)?,
@@ -1057,20 +1069,72 @@ mod imp {
         drop(resolver);
         match mode {
             OpenMode::CreateNew => {
-                write_test_marker(&mut storage, &paths.profile_id, nonce)?;
+                write_test_marker(&mut storage, &paths.profile_id, nonce, expect_protected)?;
                 storage
                     .verify_integrity()
                     .map_err(|err| fail(format!("local test profile integrity failed: {err}")))?;
-                verify_test_marker(&mut storage, &paths.profile_id, nonce)?;
+                verify_test_marker(&mut storage, &paths.profile_id, nonce, expect_protected)?;
             }
             OpenMode::OpenExisting => {
-                storage
-                    .verify_integrity()
-                    .map_err(|err| fail(format!("local test profile integrity failed: {err}")))?;
-                verify_test_marker(&mut storage, &paths.profile_id, nonce)?;
+                if let Err(err) = storage.verify_integrity() {
+                    let _ = storage.close();
+                    return Err(fail(format!("local test profile integrity failed: {err}")));
+                }
+                if let Err(err) =
+                    verify_test_marker(&mut storage, &paths.profile_id, nonce, expect_protected)
+                {
+                    let _ = storage.close();
+                    return Err(err);
+                }
+                if !expect_protected {
+                    if let Err(err) = reject_protected_profile_tables(&mut storage) {
+                        let _ = storage.close();
+                        return Err(err);
+                    }
+                }
             }
         }
         Ok(storage)
+    }
+
+    pub(super) fn reject_protected_profile_tables(
+        storage: &mut ProfileStorage,
+    ) -> ProfileResult<()> {
+        let count = storage
+            .with_transaction(|tx| {
+                tx.query_row(
+                    "SELECT COUNT(*) FROM main.sqlite_schema
+                     WHERE type IN ('table', 'view') AND (
+                         name IN (
+                             'local_test_protected_meta',
+                             'local_test_protected_schema',
+                             'local_test_policy_revocations',
+                             'domain_trust_bindings',
+                             'domain_trust_journal',
+                             'domain_trust_consumed_consents',
+                             'guanxi_grants',
+                             'guanxi_grant_revocations',
+                             'guanxi_grant_audit',
+                             '_guanxi_budget_profile',
+                             '_guanxi_budget_accounts',
+                             '_guanxi_budget_reservations',
+                             '_guanxi_budget_reservation_accounts',
+                             '_guanxi_dispatch_meta',
+                             'dispatch_events',
+                             'dispatch_attempts',
+                             'dispatch_settlements'
+                         )
+                         OR name LIKE 'restore\\_%' ESCAPE '\\'
+                     );",
+                    &[],
+                )?
+                .get_i64(0)
+            })
+            .map_err(|_| fail("failed to inspect local test profile schema"))?;
+        if count != 0 {
+            return Err(fail(PROTECTED_DOWNGRADE_ERROR));
+        }
+        Ok(())
     }
 
     pub(super) fn now_unix_ms() -> i64 {
@@ -1084,7 +1148,13 @@ mod imp {
         storage: &mut ProfileStorage,
         profile_id: &ProfileId,
         nonce: &str,
+        expect_protected: bool,
     ) -> ProfileResult<()> {
+        let marker_value = if expect_protected {
+            PROTECTED_MARKER_VALUE
+        } else {
+            MARKER_VALUE
+        };
         let create_sql = format!(
             "CREATE TABLE {MARKER_TABLE} (
                 singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
@@ -1105,7 +1175,7 @@ mod imp {
                 tx.execute(
                     &insert_sql,
                     &[
-                        SqlValue::Text(MARKER_VALUE.to_owned()),
+                        SqlValue::Text(marker_value.to_owned()),
                         SqlValue::Text(profile_id.as_str().to_owned()),
                         SqlValue::Text(nonce.to_owned()),
                         SqlValue::Integer(now_unix_ms()),
@@ -1124,6 +1194,7 @@ mod imp {
         storage: &mut ProfileStorage,
         profile_id: &ProfileId,
         nonce: &str,
+        expect_protected: bool,
     ) -> ProfileResult<()> {
         let select_sql =
             format!("SELECT marker, profile_id, nonce FROM {MARKER_TABLE} WHERE singleton_id = 1;");
@@ -1142,32 +1213,54 @@ mod imp {
         let stored_nonce = row
             .get_text(2)
             .map_err(|_| fail("local test profile marker is invalid"))?;
-        if marker != MARKER_VALUE || stored_profile != profile_id.as_str() || stored_nonce != nonce
-        {
+        if stored_profile != profile_id.as_str() || stored_nonce != nonce {
+            return Err(fail("local test profile marker does not match"));
+        }
+        if expect_protected {
+            if marker != MARKER_VALUE && marker != PROTECTED_MARKER_VALUE {
+                return Err(fail("local test profile marker does not match"));
+            }
+        } else if marker == PROTECTED_MARKER_VALUE {
+            return Err(fail(PROTECTED_DOWNGRADE_ERROR));
+        } else if marker != MARKER_VALUE {
             return Err(fail("local test profile marker does not match"));
         }
         Ok(())
     }
 
-    fn format_ready_json(
-        policy: &LocalPolicy,
+    pub(super) fn format_ready_json(
+        policy: Option<&LocalPolicy>,
         subject_confirmed: bool,
         atomic_enabled: bool,
         protected: Option<&ProtectedReadyInfo>,
     ) -> String {
+        let reconcile_only = protected.is_some_and(|info| info.reconcile_only);
+        let status = if reconcile_only {
+            "reconcile_only"
+        } else {
+            "ready"
+        };
+        let policy_version = policy
+            .map(|p| p.bundle_version.as_str())
+            .unwrap_or(LOCAL_TEST_POLICY_VERSION);
         let mut value = serde_json::json!({
-            "status": "ready",
+            "status": status,
             "mode": LOCAL_TEST_MODE,
             "mock_mode": false,
             "contract_version": CONTRACT_VERSION,
-            "policy_version": policy.bundle_version,
-            "policy_generation": policy.generation,
+            "policy_version": policy_version,
             "subject_confirmed": subject_confirmed,
             "transport": "inherited-unix-socketpair",
             "pid": std::process::id(),
             "warning": "test-only local profile; trust boundary is the inherited parent process, not production identity",
         });
         if let Some(obj) = value.as_object_mut() {
+            if let Some(p) = policy {
+                obj.insert(
+                    "policy_generation".to_owned(),
+                    serde_json::json!(p.generation),
+                );
+            }
             if atomic_enabled {
                 obj.insert("atomic_enabled".to_owned(), serde_json::Value::Bool(true));
                 obj.insert(
@@ -1197,6 +1290,22 @@ mod imp {
                     serde_json::json!(info.recovered_events),
                 );
                 obj.insert("settlement_ready".to_owned(), serde_json::Value::Bool(true));
+                if info.reconcile_only {
+                    obj.insert("reconcile_only".to_owned(), serde_json::Value::Bool(true));
+                    obj.insert("policy_expired".to_owned(), serde_json::Value::Bool(true));
+                    obj.insert("execution_ready".to_owned(), serde_json::Value::Bool(false));
+                }
+                if let Some(reason) = info.admission_block_reason {
+                    obj.insert(
+                        "admission_blocked".to_owned(),
+                        serde_json::Value::Bool(true),
+                    );
+                    obj.insert(
+                        "admission_block_reason".to_owned(),
+                        serde_json::json!(reason),
+                    );
+                    obj.insert("execution_ready".to_owned(), serde_json::Value::Bool(false));
+                }
             }
         }
         value.to_string()
@@ -1373,7 +1482,7 @@ mod imp {
             protected,
         } = read_bootstrap()?;
         let paths = derive_profile_paths(&nonce)?;
-        let profile = open_profile(&key, &paths, mode, &nonce)?;
+        let profile = open_profile(&key, &paths, mode, &nonce, protected.is_some())?;
         drop(key);
         if let Some(protected_opts) = protected {
             let (protected_session, policy, ready_info) = ProtectedSession::start(
@@ -1384,10 +1493,14 @@ mod imp {
                 &paths.profile_id,
                 protected_opts,
             )?;
-            let executor =
-                LocalTestExecutor::new(&policy, subject.as_deref(), &paths.profile_id, false);
+            let executor = LocalTestExecutor::new(
+                policy.as_ref(),
+                subject.as_deref(),
+                &paths.profile_id,
+                false,
+            );
             let ready = format_ready_json(
-                &policy,
+                policy.as_ref(),
                 executor.subject_confirmed(),
                 false,
                 Some(&ready_info),
@@ -1402,7 +1515,7 @@ mod imp {
         }
         let policy = build_policy()?;
         let mut executor =
-            LocalTestExecutor::new(&policy, subject.as_deref(), &paths.profile_id, false);
+            LocalTestExecutor::new(Some(&policy), subject.as_deref(), &paths.profile_id, false);
         if atomic.enabled {
             let mut atomic_session = AtomicSession::start(
                 profile,
@@ -1413,7 +1526,7 @@ mod imp {
                 atomic,
             )?;
             executor.atomic_replay_enabled = true;
-            let ready = format_ready_json(&policy, executor.subject_confirmed(), true, None);
+            let ready = format_ready_json(Some(&policy), executor.subject_confirmed(), true, None);
             write_ready_line(&ready)?;
             let serve_result =
                 serve_local_rpc(&mut stream, &executor, Some(&mut atomic_session), None);
@@ -1422,7 +1535,7 @@ mod imp {
             close_result?;
             return Ok(());
         }
-        let ready = format_ready_json(&policy, executor.subject_confirmed(), false, None);
+        let ready = format_ready_json(Some(&policy), executor.subject_confirmed(), false, None);
         write_ready_line(&ready)?;
         let serve_result = serve_local_rpc(&mut stream, &executor, None, None);
         let close_result = profile

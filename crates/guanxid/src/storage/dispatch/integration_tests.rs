@@ -44,7 +44,7 @@ use crate::storage::{
 use super::integration::{
     budget_reservation_id, decode_action_sha256_hex, OwnedConfirmedAck, OwnedEventSpec,
     OwnedMarkRequest, OwnedNoEffectReconciliation, OwnedOutcomeReport, RealDeliveryOutcome,
-    RealDispatchService,
+    RealDispatchService, TestAuthorityDriver,
 };
 use super::{
     migrate, AbortDecision, AckDecision, AttemptView, EpochDecision, EventStatus, OutcomeDecision,
@@ -504,6 +504,7 @@ struct IntEnv {
     policy_store: Arc<PolicyStore>,
     policy: PolicyBinding,
     clock: Arc<MutableClock>,
+    binding: DomainTrustBinding,
     binding_version: u64,
     binding_row_seq: u64,
     ops: Vec<SeededOp>,
@@ -527,9 +528,14 @@ impl IntEnv {
         let trust_ctx =
             TrustedContext::new(owner.user_id.clone(), profile_id.clone(), 1).expect("trust ctx");
 
-        let (binding_version, binding_row_seq, ops) = storage
+        let (binding, binding_version, binding_row_seq, ops) = storage
             .with_transaction(|tx| {
-                for method in [TRUST_METHOD_GRANT, TRUST_METHOD_REVOKE, TRUST_METHOD_USE] {
+                for method in [
+                    TRUST_METHOD_GRANT,
+                    TRUST_METHOD_REVOKE,
+                    TRUST_METHOD_USE,
+                    grants::GRANT_METHOD_REVOKE,
+                ] {
                     atomic::set_authority_tx(tx, OWNER_USER, &profile_id, method, 1, false)?;
                 }
                 trust::migrate_domain_trust_bindings(tx)?;
@@ -573,7 +579,7 @@ impl IntEnv {
                     &GrantDomainTrustBindingRequest {
                         expected_version: 0,
                         new_version: 1,
-                        binding,
+                        binding: binding.clone(),
                     },
                     &consent,
                     T0,
@@ -630,7 +636,7 @@ impl IntEnv {
                         event_id: plan.event_id,
                     });
                 }
-                Ok((granted.version, granted.row_sequence, ops))
+                Ok((binding, granted.version, granted.row_sequence, ops))
             })
             .expect("seed integration env");
         storage.close().expect("close seeded sender");
@@ -644,6 +650,7 @@ impl IntEnv {
             policy_store,
             policy,
             clock,
+            binding,
             binding_version,
             binding_row_seq,
             ops,
@@ -714,6 +721,52 @@ impl IntEnv {
             )
             .expect("freshness"),
         )
+    }
+
+    fn new_consent_freshness(
+        &self,
+        recovery_id: &str,
+        approval_id: &str,
+        decided_at_ms: u64,
+    ) -> TrustFreshness {
+        let consent = L4GrantConsent::synthetic_recovery_for_test(
+            OWNER_USER,
+            self.profile_id.as_str(),
+            self.binding_version,
+            &self.binding,
+            recovery_id,
+            approval_id,
+            decided_at_ms,
+        )
+        .expect("synthetic recovery consent");
+        TrustFreshness::NewConsent {
+            consent,
+            recovery_id: recovery_id.to_owned(),
+        }
+    }
+
+    fn consumed_consent_count(&self) -> i64 {
+        let mut storage = open_db(
+            &self.sender_db,
+            &self.profile_id,
+            OpenMode::OpenExisting,
+            SENDER_KEY,
+        );
+        let count = storage
+            .with_transaction(|tx| {
+                tx.query_row(
+                    "SELECT COUNT(*) FROM domain_trust_consumed_consents
+                     WHERE owner_id = ?1 AND profile_id = ?2;",
+                    &[
+                        SqlValue::Text(OWNER_USER.to_owned()),
+                        SqlValue::Text(self.profile_id.as_str().to_owned()),
+                    ],
+                )?
+                .get_i64(0)
+            })
+            .expect("count consumed consents");
+        storage.close().expect("close");
+        count
     }
 
     fn request(&self, op_key: &str, amount_usd: u64) -> FinalAdmissionRequest {
@@ -1165,8 +1218,12 @@ fn real_integration_denies_without_admission_after_revoke_or_bad_coverage() {
     let svc = env.start_service_with_post_hook(Arc::new(move || {
         if let Some(weak) = slot_hook.get() {
             if let Some(s) = weak.upgrade() {
+                let ctx_hook =
+                    TrustedContext::new(OWNER_USER, profile_hook.clone(), 1).expect("ctx");
                 let _ = s
                     .revoke_grant(
+                        ctx_hook,
+                        OperationKey::new("op-rvk-post-commit-0001").expect("op key"),
                         TrustedAuthority::bind(profile_hook.as_str()).expect("auth"),
                         RevokeGrantRequest {
                             grant_id: ROOT_GRANT_ID.to_owned(),
@@ -1328,6 +1385,8 @@ fn real_integration_ambiguous_ack_loss_blocks_unconfirmed_retry_and_settles_late
 
     // Revoke grant, binding, and authority; late ACK still settles once without restoring access.
     svc.revoke_grant(
+        env.ctx(),
+        OperationKey::new("op-rvk-late-ack-0000001").expect("op key"),
         TrustedAuthority::bind(env.profile_id.as_str()).expect("auth"),
         RevokeGrantRequest {
             grant_id: ROOT_GRANT_ID.to_owned(),
@@ -2804,10 +2863,11 @@ fn real_integration_retry_facts_budget_expiry_caps_deadline() {
             true,
             |_| panic!("retry past retry_facts.budget_expires_at_ms must be denied"),
         ),
-        RealDeliveryOutcome::Denied(FinalDenyCode::DeadlineExpired)
+        RealDeliveryOutcome::Refused("deadline_expired")
     ));
     let st_amb = env.status(&svc, &op_amb.event_id);
-    assert_eq!(st_amb.state, "unknown");
+    assert_eq!(st_amb.state, "manual_reconcile");
+    assert_eq!(st_amb.last_error_code, "deadline_expired");
     assert_eq!(st_amb.reservation_state, "held");
     assert_eq!(st_amb.attempts_recorded, 1);
 
@@ -2879,10 +2939,11 @@ fn real_integration_retry_facts_budget_expiry_caps_deadline() {
             true,
             |_| panic!("non-ambiguous retry past budget_expires_at_ms must be denied"),
         ),
-        RealDeliveryOutcome::Denied(FinalDenyCode::DeadlineExpired)
+        RealDeliveryOutcome::Refused("deadline_expired")
     ));
     let st_cns = env.status(&svc, &op_cns.event_id);
-    assert_eq!(st_cns.state, "retry_wait");
+    assert_eq!(st_cns.state, "manual_reconcile");
+    assert_eq!(st_cns.last_error_code, "deadline_expired");
     assert_eq!(st_cns.reservation_state, "held");
     assert_eq!(st_cns.attempts_recorded, 1);
     assert_eq!(receiver.counters(), (1, 1, 1, 1));
@@ -3617,6 +3678,911 @@ fn real_integration_conflicting_and_duplicate_acks_invoke_budget_confirm_usage()
     }
     receiver.close();
     shutdown(svc);
+}
+
+#[test]
+fn real_integration_expired_lease_retry_denials_commit_manual_reconcile() {
+    fn seed_expired_in_flight(
+        tag: &str,
+        op_key: &str,
+        chain_id: &str,
+        effect_key: &str,
+    ) -> (
+        IntEnv,
+        ControlledReceiver,
+        Arc<RealDispatchService>,
+        OwnedEventSpec,
+        FinalAdmissionRequest,
+        String,
+        String,
+    ) {
+        let env = IntEnv::new(tag, &[op_key], budget(10, 100, 60_000, 10));
+        let mut receiver = ControlledReceiver::create(&env.recv_db, env.recv_profile_id.clone(), 1);
+        env.clock.set(T0 + 100);
+        let svc = env.start_service();
+        let op = &env.ops[0];
+        let req = env.request(&op.op_key, 2);
+        let spec = env.event_spec(op, chain_id, 1, effect_key, &req, 1, 1, 10_000);
+        assert_eq!(
+            svc.register_event(env.ctx(), clone_spec(&spec))
+                .expect("reg"),
+            RegistrationOutcome::Registered
+        );
+        let RealDeliveryOutcome::Observed {
+            attempt_id,
+            reservation_id,
+            ..
+        } = svc.mark_and_deliver(
+            env.ctx(),
+            env.mark_req(&spec, "exec-1", 0, 1, 400, T0 + 100),
+            req.clone(),
+            env.freshness(),
+            None,
+            None,
+            true,
+            |view| match receiver.receive(view, T0 + 100, spec.dedup_window_ms, 2, false) {
+                RecvResult::Applied(_) => SendObservation::Ambiguous {
+                    code: "in_flight_active",
+                },
+                _ => panic!("expected applied"),
+            },
+        )
+        else {
+            panic!("expected observed");
+        };
+        (env, receiver, svc, spec, req, attempt_id, reservation_id)
+    }
+
+    fn retry_facts() -> OutboxRetryFacts {
+        OutboxRetryFacts {
+            idempotency_confirmed: true,
+            budget_envelope: Some(budget(2, 10, 1_000, 1)),
+            budget_expires_at_ms: Some(T0 + 5_000),
+        }
+    }
+
+    fn assert_manual_reconcile_persisted(
+        env: &IntEnv,
+        svc: &RealDispatchService,
+        spec: &OwnedEventSpec,
+        expected_code: &str,
+    ) {
+        let st = env.status(svc, &spec.event_id);
+        assert_eq!(st.state, "manual_reconcile", "code={expected_code}");
+        assert_eq!(st.last_error_code, expected_code);
+        assert_eq!(st.reservation_state, "held", "code={expected_code}");
+        assert_eq!(st.current_attempt, 1, "code={expected_code}");
+        assert_eq!(
+            st.current_attempt_state.as_deref(),
+            Some("maybe_sent"),
+            "code={expected_code}"
+        );
+        assert_eq!(
+            svc.reservation_status(env.lookup(&spec.operation_key))
+                .expect("rsv status")
+                .expect("rsv present")
+                .state,
+            ReservationState::PossibleSend,
+            "code={expected_code}"
+        );
+    }
+
+    // 1. Two workers: active lease refuses exec-2; after expiry + authority revocation, exec-2
+    //    commits recovery to maybe_sent + manual_reconcile(revoked) and exec-1 cannot overwrite.
+    {
+        let (env, receiver, svc, spec, req, att1, _rsv1) =
+            seed_expired_in_flight("er-auth", "op-er-auth", "chain-er-auth", "eff-er-auth");
+        env.clock.set(T0 + 200);
+        assert!(matches!(
+            svc.mark_and_deliver(
+                env.ctx(),
+                env.mark_req(&spec, "exec-2", 1, 1, 500, T0 + 200),
+                req.clone(),
+                env.freshness(),
+                Some(retry_facts()),
+                Some(T0 + 5_000),
+                true,
+                |_| panic!("active lease must block exec-2"),
+            ),
+            RealDeliveryOutcome::Refused("lease_held")
+        ));
+        svc.set_authority(OWNER_USER.to_owned(), TRUST_METHOD_USE.to_owned(), 2, true)
+            .expect("revoke authority");
+        env.clock.set(T0 + 600);
+        assert!(matches!(
+            svc.mark_and_deliver(
+                env.ctx(),
+                env.mark_req(&spec, "exec-2", 1, 1, 500, T0 + 600),
+                req,
+                env.freshness(),
+                Some(retry_facts()),
+                Some(T0 + 5_000),
+                true,
+                |_| panic!("revoked authority must not transmit"),
+            ),
+            RealDeliveryOutcome::Refused("revoked")
+        ));
+        assert_manual_reconcile_persisted(&env, &svc, &spec, "revoked");
+        assert_eq!(
+            svc.record_outcome(
+                env.ctx(),
+                OwnedOutcomeReport {
+                    method: spec.method.clone(),
+                    operation_key: spec.operation_key.clone(),
+                    event_id: spec.event_id.clone(),
+                    attempt_id: att1,
+                    attempt_no: 1,
+                    executor_id: "exec-1".to_owned(),
+                    fencing_epoch: 1,
+                    observation: SendObservation::ConfirmedNotSent {
+                        code: "late_worker1",
+                        retry_after_ms: 0,
+                    },
+                },
+                None,
+                T0 + 610,
+            )
+            .expect("stale worker 1 outcome"),
+            OutcomeDecision::Disputed("stale_assignment")
+        );
+        receiver.close();
+        shutdown(svc);
+    }
+
+    // 2. Grant revoked in SQLCipher across restart (empty ControlRevocationBarrier).
+    {
+        let (env, receiver, svc, spec, req, _att1, _rsv1) =
+            seed_expired_in_flight("er-grant", "op-er-grant", "chain-er-grant", "eff-er-grant");
+        svc.revoke_grant(
+            env.ctx(),
+            OperationKey::new("op-rvk-exp-lease-000001").expect("op key"),
+            TrustedAuthority::bind(env.profile_id.as_str()).expect("auth"),
+            RevokeGrantRequest {
+                grant_id: ROOT_GRANT_ID.to_owned(),
+                expected_version: 1,
+                kind: RevocationKind::Revoked,
+                reason_code: "EXPIRED_LEASE_REVOKE".to_owned(),
+            },
+            env.policy.clone(),
+            T0 + 550,
+        )
+        .expect("revoke grant");
+        shutdown(svc);
+        env.clock.set(T0 + 600);
+        let svc = env.start_service();
+        assert!(matches!(
+            svc.mark_and_deliver(
+                env.ctx(),
+                env.mark_req(&spec, "exec-2", 1, 1, 500, T0 + 600),
+                req,
+                env.new_consent_freshness("rec-er-grant-1", "appr-er-grant-1", T0 + 600),
+                Some(retry_facts()),
+                Some(T0 + 5_000),
+                true,
+                |_| panic!("revoked grant must not transmit"),
+            ),
+            RealDeliveryOutcome::Refused("revoked")
+        ));
+        assert_manual_reconcile_persisted(&env, &svc, &spec, "revoked");
+        receiver.close();
+        shutdown(svc);
+        assert_eq!(env.consumed_consent_count(), 0);
+    }
+
+    // 3. Tampered binding HMAC across restart transitions to manual_reconcile.
+    {
+        let (env, receiver, svc, spec, req, _att1, _rsv1) =
+            seed_expired_in_flight("er-hmac", "op-er-hmac", "chain-er-hmac", "eff-er-hmac");
+        shutdown(svc);
+        let mut storage = open_db(
+            &env.sender_db,
+            &env.profile_id,
+            OpenMode::OpenExisting,
+            SENDER_KEY,
+        );
+        storage
+            .with_transaction(|tx| {
+                tx.execute(
+                    "UPDATE domain_trust_bindings SET origin = 'https://evil.example.com'
+                     WHERE owner_id = ?1 AND profile_id = ?2 AND binding_id = ?3;",
+                    &[
+                        SqlValue::Text(OWNER_USER.to_owned()),
+                        SqlValue::Text(env.profile_id.as_str().to_owned()),
+                        SqlValue::Text(BINDING_ID.to_owned()),
+                    ],
+                )?;
+                Ok(())
+            })
+            .expect("tamper binding origin");
+        storage.close().expect("close");
+        env.clock.set(T0 + 600);
+        let svc = env.start_service();
+        assert!(matches!(
+            svc.mark_and_deliver(
+                env.ctx(),
+                env.mark_req(&spec, "exec-2", 1, 1, 500, T0 + 600),
+                req,
+                env.freshness(),
+                Some(retry_facts()),
+                Some(T0 + 5_000),
+                true,
+                |_| panic!("tampered binding must not transmit"),
+            ),
+            RealDeliveryOutcome::Refused("hmac_or_binding_invalid")
+        ));
+        assert_manual_reconcile_persisted(&env, &svc, &spec, "hmac_or_binding_invalid");
+        receiver.close();
+        shutdown(svc);
+    }
+
+    // 4. Revoked binding across restart bumps version 1->2; stale expected_binding_version=1
+    //    hits version conflict (preflight_mismatch) before revocation check (a rewritten version
+    //    would fail action_sha256 parity as params_mismatch).
+    {
+        let (env, receiver, svc, spec, req, _att1, _rsv1) =
+            seed_expired_in_flight("er-bver", "op-er-bver", "chain-er-bver", "eff-er-bver");
+        let revoked_b = svc
+            .revoke_binding(
+                env.ctx(),
+                owner_ctx(env.profile_id.as_str()),
+                OperationKey::new("rvk-binding-er-bver").expect("op key"),
+                BINDING_ID.to_owned(),
+                env.binding_version,
+                T0 + 550,
+            )
+            .expect("revoke binding");
+        shutdown(svc);
+        env.clock.set(T0 + 600);
+        let svc = env.start_service();
+        let fresh_v2 = TrustFreshness::Independent(
+            IndependentTrustFreshness::from_independent_source(
+                OWNER_USER,
+                env.profile_id.as_str(),
+                BINDING_ID,
+                revoked_b.version,
+                revoked_b.row_sequence,
+                true,
+                Some(T0 + 550),
+            )
+            .expect("freshness v2"),
+        );
+        assert!(matches!(
+            svc.mark_and_deliver(
+                env.ctx(),
+                env.mark_req(&spec, "exec-2", 1, 1, 500, T0 + 600),
+                req,
+                fresh_v2,
+                Some(retry_facts()),
+                Some(T0 + 5_000),
+                true,
+                |_| panic!("version-bumped revoked binding must not transmit"),
+            ),
+            RealDeliveryOutcome::Refused("preflight_mismatch")
+        ));
+        assert_manual_reconcile_persisted(&env, &svc, &spec, "preflight_mismatch");
+        receiver.close();
+        shutdown(svc);
+    }
+
+    // 5. Locked budget account transitions to manual_reconcile(account_locked).
+    {
+        let (env, receiver, svc, spec, req, _att1, _rsv1) =
+            seed_expired_in_flight("er-lock", "op-er-lock", "chain-er-lock", "eff-er-lock");
+        shutdown(svc);
+        let mut storage = open_db(
+            &env.sender_db,
+            &env.profile_id,
+            OpenMode::OpenExisting,
+            SENDER_KEY,
+        );
+        storage
+            .with_transaction(|tx| {
+                tx.execute(
+                    "UPDATE _guanxi_budget_accounts SET locked = 1, lock_reason = 'disputed'
+                     WHERE profile_id = ?1 AND account_kind = 'binding' AND account_id = ?2;",
+                    &[
+                        SqlValue::Text(env.profile_id.as_str().to_owned()),
+                        SqlValue::Text(BINDING_ID.to_owned()),
+                    ],
+                )?;
+                Ok(())
+            })
+            .expect("lock binding budget account");
+        storage.close().expect("close");
+        env.clock.set(T0 + 600);
+        let svc = env.start_service();
+        assert!(matches!(
+            svc.mark_and_deliver(
+                env.ctx(),
+                env.mark_req(&spec, "exec-2", 1, 1, 500, T0 + 600),
+                req,
+                env.freshness(),
+                Some(retry_facts()),
+                Some(T0 + 5_000),
+                true,
+                |_| panic!("locked budget account must not transmit"),
+            ),
+            RealDeliveryOutcome::Refused("account_locked")
+        ));
+        assert_manual_reconcile_persisted(&env, &svc, &spec, "account_locked");
+        receiver.close();
+        shutdown(svc);
+    }
+
+    // 6. Negative controls: budget clock rollback and DB schema error MUST roll back SQL.
+    for (tag, sql, val) in [
+        (
+            "er-bclk",
+            "UPDATE _guanxi_budget_profile SET last_time_ms = ?1 WHERE profile_id = ?2;",
+            SqlValue::Integer((T0 + 9_000) as i64),
+        ),
+        (
+            "er-db",
+            "UPDATE _guanxi_budget_profile SET schema_version = ?1 WHERE profile_id = ?2;",
+            SqlValue::Integer(99),
+        ),
+    ] {
+        let (env, receiver, svc, spec, req, _att1, _rsv1) =
+            seed_expired_in_flight(tag, &format!("op-{tag}"), &format!("ch-{tag}"), tag);
+        shutdown(svc);
+        let mut storage = open_db(
+            &env.sender_db,
+            &env.profile_id,
+            OpenMode::OpenExisting,
+            SENDER_KEY,
+        );
+        storage
+            .with_transaction(|tx| {
+                tx.execute(
+                    sql,
+                    &[val, SqlValue::Text(env.profile_id.as_str().to_owned())],
+                )?;
+                Ok(())
+            })
+            .expect("inject fault");
+        storage.close().expect("close");
+        env.clock.set(T0 + 600);
+        let svc = env.start_service();
+        assert!(
+            matches!(
+                svc.mark_and_deliver(
+                    env.ctx(),
+                    env.mark_req(&spec, "exec-2", 1, 1, 500, T0 + 600),
+                    req,
+                    env.freshness(),
+                    Some(retry_facts()),
+                    Some(T0 + 5_000),
+                    true,
+                    |_| panic!("fault must not transmit ({tag})"),
+                ),
+                RealDeliveryOutcome::Denied(FinalDenyCode::StorageError)
+            ),
+            "expected StorageError rollback for {tag}"
+        );
+        let st = env.status(&svc, &spec.event_id);
+        assert_eq!(st.state, "in_flight", "rollback required for {tag}");
+        assert_eq!(
+            st.current_attempt_state.as_deref(),
+            Some("marked"),
+            "rollback required for {tag}"
+        );
+        assert_eq!(st.last_error_code, "", "rollback required for {tag}");
+        assert_eq!(st.reservation_state, "held", "tag={tag}");
+        receiver.close();
+        shutdown(svc);
+    }
+}
+
+#[test]
+fn real_integration_expired_lease_new_consent_deferred_until_marked() {
+    fn seed_op(
+        env: &IntEnv,
+        svc: &RealDispatchService,
+        receiver: &mut ControlledReceiver,
+        op_idx: usize,
+        chain_id: &str,
+        effect_key: &str,
+        dedup_window_ms: u64,
+    ) -> (OwnedEventSpec, FinalAdmissionRequest) {
+        let op = &env.ops[op_idx];
+        let req = env.request(&op.op_key, 2);
+        let spec = env.event_spec(op, chain_id, 1, effect_key, &req, 1, 1, dedup_window_ms);
+        assert_eq!(
+            svc.register_event(env.ctx(), clone_spec(&spec))
+                .expect("reg"),
+            RegistrationOutcome::Registered
+        );
+        let outcome = svc.mark_and_deliver(
+            env.ctx(),
+            env.mark_req(&spec, "exec-1", 0, 1, 400, T0 + 100),
+            req.clone(),
+            env.freshness(),
+            None,
+            None,
+            true,
+            |view| match receiver.receive(view, T0 + 100, spec.dedup_window_ms, 2, false) {
+                RecvResult::Applied(_) => SendObservation::Ambiguous {
+                    code: "in_flight_active",
+                },
+                _ => panic!("expected applied"),
+            },
+        );
+        assert!(matches!(outcome, RealDeliveryOutcome::Observed { .. }));
+        (spec, req)
+    }
+
+    let retry = || OutboxRetryFacts {
+        idempotency_confirmed: true,
+        budget_envelope: Some(budget(2, 10, 1_000, 1)),
+        budget_expires_at_ms: Some(T0 + 5_000),
+    };
+
+    // 1. Locked budget account denial after expired lease keeps NewConsent unconsumed across reopen.
+    {
+        let env = IntEnv::new("nc-lock", &["op-nc-lock-1"], budget(10, 100, 60_000, 10));
+        let mut receiver = ControlledReceiver::create(&env.recv_db, env.recv_profile_id.clone(), 1);
+        env.clock.set(T0 + 100);
+        let svc = env.start_service();
+        let (spec, req) = seed_op(
+            &env,
+            &svc,
+            &mut receiver,
+            0,
+            "ch-nc-lock",
+            "eff-nc-lock",
+            10_000,
+        );
+        shutdown(svc);
+        let mut storage = open_db(
+            &env.sender_db,
+            &env.profile_id,
+            OpenMode::OpenExisting,
+            SENDER_KEY,
+        );
+        storage
+            .with_transaction(|tx| {
+                tx.execute(
+                    "UPDATE _guanxi_budget_accounts SET locked = 1, lock_reason = 'disputed'
+                     WHERE profile_id = ?1 AND account_kind = 'binding' AND account_id = ?2;",
+                    &[
+                        SqlValue::Text(env.profile_id.as_str().to_owned()),
+                        SqlValue::Text(BINDING_ID.to_owned()),
+                    ],
+                )?;
+                Ok(())
+            })
+            .expect("lock binding budget account");
+        storage.close().expect("close");
+        env.clock.set(T0 + 600);
+        let svc = env.start_service();
+        assert!(matches!(
+            svc.mark_and_deliver(
+                env.ctx(),
+                env.mark_req(&spec, "exec-2", 1, 1, 500, T0 + 600),
+                req,
+                env.new_consent_freshness("rec-nc-lock-1", "appr-nc-lock-1", T0 + 600),
+                Some(retry()),
+                Some(T0 + 5_000),
+                true,
+                |_| panic!("locked budget account must not transmit"),
+            ),
+            RealDeliveryOutcome::Refused("account_locked")
+        ));
+        let st = env.status(&svc, &spec.event_id);
+        assert_eq!(st.state, "manual_reconcile");
+        assert_eq!(st.last_error_code, "account_locked");
+        assert_eq!(st.reservation_state, "held");
+        assert_eq!(st.current_attempt_state.as_deref(), Some("maybe_sent"));
+        receiver.close();
+        shutdown(svc);
+        assert_eq!(env.consumed_consent_count(), 0);
+    }
+
+    // 2. Post-check_coverage dedup denial leaves NewConsent unconsumed across reopen; the exact
+    //    same pair then succeeds on an eligible retry and cannot be replayed after Marked commits.
+    let env = IntEnv::new(
+        "nc-lifecycle",
+        &["op-nc-1", "op-nc-2", "op-nc-3", "op-nc-4"],
+        budget(20, 200, 60_000, 20),
+    );
+    let mut receiver = ControlledReceiver::create(&env.recv_db, env.recv_profile_id.clone(), 1);
+    env.clock.set(T0 + 100);
+    let svc = env.start_service();
+    let (spec1, req1) = seed_op(&env, &svc, &mut receiver, 0, "ch-nc-1", "eff-nc-1", 2_000);
+    let (spec2, req2) = seed_op(&env, &svc, &mut receiver, 1, "ch-nc-2", "eff-nc-2", 10_000);
+    let (spec3, req3) = seed_op(&env, &svc, &mut receiver, 2, "ch-nc-3", "eff-nc-3", 10_000);
+    let (spec4, req4) = seed_op(&env, &svc, &mut receiver, 3, "ch-nc-4", "eff-nc-4", 10_000);
+    let deliveries_after_seed = receiver.counters().3;
+    assert_eq!(deliveries_after_seed, 4);
+
+    // Trigger post-check_coverage `coverage_expired` in dispatch::mark_attempt_tx
+    // (`dedup_until_ms = T0 + 5_000 > created_ms + dedup_window_ms = T0 + 2_000`).
+    env.clock.set(T0 + 600);
+    assert!(matches!(
+        svc.mark_and_deliver(
+            env.ctx(),
+            env.mark_req(&spec1, "exec-2", 1, 1, 500, T0 + 600),
+            req1,
+            env.new_consent_freshness("rec-shared-1", "appr-shared-1", T0 + 600),
+            Some(retry()),
+            Some(T0 + 5_000),
+            true,
+            |_| panic!("coverage_expired must not transmit"),
+        ),
+        RealDeliveryOutcome::Refused("coverage_expired")
+    ));
+    let st1 = env.status(&svc, &spec1.event_id);
+    assert_eq!(st1.state, "manual_reconcile");
+    assert_eq!(st1.last_error_code, "coverage_expired");
+    assert_eq!(st1.reservation_state, "held");
+    assert_eq!(st1.current_attempt_state.as_deref(), Some("maybe_sent"));
+    shutdown(svc);
+    assert_eq!(env.consumed_consent_count(), 0);
+
+    // Reopen service and reuse the exact same (recovery_id, approval_id) on an eligible retry.
+    let svc = env.start_service();
+    let ok_outcome = svc.mark_and_deliver(
+        env.ctx(),
+        env.mark_req(&spec2, "exec-2", 1, 1, 500, T0 + 600),
+        req2,
+        env.new_consent_freshness("rec-shared-1", "appr-shared-1", T0 + 600),
+        Some(retry()),
+        Some(T0 + 5_000),
+        true,
+        |view| match receiver.receive(view, T0 + 600, spec2.dedup_window_ms, 2, false) {
+            RecvResult::Duplicate(_) => SendObservation::Ambiguous { code: "dup_ack" },
+            _ => panic!("expected idempotent duplicate"),
+        },
+    );
+    assert!(matches!(
+        ok_outcome,
+        RealDeliveryOutcome::Observed { attempt_no: 2, .. }
+    ));
+    assert_eq!(receiver.counters().1, 4);
+    assert_eq!(receiver.counters().3, 5);
+    shutdown(svc);
+    assert_eq!(env.consumed_consent_count(), 2);
+
+    // Reopen again: reusing either recovery_id or approval_id must fail without sending.
+    env.clock.set(T0 + 650);
+    let svc = env.start_service();
+    for (spec, req, rec_id, appr_id) in [
+        (spec3, req3, "rec-shared-1", "appr-fresh-3"),
+        (spec4, req4, "rec-fresh-4", "appr-shared-1"),
+    ] {
+        assert!(matches!(
+            svc.mark_and_deliver(
+                env.ctx(),
+                env.mark_req(&spec, "exec-2", 1, 1, 500, T0 + 650),
+                req,
+                env.new_consent_freshness(rec_id, appr_id, T0 + 600),
+                Some(retry()),
+                Some(T0 + 5_000),
+                true,
+                |_| panic!("reused NewConsent must not transmit"),
+            ),
+            RealDeliveryOutcome::Refused("hmac_or_binding_invalid")
+        ));
+        let st = env.status(&svc, &spec.event_id);
+        assert_eq!(st.state, "manual_reconcile");
+        assert_eq!(st.last_error_code, "hmac_or_binding_invalid");
+        assert_eq!(st.reservation_state, "held");
+        assert_eq!(st.current_attempt_state.as_deref(), Some("maybe_sent"));
+    }
+    assert_eq!(receiver.counters().3, 5);
+    receiver.close();
+    shutdown(svc);
+    assert_eq!(env.consumed_consent_count(), 2);
+}
+
+#[test]
+fn real_integration_set_authority_barrier_monotonic_until_on_committed() {
+    let env = IntEnv::new("auth-bar", &["op-auth-bar-1"], budget(10, 100, 60_000, 10));
+    let mut storage = open_db(
+        &env.sender_db,
+        &env.profile_id,
+        OpenMode::OpenExisting,
+        SENDER_KEY,
+    );
+    let mut driver = TestAuthorityDriver::new(
+        env.profile_id.clone(),
+        Arc::clone(&env.policy_store),
+        Arc::new(InMemoryAuditSink::new(16)),
+        env.clock.clone(),
+    );
+    let p = env.profile_id.as_str();
+
+    // Pre-COMMIT SetAuthority(rev=2, revoked=false) from None denies conservatively.
+    storage
+        .with_transaction(|tx| {
+            driver.exec_set_authority_without_commit(
+                tx,
+                OWNER_USER.to_owned(),
+                TRUST_METHOD_USE.to_owned(),
+                2,
+                false,
+            )
+        })
+        .expect("set rev=2 false pre-commit");
+    assert_eq!(
+        driver.check_authority(OWNER_USER, p, TRUST_METHOD_USE, 1),
+        Err("authority_revoked")
+    );
+    assert_eq!(
+        driver.check_authority(OWNER_USER, p, TRUST_METHOD_USE, 2),
+        Err("authority_revoked")
+    );
+
+    // Uncertain/failed COMMIT simulated by running another command without confirming rev=2:
+    // stale pending_authority_commit must be cleared so rev=2 stays denied.
+    let ctx = env.ctx();
+    storage
+        .with_transaction(|tx| driver.exec_inspect_and_commit_control(tx, ctx.clone()))
+        .expect("inspect");
+    assert_eq!(
+        driver.check_authority(OWNER_USER, p, TRUST_METHOD_USE, 1),
+        Err("authority_revoked")
+    );
+    assert_eq!(
+        driver.check_authority(OWNER_USER, p, TRUST_METHOD_USE, 2),
+        Err("authority_revoked")
+    );
+
+    // Confirmed COMMIT via on_committed enables rev=2 while rev=1 stays denied.
+    storage
+        .with_transaction(|tx| {
+            driver.exec_set_authority_without_commit(
+                tx,
+                OWNER_USER.to_owned(),
+                TRUST_METHOD_USE.to_owned(),
+                2,
+                false,
+            )
+        })
+        .expect("retry rev=2 false");
+    driver.confirm_control_commit();
+    assert_eq!(
+        driver.check_authority(OWNER_USER, p, TRUST_METHOD_USE, 1),
+        Err("stale_authority_revision")
+    );
+    assert_eq!(
+        driver.check_authority(OWNER_USER, p, TRUST_METHOD_USE, 2),
+        Ok(())
+    );
+
+    // Revoke at rev=2 takes effect monotonically even before on_committed.
+    storage
+        .with_transaction(|tx| {
+            driver.exec_set_authority_without_commit(
+                tx,
+                OWNER_USER.to_owned(),
+                TRUST_METHOD_USE.to_owned(),
+                2,
+                true,
+            )
+        })
+        .expect("revoke rev=2");
+    assert_eq!(
+        driver.check_authority(OWNER_USER, p, TRUST_METHOD_USE, 2),
+        Err("authority_revoked")
+    );
+
+    // Reopening revoked rev=2 fails in DB and cannot clear barrier even on direct commit call.
+    assert!(storage
+        .with_transaction(|tx| {
+            driver.exec_set_authority_without_commit(
+                tx,
+                OWNER_USER.to_owned(),
+                TRUST_METHOD_USE.to_owned(),
+                2,
+                false,
+            )
+        })
+        .is_err());
+    driver.commit_authority_direct(OWNER_USER, p, TRUST_METHOD_USE, 2, false);
+    assert_eq!(
+        driver.check_authority(OWNER_USER, p, TRUST_METHOD_USE, 2),
+        Err("authority_revoked")
+    );
+
+    // SetAuthority(rev=3, revoked=false) before on_committed MUST NOT widen revoked rev=2.
+    storage
+        .with_transaction(|tx| {
+            driver.exec_set_authority_without_commit(
+                tx,
+                OWNER_USER.to_owned(),
+                TRUST_METHOD_USE.to_owned(),
+                3,
+                false,
+            )
+        })
+        .expect("set rev=3 false pre-commit");
+    assert_eq!(
+        driver.check_authority(OWNER_USER, p, TRUST_METHOD_USE, 2),
+        Err("authority_revoked")
+    );
+    assert_eq!(
+        driver.check_authority(OWNER_USER, p, TRUST_METHOD_USE, 3),
+        Err("authority_revoked")
+    );
+
+    // Another command clears the unconfirmed pending update without widening.
+    storage
+        .with_transaction(|tx| driver.exec_inspect_and_commit_control(tx, ctx))
+        .expect("inspect 2");
+    assert_eq!(
+        driver.check_authority(OWNER_USER, p, TRUST_METHOD_USE, 2),
+        Err("authority_revoked")
+    );
+    assert_eq!(
+        driver.check_authority(OWNER_USER, p, TRUST_METHOD_USE, 3),
+        Err("authority_revoked")
+    );
+
+    // Confirmed COMMIT of rev=3 enables rev=3 while rev=2 remains revoked.
+    storage
+        .with_transaction(|tx| {
+            driver.exec_set_authority_without_commit(
+                tx,
+                OWNER_USER.to_owned(),
+                TRUST_METHOD_USE.to_owned(),
+                3,
+                false,
+            )
+        })
+        .expect("retry rev=3 false");
+    driver.confirm_control_commit();
+    assert_eq!(
+        driver.check_authority(OWNER_USER, p, TRUST_METHOD_USE, 2),
+        Err("authority_revoked")
+    );
+    assert_eq!(
+        driver.check_authority(OWNER_USER, p, TRUST_METHOD_USE, 3),
+        Ok(())
+    );
+    // Stale commit_authority(rev=2, false) cannot regress rev=3 or reopen rev=2.
+    driver.commit_authority_direct(OWNER_USER, p, TRUST_METHOD_USE, 2, false);
+    assert_eq!(
+        driver.check_authority(OWNER_USER, p, TRUST_METHOD_USE, 2),
+        Err("authority_revoked")
+    );
+    assert_eq!(
+        driver.check_authority(OWNER_USER, p, TRUST_METHOD_USE, 3),
+        Ok(())
+    );
+    storage.close().expect("close");
+}
+
+#[test]
+fn real_integration_revoke_grant_atomic_replay_conflict_and_restart() {
+    let env = IntEnv::new("rvk-atomic", &[], budget(10, 100, 60_000, 10));
+    let svc = env.start_service();
+    let authority = TrustedAuthority::bind(env.profile_id.as_str()).expect("auth");
+    let key1 = OperationKey::new("op-rvk-int-atomic-0001").expect("op key");
+    let key2 = OperationKey::new("op-rvk-int-atomic-0002").expect("op key");
+    let req = RevokeGrantRequest {
+        grant_id: ROOT_GRANT_ID.to_owned(),
+        expected_version: 1,
+        kind: RevocationKind::Revoked,
+        reason_code: "OWNER_REVOKED".to_owned(),
+    };
+
+    let wrong_profile = ProfileId::new("prof-dint-foreign-1").expect("foreign profile");
+    let wrong_ctx = TrustedContext::new(OWNER_USER, wrong_profile, 1).expect("wrong ctx");
+    assert_eq!(
+        svc.revoke_grant(
+            wrong_ctx,
+            key1.clone(),
+            authority.clone(),
+            req.clone(),
+            env.policy.clone(),
+            T0 + 5,
+        )
+        .expect_err("profile mismatch must fail"),
+        StorageError::ProfileMismatch
+    );
+
+    let first = svc
+        .revoke_grant(
+            env.ctx(),
+            key1.clone(),
+            authority.clone(),
+            req.clone(),
+            env.policy.clone(),
+            T0 + 10,
+        )
+        .expect("fresh revoke");
+    assert!(!first.replayed);
+    assert!(!first.value.already_revoked);
+    shutdown(svc);
+
+    let svc = env.start_service();
+    let replayed = svc
+        .revoke_grant(
+            env.ctx(),
+            key1.clone(),
+            authority.clone(),
+            req.clone(),
+            env.policy.clone(),
+            T0 + 20,
+        )
+        .expect("replay revoke after restart");
+    assert!(replayed.replayed);
+    assert!(replayed.value.already_revoked);
+    assert_eq!(replayed.value.audit_seq, first.value.audit_seq);
+    assert_eq!(replayed.value.revoked_at_ms, T0 + 10);
+
+    let mut mutated = req.clone();
+    mutated.reason_code = "OTHER_REASON".to_owned();
+    let conflict = svc
+        .revoke_grant(
+            env.ctx(),
+            key1,
+            authority.clone(),
+            mutated,
+            env.policy.clone(),
+            T0 + 25,
+        )
+        .expect_err("mutated payload must conflict");
+    assert!(conflict.to_string().contains("idempotency_conflict"));
+
+    let mut alt = req;
+    alt.kind = RevocationKind::Cancelled;
+    alt.reason_code = "LATE_CANCEL".to_owned();
+    let second_key = svc
+        .revoke_grant(env.ctx(), key2, authority, alt, env.policy.clone(), T0 + 30)
+        .expect("distinct key on already-revoked grant");
+    assert!(!second_key.replayed);
+    assert!(second_key.value.already_revoked);
+    assert!(second_key.value.audit_seq.is_none());
+    shutdown(svc);
+
+    let mut storage = open_db(
+        &env.sender_db,
+        &env.profile_id,
+        OpenMode::OpenExisting,
+        SENDER_KEY,
+    );
+    let counts = storage
+        .with_transaction(|tx| {
+            let rev_rows = tx
+                .query_row("SELECT COUNT(*) FROM guanxi_grant_revocations;", &[])?
+                .get_i64(0)?;
+            let audit_rows = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM guanxi_grant_audit WHERE event_kind = 'revoke';",
+                    &[],
+                )?
+                .get_i64(0)?;
+            let receipt_rows = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM atomic_receipts WHERE method = 'grant.revoke';",
+                    &[],
+                )?
+                .get_i64(0)?;
+            let outbox_rows = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM atomic_outbox WHERE topic = 'grant.revoked';",
+                    &[],
+                )?
+                .get_i64(0)?;
+            let dispatch_outbox = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM atomic_outbox WHERE topic = 'domain_trust.dispatch_requested';",
+                    &[],
+                )?
+                .get_i64(0)?;
+            Ok((
+                rev_rows,
+                audit_rows,
+                receipt_rows,
+                outbox_rows,
+                dispatch_outbox,
+            ))
+        })
+        .expect("inspect revoke counts");
+    storage.close().expect("close");
+    assert_eq!(counts, (1, 1, 2, 1, 0));
 }
 
 fn clone_spec(spec: &OwnedEventSpec) -> OwnedEventSpec {

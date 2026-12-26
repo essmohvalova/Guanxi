@@ -21,8 +21,11 @@
 //! External / missing dependencies not implemented here:
 //! - `#105`: aggregate `BudgetEnvelope` reservation, settlement, and unknown-outcome hold.
 //! - `#106`: final pre-effect revocation/policy recheck and post-dispatch late ACK settlement.
-//! - `#102`/`#109`: `AtomicProfile` / `operation.get_receipt` routing for grant methods (currently
-//!   `task.append_journal`-only; callers must not serve grant receipts without full replay checks).
+//! - `#102`/`#109`: internal control-path revocations in `storage::finalgate`,
+//!   `storage::dispatch::integration`, and `local_profile::protected_dispatch` route through
+//!   [`revoke_grant_with_context`] → [`revoke_grant_atomic`]. Public/RPC `grant.*` routing in
+//!   `AtomicProfile` / `operation.get_receipt` remains separate (callers must not serve grant
+//!   receipts without full replay checks).
 
 use std::fmt;
 
@@ -34,8 +37,8 @@ use crate::authorization::crypto::CanonicalWriter;
 use crate::authorization::{taint_rank, to_lower_hex, CedarAuthorizer};
 use crate::storage::atomic::{
     begin_command, commit_command_usage, plan_command_usage, plan_outbox_event,
-    write_command_receipt, write_outbox_event, CommandMeta, CommandRequest, CommandStart,
-    TrustedContext,
+    plan_revocation_usage, write_command_receipt, write_outbox_event, CommandMeta, CommandRequest,
+    CommandStart, TrustedContext,
 };
 use crate::storage::{OperationKey, StorageError, StorageTx};
 
@@ -391,6 +394,31 @@ pub fn revoke_grant_atomic(
     }
 }
 
+/// Executes an atomic grant revocation inside a caller-owned transaction using a trusted service
+/// context and a caller-supplied stable operation key.
+///
+/// Pins `params_schema_version` to `1` for internal control paths and rejects profile mismatches
+/// before touching durable state or receipts.
+pub(crate) fn revoke_grant_with_context(
+    tx: &mut StorageTx<'_>,
+    trusted: &TrustedContext,
+    operation_key: &OperationKey,
+    authority: &TrustedAuthority,
+    request: &RevokeGrantRequest,
+    policy: &PolicyBinding,
+    now_ms: u64,
+) -> Result<GrantCommandReceipt<GrantRevocation>, StorageError> {
+    if trusted.profile_id().as_str() != authority.profile_id() {
+        return Err(deny("GRANT_PROFILE_MISMATCH"));
+    }
+    let cmd = GrantCommandContext {
+        trusted,
+        operation_key,
+        params_schema_version: 1,
+    };
+    revoke_grant_atomic(tx, &cmd, authority, request, policy, now_ms)
+}
+
 fn replay_mint_root(
     tx: &mut StorageTx<'_>,
     authorizer: &CedarAuthorizer,
@@ -648,7 +676,7 @@ fn persist_revoke_records(
             event_plan.payload_json.len(),
             revocation.grant_id.len(),
         )?;
-        let usage = plan_command_usage(meta, cost)?;
+        let usage = plan_revocation_usage(meta, cmd_req, cost)?;
         write_command_receipt(tx, cmd_req, &result_json, Some(&event_plan.event_id))?;
         write_outbox_event(tx, cmd_req.ctx, &event_plan)?;
         commit_command_usage(tx, meta, &usage, Some(&event_plan))
@@ -659,7 +687,7 @@ fn persist_revoke_records(
             0,
             revocation.grant_id.len(),
         )?;
-        let usage = plan_command_usage(meta, cost)?;
+        let usage = plan_revocation_usage(meta, cmd_req, cost)?;
         write_command_receipt(tx, cmd_req, &result_json, None)?;
         commit_command_usage(tx, meta, &usage, None)
     }
