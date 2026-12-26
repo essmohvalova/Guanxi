@@ -684,7 +684,10 @@ fn seed_aged_lost_ack_profile(tag: &str, revoke_all: bool) -> AgedFixture {
     });
     assert!(matches!(
         outcome,
-        SubmitOutcomeKind::UncertainAfterSend("uncertain_after_send")
+        SubmitOutcomeKind::UncertainAfterSend {
+            reason: "uncertain_after_send",
+            reservation_state: Some(ReservationState::PossibleSend),
+        }
     ));
     if revoke_all {
         let authority = TrustedAuthority::bind(profile_id.as_str()).expect("authority");
@@ -1196,4 +1199,87 @@ fn expired_policy_reconcile_only_fails_closed_on_invalid_inputs_and_integrity() 
         default_v3_opts(fx.hmac_key),
     )
     .is_err());
+}
+
+#[test]
+fn reconciliation_path_and_messages_never_route_disputed_or_reserved_to_settle_ack() {
+    use super::super::protected_dispatch::ReconciliationPath;
+
+    for (state, disputed, expected) in [
+        (
+            Some(ReservationState::PossibleSend),
+            false,
+            ReconciliationPath::SettleAck,
+        ),
+        (
+            Some(ReservationState::PossibleSend),
+            true,
+            ReconciliationPath::ManualReconcile,
+        ),
+        (
+            Some(ReservationState::Reserved),
+            false,
+            ReconciliationPath::ManualReconcile,
+        ),
+        (
+            Some(ReservationState::Disputed),
+            false,
+            ReconciliationPath::ManualReconcile,
+        ),
+        (
+            Some(ReservationState::Settled),
+            false,
+            ReconciliationPath::ManualReconcile,
+        ),
+        (
+            Some(ReservationState::Cancelled),
+            false,
+            ReconciliationPath::ManualReconcile,
+        ),
+        (None, false, ReconciliationPath::ManualReconcile),
+        (None, true, ReconciliationPath::ManualReconcile),
+    ] {
+        assert_eq!(
+            reconciliation_path(state, disputed),
+            expected,
+            "state={state:?} disputed={disputed}"
+        );
+    }
+
+    // Non-budget settlement_disputed on first submit has reservation_state=None.
+    let non_budget_dispute = submit_uncertain_message("settlement_disputed", None);
+    assert!(non_budget_dispute.contains("reason=settlement_disputed"));
+    assert!(non_budget_dispute.contains("reservation_state=unknown"));
+    assert!(non_budget_dispute.contains("manual reconciliation"));
+    assert!(!non_budget_dispute.contains(PROTECTED_SETTLE_ACK_METHOD));
+
+    for state in [Some(ReservationState::Reserved), None] {
+        let uncertain = submit_uncertain_message("delivery_outcome_unknown", state);
+        assert!(uncertain.contains("manual reconciliation"), "{uncertain}");
+        assert!(
+            !uncertain.contains(PROTECTED_SETTLE_ACK_METHOD),
+            "{uncertain}"
+        );
+
+        let denied = submit_denied_message(
+            FinalDenyCode::AlreadyMarkedReconciliationRequired,
+            true,
+            state,
+        );
+        assert!(denied.contains("post_commit_held"), "{denied}");
+        assert!(denied.contains("manual reconciliation"), "{denied}");
+        assert!(!denied.contains(PROTECTED_SETTLE_ACK_METHOD), "{denied}");
+    }
+
+    let held_possible = submit_uncertain_message(
+        "delivery_outcome_unknown",
+        Some(ReservationState::PossibleSend),
+    );
+    assert!(held_possible.contains("reservation_state=possible_send"));
+    assert!(held_possible.contains(PROTECTED_SETTLE_ACK_METHOD));
+
+    assert_eq!(
+        submit_denied_message(FinalDenyCode::DeadlineExpired, false, None),
+        "policy denied"
+    );
 }

@@ -77,6 +77,89 @@ const DISPATCH_LEASE_MS: u64 = 5_000;
 const DISPATCH_DEDUP_WINDOW_MS: u64 = 2 * 3_600_000;
 const DISPATCH_EXECUTOR_ID: &str = "local-test-executor-1";
 
+pub(super) const fn reservation_state_str(
+    state: Option<budgets::ReservationState>,
+) -> &'static str {
+    match state {
+        Some(budgets::ReservationState::Reserved) => "reserved",
+        Some(budgets::ReservationState::PossibleSend) => "possible_send",
+        Some(budgets::ReservationState::Settled) => "settled",
+        Some(budgets::ReservationState::Cancelled) => "cancelled",
+        Some(budgets::ReservationState::Disputed) => "disputed",
+        None => "unknown",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReconciliationPath {
+    SettleAck,
+    ManualReconcile,
+}
+
+impl ReconciliationPath {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::SettleAck => "local_test.protected.settle_ack",
+            Self::ManualReconcile => "manual_reconcile",
+        }
+    }
+
+    pub(super) const fn guidance(self) -> &'static str {
+        match self {
+            Self::SettleAck => {
+                "reconcile via operation.get_receipt for vault.use_domain_binding and local_test.protected.settle_ack"
+            }
+            Self::ManualReconcile => {
+                "manual reconciliation required; inspect via operation.get_receipt for vault.use_domain_binding"
+            }
+        }
+    }
+}
+
+pub(super) const fn reconciliation_path(
+    reservation_state: Option<budgets::ReservationState>,
+    disputed: bool,
+) -> ReconciliationPath {
+    if disputed {
+        return ReconciliationPath::ManualReconcile;
+    }
+    match reservation_state {
+        Some(budgets::ReservationState::PossibleSend) => ReconciliationPath::SettleAck,
+        Some(
+            budgets::ReservationState::Reserved
+            | budgets::ReservationState::Disputed
+            | budgets::ReservationState::Settled
+            | budgets::ReservationState::Cancelled,
+        )
+        | None => ReconciliationPath::ManualReconcile,
+    }
+}
+
+const fn is_held_or_unknown(state: Option<budgets::ReservationState>) -> bool {
+    matches!(
+        state,
+        Some(
+            budgets::ReservationState::PossibleSend
+                | budgets::ReservationState::Reserved
+                | budgets::ReservationState::Disputed
+        ) | None
+    )
+}
+
+fn lookup_reservation_state(
+    tx: &mut StorageTx<'_>,
+    ctx: &TrustedContext,
+    operation_key: &str,
+) -> Result<Option<budgets::ReservationState>, StorageError> {
+    let lookup = OperationLookup {
+        owner_id: ctx.owner_id().to_owned(),
+        profile_id: ctx.profile_id().as_str().to_owned(),
+        method: TRUST_METHOD_USE.to_owned(),
+        operation_key: operation_key.to_owned(),
+    };
+    Ok(budgets::reservation_status(tx, &lookup)?.map(|status| status.state))
+}
+
 fn not_sent_evidence_id(attempt_id: &str) -> String {
     format!("ns:{}", to_lower_hex(&sha256_bytes(attempt_id.as_bytes())))
 }
@@ -951,13 +1034,17 @@ pub(super) enum SubmitOutcomeKind {
     Denied {
         code: FinalDenyCode,
         post_commit_held: bool,
+        reservation_state: Option<budgets::ReservationState>,
     },
     CedarFault {
         error_class: &'static str,
         raw_allow_suppressed: bool,
     },
     AdmissionBlocked(&'static str),
-    UncertainAfterSend(&'static str),
+    UncertainAfterSend {
+        reason: &'static str,
+        reservation_state: Option<budgets::ReservationState>,
+    },
     UncertainBeforeSend,
 }
 
@@ -1303,10 +1390,17 @@ enum ProtectedOutput {
     ReplayDenied {
         code: FinalDenyCode,
         post_commit_held: bool,
+        reservation_state: Option<budgets::ReservationState>,
     },
     AdmissionBlocked(&'static str),
-    Aborted(AbortDecision),
-    Outcome(OutcomeDecision),
+    Aborted {
+        decision: AbortDecision,
+        reservation_state: Option<budgets::ReservationState>,
+    },
+    Outcome {
+        decision: OutcomeDecision,
+        reservation_state: Option<budgets::ReservationState>,
+    },
     Settled(SettleOutcomeKind),
     Recovered(u32),
     RevokedGrant(grants::GrantCommandReceipt<grants::GrantRevocation>),
@@ -1507,6 +1601,7 @@ impl ProtectedHandler {
             return Ok(ProtectedOutput::ReplayDenied {
                 code,
                 post_commit_held: false,
+                reservation_state: None,
             });
         }
         verify_admission_epoch_tx(
@@ -1725,6 +1820,7 @@ impl ProtectedHandler {
             return Ok(ProtectedOutput::ReplayDenied {
                 code: FinalDenyCode::ReservationNotActive,
                 post_commit_held: false,
+                reservation_state: None,
             });
         };
         if event.state == "acknowledged" && event.reservation_state == "settled" {
@@ -1743,6 +1839,7 @@ impl ProtectedHandler {
                 return Ok(ProtectedOutput::ReplayDenied {
                     code: FinalDenyCode::PolicyMismatchOrFault,
                     post_commit_held: false,
+                    reservation_state: None,
                 });
             }
             let status = budgets::reservation_status(tx, &lookup)?.ok_or_else(|| {
@@ -1754,6 +1851,7 @@ impl ProtectedHandler {
                 return Ok(ProtectedOutput::ReplayDenied {
                     code: FinalDenyCode::AlreadyMarkedReconciliationRequired,
                     post_commit_held: true,
+                    reservation_state: Some(budgets::ReservationState::Disputed),
                 });
             }
             if status.state != budgets::ReservationState::Settled {
@@ -1814,6 +1912,7 @@ impl ProtectedHandler {
             return Ok(ProtectedOutput::ReplaySettled(result));
         }
         if event.reservation_state == "held" {
+            let reservation_state = lookup_reservation_state(tx, &input.ctx, op_key_str)?;
             let inner = ProtectedDispatchGuard {
                 policy_store: &self.policy_store,
                 authorizer: &self.authorizer,
@@ -1853,16 +1952,18 @@ impl ProtectedHandler {
                         detail: "unexpected retry admission on held reservation".to_owned(),
                     });
                 }
-                AttemptDecision::Refused(tag) => deny_tag_to_code(tag),
+                AttemptDecision::Refused(_) => FinalDenyCode::AlreadyMarkedReconciliationRequired,
             };
             return Ok(ProtectedOutput::ReplayDenied {
                 code,
-                post_commit_held: true,
+                post_commit_held: is_held_or_unknown(reservation_state),
+                reservation_state,
             });
         }
         Ok(ProtectedOutput::ReplayDenied {
             code: FinalDenyCode::ReservationNotActive,
             post_commit_held: false,
+            reservation_state: None,
         })
     }
 
@@ -2179,7 +2280,7 @@ impl ProtectedHandler {
                 "atomic-refusal:receipt_not_found".to_owned(),
             ));
         };
-        let result: Value =
+        let mut result: Value =
             serde_json::from_str(&result_json).map_err(|_| StorageError::IntegrityCheckFailed {
                 detail: "invalid stored receipt result".to_owned(),
             })?;
@@ -2207,6 +2308,42 @@ impl ProtectedHandler {
             outbox_event_id.as_deref(),
             base_delivery,
         )?;
+        if request.method == TRUST_METHOD_USE {
+            let reservation_state =
+                lookup_reservation_state(tx, &ctx, request.operation_key.as_str())?;
+            let Some(obj) = result.as_object_mut() else {
+                return Err(StorageError::IntegrityCheckFailed {
+                    detail: "stored receipt result must be a JSON object".to_owned(),
+                });
+            };
+            obj.insert(
+                "reservation_state".to_owned(),
+                Value::String(reservation_state_str(reservation_state).to_owned()),
+            );
+            if reservation_state == Some(budgets::ReservationState::Disputed) {
+                let path = reconciliation_path(reservation_state, true);
+                obj.insert(
+                    "outcome_reason".to_owned(),
+                    Value::String("settlement_disputed".to_owned()),
+                );
+                obj.insert("reconciliation_required".to_owned(), Value::Bool(true));
+                obj.insert(
+                    "reconciliation_path".to_owned(),
+                    Value::String(path.as_str().to_owned()),
+                );
+            } else if delivery_state == Some(DeliveryState::MaybeSent) {
+                let path = reconciliation_path(reservation_state, false);
+                obj.insert(
+                    "outcome_reason".to_owned(),
+                    Value::String("delivery_outcome_unknown".to_owned()),
+                );
+                obj.insert("reconciliation_required".to_owned(), Value::Bool(true));
+                obj.insert(
+                    "reconciliation_path".to_owned(),
+                    Value::String(path.as_str().to_owned()),
+                );
+            }
+        }
         let receipt = OperationReceipt {
             receipt_state: OperationReceiptState::Committed,
             delivery_state,
@@ -2280,13 +2417,19 @@ impl ProfileTxHandler for ProtectedHandler {
                     &mut inner,
                     now_ms,
                 )?;
-                if decision == AbortDecision::Cancelled {
+                let reservation_state = if decision == AbortDecision::Cancelled {
                     self.leases
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clear_attempt(&event_id, &attempt_id);
-                }
-                Ok(ProtectedOutput::Aborted(decision))
+                    Some(budgets::ReservationState::Cancelled)
+                } else {
+                    lookup_reservation_state(tx, &ctx, &operation_key)?
+                };
+                Ok(ProtectedOutput::Aborted {
+                    decision,
+                    reservation_state,
+                })
             }
             ProtectedCommand::RecordAmbiguous {
                 ctx,
@@ -2328,7 +2471,18 @@ impl ProfileTxHandler for ProtectedHandler {
                         .unwrap_or_else(|e| e.into_inner())
                         .clear_attempt(&event_id, &attempt_id);
                 }
-                Ok(ProtectedOutput::Outcome(decision))
+                let reservation_state = match decision {
+                    OutcomeDecision::Recorded
+                    | OutcomeDecision::AlreadyRecorded
+                    | OutcomeDecision::EvidenceOnly => {
+                        lookup_reservation_state(tx, &ctx, &operation_key)?
+                    }
+                    OutcomeDecision::Disputed(_) | OutcomeDecision::Denied(_) => None,
+                };
+                Ok(ProtectedOutput::Outcome {
+                    decision,
+                    reservation_state,
+                })
             }
             ProtectedCommand::SettleAck {
                 ctx,
@@ -2724,6 +2878,7 @@ impl ProtectedDispatchService {
             return SubmitOutcomeKind::Denied {
                 code: FinalDenyCode::OwnerOrChannelMismatch,
                 post_commit_held: false,
+                reservation_state: None,
             };
         }
         let now_ms = self.clock.now_ms();
@@ -2733,6 +2888,7 @@ impl ProtectedDispatchService {
             return SubmitOutcomeKind::Denied {
                 code,
                 post_commit_held: false,
+                reservation_state: None,
             };
         }
         let initial_grants = [input.request.grant_id.clone()];
@@ -2744,6 +2900,7 @@ impl ProtectedDispatchService {
             return SubmitOutcomeKind::Denied {
                 code,
                 post_commit_held: false,
+                reservation_state: None,
             };
         }
         let initial_pin = match verify_policy_locked(
@@ -2761,6 +2918,7 @@ impl ProtectedDispatchService {
                 return SubmitOutcomeKind::Denied {
                     code,
                     post_commit_held: false,
+                    reservation_state: None,
                 };
             }
         };
@@ -2776,6 +2934,7 @@ impl ProtectedDispatchService {
                 return SubmitOutcomeKind::Denied {
                     code: FinalDenyCode::HmacUnavailable,
                     post_commit_held: false,
+                    reservation_state: None,
                 };
             }
         };
@@ -2807,12 +2966,14 @@ impl ProtectedDispatchService {
                         ProtectedOutput::ReplayDenied {
                             code,
                             post_commit_held,
+                            reservation_state,
                         },
                     ..
                 } => {
                     return SubmitOutcomeKind::Denied {
                         code,
                         post_commit_held,
+                        reservation_state,
                     };
                 }
                 SubmitOutcome::Committed {
@@ -2857,6 +3018,7 @@ impl ProtectedDispatchService {
                     return SubmitOutcomeKind::Denied {
                         code,
                         post_commit_held: false,
+                        reservation_state: None,
                     };
                 }
                 SubmitOutcome::UncertainOutcome { .. } => {
@@ -2866,18 +3028,21 @@ impl ProtectedDispatchService {
                     return SubmitOutcomeKind::Denied {
                         code: FinalDenyCode::QueueRejected,
                         post_commit_held: false,
+                        reservation_state: None,
                     };
                 }
                 SubmitOutcome::CancelledBeforeStart { .. } => {
                     return SubmitOutcomeKind::Denied {
                         code: FinalDenyCode::CancelledBeforeStart,
                         post_commit_held: false,
+                        reservation_state: None,
                     };
                 }
                 SubmitOutcome::Committed { .. } => {
                     return SubmitOutcomeKind::Denied {
                         code: FinalDenyCode::StorageError,
                         post_commit_held: false,
+                        reservation_state: None,
                     };
                 }
             };
@@ -2928,25 +3093,26 @@ impl ProtectedDispatchService {
                         now_ms: abort_now,
                     },
                 ) {
-                    Ok(ProtectedOutput::Aborted(AbortDecision::Cancelled)) => {
-                        SubmitOutcomeKind::Denied {
-                            code: deny_code,
-                            post_commit_held: false,
-                        }
-                    }
-                    Ok(ProtectedOutput::Aborted(AbortDecision::Refused(tag))) => {
-                        SubmitOutcomeKind::Denied {
-                            code: deny_tag_to_code(tag),
-                            post_commit_held: true,
-                        }
-                    }
-                    Ok(_) => SubmitOutcomeKind::Denied {
-                        code: FinalDenyCode::StorageError,
-                        post_commit_held: true,
+                    Ok(ProtectedOutput::Aborted {
+                        decision: AbortDecision::Cancelled,
+                        ..
+                    }) => SubmitOutcomeKind::Denied {
+                        code: deny_code,
+                        post_commit_held: false,
+                        reservation_state: Some(budgets::ReservationState::Cancelled),
                     },
-                    Err(err) => SubmitOutcomeKind::Denied {
-                        code: decode_storage_error(err),
+                    Ok(ProtectedOutput::Aborted {
+                        decision: AbortDecision::Refused(_),
+                        reservation_state,
+                    }) => SubmitOutcomeKind::Denied {
+                        code: FinalDenyCode::AlreadyMarkedReconciliationRequired,
+                        post_commit_held: is_held_or_unknown(reservation_state),
+                        reservation_state,
+                    },
+                    Ok(_) | Err(_) => SubmitOutcomeKind::Denied {
+                        code: FinalDenyCode::AlreadyMarkedReconciliationRequired,
                         post_commit_held: true,
+                        reservation_state: None,
                     },
                 }
             }
@@ -2986,10 +3152,25 @@ impl ProtectedDispatchService {
                             });
                             SubmitOutcomeKind::Delivered { result }
                         }
-                        _ => SubmitOutcomeKind::UncertainAfterSend("uncertain_after_send"),
+                        Ok(SettleOutcomeKind::Disputed(BUDGET_DISPUTED_TAG)) => {
+                            SubmitOutcomeKind::UncertainAfterSend {
+                                reason: "settlement_disputed",
+                                reservation_state: Some(budgets::ReservationState::Disputed),
+                            }
+                        }
+                        Ok(SettleOutcomeKind::Disputed(_)) => {
+                            SubmitOutcomeKind::UncertainAfterSend {
+                                reason: "settlement_disputed",
+                                reservation_state: None,
+                            }
+                        }
+                        _ => SubmitOutcomeKind::UncertainAfterSend {
+                            reason: "uncertain_after_send",
+                            reservation_state: None,
+                        },
                     }
                 } else {
-                    let reason = match self.submit_tx(
+                    let (reason, reservation_state) = match self.submit_tx(
                         WorkClass::DeliveryAssign,
                         "outcome-ambiguous",
                         ProtectedCommand::RecordAmbiguous {
@@ -3003,17 +3184,23 @@ impl ProtectedDispatchService {
                             now_ms: ack_now,
                         },
                     ) {
-                        Ok(ProtectedOutput::Outcome(
-                            OutcomeDecision::Recorded
-                            | OutcomeDecision::AlreadyRecorded
-                            | OutcomeDecision::EvidenceOnly,
-                        )) => "uncertain_after_send",
-                        Ok(ProtectedOutput::Outcome(
-                            OutcomeDecision::Disputed(tag) | OutcomeDecision::Denied(tag),
-                        )) => tag,
-                        Ok(_) | Err(_) => "record_outcome_failed",
+                        Ok(ProtectedOutput::Outcome {
+                            decision:
+                                OutcomeDecision::Recorded
+                                | OutcomeDecision::AlreadyRecorded
+                                | OutcomeDecision::EvidenceOnly,
+                            reservation_state,
+                        }) => ("uncertain_after_send", reservation_state),
+                        Ok(ProtectedOutput::Outcome {
+                            decision: OutcomeDecision::Disputed(tag) | OutcomeDecision::Denied(tag),
+                            reservation_state,
+                        }) => (tag, reservation_state),
+                        Ok(_) | Err(_) => ("record_outcome_failed", None),
                     };
-                    SubmitOutcomeKind::UncertainAfterSend(reason)
+                    SubmitOutcomeKind::UncertainAfterSend {
+                        reason,
+                        reservation_state,
+                    }
                 }
             }
         }

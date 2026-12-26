@@ -46,7 +46,7 @@ use crate::storage::atomic::{
     AtomicLimits, TrustedContext, ATOMIC_METHOD_APPEND_JOURNAL, ATOMIC_METHOD_CREATE,
     ATOMIC_METHOD_GET_HANDOFF,
 };
-use crate::storage::budgets::{self, TrustedSource, TrustedTariff};
+use crate::storage::budgets::{self, ReservationState, TrustedSource, TrustedTariff};
 use crate::storage::dispatch;
 use crate::storage::finalgate::{
     DispatchTargetKind, ExpectedOperationFacts, FinalAdmissionRequest, FinalDenyCode,
@@ -81,9 +81,9 @@ use self::receiver::{
     parse_lower_sha256_hex, LocalFileReceiver, ReceiverAckClaim, RECEIVER_FILE_NAME,
 };
 use super::protected_dispatch::{
-    parse_get_receipt, protected_method_is_supported, BindingAnchor, CedarFaultReport,
-    ProtectedDispatchService, ProtectedReceiptAccess, SettleOutcomeKind, SubmitInput,
-    SubmitOutcomeKind,
+    parse_get_receipt, protected_method_is_supported, reconciliation_path, reservation_state_str,
+    BindingAnchor, CedarFaultReport, ProtectedDispatchService, ProtectedReceiptAccess,
+    SettleOutcomeKind, SubmitInput, SubmitOutcomeKind,
 };
 
 /// Internal test-only RPC methods accepted strictly under `bootstrap v3`.
@@ -2905,12 +2905,13 @@ fn handle_submit(
         SubmitOutcomeKind::Denied {
             code,
             post_commit_held,
+            reservation_state,
         } => {
             log_protected_event(code.as_tag(), post_commit_held);
             Some(encode_error_frame(
                 resp_id,
                 deny_code_to_rpc(code),
-                "policy denied".to_owned(),
+                submit_denied_message(code, post_commit_held, reservation_state),
                 None,
             ))
         }
@@ -2931,16 +2932,19 @@ fn handle_submit(
             Some(encode_error_frame(
                 resp_id,
                 RpcErrorCode::FENCING_CONFLICT,
-                "operation requires reconciliation".to_owned(),
+                "admission blocked (reason=admission_blocked, reservation_state=unknown). Do not retry. Manual reconciliation required. Inspect operation.get_receipt for vault.use_domain_binding.".to_owned(),
                 None,
             ))
         }
-        SubmitOutcomeKind::UncertainAfterSend(reason) => {
+        SubmitOutcomeKind::UncertainAfterSend {
+            reason,
+            reservation_state,
+        } => {
             log_protected_event(reason, true);
             Some(encode_error_frame(
                 resp_id,
                 RpcErrorCode::INTERNAL_ERROR,
-                "operation outcome uncertain".to_owned(),
+                submit_uncertain_message(reason, reservation_state),
                 None,
             ))
         }
@@ -2949,7 +2953,10 @@ fn handle_submit(
             Some(encode_error_frame(
                 resp_id,
                 RpcErrorCode::INTERNAL_ERROR,
-                "operation outcome uncertain".to_owned(),
+                format!(
+                    "operation outcome uncertain (reason=uncertain_before_send, reservation_state=unknown); do not retry automatically; {}",
+                    reconciliation_path(None, false).guidance()
+                ),
                 None,
             ))
         }
@@ -3343,6 +3350,58 @@ fn deny_code_to_rpc(code: FinalDenyCode) -> RpcErrorCode {
         FinalDenyCode::IdempotencyConflict => RpcErrorCode::IDEMPOTENCY_CONFLICT,
         FinalDenyCode::AlreadyMarkedReconciliationRequired => RpcErrorCode::FENCING_CONFLICT,
         _ => RpcErrorCode::POLICY_DENIED,
+    }
+}
+
+fn submit_denied_message(
+    code: FinalDenyCode,
+    post_commit_held: bool,
+    reservation_state: Option<ReservationState>,
+) -> String {
+    match code {
+        FinalDenyCode::IdempotencyConflict => {
+            "idempotency conflict: operation key already used with different parameters".to_owned()
+        }
+        FinalDenyCode::AlreadyMarkedReconciliationRequired => {
+            let state = reservation_state_str(reservation_state);
+            let disputed = reservation_state == Some(ReservationState::Disputed);
+            let guidance = reconciliation_path(reservation_state, disputed).guidance();
+            if disputed {
+                format!(
+                    "settlement disputed (reservation_state={state}); automatic retry blocked; {guidance}"
+                )
+            } else if post_commit_held {
+                format!(
+                    "operation outcome unknown (post_commit_held, reservation_state={state}); automatic retry blocked; {guidance}"
+                )
+            } else {
+                format!(
+                    "fencing conflict (reservation_state={state}); automatic retry blocked; {guidance}"
+                )
+            }
+        }
+        _ => "policy denied".to_owned(),
+    }
+}
+
+fn submit_uncertain_message(reason: &str, reservation_state: Option<ReservationState>) -> String {
+    let safe_reason = match reason {
+        "settlement_disputed" => "settlement_disputed",
+        "record_outcome_failed" => "record_outcome_failed",
+        _ => "delivery_outcome_unknown",
+    };
+    let disputed = safe_reason == "settlement_disputed"
+        || reservation_state == Some(ReservationState::Disputed);
+    let state = reservation_state_str(reservation_state);
+    let guidance = reconciliation_path(reservation_state, disputed).guidance();
+    if disputed {
+        format!(
+            "settlement disputed (reason={safe_reason}, reservation_state={state}); automatic retry blocked; {guidance}"
+        )
+    } else {
+        format!(
+            "operation outcome uncertain (reason={safe_reason}, reservation_state={state}); do not retry automatically; {guidance}"
+        )
     }
 }
 

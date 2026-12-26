@@ -697,6 +697,10 @@ fn stage3_protected_submit_settle_restart_replay_and_tasks() {
         serde_json::from_value(r_disp["result"].clone()).expect("dispatch receipt");
     assert_eq!(rec_disp.receipt_state, OperationReceiptState::Committed);
     assert_eq!(rec_disp.delivery_state, Some(DeliveryState::Acked));
+    assert_eq!(r_disp["result"]["result"]["reservation_state"], "settled");
+    assert!(r_disp["result"]["result"]
+        .get("reconciliation_required")
+        .is_none());
 
     let replay_submit = send_rpc_value(
         &mut restarted,
@@ -792,6 +796,19 @@ fn stage3_unknown_outcome_after_first_byte_holds_reserve_and_late_ack_settles_on
     let rec_mid: OperationReceipt =
         serde_json::from_value(r_mid["result"].clone()).expect("mid receipt");
     assert_eq!(rec_mid.delivery_state, Some(DeliveryState::MaybeSent));
+    assert_eq!(
+        r_mid["result"]["result"]["reservation_state"],
+        "possible_send"
+    );
+    assert_eq!(
+        r_mid["result"]["result"]["outcome_reason"],
+        "delivery_outcome_unknown"
+    );
+    assert_eq!(r_mid["result"]["result"]["reconciliation_required"], true);
+    assert_eq!(
+        r_mid["result"]["result"]["reconciliation_path"],
+        "local_test.protected.settle_ack"
+    );
 
     let replay = send_rpc_value(
         &mut restarted,
@@ -803,6 +820,20 @@ fn stage3_unknown_outcome_after_first_byte_holds_reserve_and_late_ack_settles_on
         replay["error"]["code"],
         json!(RpcErrorCode::FENCING_CONFLICT.code())
     );
+    let replay_msg = replay["error"]["message"].as_str().expect("replay message");
+    assert!(!replay_msg.contains("policy denied"), "{replay_msg}");
+    assert!(!replay_msg.contains(OP_PROTECTED_1), "{replay_msg}");
+    assert!(!replay_msg.contains(&conf_id), "{replay_msg}");
+    assert!(replay_msg.contains("post_commit_held"), "{replay_msg}");
+    assert!(
+        replay_msg.contains("reservation_state=possible_send"),
+        "{replay_msg}"
+    );
+    assert!(replay_msg.contains("operation.get_receipt"), "{replay_msg}");
+    assert!(
+        replay_msg.contains(PROTECTED_SETTLE_ACK_METHOD),
+        "{replay_msg}"
+    );
     assert!(replay["error"].get("data").is_none());
     let mut mutated = valid_params();
     mutated["amount_usd_micros"] = json!(REQ_USD_MICROS + 1);
@@ -811,6 +842,14 @@ fn stage3_unknown_outcome_after_first_byte_holds_reserve_and_late_ack_settles_on
         &submit_req(json!(3), OP_PROTECTED_1, mutated),
     );
     assert_error(&conflict, 3, RpcErrorCode::IDEMPOTENCY_CONFLICT);
+    let conflict_msg = conflict["error"]["message"]
+        .as_str()
+        .expect("conflict message");
+    assert!(!conflict_msg.contains("policy denied"), "{conflict_msg}");
+    assert!(
+        conflict_msg.contains("idempotency conflict"),
+        "{conflict_msg}"
+    );
     shutdown_authorized(restarted.client(), 4);
     assert!(restarted.wait_exit(EXIT_TIMEOUT).success());
 
@@ -867,6 +906,22 @@ fn stage3_unknown_outcome_after_first_byte_holds_reserve_and_late_ack_settles_on
         &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
     );
     assert_error(&lost_resp, 1, RpcErrorCode::INTERNAL_ERROR);
+    let lost_msg = lost_resp["error"]["message"]
+        .as_str()
+        .expect("lost message");
+    assert!(!lost_msg.contains("policy denied"), "{lost_msg}");
+    assert!(!lost_msg.contains(OP_PROTECTED_1), "{lost_msg}");
+    assert!(
+        lost_msg.contains("reason=delivery_outcome_unknown"),
+        "{lost_msg}"
+    );
+    assert!(
+        lost_msg.contains("reservation_state=possible_send"),
+        "{lost_msg}"
+    );
+    assert!(lost_msg.contains("operation.get_receipt"), "{lost_msg}");
+    assert!(lost_msg.contains(PROTECTED_SETTLE_ACK_METHOD), "{lost_msg}");
+    assert!(lost_resp["error"].get("data").is_none());
     shutdown_authorized(lost_daemon.client(), 2);
     assert!(lost_daemon.wait_exit(EXIT_TIMEOUT).success());
 
@@ -884,17 +939,51 @@ fn stage3_unknown_outcome_after_first_byte_holds_reserve_and_late_ack_settles_on
         .as_str()
         .expect("conf id")
         .to_owned();
+    assert!(!lost_msg.contains(&lost_conf), "{lost_msg}");
 
     let (mut lost_replay, _ready) = spawn_v3_ready(
         &lost_profile,
         &lost_hmac,
         V3Opts::open_existing(Some(SUBJECT)),
     );
+    let lost_receipt = send_rpc_value(
+        &mut lost_replay,
+        &receipt_req(json!(0), "vault.use_domain_binding", OP_PROTECTED_1),
+    );
+    assert_eq!(lost_receipt["result"]["delivery_state"], "maybe_sent");
+    assert_eq!(
+        lost_receipt["result"]["result"]["reservation_state"],
+        "possible_send"
+    );
+    assert_eq!(
+        lost_receipt["result"]["result"]["outcome_reason"],
+        "delivery_outcome_unknown"
+    );
+    assert_eq!(
+        lost_receipt["result"]["result"]["reconciliation_required"],
+        true
+    );
+    assert_eq!(
+        lost_receipt["result"]["result"]["reconciliation_path"],
+        "local_test.protected.settle_ack"
+    );
     let r2 = send_rpc_value(
         &mut lost_replay,
         &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
     );
     assert_error(&r2, 1, RpcErrorCode::FENCING_CONFLICT);
+    let r2_msg = r2["error"]["message"].as_str().expect("r2 message");
+    assert!(!r2_msg.contains("policy denied"), "{r2_msg}");
+    assert!(!r2_msg.contains("disputed"), "{r2_msg}");
+    assert!(!r2_msg.contains(OP_PROTECTED_1), "{r2_msg}");
+    assert!(!r2_msg.contains(&lost_conf), "{r2_msg}");
+    assert!(r2_msg.contains("post_commit_held"), "{r2_msg}");
+    assert!(
+        r2_msg.contains("reservation_state=possible_send"),
+        "{r2_msg}"
+    );
+    assert!(r2_msg.contains("operation.get_receipt"), "{r2_msg}");
+    assert!(r2_msg.contains(PROTECTED_SETTLE_ACK_METHOD), "{r2_msg}");
     shutdown_authorized(lost_replay.client(), 2);
     assert!(lost_replay.wait_exit(EXIT_TIMEOUT).success());
     assert_eq!(
@@ -907,7 +996,8 @@ fn stage3_unknown_outcome_after_first_byte_holds_reserve_and_late_ack_settles_on
     );
     assert_eq!(read_receiver_records(&lost_profile).len(), 1);
 
-    // Revoke grant on restart; late ACK settles once while fresh op_key remains denied.
+    // Revoke grant on restart; late ACK settles once while fresh op_key, replay, and receipt
+    // remain denied without leaking reserve state or existence.
     let mut rev_opts = V3Opts::open_existing(Some(SUBJECT));
     rev_opts.flags |= FLAG_REVOKE_GRANT;
     let (mut rev_daemon, _ready) = spawn_v3_ready(&lost_profile, &lost_hmac, rev_opts);
@@ -916,6 +1006,23 @@ fn stage3_unknown_outcome_after_first_byte_holds_reserve_and_late_ack_settles_on
         &submit_req(json!(1), OP_PROTECTED_2, valid_params()),
     );
     assert_error(&fresh_denied, 1, RpcErrorCode::POLICY_DENIED);
+    for (id, req) in [
+        (10u64, submit_req(json!(10), OP_PROTECTED_1, valid_params())),
+        (
+            11,
+            receipt_req(json!(11), "vault.use_domain_binding", OP_PROTECTED_1),
+        ),
+    ] {
+        let hidden = send_rpc_value(&mut rev_daemon, &req);
+        assert_error(&hidden, id, RpcErrorCode::POLICY_DENIED);
+        assert_eq!(hidden["error"]["message"], "policy denied");
+        assert!(hidden.get("result").is_none());
+        assert!(hidden["error"].get("data").is_none());
+        let hidden_text = hidden.to_string();
+        assert!(!hidden_text.contains(&lost_conf));
+        assert!(!hidden_text.contains("reservation_state"));
+        assert!(!hidden_text.contains("possible_send"));
+    }
     // Forged confirmation_id, undercharged spend, and mismatched tokens/steps are rejected before
     // `settle_ack_checked_tx` without settling or releasing the held reserve.
     for (id, conf, usd, tokens, steps) in [
@@ -1153,6 +1260,60 @@ fn stage3_late_ack_overrun_disputes_and_locks_budget() {
         &settle_ack_req(json!(1), OP_PROTECTED_1, &conf_id, REQ_USD_MICROS + 1),
     );
     assert_error(&overrun, 1, RpcErrorCode::FENCING_CONFLICT);
+    let overrun_receipt = send_rpc_value(
+        &mut overrun_daemon,
+        &receipt_req(json!(3), "vault.use_domain_binding", OP_PROTECTED_1),
+    );
+    assert_eq!(overrun_receipt["result"]["delivery_state"], "maybe_sent");
+    assert_eq!(
+        overrun_receipt["result"]["result"]["reservation_state"],
+        "disputed"
+    );
+    assert_eq!(
+        overrun_receipt["result"]["result"]["outcome_reason"],
+        "settlement_disputed"
+    );
+    assert_eq!(
+        overrun_receipt["result"]["result"]["reconciliation_required"],
+        true
+    );
+    assert_eq!(
+        overrun_receipt["result"]["result"]["reconciliation_path"],
+        "manual_reconcile"
+    );
+    let overrun_replay = send_rpc_value(
+        &mut overrun_daemon,
+        &submit_req(json!(4), OP_PROTECTED_1, valid_params()),
+    );
+    assert_error(&overrun_replay, 4, RpcErrorCode::FENCING_CONFLICT);
+    let overrun_msg = overrun_replay["error"]["message"]
+        .as_str()
+        .expect("overrun replay message");
+    assert!(!overrun_msg.contains("policy denied"), "{overrun_msg}");
+    assert!(!overrun_msg.contains("post_commit_held"), "{overrun_msg}");
+    assert!(!overrun_msg.contains("possible_send"), "{overrun_msg}");
+    // This profile is blocked *before* looking up any key. Only the authenticated receipt
+    // above may disclose the specific dispute, even to the same caller.
+    assert!(overrun_msg.contains("admission_blocked"), "{overrun_msg}");
+    assert!(
+        overrun_msg.contains("reservation_state=unknown"),
+        "{overrun_msg}"
+    );
+    assert!(
+        overrun_msg.contains("Manual reconciliation"),
+        "{overrun_msg}"
+    );
+    assert!(!overrun_msg.contains(PROTECTED_SETTLE_ACK_METHOD));
+    let blocked_new = send_rpc_value(
+        &mut overrun_daemon,
+        &submit_req(json!(5), OP_PROTECTED_2, valid_params()),
+    );
+    assert_error(&blocked_new, 5, RpcErrorCode::FENCING_CONFLICT);
+    assert_eq!(blocked_new["error"], overrun_replay["error"]);
+    assert!(
+        overrun_msg.contains("operation.get_receipt"),
+        "{overrun_msg}"
+    );
     shutdown_authorized(overrun_daemon.client(), 2);
     assert!(overrun_daemon.wait_exit(EXIT_TIMEOUT).success());
     assert!(has_settle_event_reason(
@@ -2077,6 +2238,35 @@ fn stage3_duplicate_settle_ack_conflict_disputes_and_locks_budget() {
         &submit_req(json!(7), OP_PROTECTED_1, valid_params()),
     );
     assert_error(&replay_submit, 7, RpcErrorCode::FENCING_CONFLICT);
+    let dup_msg = replay_submit["error"]["message"]
+        .as_str()
+        .expect("disputed replay message");
+    assert!(!dup_msg.contains("policy denied"), "{dup_msg}");
+    assert!(!dup_msg.contains("post_commit_held"), "{dup_msg}");
+    assert!(!dup_msg.contains("possible_send"), "{dup_msg}");
+    assert!(dup_msg.contains("reservation_state=disputed"), "{dup_msg}");
+    assert!(dup_msg.contains("manual reconciliation"), "{dup_msg}");
+    let dup_receipt = send_rpc_value(
+        &mut daemon,
+        &receipt_req(json!(10), "vault.use_domain_binding", OP_PROTECTED_1),
+    );
+    assert_eq!(dup_receipt["result"]["delivery_state"], "acked");
+    assert_eq!(
+        dup_receipt["result"]["result"]["reservation_state"],
+        "disputed"
+    );
+    assert_eq!(
+        dup_receipt["result"]["result"]["outcome_reason"],
+        "settlement_disputed"
+    );
+    assert_eq!(
+        dup_receipt["result"]["result"]["reconciliation_required"],
+        true
+    );
+    assert_eq!(
+        dup_receipt["result"]["result"]["reconciliation_path"],
+        "manual_reconcile"
+    );
     let fresh_submit = send_rpc_value(
         &mut daemon,
         &submit_req(json!(8), OP_PROTECTED_2, valid_params()),
@@ -2135,14 +2325,17 @@ fn stage3_duplicate_settle_ack_conflict_disputes_and_locks_budget() {
 fn stage3_revoked_grant_binding_and_anchor_hide_replay_and_receipt() {
     let assert_hidden = |resp: &Value, id: u64, conf_id: &str| {
         assert_error(resp, id, RpcErrorCode::POLICY_DENIED);
+        assert_eq!(resp["error"]["message"], "policy denied");
         assert!(resp.get("result").is_none(), "result leaked: {resp}");
         assert!(
             resp["error"].get("data").is_none(),
             "error data leaked: {resp}"
         );
+        let text = resp.to_string();
+        assert!(!text.contains(conf_id), "confirmation_id leaked: {resp}");
         assert!(
-            !resp.to_string().contains(conf_id),
-            "confirmation_id leaked: {resp}"
+            !text.contains("reservation_state"),
+            "reservation_state leaked: {resp}"
         );
     };
 
@@ -4836,4 +5029,180 @@ fn stage3_revocation_uses_completion_reserve_and_fails_closed_when_exhausted() {
             assert_eq!(inspect_binding_state(&profile), (1, 1, 0, 0));
         }
     }
+}
+
+#[test]
+fn stage3_held_unknown_retry_after_deadline_and_reserved_reconcile_path() {
+    let profile = TestProfile::new("s3dln");
+    let hmac = hmac_key_for(&profile, "hmac-s3dln");
+    let mut opts = V3Opts::create_new(Some(SUBJECT));
+    opts.fault_code = FAULT_LOSE_ACK_AFTER_WRITE;
+    let (mut daemon, _ready) = spawn_v3_ready(&profile, &hmac, opts);
+    let lost = send_rpc_value(
+        &mut daemon,
+        &submit_req(json!(1), OP_PROTECTED_1, valid_params()),
+    );
+    assert_error(&lost, 1, RpcErrorCode::INTERNAL_ERROR);
+    shutdown_authorized(daemon.client(), 2);
+    assert!(daemon.wait_exit(EXIT_TIMEOUT).success());
+
+    let rx = read_receiver_records(&profile);
+    assert_eq!(rx.len(), 1);
+    let conf_id = rx[0]["confirmation_id"]
+        .as_str()
+        .expect("confirmation_id")
+        .to_owned();
+
+    // Expire operational dispatch deadline while policy, grant, and binding remain valid (24h).
+    {
+        let mut storage = open_profile_db(&profile);
+        storage
+            .with_transaction(|tx| {
+                let updated = tx.execute(
+                    "UPDATE dispatch_events
+                     SET created_ms = CASE WHEN created_ms > 2000 THEN created_ms - 2000 ELSE 0 END,
+                         deadline_ms = CASE WHEN created_ms > 2000 THEN created_ms - 1000 ELSE 1 END
+                     WHERE method = 'vault.use_domain_binding' AND operation_key = ?1;",
+                    &[guanxid::storage::SqlValue::Text(OP_PROTECTED_1.to_owned())],
+                )?;
+                assert_eq!(updated, 1);
+                Ok(())
+            })
+            .expect("expire dispatch deadline");
+        storage.close().expect("close DB");
+    }
+
+    let (mut replay, _ready) =
+        spawn_v3_ready(&profile, &hmac, V3Opts::open_existing(Some(SUBJECT)));
+    for id in [1u64, 2] {
+        let resp = send_rpc_value(
+            &mut replay,
+            &submit_req(json!(id), OP_PROTECTED_1, valid_params()),
+        );
+        assert_error(&resp, id, RpcErrorCode::FENCING_CONFLICT);
+        let msg = resp["error"]["message"].as_str().expect("retry message");
+        assert!(!msg.contains("policy denied"), "retry {id}: {msg}");
+        assert!(msg.contains("post_commit_held"), "retry {id}: {msg}");
+        assert!(
+            msg.contains("reservation_state=possible_send"),
+            "retry {id}: {msg}"
+        );
+        assert!(msg.contains("operation.get_receipt"), "retry {id}: {msg}");
+        assert!(
+            msg.contains(PROTECTED_SETTLE_ACK_METHOD),
+            "retry {id}: {msg}"
+        );
+        assert!(resp["error"].get("data").is_none(), "retry {id}: {resp}");
+    }
+    shutdown_authorized(replay.client(), 3);
+    assert!(replay.wait_exit(EXIT_TIMEOUT).success());
+    assert_eq!(
+        inspect_dispatch_state(&profile, OP_PROTECTED_1),
+        (
+            "manual_reconcile".to_owned(),
+            "held".to_owned(),
+            "unknown".to_owned(),
+        )
+    );
+    {
+        let mut storage = open_profile_db(&profile);
+        let last_err = storage
+            .with_transaction(|tx| {
+                tx.query_row(
+                    "SELECT last_error_code FROM dispatch_events
+                     WHERE method = 'vault.use_domain_binding' AND operation_key = ?1;",
+                    &[guanxid::storage::SqlValue::Text(OP_PROTECTED_1.to_owned())],
+                )?
+                .get_text(0)
+                .map(str::to_owned)
+            })
+            .expect("read last_error_code");
+        storage.close().expect("close DB");
+        assert_eq!(last_err, "deadline_expired");
+    }
+
+    // ReservationState::Reserved must route to manual_reconcile, never settle_ack.
+    {
+        let mut storage = open_profile_db(&profile);
+        storage
+            .with_transaction(|tx| {
+                tx.execute(
+                    "UPDATE _guanxi_budget_reservations SET state = 'reserved'
+                     WHERE method = 'vault.use_domain_binding' AND operation_key = ?1;",
+                    &[guanxid::storage::SqlValue::Text(OP_PROTECTED_1.to_owned())],
+                )?;
+                Ok(())
+            })
+            .expect("set reserved state");
+        storage.close().expect("close DB");
+    }
+    let (mut reserved, _ready) =
+        spawn_v3_ready(&profile, &hmac, V3Opts::open_existing(Some(SUBJECT)));
+    let res_receipt = send_rpc_value(
+        &mut reserved,
+        &receipt_req(json!(1), "vault.use_domain_binding", OP_PROTECTED_1),
+    );
+    assert_eq!(res_receipt["result"]["delivery_state"], "maybe_sent");
+    assert_eq!(
+        res_receipt["result"]["result"]["reservation_state"],
+        "reserved"
+    );
+    assert_eq!(
+        res_receipt["result"]["result"]["reconciliation_path"],
+        "manual_reconcile"
+    );
+    let res_retry = send_rpc_value(
+        &mut reserved,
+        &submit_req(json!(2), OP_PROTECTED_1, valid_params()),
+    );
+    assert_error(&res_retry, 2, RpcErrorCode::FENCING_CONFLICT);
+    let res_msg = res_retry["error"]["message"]
+        .as_str()
+        .expect("reserved msg");
+    // The inconsistent sender snapshot is fenced before checking the submitted key.
+    // The authorized receipt above still reports the actual stored reserve.
+    assert!(res_msg.contains("admission_blocked"), "{res_msg}");
+    assert!(!res_msg.contains("post_commit_held"), "{res_msg}");
+    assert!(res_msg.contains("reservation_state=unknown"), "{res_msg}");
+    assert!(res_msg.contains("operation.get_receipt"), "{res_msg}");
+    assert!(res_msg.contains("Manual reconciliation"), "{res_msg}");
+    assert!(!res_msg.contains(PROTECTED_SETTLE_ACK_METHOD), "{res_msg}");
+    shutdown_authorized(reserved.client(), 3);
+    assert!(reserved.wait_exit(EXIT_TIMEOUT).success());
+
+    // Restore possible_send and confirm the real late ACK settles exactly once.
+    {
+        let mut storage = open_profile_db(&profile);
+        storage
+            .with_transaction(|tx| {
+                tx.execute(
+                    "UPDATE _guanxi_budget_reservations SET state = 'possible_send'
+                     WHERE method = 'vault.use_domain_binding' AND operation_key = ?1;",
+                    &[guanxid::storage::SqlValue::Text(OP_PROTECTED_1.to_owned())],
+                )?;
+                Ok(())
+            })
+            .expect("restore possible_send");
+        storage.close().expect("close DB");
+    }
+    let (mut settle, _ready) =
+        spawn_v3_ready(&profile, &hmac, V3Opts::open_existing(Some(SUBJECT)));
+    let settled = send_rpc_value(
+        &mut settle,
+        &settle_ack_req(json!(1), OP_PROTECTED_1, &conf_id, REQ_USD_MICROS),
+    );
+    assert_eq!(settled["result"]["status"], "settled");
+    shutdown_authorized(settle.client(), 2);
+    assert!(settle.wait_exit(EXIT_TIMEOUT).success());
+    assert_eq!(read_receiver_records(&profile).len(), 1);
+    assert_eq!(inspect_protected_counts(&profile).dispatch_settlements, 1);
+    assert_eq!(
+        inspect_binding_spend(&profile),
+        (
+            REQ_USD_MICROS as i64,
+            REQ_TOKENS as i64,
+            REQ_STEPS as i64,
+            0
+        )
+    );
 }
