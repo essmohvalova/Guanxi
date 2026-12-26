@@ -637,7 +637,8 @@ fn verify_scanned_receipt(
             "receiver_receipt_missing"
         });
     };
-    if record.owner_id != claim.owner_id
+    if !record.matches_fixture()
+        || record.owner_id != claim.owner_id
         || record.profile_id != claim.profile_id
         || record.confirmation_id != claim.confirmation_id
         || record.usd_micros != claim.actual_usd_micros

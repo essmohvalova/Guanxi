@@ -1400,6 +1400,8 @@ fn reconciliation_checks_current_receiver_evidence_and_final_response_budget() {
             Some(build_protected_access(&session, channel, policy)),
         )
     };
+    let confirmation = record["confirmation_id"].as_str().expect("confirmation");
+    let ack = settle_frame(2, key, confirmation, REQ_USD_MICROS);
     let mut manual_budget = 0;
     for (field, value) in [
         ("attempt_id", serde_json::json!("another-attempt")),
@@ -1434,6 +1436,15 @@ fn reconciliation_checks_current_receiver_evidence_and_final_response_budget() {
         let message = replay["error"]["message"].as_str().expect("guidance");
         assert!(message.contains("manual reconciliation"), "{field}");
         assert!(!message.contains(PROTECTED_SETTLE_ACK_METHOD), "{field}");
+
+        if matches!(field, "method" | "intent" | "body_sha256") {
+            let rejected = call_frame(&session, &ack);
+            assert_eq!(
+                rejected["error"]["code"],
+                RpcErrorCode::FENCING_CONFLICT.code(),
+                "{field}"
+            );
+        }
     }
     std::fs::write(&path, original).expect("restore receiver record");
     assert!(matches!(
@@ -1445,6 +1456,7 @@ fn reconciliation_checks_current_receiver_evidence_and_final_response_budget() {
         verified.result.expect("result")["reconciliation_path"],
         PROTECTED_SETTLE_ACK_METHOD
     );
+    assert_eq!(call_frame(&session, &ack)["result"]["status"], "settled");
     session.shutdown_drain().expect("close session");
 }
 

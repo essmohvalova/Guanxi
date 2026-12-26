@@ -20,8 +20,8 @@ use guanxi_contract::policy::{
     TaintLevel, TrustLevel,
 };
 use guanxi_contract::rpc::{
-    canonicalize_replay_request_payload, RpcErrorCode, RpcId, RpcRequestId, JSONRPC_VERSION,
-    MAX_FRAME_BYTES, OPERATION_GET_RECEIPT_METHOD,
+    canonicalize_replay_request_payload, OperationKey as ContractOperationKey, RpcErrorCode, RpcId,
+    RpcRequestId, JSONRPC_VERSION, MAX_FRAME_BYTES, OPERATION_GET_RECEIPT_METHOD,
 };
 use guanxi_contract::task_handoff::TaskId;
 use guanxi_contract::vault_ipc::{DataSensitivityClass, DomainTrustBinding, PeerTrustScope};
@@ -2734,6 +2734,13 @@ fn handle_submit(
             None,
         ));
     };
+
+    // New submissions must be readable via operation.get_receipt. Late ACKs can
+    // still reference earlier records with a storage-only key.
+    if ContractOperationKey::parse(operation_key.as_str()).is_err() {
+        log_protected_event("invalid_operation_key", false);
+        return Some(invalid_params(resp_id));
+    }
 
     let origin = match req_str(params, "origin") {
         Some(v) => v,

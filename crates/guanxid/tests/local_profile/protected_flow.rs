@@ -516,6 +516,43 @@ fn has_cedar_fault_reason(stderr: &str, expected_error_class: &str) -> bool {
 }
 
 #[test]
+fn stage3_submit_requires_receipt_compatible_operation_keys() {
+    let profile = TestProfile::new("s3keys");
+    let hmac = hmac_key_for(&profile, "hmac-s3keys");
+    let (mut daemon, _) = spawn_v3_ready(&profile, &hmac, V3Opts::create_new(Some(SUBJECT)));
+
+    for (id, key) in [
+        (1, "a".repeat(21)),
+        (2, "a".repeat(129)),
+        (3, "a".repeat(21) + ":"),
+    ] {
+        let response = send_rpc_value(&mut daemon, &submit_req(json!(id), &key, valid_params()));
+        assert_error(&response, id, RpcErrorCode::INVALID_PARAMS);
+    }
+    assert!(read_receiver_records(&profile).is_empty());
+
+    for (id, key) in [(4, "a".repeat(22)), (6, "b".repeat(128))] {
+        let response = send_rpc_value(&mut daemon, &submit_req(json!(id), &key, valid_params()));
+        assert_eq!(response["result"]["status"], "delivered");
+        let receipt = send_rpc_value(
+            &mut daemon,
+            &receipt_req(json!(id + 1), "vault.use_domain_binding", &key),
+        );
+        assert_eq!(receipt["result"]["receipt_state"], "committed");
+        assert_eq!(receipt["result"]["delivery_state"], "acked");
+    }
+
+    shutdown_authorized(daemon.client(), 8);
+    assert!(daemon.wait_exit(EXIT_TIMEOUT).success());
+    assert_eq!(read_receiver_records(&profile).len(), 2);
+    let counts = inspect_protected_counts(&profile);
+    assert_eq!(counts.reservations, 2);
+    assert_eq!(counts.dispatch_events, 2);
+    assert_eq!(counts.dispatch_outbox, 2);
+    assert_eq!(counts.receipts, 3); // Binding bootstrap and the two accepted submissions.
+}
+
+#[test]
 fn stage3_protected_submit_settle_restart_replay_and_tasks() {
     let profile = TestProfile::new("s3pos");
     let hmac = hmac_key_for(&profile, "hmac-s3pos");
