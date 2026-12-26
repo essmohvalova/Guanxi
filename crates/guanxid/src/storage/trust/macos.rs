@@ -334,6 +334,129 @@ mod tests {
     }
 
     #[test]
+    fn real_ffi_shim_rejects_invalid_inputs_before_keychain_and_zeroizes_buffer() {
+        const MAX_SHIM_LABEL_LEN: usize = 1024;
+        const SENTINEL: u8 = 0xA5;
+
+        let valid_service = TRUST_HMAC_KEYCHAIN_SERVICE.as_bytes();
+        let valid_account = b"prof-ffi-invalid-test";
+
+        // SAFETY: `out_key` is null; the real shim checks `out_key == NULL` and returns
+        // `STATUS_INVALID_INPUT` before touching `service`/`account`, `LAContext`, or Keychain.
+        let null_out_code = unsafe {
+            guanxid_macos_copy_trust_hmac_key(
+                valid_service.as_ptr(),
+                valid_service.len(),
+                valid_account.as_ptr(),
+                valid_account.len(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(null_out_code, STATUS_INVALID_INPUT);
+
+        // SAFETY: all pointers are null with zero lengths; rejected before Keychain access.
+        let all_null_code = unsafe {
+            guanxid_macos_copy_trust_hmac_key(
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(all_null_code, STATUS_INVALID_INPUT);
+
+        let empty: &[u8] = b"";
+        let bad_ff: &[u8] = &[0xFF];
+        let bad_2byte: &[u8] = &[0xC3, 0x28];
+        let bad_truncated: &[u8] = &[0xE2, 0x82];
+        let bad_overlong: &[u8] = &[0xC0, 0xAF];
+        let bad_surrogate: &[u8] = &[0xED, 0xA0, 0x80];
+        let nul_only: &[u8] = b"\0";
+        let nul_mid: &[u8] = b"a\0b";
+        let nul_start: &[u8] = b"\0tail";
+        let nul_end: &[u8] = b"head\0";
+        let oversized = vec![b'a'; MAX_SHIM_LABEL_LEN + 1];
+
+        let invalid_cases: [(&str, *const u8, usize); 13] = [
+            ("null_len_0", std::ptr::null(), 0),
+            ("null_len_nonzero", std::ptr::null(), 5),
+            ("empty", empty.as_ptr(), empty.len()),
+            ("invalid_utf8_ff", bad_ff.as_ptr(), bad_ff.len()),
+            ("invalid_utf8_2byte", bad_2byte.as_ptr(), bad_2byte.len()),
+            (
+                "invalid_utf8_truncated",
+                bad_truncated.as_ptr(),
+                bad_truncated.len(),
+            ),
+            (
+                "invalid_utf8_overlong",
+                bad_overlong.as_ptr(),
+                bad_overlong.len(),
+            ),
+            (
+                "invalid_utf8_surrogate",
+                bad_surrogate.as_ptr(),
+                bad_surrogate.len(),
+            ),
+            ("nul_only", nul_only.as_ptr(), nul_only.len()),
+            ("nul_mid", nul_mid.as_ptr(), nul_mid.len()),
+            ("nul_start", nul_start.as_ptr(), nul_start.len()),
+            ("nul_end", nul_end.as_ptr(), nul_end.len()),
+            ("oversized_1025", oversized.as_ptr(), oversized.len()),
+        ];
+
+        for (name, ptr, len) in invalid_cases {
+            let mut out_key = [SENTINEL; KEY_LEN];
+            // SAFETY: when `ptr` is null, `validated_utf8_string` rejects it before reading;
+            // otherwise `ptr` points to a live byte slice of exact length `len`. `valid_account`
+            // is readable for its length and `out_key` is a writable 32-byte buffer.
+            let service_code = unsafe {
+                guanxid_macos_copy_trust_hmac_key(
+                    ptr,
+                    len,
+                    valid_account.as_ptr(),
+                    valid_account.len(),
+                    out_key.as_mut_ptr(),
+                )
+            };
+            assert_eq!(service_code, STATUS_INVALID_INPUT, "service case {name}");
+            assert_eq!(out_key, [0u8; KEY_LEN], "service case {name} must zeroize");
+
+            out_key.fill(SENTINEL);
+            // SAFETY: `valid_service` is readable for its length; when `ptr` is null,
+            // `validated_utf8_string` rejects it before reading, otherwise `ptr` points to a
+            // live byte slice of exact length `len`. `out_key` is a writable 32-byte buffer.
+            let account_code = unsafe {
+                guanxid_macos_copy_trust_hmac_key(
+                    valid_service.as_ptr(),
+                    valid_service.len(),
+                    ptr,
+                    len,
+                    out_key.as_mut_ptr(),
+                )
+            };
+            assert_eq!(account_code, STATUS_INVALID_INPUT, "account case {name}");
+            assert_eq!(out_key, [0u8; KEY_LEN], "account case {name} must zeroize");
+        }
+
+        let mut out_key = [SENTINEL; KEY_LEN];
+        // SAFETY: `oversized` is live for its exact length and `out_key` is a writable 32-byte
+        // buffer; both lengths exceed the shim's 1024-byte limit before Keychain access.
+        let both_oversized_code = unsafe {
+            guanxid_macos_copy_trust_hmac_key(
+                oversized.as_ptr(),
+                oversized.len(),
+                oversized.as_ptr(),
+                oversized.len(),
+                out_key.as_mut_ptr(),
+            )
+        };
+        assert_eq!(both_oversized_code, STATUS_INVALID_INPUT);
+        assert_eq!(out_key, [0u8; KEY_LEN]);
+    }
+
+    #[test]
     fn maps_failure_codes_without_leaking_key_and_zeroizes_buffer() {
         let resolver = MacosKeychainTrustHmacKeyResolver::with_lookup(scripted_lookup);
         let cases = [
