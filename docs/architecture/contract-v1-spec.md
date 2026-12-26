@@ -1,8 +1,8 @@
 # Спецификация `crates/guanxi-contract` v1
 
-> Минимальный повтор RPC и правила совместимости для #35 закреплены в [ADR-0007](../adrs/ADR-0007-core-persistence-and-delivery.md) и [ADR-0008](../adrs/ADR-0008-sessions-and-delegated-context.md). Прикладные операции будущих этапов не входят автоматически в действующий интерфейс v0.9.
+> Минимальный повтор RPC и правила совместимости для #35 закреплены в [ADR-0007](../adrs/ADR-0007-core-persistence-and-delivery.md) и [ADR-0008](../adrs/ADR-0008-sessions-and-delegated-context.md). Согласование минимума `#97` и границ `S1` (без заморозки `v1.0` и без приписывания ревью GitHub) прямо подтверждено Матвеем с Екатериной `2026-12-26`; точный allowlist и правило `default-defer` зафиксированы в §4 и [contract_scope.json](../../fixtures/epic32/contract_scope.json). Прикладные операции будущих этапов не входят автоматически в действующий интерфейс v0.9.
 
-> **Статус:** `v0.9.0 — Реализовано (Gate 1: 9 модулей, JSON Schema/TS, 11 новых v0.9 + 1 историческая v0.1 golden-фикстур (12 всего), 0 drift, guanxid --mock, GuanxidRpcClient smoke); v1.0 — Запланировано к 21.01.2027 (КТ1, #35)` · Владелец: **Совместно (`area:contract`, `needs:joint-review`)** · Связанные решения: [ADR-0003](../adrs/ADR-0003-guanxi-v3.1-frozen-contract-and-scope.md), [ADR-0004](../adrs/ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md), [ADR-0005](../adrs/ADR-0005-evals-budget-and-gate1-freeze.md), [RFC-0002](../rfcs/RFC-0002-tier0-dlp-tofu-panel-bounds-and-ui-path.md).
+> **Статус:** `v0.9.0 — Реализовано (Gate 1: 9 модулей, JSON Schema/TS, 11 новых v0.9 + 1 историческая v0.1 golden-фикстур (12 всего), 0 drift, guanxid --mock, GuanxidRpcClient smoke); минимум #97 — согласован для S1 (2026-12-26, без заморозки v1.0 и без приписывания ревью GitHub); внутренний контур SQLCipher (atomic_receipts/atomic_outbox, --local-test-profile v2/v3) реализован в guanxid отдельно от боевого демона; v1.0 — Запланировано к 21.01.2027 (КТ1, #35: 3 RPC vault.*_domain_binding)` · Владелец: **Совместно (`area:contract`, `needs:joint-review`)** · Связанные решения: [ADR-0003](../adrs/ADR-0003-guanxi-v3.1-frozen-contract-and-scope.md), [ADR-0004](../adrs/ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md), [ADR-0005](../adrs/ADR-0005-evals-budget-and-gate1-freeze.md), [ADR-0011](../adrs/ADR-0011-idna-psl-and-canonical-https-origin.md), [RFC-0002](../rfcs/RFC-0002-tier0-dlp-tofu-panel-bounds-and-ui-path.md).
 > **Единый источник истины:** Rust-крейт `crates/guanxi-contract` (`serde` + `schemars` → автогенерация JSON Schema и `packages/contract-ts`, CI-проверка `0 drift`, совместимость `N-1`).
 
 ## 1. Состав портов Contract v1
@@ -62,7 +62,38 @@
 | `error` | `-32008` (`IDEMPOTENCY_CONFLICT`) | Тот же ключ с изменёнными параметрами или `params_schema_version` | Запрещён без нового логического действия |
 | `error` | `-32601` (`METHOD_NOT_FOUND`) | Сервер `v0.9.0` не знает метод; клиент локально считает сервер неподдерживающим | Запрещён |
 
-### 3.4. Отложенное на `#35` / `#91` / `#109`
+### 3.4. Отложенное на `#35` / `#91` / `#33–#53`
 
-- В `#97` не добавлялись `boot_id`, `pause_epoch`, `expected_pause_epoch`, `lease_still_current` / `approval_id` в старых DTO, перевод `governor.resume` с `validate_no_params_shape` на объектную проверку, а также постоянное хранилище SQLCipher, Outbox и обновление `guanxid`/`guanxi-orchestrator`.
-- Решение о переносе `capabilities` прямо в `VersionResponse` (вместо отдельного `VersionCapabilitiesResponse`) и о включении `operation.get_receipt` в `RpcMethod` принимается совместно в `#35`.
+- **Внутренне уже реализовано (не публичный контракт `v1.0`):** таблицы `atomic_receipts` и `atomic_outbox` в [atomic.rs](../../crates/guanxid/src/storage/atomic.rs) (с внутренним предусловием `expected_task_version`) и opt-in тестовые контуры `--local-test-profile` `v2`/`v3` ([atomic_rpc.rs](../../crates/guanxid/src/local_profile/atomic_rpc.rs), [protected_rpc.rs](../../crates/guanxid/src/local_profile/protected_rpc.rs); см. [local-acceptance-32.md](../research/local-acceptance-32.md)).
+- **Отложено:** боевая маршрутизация демона без `--mock`/`--local-test-profile`, клиентские повторы в `guanxi-orchestrator` (`#34`), отображение статусов в UI/журнале (`#38`), `boot_id`, `pause_epoch`, `expected_pause_epoch`, перевод `governor.resume` с `validate_no_params_shape` на объектную проверку, `lease_still_current` / `approval_id` / `approval_status` в старых DTO и перенос `capabilities` в `VersionResponse` либо `operation.get_receipt` в `RpcMethod` (`#35`).
+
+## 4. Границы контракта S1 до `#35` (allowlist `#97` и `default-defer`)
+
+- **Подтверждение и честный статус:** `2026-12-26` Матвей прямо подтвердил согласование с Екатериной минимума `#97` и границ `S1`. Это фиксация рабочего соглашения до `#35`, а **не** ревью на GitHub и **не** заморозка `Contract v1.0`. Принятие `#32` не требует закрытия `#35`; реальный UI и интеграционные этапы `#33–#53` идут отдельно.
+- **Правило:** «входит сейчас» применяется **только** к точному allowlist `#97` ниже; всё остальное по умолчанию **отложено** (`default-defer`). Машиночитаемый реестр с адресными указателями на фикстуры — [contract_scope.json](../../fixtures/epic32/contract_scope.json); проверка отсутствия неявного расширения, границ `S1` и ссылок — [test_contract_scope.py](../../scripts/tests/test_contract_scope.py).
+
+### 4.1. Входит сейчас (точный allowlist `#97`)
+
+| Элемент (`rpc/replay.rs`, `rpc/mod.rs`) | Защита старых клиентов (`N-1`) | Следующий этап |
+| --- | --- | --- |
+| `rpc_replay_v1` и `VersionCapabilitiesResponse` (`capabilities: Vec<String>`) | `VersionResponse` не изменён; без флага клиент не рассчитывает на дедуп | `#35` (решение о переносе в `VersionResponse` и per-method opt-in) |
+| `operation_key` (`OperationKey`), `params_schema_version` (`u32 >= 1`), `IdempotentRpcRequest` | Базовый `RpcRequest` не изменён; поля опциональны в паре; уведомления с ключом и для мутаторов запрещены | `#34` (клиентский журнал), `#35` (заморозка `v1.0`) |
+| `operation.get_receipt` (отдельная константа), `GetOperationReceiptRequest`, `OperationReceiptPort` | `RpcMethod` (21 вариант) и 8 трейтов `crate::ports` не меняются; старый сервер вернёт `-32601` | `#35` (решение о включении в `RpcMethod` / `crate::ports`) |
+| `OperationReceipt`, `OperationReceiptState`, `AbsentReceiptState`/`AbsentReceiptErrorData`, `DeliveryState`, `IDEMPOTENCY_CONFLICT` (`-32008`) | `absent` только в `-32006`; `-32001` без `error.data`; неизвестное состояние → `outcome_unknown`; прежние 12 кодов сохранены | `#35` (TTL, расширенные поля), `#38` (UI/журнал) |
+| Минимальные мутирующие методы `task.create`, `task.append_journal` и канонические/wire-валидаторы `v1` | Остальные 12 мутирующих методов не входят; unkeyed вызовы `v0.9.0` сохранены без дедупа | `#33/#34/#41` (боевой путь), `#35` (TS-канонизатор и прочие дефолты) |
+
+### 4.2. Отложено по правилу `default-defer`
+
+Полные указатели на поля и методы в фикстурах и исходниках перечислены в [contract_scope.json](../../fixtures/epic32/contract_scope.json) (`deferred_groups`, без дублирования схем и SDK):
+
+| Группа | Статус | Причина | Защита старых клиентов | Следующий этап | Ответственные |
+| --- | --- | --- | --- | --- | --- |
+| `domain_trust_binding_rpcs` (3 RPC `vault.*_domain_binding`, `ADR-0011` B) | отложено | Задача о трёх RPC и полных таблицах IDNA/RFC 5892/PSL/UTS #39 остаётся в `#35`; `guanxi-contract` без новых зависимостей | `21` метод `RpcMethod` и `is_canonical_https_origin` `v0.9.0` не меняются; `-32601` на неизвестный RPC | `#35`, `#33/#37` | `@MattoYuzuru`, `@essmohvalova` |
+| `replay_extended_methods_and_fields` (12 мутаторов, `rpc_replay_v1:<method>`, `boot_id`, `pause_epoch`, `expected_pause_epoch`, `server_epoch`, `view_epoch`, `emergency_block`, `governor.*`) | отложено | Вне минимума `#97`; требует согласования дефолтов и правки `wire_shape.rs` | Неподдерживаемый keyed RPC → голый `-32602` без fallback; `validate_no_params_shape` сохранён | `#35`, `#33`, `#34`, `#91` | `@MattoYuzuru`, `@essmohvalova` |
+| `legacy_n_minus_1_and_client_modes` | отложено | Конфиг отключения no-key и клиентский журнал повторов выходят за срез `#97` | `allow_without_dedup_single_profile_only`; `replay_aware` не понижается до no-key | `#34`, `#35`, `#38` | `@MattoYuzuru`, `@essmohvalova` |
+| `sessions_ownership_and_inbox` (`#78`, `#90`, `#91`, `#99` P1) | отложено | Операции `project.*`/`profile.*`/`session.*`/`inbox.*`/`scoped_agui_v1`/`sec_ui_receipt_id` и P1-пакеты не входят в `#97` | Прежние DTO сохранены; прямой `memory.confirm_t2` и сырой `since_seq` ограничены fail-closed | `#35`, `#37`, `#39`, `#99` | `@essmohvalova`, `@MattoYuzuru` |
+| `memory_and_wake_subscriptions` (`#89`, `#98` P1) | отложено | `memory.*` (новые), `FilteredProjection*`, `guest_remote`, `T2_HYPOTHESIS`, `TriggerSpec`/`OtelRecordV1` вне `#97` | `MemoryPort` и `agui.poll_events` `v0.9.0` не меняются | `#35`, `#36`, `#38`, `#39/#44/#46`, `#98` | `@MattoYuzuru`, `@essmohvalova` |
+| `sharing_interagent_and_groups` (`#88`, `#95` P1, `#96` P1) | отложено | `ShareObject`, `share.*`, `opaque_cursor`/`viewer_seq`, `direct_reply_grant`, адаптер `A2A v1.0.1` | Отдельный DTO проекций сохраняет `N-1` `PollEventsResponse`; без обязательных ограничений выдача закрыта | `#35`, `#39`, `#42/#43`, `#95/#96` | `@essmohvalova`, `@MattoYuzuru` |
+| `resources_secrets_recovery_autonomy` (`#86`, `#94`, `#87`, `#101`) | отложено | Расширения манифестов/грантов, меток секретов, `DlpVerdict`, `ProfileBuildManifest`, `emergency_block` и L3 preflight требуют `#35` и ОС-адаптеров | Потеря обязательных полей/`manifest_schema_min` на `N-1` → `0` эффектов; `BANK_CARD_DENY` и `OwnerLocalOnly` неизменны | `#33`, `#35`, `#37`, `#39/#40/#53` | `@MattoYuzuru`, `@essmohvalova` |
+| `local_test_profile_v3_and_internal_storage` | отложено | `atomic_receipts`/`atomic_outbox` и `--local-test-profile` `v2`/`v3` — внутренний/тестовый срез `guanxid`, не публичный контракт | Изолированы opt-in флагами `v2`/`v3`; `--mock` `v0.9.0` не затронут | `#33`, `#35`, `#41` | `@MattoYuzuru` |
+| `integration_stages_33_to_53_and_post_mvp` | отложено | Вне `S1`: реальный UI, живой Keychain/`SecUI`, песочницы ОС, оркестратор, Dendrem `50K`, `iroh`, Chaos `C1–C7`, Win `#53`, `v1.1/v2+` | Контракт `v0.9.0` + минимум `#97` стабилен до приёмки каждого этапа | `#33–#53`, `v1.1/v2+` | `@MattoYuzuru`, `@essmohvalova` |

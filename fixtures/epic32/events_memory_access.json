@@ -33,7 +33,61 @@
       "before_issue": 35,
       "implemented_in_v090": false,
       "note": "operation.get_receipt and replay semantics are delivered minimally in #97 before #35; v0.9.0 has neither."
+    },
+    "model_separation": {
+      "legacy_mock": "crates/guanxid/src/engine/memory.rs (MockEngine v0.9.0; no trusted owner, no session/project L4 binding, no inbox decision store)",
+      "s1_stand_in": "scripts/tests/test_events.py (in-memory Python reference model over synthetic JSON fixtures)",
+      "production_runtime": "planned in #35/#36/#38/#39/#44/#46/#91 (not implemented in this S1 slice)"
     }
+  },
+  "profile_owners": {
+    "profile-alice": "owner-alice",
+    "profile-other": "owner-eve"
+  },
+  "trusted_owner_contract": {
+    "role_human_alone_proves_ownership": false,
+    "requires_subject_equals_owner_user_id": true,
+    "requires_profile_owner_binding": true,
+    "requires_owner_local_only": true,
+    "delegate_negative_subject_id": "owner-alice-delegate"
+  },
+  "l4_put_scope_binding": {
+    "bound_fields": [
+      "operation",
+      "owner_user_id",
+      "profile_id",
+      "subject_id",
+      "session_id",
+      "project_id",
+      "project_ids",
+      "permission_revision",
+      "memory_id",
+      "tier",
+      "decay_class",
+      "content",
+      "operation_key"
+    ],
+    "cross_session_replay_denied": true,
+    "cross_project_replay_denied": true,
+    "stale_permission_revision_denied": true
+  },
+  "t2_inbox_confirmation_contract": {
+    "direct_agent_confirmation_allowed": false,
+    "requires_verified_owner_inbox_decision": true,
+    "decision_required_value": "approve",
+    "single_use_decision": true,
+    "bound_fields": [
+      "inbox_item_id",
+      "owner_user_id",
+      "profile_id",
+      "approver_subject_id",
+      "memory_id",
+      "proposal_version",
+      "content_sha256",
+      "permission_revision",
+      "expires_at_ms"
+    ],
+    "legacy_mock_separated": true
   },
   "filtered_projection_contract_for_35": {
     "status": "proposed_for_35_not_in_v090",

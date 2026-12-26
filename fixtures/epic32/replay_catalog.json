@@ -1,7 +1,22 @@
 {
   "schema_version": "epic32.replay.draft.v1",
-  "status": "specification_synced_with_issue_97_minimal_slice_not_full_runtime",
+  "status": "specification_synced_with_issue_97_minimal_slice_agreed_2026_12_26_no_v1_freeze",
   "source_contract_version": "0.9.0",
+  "contract_agreement": {
+    "date": "2026-12-26",
+    "agreed_with": "@essmohvalova",
+    "v1_frozen": false,
+    "scope": "S1_no_real_ui_integration_stages_33_to_53_separate",
+    "issue_97_109_minimum_in_slice": [
+      "rpc_replay_v1",
+      "operation.get_receipt",
+      "task.create",
+      "task.append_journal",
+      "IDEMPOTENCY_CONFLICT (-32008)",
+      "VersionCapabilitiesResponse",
+      "canonicalize_replay_request_payload (v1 defaults only for task.create and task.append_journal)"
+    ]
+  },
   "source_issue": 84,
   "parent_issue": 32,
   "prerequisite_issue": 78,
@@ -163,6 +178,7 @@
         "persisted": false,
         "requires_zero_local_effect": true,
         "requires_zero_external_transmission": true,
+        "bare_pre_commit_vs_stored_receipt": "bare_pre_commit_errors_omit_error_data_receipt_state_and_map_to_outcome_unknown_when_keyed; validate_receipt_error_object_forbids_receipt_state_on_non_not_found_get_receipt_errors; OperationReceiptState_includes_RejectedPreCommit_enum_variant_in_contract_while_84_get_receipt_returns_only_persisted_states",
         "post_execution_encode_error_policy": "v0_9_encode_ok_frame_with_returns_minus_32007_after_ok_v1_plus_must_not_label_rejected_pre_commit_return_minus_32603",
         "requires_matching_request_id": true,
         "v0_9_baseline_limitations": "rpc_rs_emits_id_null_on_minus_32700_transport_rs_emits_minus_32600_id_null_on_frame_read_too_large_instead_of_minus_32007_client_rs_poisons_on_id_null_and_ignores_error_data_receipt_state",
@@ -389,8 +405,10 @@
     "canonical_depth_parse_limit_note": "parse_json_unique_preserves_serde_json_recursion_limit_128_so_params_128_containers_with_root_object_total_depth_129_is_rejected_earlier_as_minus_32700_id_null_outcome_unknown_while_python_canonicalizer_checks_126_127_128",
     "canonical_unknown_fields_preserved": true,
     "canonical_default_normalization_v1_preserved": true,
+    "canonical_default_normalization_issue_97_scope": "task.create_and_task.append_journal_only_other_methods_are_future_only_raw_in_rust_97",
+    "canonical_parity_vectors_fixture": "fixtures/epic32/replay_canonical_vectors.json",
     "canonical_int_rule": "signed_unsigned_within_serde_json_protocol_ints_max_safe_js_int",
-    "canonical_float_rule": "allow_nan_false_dto_f64_neg_zero_to_0_0_int_eq_float_untyped_preserves_int_vs_float_no_cross_language_claim_beyond_verified_vectors",
+    "canonical_float_rule": "allow_nan_false_all_finite_integral_floats_within_max_safe_js_int_normalize_to_int_everywhere_1_0_eq_1_and_neg_zero_eq_0_unsafe_integral_floats_ge_2_pow_53_rejected_as_unsafe_integer_no_cross_language_claim_beyond_verified_vectors",
     "static_params_validation_before_lookup": {
       "enabled_with_valid_operation_key_and_schema_version": true,
       "uniform_bare_error_code": -32602,

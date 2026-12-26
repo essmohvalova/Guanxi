@@ -499,7 +499,7 @@ class RecoveryModel:
         *,
         owner_user_id: str | None = None,
         method: str = "profile.switch_build",
-        params_schema_version: str = "v1",
+        params_schema_version: int = 1,
         candidate_index_version: int | None = None,
         l4_approved: bool = False,
         caller_revoked: bool = False,
@@ -522,6 +522,8 @@ class RecoveryModel:
             )
         ):
             return False, -32001, "replay_access_denied"
+        if not is_strict_int(params_schema_version) or not (1 <= params_schema_version <= 0xFFFF_FFFF):
+            return False, -32602, "invalid_params_schema_version"
         scoped_key = (actor, profile_id, method, operation_key)
         params_sig = json.dumps(
             {
@@ -913,8 +915,10 @@ class TestRecoverySourceAlignment(unittest.TestCase):
         )
         self.assertEqual(scn12["request"]["method"], "profile.switch_build")
         self.assertIn("profile.switch_build", proposals["proposed_methods"])
+        self.assertEqual(scn12["request"]["params_schema_version"], 1)
+        self.assertNotIn("params_schema_version", scn12["request"]["params"])
         self.assertTrue(
-            {"profile_id", "expected_generation_id", "expected_epoch", "target_generation_id", "params_schema_version"}
+            {"profile_id", "expected_generation_id", "expected_epoch", "target_generation_id"}
             <= set(scn12["request"]["params"].keys())
         )
         self.assertIn("revocation_epoch", scn12["response"]["result"])
@@ -1237,9 +1241,20 @@ class TestRecoveryStateMachineInvariants(unittest.TestCase):
                 winner["expected_generation_id"],
                 winner["expected_epoch"],
                 winner["target_generation_id"],
-                params_schema_version="v2",
+                params_schema_version=2,
             )
             self.assertEqual(schema_conflict, (False, -32008, "operation_key_param_conflict"))
+            for bad_schema_ver in ("v1", 0, True, 0x1_0000_0000):
+                bad_ver = model.switch_build(
+                    "prof-alpha",
+                    winner["operation_key"],
+                    winner["expected_generation_id"],
+                    winner["expected_epoch"],
+                    winner["target_generation_id"],
+                    params_schema_version=bad_schema_ver,
+                )
+                self.assertEqual(bad_ver, (False, -32602, "invalid_params_schema_version"))
+                self.assertEqual(model.profiles["prof-alpha"]["generation_epoch"], 3)
 
             # Revoked or stale caller authority fails closed before param-conflict or replay disclosure.
             self.assertEqual(

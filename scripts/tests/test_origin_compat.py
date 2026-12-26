@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -245,6 +246,212 @@ class TestOriginCompatCorpus(unittest.TestCase):
             self.assertFalse(audit_mod._evaluate_python_stdlib(f"https://{ch}.example")["stdlib_accept"])
             self.assertFalse(audit_mod._evaluate_python_stdlib(f"https://{a_label}")["stdlib_accept"])
         self.assertEqual("\u0130".lower(), "i\u0307")
+
+    def test_existing_binding_rules_snapshot_fail_closed_model(self) -> None:
+        # Reference risk model for #81 (NOT product code in guanxid): verifies fail-closed
+        # handling of unavailable, corrupted, or ambiguous Unicode/IDNA/PSL rule snapshots
+        # for an ALREADY EXISTING DomainTrustBinding.
+        def snapshot_sha256(snapshot: dict) -> str:
+            payload = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            return hashlib.sha256(payload).hexdigest()
+
+        def evaluate_existing_binding(
+            binding: dict,
+            *,
+            request_origin: str,
+            active_snapshot: dict | None,
+            pinned_active_sha256: str | None,
+            last_verified_snapshot: dict | None,
+            pinned_fallback_sha256: str | None,
+            update_unavailable: bool = False,
+            contract_accepts_origin: bool = True,
+        ) -> tuple[bool, str, dict]:
+            if binding.get("revoked"):
+                return False, "binding_revoked", {"dispatch_allowed": False, "effects": 0}
+            if not contract_accepts_origin or request_origin != binding.get("origin"):
+                return (
+                    False,
+                    "parser_divergence_or_origin_mismatch",
+                    {"dispatch_allowed": False, "effects": 0},
+                )
+
+            def check_snapshot(snap: dict | None, pinned_sha: str | None) -> tuple[str | None, str]:
+                if snap is None:
+                    return None, "rules_snapshot_unavailable"
+                if not isinstance(pinned_sha, str) or len(pinned_sha) != 64:
+                    return None, "rules_snapshot_corrupted"
+                if snapshot_sha256(snap) != pinned_sha:
+                    return None, "rules_snapshot_corrupted"
+                entries = snap.get("origins")
+                if not isinstance(entries, dict):
+                    return None, "rules_snapshot_corrupted"
+                verdict = entries.get(request_origin)
+                if verdict == "ambiguous":
+                    return None, "rules_snapshot_ambiguous"
+                if verdict not in {"accept", "reject"}:
+                    return None, "rules_snapshot_unclassified"
+                return verdict, "ok"
+
+            active_verdict, active_err = check_snapshot(active_snapshot, pinned_active_sha256)
+            if active_verdict is not None:
+                if active_verdict == "reject":
+                    return (
+                        False,
+                        "origin_rejected_by_rules",
+                        {"dispatch_allowed": False, "effects": 0},
+                    )
+                return (
+                    True,
+                    "allow_with_staleness_warning" if update_unavailable else "allow",
+                    {
+                        "dispatch_allowed": True,
+                        "staleness_warning": update_unavailable,
+                        "effects": 1,
+                    },
+                )
+
+            if active_err in {"rules_snapshot_unavailable", "rules_snapshot_corrupted"}:
+                fb_verdict, _ = check_snapshot(last_verified_snapshot, pinned_fallback_sha256)
+                if fb_verdict is not None:
+                    if fb_verdict == "reject":
+                        return (
+                            False,
+                            "origin_rejected_by_fallback_rules",
+                            {"dispatch_allowed": False, "effects": 0},
+                        )
+                    return (
+                        True,
+                        "allow_with_verified_fallback",
+                        {
+                            "dispatch_allowed": True,
+                            "fallback_used": True,
+                            "rejected_active_reason": active_err,
+                            "effects": 1,
+                        },
+                    )
+
+            return False, active_err, {"dispatch_allowed": False, "effects": 0}
+
+        origin = "https://api.example.com"
+        existing_binding = {"binding_id": "tofu-existing-81", "origin": origin, "revoked": False}
+        valid_snap = {"rules_version": "unicode-16.0.0-psl-pinned-1", "origins": {origin: "accept"}}
+        valid_sha = snapshot_sha256(valid_snap)
+        reject_fb = {"rules_version": "unicode-16.0.0-psl-pinned-0", "origins": {origin: "reject"}}
+        reject_fb_sha = snapshot_sha256(reject_fb)
+        corrupted_snap = {"rules_version": "unicode-16.0.0-psl-pinned-1", "origins": {origin: "accept"}, "tampered": True}
+        ambiguous_snap = {"rules_version": "unicode-16.0.0-psl-pinned-2", "origins": {origin: "ambiguous"}}
+        ambiguous_sha = snapshot_sha256(ambiguous_snap)
+
+        # Baseline: valid pinned snapshot allows; update outage keeps pinned snapshot with warning.
+        ok, reason, meta = evaluate_existing_binding(
+            existing_binding,
+            request_origin=origin,
+            active_snapshot=valid_snap,
+            pinned_active_sha256=valid_sha,
+            last_verified_snapshot=None,
+            pinned_fallback_sha256=None,
+        )
+        self.assertEqual((ok, reason, meta["dispatch_allowed"], meta["staleness_warning"]), (True, "allow", True, False))
+        ok, reason, meta = evaluate_existing_binding(
+            existing_binding,
+            request_origin=origin,
+            active_snapshot=valid_snap,
+            pinned_active_sha256=valid_sha,
+            last_verified_snapshot=None,
+            pinned_fallback_sha256=None,
+            update_unavailable=True,
+        )
+        self.assertEqual(
+            (ok, reason, meta["dispatch_allowed"], meta["staleness_warning"]),
+            (True, "allow_with_staleness_warning", True, True),
+        )
+
+        # Negative: unavailable or corrupted snapshot without intact fallback blocks even existing binding.
+        for label, act_snap, act_sha, exp_reason in (
+            ("unavailable_no_fallback", None, valid_sha, "rules_snapshot_unavailable"),
+            ("corrupted_sha_no_fallback", corrupted_snap, valid_sha, "rules_snapshot_corrupted"),
+        ):
+            with self.subTest(case=label):
+                ok, reason, meta = evaluate_existing_binding(
+                    existing_binding,
+                    request_origin=origin,
+                    active_snapshot=act_snap,
+                    pinned_active_sha256=act_sha,
+                    last_verified_snapshot=None,
+                    pinned_fallback_sha256=None,
+                )
+                self.assertEqual((ok, reason, meta["dispatch_allowed"], meta["effects"]), (False, exp_reason, False, 0))
+
+        # Negative: corrupted active snapshot claiming "accept" cannot bypass a rejecting verified fallback.
+        ok, reason, meta = evaluate_existing_binding(
+            existing_binding,
+            request_origin=origin,
+            active_snapshot=corrupted_snap,
+            pinned_active_sha256=valid_sha,
+            last_verified_snapshot=reject_fb,
+            pinned_fallback_sha256=reject_fb_sha,
+        )
+        self.assertEqual((ok, reason, meta["dispatch_allowed"], meta["effects"]), (False, "origin_rejected_by_fallback_rules", False, 0))
+
+        # Negative: both active and fallback corrupted fail closed.
+        ok, reason, meta = evaluate_existing_binding(
+            existing_binding,
+            request_origin=origin,
+            active_snapshot=corrupted_snap,
+            pinned_active_sha256=valid_sha,
+            last_verified_snapshot=corrupted_snap,
+            pinned_fallback_sha256=reject_fb_sha,
+        )
+        self.assertEqual((ok, reason, meta["dispatch_allowed"], meta["effects"]), (False, "rules_snapshot_corrupted", False, 0))
+
+        # Negative: ambiguous rule entry fails closed even when an older accepting fallback exists.
+        ok, reason, meta = evaluate_existing_binding(
+            existing_binding,
+            request_origin=origin,
+            active_snapshot=ambiguous_snap,
+            pinned_active_sha256=ambiguous_sha,
+            last_verified_snapshot=valid_snap,
+            pinned_fallback_sha256=valid_sha,
+        )
+        self.assertEqual((ok, reason, meta["dispatch_allowed"], meta["effects"]), (False, "rules_snapshot_ambiguous", False, 0))
+
+        # Fallback to intact verified snapshot records rejection of corrupted active snapshot.
+        ok, reason, meta = evaluate_existing_binding(
+            existing_binding,
+            request_origin=origin,
+            active_snapshot=corrupted_snap,
+            pinned_active_sha256=valid_sha,
+            last_verified_snapshot=valid_snap,
+            pinned_fallback_sha256=valid_sha,
+        )
+        self.assertEqual(
+            (ok, reason, meta["fallback_used"], meta["rejected_active_reason"]),
+            (True, "allow_with_verified_fallback", True, "rules_snapshot_corrupted"),
+        )
+
+        # Revoked binding and parser divergence stay denied regardless of intact snapshots.
+        ok, reason, meta = evaluate_existing_binding(
+            dict(existing_binding, revoked=True),
+            request_origin=origin,
+            active_snapshot=valid_snap,
+            pinned_active_sha256=valid_sha,
+            last_verified_snapshot=valid_snap,
+            pinned_fallback_sha256=valid_sha,
+        )
+        self.assertEqual((ok, reason, meta["dispatch_allowed"], meta["effects"]), (False, "binding_revoked", False, 0))
+        ok, reason, meta = evaluate_existing_binding(
+            existing_binding,
+            request_origin=origin,
+            active_snapshot=valid_snap,
+            pinned_active_sha256=valid_sha,
+            last_verified_snapshot=valid_snap,
+            pinned_fallback_sha256=valid_sha,
+            contract_accepts_origin=False,
+        )
+        self.assertEqual(
+            (ok, reason, meta["dispatch_allowed"], meta["effects"]),
+            (False, "parser_divergence_or_origin_mismatch", False, 0),
+        )
 
 
 if __name__ == "__main__":

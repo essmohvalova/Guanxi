@@ -563,14 +563,15 @@
       "scenario_id": "session_delete_preserves_audit_and_revocations",
       "kind": "proposed_envelope_example",
       "request": {
-        "jsonrpc": "2.0",
-        "id": "scn-11",
-        "method": "session.delete",
-        "params": {
-          "session_id": "sess-shared-alpha",
-          "operation_key": "op-del-alpha-01"
-        }
-      },
+   "jsonrpc": "2.0",
+   "id": "scn-11",
+   "method": "session.delete",
+   "params": {
+     "session_id": "sess-shared-alpha"
+   },
+   "operation_key": "example-s1-wire-op-del-alpha-01",
+   "params_schema_version": 1
+ },
       "response": {
         "jsonrpc": "2.0",
         "id": "scn-11",
@@ -641,18 +642,18 @@
         }
       ],
       "request": {
-        "jsonrpc": "2.0",
-        "id": "scn-12",
-        "method": "profile.switch_build",
-        "params": {
-          "profile_id": "prof-alice-work",
-          "expected_generation_id": "build-B",
-          "expected_epoch": 2,
-          "target_generation_id": "build-A",
-          "operation_key": "op-rollback-work-01",
-          "params_schema_version": "v1"
-        }
-      },
+   "jsonrpc": "2.0",
+   "id": "scn-12",
+   "method": "profile.switch_build",
+   "params": {
+     "profile_id": "prof-alice-work",
+     "expected_generation_id": "build-B",
+     "expected_epoch": 2,
+     "target_generation_id": "build-A"
+   },
+   "operation_key": "example-s1-wire-op-rollback-work-01",
+   "params_schema_version": 1
+ },
       "response": {
         "jsonrpc": "2.0",
         "id": "scn-12",

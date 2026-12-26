@@ -1319,9 +1319,32 @@ class ReceiptStore:
                 or existing["payload"] != encoded
             ):
                 return {"status": "conflict", "rpc_id": rpc_id, "result": None}
-            if existing["expires_at_s"] is not None and (
+            receipt_expired = existing["expires_at_s"] is not None and (
                 now_epoch_s is None or now_epoch_s >= existing["expires_at_s"]
+            )
+            if (
+                existing["status"] == "settled"
+                and existing["settled"]
+                and not existing["reserve_held"]
             ):
+                if receipt_expired:
+                    return {
+                        "status": "settled",
+                        "rpc_id": rpc_id,
+                        "settled": True,
+                        "reserve_held": False,
+                        "receipt_expired": True,
+                        "result_state": "expired",
+                        "result": None,
+                    }
+                return {
+                    "status": "settled",
+                    "rpc_id": rpc_id,
+                    "settled": True,
+                    "reserve_held": False,
+                    "result": existing["result"],
+                }
+            if receipt_expired:
                 return {
                     "rpc_id": rpc_id,
                     **self._unknown_response(
@@ -1332,14 +1355,6 @@ class ReceiptStore:
                 }
             if existing["status"] == "unknown_outcome":
                 return {"rpc_id": rpc_id, **existing["unknown_response"]}
-            if existing["status"] == "settled":
-                return {
-                    "status": "settled",
-                    "rpc_id": rpc_id,
-                    "settled": True,
-                    "reserve_held": False,
-                    "result": existing["result"],
-                }
             return {
                 "status": "accepted_cached",
                 "rpc_id": rpc_id,
@@ -5354,6 +5369,10 @@ class TestIssue95Delegation(unittest.TestCase):
         self.assertEqual(ut_conflict["status"], "conflict")
         self.assertEqual(ut_retry["status"], "unknown_outcome")
         self.assertTrue(ut_retry["reserve_held"])
+        ut_confirmed = {
+            "assignment_id": crash["normalized_payload"]["assignment_id"],
+            "accepted": True,
+        }
         ut_settled = uncertain_ttl_store.reconcile_late_confirm(
             owner_id="owner-alice",
             profile_id="prof-a",
@@ -5361,6 +5380,7 @@ class TestIssue95Delegation(unittest.TestCase):
             operation_key="op-ext-ttl",
             caller_authorized=True,
             trusted_confirmation=True,
+            confirmed_result=ut_confirmed,
         )
         ut_settled_duplicate = uncertain_ttl_store.reconcile_late_confirm(
             owner_id="owner-alice",
@@ -5369,15 +5389,247 @@ class TestIssue95Delegation(unittest.TestCase):
             operation_key="op-ext-ttl",
             caller_authorized=True,
             trusted_confirmation=True,
+            confirmed_result={"assignment_id": "forged", "accepted": False},
         )
         self.assertEqual(ut_settled["status"], "settled")
+        self.assertTrue(ut_settled["settled"])
         self.assertFalse(ut_settled["reserve_held"])
+        self.assertEqual(ut_settled["result"], ut_confirmed)
         self.assertEqual(ut_settled_duplicate["status"], "settled")
+        self.assertFalse(ut_settled_duplicate["reserve_held"])
+        self.assertEqual(ut_settled_duplicate["result"], ut_confirmed)
+        self.assertEqual(
+            (uncertain_ttl_store.executions, uncertain_ttl_store.debits, uncertain_ttl_store.settlements),
+            (1, 1, 1),
+        )
+        # Before eviction: expired delivery window preserves known settled state without
+        # fictitious reserve hold, expired result disclosure, or re-execution.
+        ut_after_settle_expired = uncertain_ttl_store.submit(
+            owner_id="owner-alice",
+            profile_id="prof-a",
+            method="external.charge",
+            operation_key="op-ext-ttl",
+            rpc_id=4,
+            payload=crash["normalized_payload"],
+            params_schema_version=crash["params_schema_version"],
+            now_epoch_s=1_000 + ttl + 11,
+            caller_authorized=True,
+        )
+        ut_after_settle_no_time = uncertain_ttl_store.submit(
+            owner_id="owner-alice",
+            profile_id="prof-a",
+            method="external.charge",
+            operation_key="op-ext-ttl",
+            rpc_id=5,
+            payload=crash["normalized_payload"],
+            params_schema_version=crash["params_schema_version"],
+            now_epoch_s=None,
+            caller_authorized=True,
+        )
+        for settled_exp in (ut_after_settle_expired, ut_after_settle_no_time):
+            self.assertEqual(settled_exp["status"], "settled")
+            self.assertTrue(settled_exp["settled"])
+            self.assertFalse(settled_exp["reserve_held"])
+            self.assertTrue(settled_exp["receipt_expired"])
+            self.assertEqual(settled_exp["result_state"], "expired")
+            self.assertIsNone(settled_exp["result"])
+        ut_after_settle_conflict = uncertain_ttl_store.submit(
+            owner_id="owner-alice",
+            profile_id="prof-a",
+            method="external.charge",
+            operation_key="op-ext-ttl",
+            rpc_id=6,
+            payload=crash["mutated_payload"],
+            params_schema_version=crash["params_schema_version"],
+            now_epoch_s=1_000 + ttl + 11,
+            caller_authorized=True,
+        )
+        ut_after_settle_revoked = uncertain_ttl_store.submit(
+            owner_id="owner-alice",
+            profile_id="prof-a",
+            method="external.charge",
+            operation_key="op-ext-ttl",
+            rpc_id=7,
+            payload=crash["normalized_payload"],
+            params_schema_version=crash["params_schema_version"],
+            now_epoch_s=1_000 + ttl + 11,
+            caller_authorized=False,
+        )
+        ut_after_settle_revoked_rc = uncertain_ttl_store.reconcile_late_confirm(
+            owner_id="owner-alice",
+            profile_id="prof-a",
+            method="external.charge",
+            operation_key="op-ext-ttl",
+            caller_authorized=False,
+        )
+        self.assertEqual(ut_after_settle_conflict["status"], "conflict")
+        self.assertIsNone(ut_after_settle_conflict["result"])
+        self.assertEqual(
+            ut_after_settle_revoked,
+            {"status": "denied_redacted", "rpc_id": 7, "result": None},
+        )
+        self.assertEqual(
+            ut_after_settle_revoked_rc,
+            {"status": "denied_redacted", "result": None},
+        )
+        for forbidden in ("settled", "reserve_held", "receipt_expired", "result_state", "consent_state"):
+            self.assertNotIn(forbidden, ut_after_settle_revoked)
+            self.assertNotIn(forbidden, ut_after_settle_revoked_rc)
         self.assertEqual(
             (uncertain_ttl_store.executions, uncertain_ttl_store.debits, uncertain_ttl_store.settlements),
             (1, 1, 1),
         )
         self.assertEqual(uncertain_ttl_store.evict_expired(now_epoch_s=1_000 + ttl + 10), 1)
+        # After eviction: receipt record is gone, so retry fails closed via durable key binding.
+        ut_post_evict_retry = uncertain_ttl_store.submit(
+            owner_id="owner-alice",
+            profile_id="prof-a",
+            method="external.charge",
+            operation_key="op-ext-ttl",
+            rpc_id=8,
+            payload=crash["normalized_payload"],
+            params_schema_version=crash["params_schema_version"],
+            now_epoch_s=1_000 + ttl + 12,
+            operation_created_at_s=1_000 + ttl + 12,
+            is_retry=False,
+            caller_authorized=True,
+        )
+        ut_post_evict_revoked = uncertain_ttl_store.submit(
+            owner_id="owner-alice",
+            profile_id="prof-a",
+            method="external.charge",
+            operation_key="op-ext-ttl",
+            rpc_id=9,
+            payload=crash["normalized_payload"],
+            params_schema_version=crash["params_schema_version"],
+            now_epoch_s=1_000 + ttl + 12,
+            caller_authorized=False,
+        )
+        ut_post_evict_conflict = uncertain_ttl_store.submit(
+            owner_id="owner-alice",
+            profile_id="prof-a",
+            method="external.charge",
+            operation_key="op-ext-ttl",
+            rpc_id=10,
+            payload=crash["mutated_payload"],
+            params_schema_version=crash["params_schema_version"],
+            now_epoch_s=1_000 + ttl + 12,
+            caller_authorized=True,
+        )
+        ut_post_evict_reconcile = uncertain_ttl_store.reconcile_late_confirm(
+            owner_id="owner-alice",
+            profile_id="prof-a",
+            method="external.charge",
+            operation_key="op-ext-ttl",
+            caller_authorized=True,
+        )
+        self.assertEqual(ut_post_evict_retry["status"], "unknown_outcome")
+        self.assertEqual(ut_post_evict_retry["consent_state"], "unknown")
+        self.assertTrue(ut_post_evict_retry["reserve_held"])
+        self.assertEqual(
+            ut_post_evict_revoked,
+            {"status": "denied_redacted", "rpc_id": 9, "result": None},
+        )
+        self.assertEqual(ut_post_evict_conflict["status"], "conflict")
+        self.assertIsNone(ut_post_evict_conflict["result"])
+        self.assertEqual(ut_post_evict_reconcile["status"], "unknown_outcome")
+        self.assertFalse(ut_post_evict_reconcile["settled"])
+        self.assertTrue(ut_post_evict_reconcile["reserve_held"])
+        self.assertIsNone(ut_post_evict_reconcile["result"])
+        self.assertEqual(
+            (uncertain_ttl_store.executions, uncertain_ttl_store.debits, uncertain_ttl_store.settlements),
+            (1, 1, 1),
+        )
+
+        # Concrete short-TTL regression: t=1000, receipt_ttl_s=10, evict(1011) keeps unsettled,
+        # trusted reconcile settles, submit(1012) before evict reports settled/reserve_held=False
+        # with expired result withheld (None), and post-evict retry fails closed without re-debit.
+        short_ttl_store = ReceiptStore()
+        st1 = short_ttl_store.submit(
+            owner_id="owner-alice",
+            profile_id="prof-a",
+            method="external.charge",
+            operation_key="op-ext-ttl-10",
+            rpc_id=1,
+            payload=crash["normalized_payload"],
+            params_schema_version=crash["params_schema_version"],
+            external_uncertain=True,
+            now_epoch_s=1_000,
+            receipt_ttl_s=10,
+            caller_authorized=True,
+        )
+        self.assertEqual(st1["status"], "unknown_outcome")
+        self.assertTrue(st1["reserve_held"])
+        self.assertEqual(short_ttl_store.evict_expired(now_epoch_s=1_011), 0)
+        st_rc = short_ttl_store.reconcile_late_confirm(
+            owner_id="owner-alice",
+            profile_id="prof-a",
+            method="external.charge",
+            operation_key="op-ext-ttl-10",
+            caller_authorized=True,
+            trusted_confirmation=True,
+            confirmed_result=ut_confirmed,
+        )
+        self.assertEqual(st_rc["status"], "settled")
+        self.assertTrue(st_rc["settled"])
+        self.assertFalse(st_rc["reserve_held"])
+        st_submit_1012 = short_ttl_store.submit(
+            owner_id="owner-alice",
+            profile_id="prof-a",
+            method="external.charge",
+            operation_key="op-ext-ttl-10",
+            rpc_id=2,
+            payload=crash["normalized_payload"],
+            params_schema_version=crash["params_schema_version"],
+            now_epoch_s=1_012,
+            caller_authorized=True,
+        )
+        st_revoked_1012 = short_ttl_store.submit(
+            owner_id="owner-alice",
+            profile_id="prof-a",
+            method="external.charge",
+            operation_key="op-ext-ttl-10",
+            rpc_id=3,
+            payload=crash["normalized_payload"],
+            params_schema_version=crash["params_schema_version"],
+            now_epoch_s=1_012,
+            caller_authorized=False,
+        )
+        self.assertEqual(st_submit_1012["status"], "settled")
+        self.assertTrue(st_submit_1012["settled"])
+        self.assertFalse(st_submit_1012["reserve_held"])
+        self.assertTrue(st_submit_1012["receipt_expired"])
+        self.assertEqual(st_submit_1012["result_state"], "expired")
+        self.assertIsNone(st_submit_1012["result"])
+        self.assertEqual(
+            st_revoked_1012,
+            {"status": "denied_redacted", "rpc_id": 3, "result": None},
+        )
+        self.assertEqual(
+            (short_ttl_store.executions, short_ttl_store.debits, short_ttl_store.settlements),
+            (1, 1, 1),
+        )
+        self.assertEqual(short_ttl_store.evict_expired(now_epoch_s=1_012), 1)
+        st_submit_1013 = short_ttl_store.submit(
+            owner_id="owner-alice",
+            profile_id="prof-a",
+            method="external.charge",
+            operation_key="op-ext-ttl-10",
+            rpc_id=4,
+            payload=crash["normalized_payload"],
+            params_schema_version=crash["params_schema_version"],
+            now_epoch_s=1_013,
+            operation_created_at_s=1_013,
+            is_retry=False,
+            caller_authorized=True,
+        )
+        self.assertEqual(st_submit_1013["status"], "unknown_outcome")
+        self.assertEqual(st_submit_1013["consent_state"], "unknown")
+        self.assertTrue(st_submit_1013["reserve_held"])
+        self.assertEqual(
+            (short_ttl_store.executions, short_ttl_store.debits, short_ttl_store.settlements),
+            (1, 1, 1),
+        )
 
         # Late reliable confirmation after revoke separates trusted settlement from public projection (ADR-0009).
         late_cfg = crash["expected_after_crash_retry"]["late_confirm_after_revoke"]

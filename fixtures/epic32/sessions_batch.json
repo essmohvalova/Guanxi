@@ -133,7 +133,7 @@
     "must_not_read_private_body": true
   },
   "idempotency_and_disconnect_scenario": {
-    "operation_key": "op-batch-rename-01",
+    "operation_key": "example-s1-wire-op-batch-rename-01",
     "preview_id": "prev-batch-01",
     "batch_preview_sha256": "bc039a1b7a2dfffd7562cb422019a52e41aa5bef071fd270eb1152db2b4a54a6",
     "tampered_batch_preview_sha256": "56789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234",
@@ -329,11 +329,24 @@
     "session.batch_preview": {
       "status": "proposed_p1_35",
       "request": {
-        "jsonrpc": "2.0",
-        "id": 60,
-        "method": "session.batch_preview",
-        "params": {"action": "rename", "session_ids": ["s1", "s2", "s3", "s4", "s5"], "target_project_id": "proj-02", "mode": "metadata_only", "operation_key": "op-batch-preview-01", "params_schema_version": 1}
-      },
+   "jsonrpc": "2.0",
+   "id": 60,
+   "method": "session.batch_preview",
+   "params": {
+     "action": "rename",
+     "session_ids": [
+       "s1",
+       "s2",
+       "s3",
+       "s4",
+       "s5"
+     ],
+     "target_project_id": "proj-02",
+     "mode": "metadata_only"
+   },
+   "operation_key": "example-s1-wire-op-batch-preview-01",
+   "params_schema_version": 1
+ },
       "result": {
         "preview_id": "prev-batch-01",
         "author_subject_id": "alice",
@@ -355,11 +368,20 @@
         "next_page_cursor": null
       },
       "move_request": {
-        "jsonrpc": "2.0",
-        "id": 65,
-        "method": "session.batch_preview",
-        "params": {"action": "move", "session_ids": ["s1"], "target_project_id": "proj-02", "mode": "metadata_only", "operation_key": "op-batch-preview-move-01", "params_schema_version": 1}
-      },
+   "jsonrpc": "2.0",
+   "id": 65,
+   "method": "session.batch_preview",
+   "params": {
+     "action": "move",
+     "session_ids": [
+       "s1"
+     ],
+     "target_project_id": "proj-02",
+     "mode": "metadata_only"
+   },
+   "operation_key": "example-s1-wire-op-batch-preview-move-01",
+   "params_schema_version": 1
+ },
       "move_result": {
         "preview_id": "prev-batch-move-01",
         "author_subject_id": "alice",
@@ -380,16 +402,16 @@
     "session.batch_apply": {
       "status": "proposed_p1_35",
       "request": {
-        "jsonrpc": "2.0",
-        "id": 61,
-        "method": "session.batch_apply",
-        "params": {
-          "preview_id": "prev-batch-01",
-          "batch_preview_sha256": "bc039a1b7a2dfffd7562cb422019a52e41aa5bef071fd270eb1152db2b4a54a6",
-          "operation_key": "op-batch-rename-01",
-          "params_schema_version": 1
-        }
-      },
+   "jsonrpc": "2.0",
+   "id": 61,
+   "method": "session.batch_apply",
+   "params": {
+     "preview_id": "prev-batch-01",
+     "batch_preview_sha256": "bc039a1b7a2dfffd7562cb422019a52e41aa5bef071fd270eb1152db2b4a54a6"
+   },
+   "operation_key": "example-s1-wire-op-batch-rename-01",
+   "params_schema_version": 1
+ },
       "result": {
         "batch_id": "batch-01",
         "batch_status": "partial",
@@ -410,13 +432,13 @@
     },
     "session.batch_cancel": {
       "status": "proposed_p1_35",
-      "request": {"jsonrpc": "2.0", "id": 63, "method": "session.batch_cancel", "params": {"batch_id": "batch-01", "operation_key": "op-batch-cancel-01", "params_schema_version": 1}},
+      "request": {"jsonrpc": "2.0", "id": 63, "method": "session.batch_cancel", "params": {"batch_id": "batch-01"}, "operation_key": "example-s1-wire-op-batch-cancel-01", "params_schema_version": 1},
       "result": {"batch_id": "batch-01", "batch_status": "cancelled_partial", "applied": ["s1"], "cancelled_pending": ["s2", "s3", "s4", "s5"], "receipt_state": "committed"},
       "error": {"code": -32003, "message": "batch already finalized"}
     },
     "session.batch_undo": {
       "status": "proposed_p1_35",
-      "request": {"jsonrpc": "2.0", "id": 64, "method": "session.batch_undo", "params": {"batch_id": "batch-undo-01", "operation_key": "op-batch-undo-01", "params_schema_version": 1}},
+      "request": {"jsonrpc": "2.0", "id": 64, "method": "session.batch_undo", "params": {"batch_id": "batch-undo-01"}, "operation_key": "example-s1-wire-op-batch-undo-01", "params_schema_version": 1},
       "result": {"batch_id": "batch-undo-01", "batch_status": "partially_reverted", "reverted": ["u2"], "conflicts": {"u1": "conflict_newer_version"}, "irreversible_not_reverted": [], "receipt_state": "committed"},
       "error": {"code": -32001, "message": "policy denied"}
     }
