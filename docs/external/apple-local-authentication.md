@@ -9,7 +9,7 @@
   - https://developer.apple.com/documentation/security/secitemcopymatching(_:_:)
   - https://developer.apple.com/documentation/localauthentication/lacontext/interactionnotallowed
   - https://developer.apple.com/documentation/security/ksecuseauthenticationcontext
-- **Где используется:** `native/macos-secui/` (запланировано `#37`), IPC-аутентификация `crates/guanxid/` и read-only модуль `crates/guanxid/src/storage/trust/macos.rs` (+ `crates/guanxid/src/storage/trust/macos_keychain_shim.m`, `crates/guanxid/build.rs`).
+- **Где используется:** `native/macos-secui/` (запланировано `#37`), IPC-аутентификация `crates/guanxid/`, read-only модуль `crates/guanxid/src/storage/trust/macos.rs` (+ `crates/guanxid/src/storage/trust/macos_keychain_shim.m`, `crates/guanxid/build.rs`) и отдельный ручной test helper `bench/keychain_smoke.m` (не подключается к сборке/CI).
 
 ## Ключевые факты и грабли
 
@@ -28,19 +28,58 @@
   - **стадия 1 (только persistent refs):** `kSecClass = kSecClassGenericPassword`, фиксированный `kSecAttrService = "guanxi.domain_trust_bindings.hmac.v1"`, точный `kSecAttrAccount = <profile_id>` (пустые значения и `\0` отклоняются до FFI), `kSecUseDataProtectionKeychain = kCFBooleanTrue`, `kSecUseAuthenticationContext = ctx`, `kSecAttrSynchronizable = kCFBooleanFalse` (исключаются элементы iCloud Keychain), `kSecReturnPersistentRef = kCFBooleanTrue`, `kSecMatchLimit = kSecMatchLimitAll` (без `kSecReturnData` и `kSecReturnAttributes`). Требуется `NSArray` ровно с 1 непустым `NSData` persistent ref (0 → `NotFound`, >1 → `Ambiguous`, иной тип или пустая ссылка → отказ);
   - **стадия 2 (точный объект по persistent ref):** `kSecValuePersistentRef = <persistent_ref>` (без повторного поиска по `service`/`account`), `kSecUseDataProtectionKeychain = kCFBooleanTrue`, `kSecUseAuthenticationContext = ctx`, `kSecAttrSynchronizable = kCFBooleanFalse`, `kSecReturnAttributes = kCFBooleanTrue`, `kSecReturnData = kCFBooleanTrue`, `kSecMatchLimit = kSecMatchLimitOne`. Возвращённый `NSDictionary` обязан содержать `kSecAttrService` и `kSecAttrAccount`, побайтно совпадающие в UTF-8 с запрошенными (защита от подмены), `kSecClass = kSecClassGenericPassword` (если присутствует), `kSecAttrSynchronizable = @NO` (если присутствует) и `kSecValueData` как `NSData`.
 - **Обработка результата и очистка:** принимается только `kSecValueData` длиной ровно 32 байта (не все нули — проверяется в Rust). Любой `OSStatus`, `-34018`, `errSecInteractionNotAllowed`, отсутствие между стадиями, дубликат, расхождение атрибутов или неверная длина трактуются как отказ без fallback. В shim используется `ARC`, `@autoreleasepool`, `CFBridgingRelease` (без `objc_msgSend`, ручного `CFRelease` и `goto`); `out_key` очищается через `memset_s` на входе и при любом отказе, локальный буфер в Rust очищается через `zeroize`. Ключ не попадает в логи, `Debug` и ошибки.
-- **Автотесты:** модульные тесты в `crates/guanxid/src/storage/trust/macos.rs` используют внутреннюю подменную функцию `LookupFn`, спецификацию двухстадийного запроса с подставной `SecItemCopyMatching` (полная матрица отказов, подмена атрибутов, проверка `invalidate` и зануления) и статическую проверку контракта `macos_keychain_shim.m`; к реальному Keychain, UI или секретам тесты не обращаются. Резолвер вызывается вне `StorageTx` и не блокирует writer.
+- **Автотесты:** модульные тесты в `crates/guanxid/src/storage/trust/macos.rs` используют внутреннюю подменную функцию `LookupFn`, спецификацию двухстадийного запроса с подставной `SecItemCopyMatching` (полная матрица отказов, подмена атрибутов, проверка `invalidate` и зануления), прямой вызов **настоящей** C-функции `guanxid_macos_copy_trust_hmac_key` на невалидных входах до доступа к Keychain (`null`, пустые строки, некорректный UTF-8, встроенный `\0`, длина `> 1024`, проверка зануления `out_key`) и статическую проверку контракта `macos_keychain_shim.m`; к реальному Keychain, UI или секретам автотесты не обращаются. Резолвер вызывается вне `StorageTx` и не блокирует writer.
 
-## Инструкция для изолированного подписанного тестового приложения (без реальных секретов)
+## Ручной самодостаточный test helper (`bench/keychain_smoke.m`) и подписанный тестовый `.app` bundle
 
-Неподписанный бинарь или бинарь без `keychain-access-groups` получает отказ `-34018` (`errSecMissingEntitlement`). Для ручной проверки на macOS user session используйте отдельное тестовое приложение (не рабочие ключи и не репозиторий):
+Неподписанный бинарь или бинарь без `keychain-access-groups` получает отказ `-34018` (`errSecMissingEntitlement`). Для ручной проверки реального `crates/guanxid/src/storage/trust/macos_keychain_shim.m` на Data Protection Keychain в пользовательском сеансе macOS добавлен отдельный опциональный helper `bench/keychain_smoke.m` (не собирается Cargo/CI, **не запускается агентом**).
 
-1. Создайте отдельный тестовый entitlement plist с собственной тестовой группой доступа в `keychain-access-groups` (например, `<TEAM_ID>.dev.guanxi.trust-hmac-smoke`) и подпишите изолированный тестовый бинарь, линкующий `guanxid`.
-2. Выберите синтетический идентификатор профиля (например, `prof-smoke-test-001`) и сгенерируйте одноразовый фиктивный 32-байтовый ненулевой ключ в памяти тестового приложения (не сохранять в репозиторий, не использовать реальные секреты, не печатать значение ключа в stdout/stderr/логи).
-3. Проверьте сценарии в изолированном тестовом приложении (сравнивайте только статус ошибки или SHA-256 контрольный факт без вывода байтов ключа):
-   - **Пропуск:** до добавления записи вызов `MacosKeychainTrustHmacKeyResolver::new().resolve_hmac_key(&pid)` возвращает `KeyUnavailable` (`not found`).
-   - **Ровно 1 запись:** добавьте во внешнем тестовом helper один non-synchronizable (`kSecAttrSynchronizable = false`) generic password с `kSecUseDataProtectionKeychain = true`, `service = "guanxi.domain_trust_bindings.hmac.v1"`, `account = "prof-smoke-test-001"` и фиктивными 32 байтами → вызов возвращает `Ok` и `Debug` выводит `[REDACTED]`.
-   - **Неверная длина:** замените тестовую запись на фиктивные 31 и 33 байта → отказ `KeyUnavailable` (`not 32 bytes`).
-   - **Дубль:** добавьте вторую matching-запись (например, во вторую доступную тестовую access group с теми же `service`/`account`) → стадия 1 отклоняет запрос как `KeyUnavailable` (`multiple matching`) до чтения секрета на стадии 2.
-   - **Отказ без UI:** на записи, требующей аутентификации или заблокированном контексте, вызов завершается отказом `KeyUnavailable` (`requires interaction`) без показа системного диалога.
-   - **Отсутствие entitlement:** запуск неподписанной копии тестового бинаря → отказ `KeyUnavailable` (`-34018`).
-4. **Очистка:** сразу после прогона удалите все созданные тестовые записи (`service = "guanxi.domain_trust_bindings.hmac.v1"`, `account = "prof-smoke-test-001"`) из Data Protection Keychain средствами тестового helper; `guanxid` операций записи/удаления не содержит.
+### Что именно проверяет `bench/keychain_smoke.m`
+
+Helper не принимает CLI-аргументы, переменные окружения или пути, не использует рабочий namespace (`guanxi.domain_trust_bindings.hmac.v1`) и не имеет fallback в legacy file-based keychain. При каждом запуске он генерирует в памяти случайные `service`/`account_a`/`account_b` (префикс `dev.guanxi.dpkc.smoke.*` + 128 бит из `SecRandomCopyBytes`) и 32 случайных ненулевых байта (`SecRandomCopyBytes`), всегда ставит `kSecAttrSynchronizable = false` и свежий `LAContext` с `interactionNotAllowed = YES` (с обратной проверкой и `invalidate`), и выполняет шаги:
+
+1. `absent` — вызов реального `guanxid_macos_copy_trust_hmac_key` возвращает `NOT_FOUND` (`2`), буфер занулён.
+2. `add` — `SecItemAdd` одного non-synchronizable элемента в Data Protection Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, `kSecUseDataProtectionKeychain = true`, `kSecReturnPersistentRef = true`); буфер `NSMutableData` зануляется сразу после вызова.
+3. `read` — чтение обратно через реальный `guanxid_macos_copy_trust_hmac_key` возвращает `OK` (`0`).
+4. `match` — побайтовое сравнение (constant-time) с исходными 32 байтами в памяти совпадает, буфер чтения немедленно зануляется.
+5. `other_account` — вызов реального shim с другим случайным `account_b` возвращает `NOT_FOUND` (`2`), буфер занулён.
+6. `cleanup` — выполняется на всех ветках после успешного `SecItemAdd` с валидным `persistent_ref`: `SecItemDelete` вызывается **исключительно** по возвращённому `kSecValuePersistentRef` (`kSecClass`, `kSecAttrService`, `kSecAttrAccount` и `kSecMatchLimit` намеренно опущены — массовое удаление исключено).
+7. `post_delete_absent` — повторный вызов реального shim возвращает `NOT_FOUND` (`2`), буфер занулён.
+
+**Контракт вывода и кодов возврата:** в `stdout` выводятся только фиксированные статусы и числовые коды (без секретов, атрибутов, имён `service`/`account`, `NSLog` и путей):
+
+- `0` — `result=PASS` (все 7 шагов и cleanup успешны);
+- `1` — `result=FAIL` (неожиданный статус, несовпадение, незанулённый буфер или ошибка cleanup);
+- `2` — `result=FAIL` (отсутствует entitlement `-34018` / `GUANXID_KEYCHAIN_MISSING_ENTITLEMENT`, никогда не трактуется как успех);
+- `3` — `result=FAIL` (`macOS < 10.15`);
+- `4` — `result=FAIL` (сбой `SecRandomCopyBytes`, UTF-8 или создания non-interactive `LAContext`).
+
+### Воспроизведение вручную (только пользователь, в подписанном тестовом `.app` bundle)
+
+1. Создайте временный каталог вне репозитория и минимальный `.app` bundle (`GuanxiKeychainSmoke.app/Contents/MacOS/` и `Contents/Info.plist` с уникальным тестовым `CFBundleIdentifier`).
+2. Скомпилируйте helper вместе с **реальным** `macos_keychain_shim.m` (требуется macOS `10.15+` SDK):
+   ```sh
+   clang -fobjc-arc -Wall -Wextra -Werror \
+     -mmacosx-version-min=10.15 \
+     -framework Security -framework LocalAuthentication \
+     -framework Foundation -framework CoreFoundation \
+     crates/guanxid/src/storage/trust/macos_keychain_shim.m \
+     bench/keychain_smoke.m \
+     -o /path/to/GuanxiKeychainSmoke.app/Contents/MacOS/guanxi-keychain-smoke
+   ```
+3. Создайте отдельный тестовый entitlements plist с собственной тестовой группой `keychain-access-groups` (например, `<TEAM_ID>.dev.guanxi.trust-hmac-smoke`), при необходимости вложите соответствующий provisioning profile (`Contents/embedded.provisionprofile`, см. TN3137) и подпишите `.app` bundle вашей подписью разработчика:
+   ```sh
+   codesign --force --sign "<SIGNING_IDENTITY>" \
+     --entitlements /path/to/smoke.entitlements \
+     /path/to/GuanxiKeychainSmoke.app
+   ```
+4. Запустите бинарь из подписанного `.app` bundle в пользовательском сеансе macOS — ожидается `result=PASS` и код возврата `0`.
+5. Для проверки отказа при отсутствии прав запустите копию **без** `keychain-access-groups` / подписи — ожидается `reason=missing_entitlement`, `result=FAIL` и код возврата `2`.
+
+### Ограничения (TN3137 и область проверки)
+
+- **Среда и подпись:** согласно Apple TN3137, Data Protection Keychain работает только в пользовательском сеансе macOS `10.15+` с валидной подписью и `keychain-access-groups` (для не-development подписи может требоваться provisioning profile). Ad-hoc/неподписанный бинарь получает `-34018` (`errSecMissingEntitlement`).
+- **Охват helper:** `bench/keychain_smoke.m` проверяет полный happy-path цикл и отсутствие доступа чужого `account` к случайному тестовому элементу, но **не** создаёт дубли (`AMBIGUOUS`), записи длины `31`/`33` байт или элементы с интерактивной аутентификацией (`errSecInteractionNotAllowed`) — эти сценарии при ручной проверке на реальном Keychain настраиваются отдельно в изолированном тестовом приложении (удаляйте созданные тестовые записи только по их `persistent_ref`).
+- **Защита от массового удаления:** если `SecItemAdd` вернёт `errSecSuccess`, но не вернёт непустой `NSData` `persistent_ref`, helper завершится явной ошибкой без попытки удаления по `service`/`account`.
+- **Очистка памяти:** буферы helper и `NSMutableData` зануляются через `memset_s`, однако внутренние буферы Objective-C runtime, `Security.framework` и XPC находятся вне контроля приложения.
+- **Статус запуска:** 26.12.2026 на macOS arm64 helper собран командой выше с `-Werror`. В `cargo test -p guanxid --locked --lib` прошёл тест `real_ffi_shim_rejects_invalid_inputs_before_keychain_and_zeroizes_buffer`. Он проверяет границу FFI до обращения к Keychain. Для положительного чтения требуется отдельный запуск подписанного приложения. Результат такого запуска пока отсутствует.

@@ -1462,7 +1462,9 @@ pub(crate) fn decode_storage_error(err: StorageError) -> FinalDenyCode {
                 | "domain trust binding freshness unverified"
                 | "domain trust binding freshness mismatch"
                 | "domain trust freshness consent must be new"
-                | "domain trust freshness consent predates binding" => {
+                | "domain trust freshness consent predates binding"
+                | "domain trust recovery id already consumed"
+                | "domain trust approval id already consumed" => {
                     FinalDenyCode::HmacOrBindingInvalid
                 }
                 "budget invariant: operation key reused with different material parameters" => {
