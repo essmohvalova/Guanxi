@@ -24,8 +24,8 @@ use crate::authorization::{PolicyClock, PolicyStore};
 use crate::rpc::{default_ok_result_byte_budget, fits_result_budget_with};
 use crate::storage::atomic::{
     begin_command, commit_command_usage, plan_command_usage, plan_outbox_event,
-    write_command_receipt, write_outbox_event, CommandRequest, CommandStart, TrustedContext,
-    ATOMIC_SCHEMA_VERSION,
+    verify_command_access, write_command_receipt, write_outbox_event, CommandRequest, CommandStart,
+    TrustedContext, ATOMIC_SCHEMA_VERSION,
 };
 use crate::storage::{
     AdmissionGate, CancelReason, OperationKey, ProfileId, ProfileStorage, ProfileTxHandler,
@@ -247,6 +247,30 @@ struct CanonicalRollbackPayload<'a> {
     target_generation_id: &'a str,
 }
 
+fn checked_channel_bytes(channel: &TrustedChannel) -> Option<usize> {
+    channel
+        .profile_id()
+        .as_str()
+        .len()
+        .checked_add(channel.actor_user_id().len())
+}
+
+fn checked_rollback_payload_bytes(
+    canonical_payload_cap: usize,
+    operation_key: &OperationKey,
+    ctx: &TrustedContext,
+    request: &SwitchRequest,
+    authority: &TrustedRecoveryAuthority,
+) -> Option<usize> {
+    canonical_payload_cap
+        .checked_add(operation_key.as_str().len())?
+        .checked_add(ctx.owner_id().len())?
+        .checked_add(ctx.profile_id().as_str().len())?
+        .checked_add(request.expected_generation_id.capacity())?
+        .checked_add(request.target_generation_id.capacity())?
+        .checked_add(authority.retained_bytes()?)
+}
+
 /// Validated generation rollback command executed on the reserved `Control` lane.
 pub struct RollbackCommand {
     channel: TrustedChannel,
@@ -295,14 +319,16 @@ impl RollbackCommand {
                 "canonical payload exceeds MAX_FRAME_BYTES",
             ));
         }
-        let payload_bytes = canonical_payload
-            .len()
-            .checked_add(operation_key.as_str().len())
-            .and_then(|v| v.checked_add(ctx.owner_id().len()))
-            .and_then(|v| v.checked_add(ctx.profile_id().as_str().len()))
-            .ok_or(RestoreCommandError::InvalidParams(
-                "command payload size overflow",
-            ))?;
+        let payload_bytes = checked_rollback_payload_bytes(
+            canonical_payload.capacity(),
+            &operation_key,
+            &ctx,
+            &request,
+            &authority,
+        )
+        .ok_or(RestoreCommandError::InvalidParams(
+            "command payload size overflow",
+        ))?;
         Ok(Self {
             channel,
             ctx,
@@ -403,43 +429,40 @@ enum RestoreCommand {
     },
 }
 
-impl WriterCommand for RestoreCommand {
-    fn payload_bytes(&self) -> usize {
+impl RestoreCommand {
+    fn checked_payload_bytes(&self) -> Option<usize> {
         match self {
-            Self::Rollback { cmd, .. } => cmd.payload_bytes,
-            Self::State { channel } => {
-                channel.profile_id().as_str().len() + channel.actor_user_id().len()
-            }
+            Self::Rollback { cmd, .. } => Some(cmd.payload_bytes),
+            Self::State { channel } => checked_channel_bytes(channel),
             Self::CheckEpoch {
                 channel,
                 expected_generation_id,
                 ..
-            } => {
-                channel.profile_id().as_str().len()
-                    + channel.actor_user_id().len()
-                    + expected_generation_id.len()
-            }
+            } => checked_channel_bytes(channel)?.checked_add(expected_generation_id.capacity()),
             Self::BootBegin {
                 channel,
                 operation_key,
-                ..
-            } => {
-                channel.profile_id().as_str().len()
-                    + channel.actor_user_id().len()
-                    + operation_key.as_str().len()
-            }
+                authority,
+            } => checked_channel_bytes(channel)?
+                .checked_add(operation_key.as_str().len())?
+                .checked_add(authority.retained_bytes()?),
             Self::ConfirmBoot {
                 channel,
                 operation_key,
                 generation_id,
+                authority,
                 ..
-            } => {
-                channel.profile_id().as_str().len()
-                    + channel.actor_user_id().len()
-                    + operation_key.as_str().len()
-                    + generation_id.len()
-            }
+            } => checked_channel_bytes(channel)?
+                .checked_add(operation_key.as_str().len())?
+                .checked_add(generation_id.capacity())?
+                .checked_add(authority.retained_bytes()?),
         }
+    }
+}
+
+impl WriterCommand for RestoreCommand {
+    fn payload_bytes(&self) -> usize {
+        self.checked_payload_bytes().unwrap_or(usize::MAX)
     }
 }
 
@@ -633,6 +656,11 @@ impl RestoreHandler {
             return Err(fail("forbidden_owner"));
         }
 
+        // Verify current Cedar policy and profile/owner binding before any receipt lookup so
+        // revoked or unauthorized callers cannot probe key existence or payload conflicts.
+        self.policy_gate.verify_policy()?;
+        let state = schema::load_state(tx, &cmd.channel)?;
+
         let request = CommandRequest {
             ctx: &cmd.ctx,
             method: RESTORE_METHOD_SWITCH,
@@ -641,11 +669,9 @@ impl RestoreHandler {
             canonical_payload: &cmd.canonical_payload,
         };
         let start = begin_command(tx, &request)?;
-        let state = schema::load_state(tx, &cmd.channel)?;
         if cmd.authority.index_metadata_version() < state.index_metadata_version {
             return Err(fail("metadata_rollback"));
         }
-        self.policy_gate.verify_policy()?;
 
         match start {
             CommandStart::Replay(stored) => {
@@ -670,6 +696,13 @@ impl RestoreHandler {
                     serde_json::to_writer(w, &receipt)
                 }) {
                     return Err(fail("capacity_limit"));
+                }
+                // Re-verify access immediately before returning a replayed receipt.
+                verify_command_access(tx, &cmd.ctx, RESTORE_METHOD_SWITCH)?;
+                self.policy_gate.verify_policy()?;
+                let authority_version = cmd.authority.index_metadata_version();
+                if authority_version > state.index_metadata_version {
+                    schema::update_index_version(tx, &state.profile_id, authority_version)?;
                 }
                 Ok(RestoreOutput::Rollback {
                     receipt: Box::new(receipt),
@@ -767,6 +800,10 @@ impl RestoreHandler {
                 write_command_receipt(tx, &request, &result_json, Some(&event_plan.event_id))?;
                 write_outbox_event(tx, &cmd.ctx, &event_plan)?;
                 commit_command_usage(tx, &meta, &usage, Some(&event_plan))?;
+                // Re-verify access immediately before returning/committing to guard against
+                // concurrent in-memory PolicyStore revocation during transaction execution.
+                verify_command_access(tx, &cmd.ctx, RESTORE_METHOD_SWITCH)?;
+                self.policy_gate.verify_policy()?;
 
                 Ok(RestoreOutput::Rollback {
                     receipt: Box::new(receipt),
@@ -1347,6 +1384,98 @@ mod tests {
                 "restore:policy_denied".to_owned()
             )),
             RestoreCommandError::PolicyDenied
+        );
+    }
+
+    #[test]
+    fn command_payload_bytes_include_authority_and_reject_overflow() {
+        use super::super::types::TrustedBuildPin;
+
+        let profile_id = ProfileId::new("prof-size-check").expect("profile id");
+        let channel = TrustedChannel::new(profile_id.clone(), "owner-1").expect("channel");
+        let ctx = TrustedContext::new("owner-1", profile_id.clone(), 1).expect("ctx");
+        let op_key = OperationKey::new("opk-size-check-0000000001").expect("op key");
+        let pin = TrustedBuildPin::new(
+            profile_id.as_str(),
+            "gen-a",
+            format!("{:064x}", 1),
+            format!("{:064x}", 2),
+            1,
+        )
+        .expect("pin");
+        let mut revoked = Vec::with_capacity(8);
+        let mut digest = String::with_capacity(128);
+        digest.push_str(&format!("{:064x}", 3));
+        revoked.push(digest);
+        let authority =
+            TrustedRecoveryAuthority::new(14, vec![pin], revoked, vec![], vec![], vec![])
+                .expect("authority");
+        let auth_bytes = authority.retained_bytes().expect("authority bytes");
+
+        let mut expected_gen = String::with_capacity(32);
+        expected_gen.push_str("gen-a");
+        let mut target_gen = String::with_capacity(48);
+        target_gen.push_str("gen-b");
+        let request = SwitchRequest {
+            expected_generation_id: expected_gen,
+            expected_epoch: 2,
+            target_generation_id: target_gen,
+        };
+        let rollback_cmd = RollbackCommand::new(
+            channel.clone(),
+            ctx.clone(),
+            op_key.clone(),
+            request.clone(),
+            authority.clone(),
+        )
+        .expect("rollback cmd");
+        let expected_rollback = rollback_cmd.canonical_payload.capacity()
+            + op_key.as_str().len()
+            + ctx.owner_id().len()
+            + ctx.profile_id().as_str().len()
+            + rollback_cmd.request.expected_generation_id.capacity()
+            + rollback_cmd.request.target_generation_id.capacity()
+            + rollback_cmd.authority.retained_bytes().unwrap();
+        assert_eq!(rollback_cmd.payload_bytes, expected_rollback);
+        assert_eq!(
+            checked_rollback_payload_bytes(usize::MAX, &op_key, &ctx, &request, &authority),
+            None
+        );
+
+        let boot_authority = authority.clone();
+        let boot_bytes = boot_authority.retained_bytes().unwrap();
+        let boot_begin_cmd = RestoreCommand::BootBegin {
+            channel: channel.clone(),
+            operation_key: op_key.clone(),
+            authority: boot_authority,
+        };
+        let base_boot_bytes = channel.profile_id().as_str().len()
+            + channel.actor_user_id().len()
+            + op_key.as_str().len();
+        assert_eq!(
+            boot_begin_cmd.checked_payload_bytes(),
+            Some(base_boot_bytes + boot_bytes)
+        );
+        assert_eq!(boot_begin_cmd.payload_bytes(), base_boot_bytes + boot_bytes);
+
+        let mut confirm_gen = String::with_capacity(64);
+        confirm_gen.push_str("gen-a");
+        let confirm_gen_cap = confirm_gen.capacity();
+        let confirm_cmd = RestoreCommand::ConfirmBoot {
+            channel,
+            operation_key: op_key,
+            generation_id: confirm_gen,
+            attempt_epoch: 2,
+            attempt_sequence: 1,
+            authority,
+        };
+        assert_eq!(
+            confirm_cmd.checked_payload_bytes(),
+            Some(base_boot_bytes + confirm_gen_cap + auth_bytes)
+        );
+        assert_eq!(
+            confirm_cmd.payload_bytes(),
+            base_boot_bytes + confirm_gen_cap + auth_bytes
         );
     }
 }

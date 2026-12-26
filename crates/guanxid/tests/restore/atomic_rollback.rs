@@ -17,8 +17,8 @@ use guanxid::storage::atomic::{
 use guanxid::storage::restore::{
     migrate_journal_tx, BootPhase, ConfirmBootRequest, EpochCheckRequest, RestoreCommandError,
     RestoreControlDispatcher, RestoreMode, RestorePolicyGate, RestoreProfile, RollbackCommand,
-    RollbackOutcome, TrustedChannel, TrustedRecoveryAuthority, RESTORE_METHOD_SWITCH,
-    RESTORE_OUTBOX_TOPIC,
+    RollbackOutcome, TrustedBuildPin, TrustedChannel, TrustedRecoveryAuthority,
+    RESTORE_METHOD_SWITCH, RESTORE_OUTBOX_TOPIC,
 };
 use guanxid::storage::{
     AdmissionGate, CoalescePolicy, GatePhase, OperationKey, OrderingKey, ProfileId, ProfileStorage,
@@ -27,9 +27,9 @@ use guanxid::storage::{
 };
 
 use super::common::{
-    boot_and_confirm, expect_code, run_boot_begin, run_check_epoch, run_init, run_prepare,
-    run_state, run_switch, switch_request, unique_profile, AuthoritySpec, RestoreFixture, A_ID,
-    B_ID, OWNER, SAFE_ID,
+    boot_and_confirm, envelope_sha256, expect_code, run_boot_begin, run_check_epoch, run_init,
+    run_prepare, run_state, run_switch, switch_request, unique_profile, AuthoritySpec,
+    RestoreFixture, A_ID, B_ID, OWNER, SAFE_ID,
 };
 
 const POLICY_SCOPE: &str = "critical";
@@ -173,6 +173,16 @@ pub(super) fn start_restore_profile(
     fixture: &RestoreFixture,
     policy_store: Arc<PolicyStore>,
 ) -> RestoreProfile {
+    start_restore_profile_with_config(store, gate, fixture, policy_store, WriterConfig::default())
+}
+
+fn start_restore_profile_with_config(
+    store: ProfileStorage,
+    gate: AdmissionGate,
+    fixture: &RestoreFixture,
+    policy_store: Arc<PolicyStore>,
+    writer_config: WriterConfig,
+) -> RestoreProfile {
     let policy_gate = RestorePolicyGate::new(
         policy_store,
         POLICY_SCOPE,
@@ -183,7 +193,7 @@ pub(super) fn start_restore_profile(
     RestoreProfile::start(
         store,
         gate,
-        WriterConfig::default(),
+        writer_config,
         fixture.root.clone(),
         policy_gate,
     )
@@ -1947,4 +1957,813 @@ fn boot_commands_failed_during_commit_latch_handler_and_close_gate_until_restart
     run_check_epoch(&mut reopened_begin, &begin_fixture.channel, A_ID, 2)
         .expect("check_epoch allowed after boot_begin restart reconciliation");
     reopened_begin.close().expect("close reopened begin");
+}
+
+struct SteppingPolicyClock {
+    base_now_ms: u64,
+    expired_now_ms: u64,
+    expire_on_call: u64,
+    calls: std::sync::atomic::AtomicU64,
+}
+
+impl SteppingPolicyClock {
+    fn new(base_now_ms: u64, expire_on_call: u64) -> Self {
+        Self {
+            base_now_ms,
+            expired_now_ms: base_now_ms
+                .saturating_add(POLICY_TTL_MS)
+                .saturating_add(1_000),
+            expire_on_call,
+            calls: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn call_count(&self) -> u64 {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl PolicyClock for SteppingPolicyClock {
+    fn now_ms(&self) -> u64 {
+        let idx = self
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .saturating_add(1);
+        if idx >= self.expire_on_call {
+            self.expired_now_ms
+        } else {
+            self.base_now_ms
+        }
+    }
+}
+
+#[test]
+fn revoked_policy_and_foreign_owner_hide_key_existence_and_conflict_oracle() {
+    let fixture = RestoreFixture::new("policy-oracle");
+    let (policy_store, _secret, _now_ms) = setup_policy_store(&fixture);
+    let mut store = init_atomic_and_restore(&fixture, true);
+    run_switch(
+        &mut store,
+        &fixture.channel,
+        &fixture.root,
+        &switch_request(SAFE_ID, 1, A_ID),
+        &fixture.authority,
+    )
+    .expect("SAFE -> A");
+    boot_and_confirm(
+        &mut store,
+        &fixture.channel,
+        &fixture.root,
+        &fixture.authority,
+    );
+    // Seed authority row for a foreign owner so only restore_meta owner check separates access.
+    store
+        .with_transaction(|tx| {
+            set_authority_tx(
+                tx,
+                "owner-synthetic-foreign",
+                &fixture.profile,
+                RESTORE_METHOD_SWITCH,
+                1,
+                false,
+            )
+        })
+        .expect("seed foreign authority");
+    store.close().expect("close seeded store");
+
+    let profile = start_restore_profile(
+        fixture.open_existing(),
+        AdmissionGate::new(),
+        &fixture,
+        Arc::clone(&policy_store),
+    );
+    let dispatcher = profile.control_dispatcher();
+    let existing_key = "opk-oracle-existing-key-00001";
+    let missing_key = "opk-oracle-missing-key-000002";
+
+    match dispatch_switch(
+        &dispatcher,
+        &fixture,
+        existing_key,
+        A_ID,
+        2,
+        B_ID,
+        &fixture.authority,
+    ) {
+        RollbackOutcome::Committed { replayed, .. } => assert!(!replayed),
+        other => panic!("expected committed switch A -> B, got {other:?}"),
+    }
+
+    // Foreign owner cannot probe payload conflict or schema version of an existing key.
+    let foreign_channel =
+        TrustedChannel::new(fixture.profile.clone(), "owner-synthetic-foreign").expect("channel");
+    for (key, target, schema_ver) in [
+        (existing_key, A_ID, 1u32),
+        (existing_key, B_ID, 2u32),
+        (missing_key, B_ID, 2u32),
+    ] {
+        let k = op_key(key);
+        let cmd = RollbackCommand::new(
+            foreign_channel.clone(),
+            ctx_for("owner-synthetic-foreign", &fixture.profile, 1),
+            k.clone(),
+            switch_request(A_ID, 2, target),
+            fixture.authority.clone(),
+        )
+        .expect("foreign cmd")
+        .with_params_schema_version(schema_ver)
+        .expect("schema version");
+        match dispatcher.dispatch_rollback(control_spec(&fixture.profile, &k), cmd) {
+            RollbackOutcome::Refused { error, .. } => {
+                assert_eq!(error, RestoreCommandError::ForbiddenOwner);
+            }
+            other => panic!("expected ForbiddenOwner for foreign probe, got {other:?}"),
+        }
+    }
+
+    // Revoke Cedar scope: existing key with modified payload / v2 and missing key with v1 / v2
+    // must all return the exact same PolicyDenied error (no existence/conflict oracle).
+    policy_store
+        .revoke(RevocationTarget::Scope(POLICY_SCOPE.to_owned()))
+        .expect("revoke cedar scope");
+    for (key, target, schema_ver) in [
+        (existing_key, B_ID, 1u32),
+        (existing_key, A_ID, 1u32),
+        (existing_key, B_ID, 2u32),
+        (missing_key, B_ID, 1u32),
+        (missing_key, B_ID, 2u32),
+    ] {
+        let k = op_key(key);
+        let cmd = RollbackCommand::new(
+            fixture.channel.clone(),
+            ctx_for(&fixture.owner, &fixture.profile, 1),
+            k.clone(),
+            switch_request(A_ID, 2, target),
+            fixture.authority.clone(),
+        )
+        .expect("revoked probe cmd")
+        .with_params_schema_version(schema_ver)
+        .expect("schema version");
+        match dispatcher.dispatch_rollback(control_spec(&fixture.profile, &k), cmd) {
+            RollbackOutcome::Refused { error, .. } => {
+                assert_eq!(
+                    error,
+                    RestoreCommandError::PolicyDenied,
+                    "revoked policy must not leak key/payload/version state for {key} v{schema_ver}"
+                );
+            }
+            other => panic!("expected PolicyDenied for {key} v{schema_ver}, got {other:?}"),
+        }
+    }
+    profile.shutdown_drain().expect("shutdown profile");
+
+    // Revoked atomic_authority must likewise hide conflict and schema version behind PolicyDenied.
+    let mut reopened = fixture.open_existing();
+    assert_eq!(
+        table_count(&mut reopened, "SELECT COUNT(*) FROM restore_journal;"),
+        1
+    );
+    assert_eq!(
+        table_count(&mut reopened, "SELECT COUNT(*) FROM atomic_receipts;"),
+        1
+    );
+    reopened
+        .with_transaction(|tx| {
+            set_authority_tx(
+                tx,
+                &fixture.owner,
+                &fixture.profile,
+                RESTORE_METHOD_SWITCH,
+                2,
+                true,
+            )
+        })
+        .expect("revoke atomic_authority");
+    reopened.close().expect("close reopened");
+
+    let (fresh_policy, _, _) = setup_policy_store_at(&fixture, "cedar-revocations-auth.json");
+    let profile2 = start_restore_profile(
+        fixture.open_existing(),
+        AdmissionGate::new(),
+        &fixture,
+        fresh_policy,
+    );
+    for (key, target, schema_ver) in [
+        (existing_key, A_ID, 1u32),
+        (existing_key, B_ID, 2u32),
+        (missing_key, B_ID, 2u32),
+    ] {
+        let k = op_key(key);
+        let cmd = RollbackCommand::new(
+            fixture.channel.clone(),
+            ctx_for(&fixture.owner, &fixture.profile, 2),
+            k.clone(),
+            switch_request(A_ID, 2, target),
+            fixture.authority.clone(),
+        )
+        .expect("revoked authority probe cmd")
+        .with_params_schema_version(schema_ver)
+        .expect("schema version");
+        match profile2
+            .control_dispatcher()
+            .dispatch_rollback(control_spec(&fixture.profile, &k), cmd)
+        {
+            RollbackOutcome::Refused { error, .. } => {
+                assert_eq!(error, RestoreCommandError::PolicyDenied);
+            }
+            other => panic!("expected PolicyDenied on revoked authority, got {other:?}"),
+        }
+    }
+    profile2.shutdown_drain().expect("shutdown profile2");
+}
+
+#[test]
+fn pre_return_policy_recheck_blocks_fresh_commit_and_replay_delivery() {
+    // Case 1: Fresh path expires policy right before returning -> full SQL rollback.
+    let fresh_fixture = RestoreFixture::new("pre-return-fresh");
+    let (fresh_policy, _, fresh_now) = setup_policy_store(&fresh_fixture);
+    let mut fresh_store = init_atomic_and_restore(&fresh_fixture, true);
+    run_switch(
+        &mut fresh_store,
+        &fresh_fixture.channel,
+        &fresh_fixture.root,
+        &switch_request(SAFE_ID, 1, A_ID),
+        &fresh_fixture.authority,
+    )
+    .expect("SAFE -> A");
+    boot_and_confirm(
+        &mut fresh_store,
+        &fresh_fixture.channel,
+        &fresh_fixture.root,
+        &fresh_fixture.authority,
+    );
+    fresh_store.close().expect("close fresh store");
+
+    let fresh_clock = Arc::new(SteppingPolicyClock::new(fresh_now, 3));
+    let fresh_gate = RestorePolicyGate::new(
+        fresh_policy,
+        POLICY_SCOPE,
+        RESTORE_METHOD_SWITCH,
+        fresh_clock.clone(),
+    )
+    .expect("fresh policy gate");
+    let fresh_profile = RestoreProfile::start(
+        fresh_fixture.open_existing(),
+        AdmissionGate::new(),
+        WriterConfig::default(),
+        fresh_fixture.root.clone(),
+        fresh_gate,
+    )
+    .expect("start fresh profile");
+    match dispatch_switch(
+        &fresh_profile.control_dispatcher(),
+        &fresh_fixture,
+        "opk-prereturn-fresh-00000001",
+        A_ID,
+        2,
+        B_ID,
+        &fresh_fixture.authority,
+    ) {
+        RollbackOutcome::Refused { error, .. } => {
+            assert_eq!(error, RestoreCommandError::PolicyDenied);
+        }
+        other => panic!("expected PolicyDenied on pre-return fresh check, got {other:?}"),
+    }
+    assert_eq!(fresh_clock.call_count(), 3);
+    fresh_profile.shutdown_drain().expect("shutdown fresh");
+
+    let mut fresh_reopened = fresh_fixture.open_existing();
+    let fresh_state = run_state(&mut fresh_reopened, &fresh_fixture.channel).expect("fresh state");
+    assert_eq!(fresh_state.active_generation_id, A_ID);
+    assert_eq!(fresh_state.generation_epoch, 2);
+    assert!(fresh_state.admission_open);
+    assert_eq!(
+        table_count(&mut fresh_reopened, "SELECT COUNT(*) FROM restore_journal;"),
+        0
+    );
+    assert_eq!(
+        table_count(&mut fresh_reopened, "SELECT COUNT(*) FROM atomic_receipts;"),
+        0
+    );
+    assert_eq!(
+        table_count(&mut fresh_reopened, "SELECT COUNT(*) FROM atomic_outbox;"),
+        0
+    );
+    fresh_reopened.close().expect("close fresh reopened");
+
+    // Case 2: Replay path expires policy right before returning -> receipt is withheld.
+    let replay_fixture = RestoreFixture::new("pre-return-replay");
+    let (replay_policy, _, replay_now) = setup_policy_store(&replay_fixture);
+    let mut replay_store = init_atomic_and_restore(&replay_fixture, true);
+    run_switch(
+        &mut replay_store,
+        &replay_fixture.channel,
+        &replay_fixture.root,
+        &switch_request(SAFE_ID, 1, A_ID),
+        &replay_fixture.authority,
+    )
+    .expect("SAFE -> A");
+    boot_and_confirm(
+        &mut replay_store,
+        &replay_fixture.channel,
+        &replay_fixture.root,
+        &replay_fixture.authority,
+    );
+    replay_store.close().expect("close replay store");
+
+    let replay_key = "opk-prereturn-replay-0000001";
+    let seed_profile = start_restore_profile(
+        replay_fixture.open_existing(),
+        AdmissionGate::new(),
+        &replay_fixture,
+        Arc::clone(&replay_policy),
+    );
+    match dispatch_switch(
+        &seed_profile.control_dispatcher(),
+        &replay_fixture,
+        replay_key,
+        A_ID,
+        2,
+        B_ID,
+        &replay_fixture.authority,
+    ) {
+        RollbackOutcome::Committed { replayed, .. } => assert!(!replayed),
+        other => panic!("expected seed commit, got {other:?}"),
+    }
+    seed_profile.shutdown_drain().expect("shutdown seed");
+
+    let replay_clock = Arc::new(SteppingPolicyClock::new(replay_now, 2));
+    let replay_gate = RestorePolicyGate::new(
+        replay_policy,
+        POLICY_SCOPE,
+        RESTORE_METHOD_SWITCH,
+        replay_clock.clone(),
+    )
+    .expect("replay policy gate");
+    let replay_profile = RestoreProfile::start(
+        replay_fixture.open_existing(),
+        AdmissionGate::new(),
+        WriterConfig::default(),
+        replay_fixture.root.clone(),
+        replay_gate,
+    )
+    .expect("start replay profile");
+    match dispatch_switch(
+        &replay_profile.control_dispatcher(),
+        &replay_fixture,
+        replay_key,
+        A_ID,
+        2,
+        B_ID,
+        &replay_fixture.authority,
+    ) {
+        RollbackOutcome::Refused { error, .. } => {
+            assert_eq!(error, RestoreCommandError::PolicyDenied);
+        }
+        other => panic!("expected PolicyDenied on pre-return replay check, got {other:?}"),
+    }
+    assert_eq!(replay_clock.call_count(), 2);
+    replay_profile.shutdown_drain().expect("shutdown replay");
+}
+
+#[test]
+fn rollback_replay_persists_max_index_version_across_restart_and_boot_checks() {
+    let fixture = RestoreFixture::new("replay-index-watermark");
+    let (policy_store, _secret, _now_ms) = setup_policy_store(&fixture);
+    let auth_14 = fixture.authority_with(AuthoritySpec {
+        index_version: 14,
+        ..AuthoritySpec::default()
+    });
+    let auth_15 = fixture.authority_with(AuthoritySpec {
+        index_version: 15,
+        ..AuthoritySpec::default()
+    });
+    let auth_16 = fixture.authority_with(AuthoritySpec {
+        index_version: 16,
+        ..AuthoritySpec::default()
+    });
+
+    let mut store = fixture.open_create();
+    run_init(
+        &mut store,
+        &fixture.channel,
+        &fixture.root,
+        &fixture.safe,
+        &auth_14,
+    )
+    .expect("init at index 14");
+    migrate_atomic(&mut store, AtomicLimits::default()).expect("migrate atomic");
+    store
+        .with_transaction(|tx| {
+            migrate_journal_tx(tx, &fixture.channel)?;
+            set_authority_tx(
+                tx,
+                &fixture.owner,
+                &fixture.profile,
+                RESTORE_METHOD_SWITCH,
+                1,
+                false,
+            )?;
+            Ok(())
+        })
+        .expect("init journal and authority");
+    run_prepare(
+        &mut store,
+        &fixture.channel,
+        &fixture.root,
+        &fixture.a,
+        &auth_14,
+    )
+    .expect("prepare A at 14");
+    run_prepare(
+        &mut store,
+        &fixture.channel,
+        &fixture.root,
+        &fixture.b,
+        &auth_14,
+    )
+    .expect("prepare B at 14");
+    run_switch(
+        &mut store,
+        &fixture.channel,
+        &fixture.root,
+        &switch_request(SAFE_ID, 1, A_ID),
+        &auth_14,
+    )
+    .expect("switch SAFE -> A at 14");
+    boot_and_confirm(&mut store, &fixture.channel, &fixture.root, &auth_14);
+    store.close().expect("close seeded store");
+
+    let profile = start_restore_profile(
+        fixture.open_existing(),
+        AdmissionGate::new(),
+        &fixture,
+        Arc::clone(&policy_store),
+    );
+    let dispatcher = profile.control_dispatcher();
+    let key = "opk-watermark-replay-0000001";
+
+    let first = match dispatch_switch(&dispatcher, &fixture, key, A_ID, 2, B_ID, &auth_14) {
+        RollbackOutcome::Committed {
+            receipt, replayed, ..
+        } => {
+            assert!(!replayed);
+            assert_eq!(receipt.active_generation_id, B_ID);
+            assert_eq!(receipt.generation_epoch, 3);
+            assert!(!receipt.admission_open);
+            receipt
+        }
+        other => panic!("expected switch at index 14 to commit, got {other:?}"),
+    };
+
+    // Replay the same key at index 15: no new activation/journal/outbox, receipt unchanged.
+    let replayed = match dispatch_switch(&dispatcher, &fixture, key, A_ID, 2, B_ID, &auth_15) {
+        RollbackOutcome::Committed {
+            receipt, replayed, ..
+        } => {
+            assert!(replayed);
+            receipt
+        }
+        other => panic!("expected replay at index 15 to commit, got {other:?}"),
+    };
+    assert_eq!(replayed, first);
+
+    // A refused replay at index 16 must not advance the persisted watermark.
+    policy_store
+        .revoke(RevocationTarget::Scope(POLICY_SCOPE.to_owned()))
+        .expect("revoke scope");
+    match dispatch_switch(&dispatcher, &fixture, key, A_ID, 2, B_ID, &auth_16) {
+        RollbackOutcome::Refused { error, .. } => {
+            assert_eq!(error, RestoreCommandError::PolicyDenied);
+        }
+        other => panic!("expected PolicyDenied for refused replay at 16, got {other:?}"),
+    }
+    profile.shutdown_drain().expect("shutdown after replay");
+
+    // Reopen and verify watermark 15 persisted with zero extra rows.
+    let mut reopened = fixture.open_existing();
+    reopened.verify_integrity().expect("integrity check");
+    let st = run_state(&mut reopened, &fixture.channel).expect("state after reopen");
+    assert_eq!(st.index_metadata_version, 15);
+    assert_eq!(st.active_generation_id, B_ID);
+    assert_eq!(st.generation_epoch, 3);
+    assert!(!st.admission_open);
+    assert_eq!(
+        table_count(&mut reopened, "SELECT COUNT(*) FROM restore_journal;"),
+        1
+    );
+    assert_eq!(
+        table_count(&mut reopened, "SELECT COUNT(*) FROM atomic_receipts;"),
+        1
+    );
+    assert_eq!(
+        table_count(&mut reopened, "SELECT COUNT(*) FROM atomic_outbox;"),
+        1
+    );
+    reopened.close().expect("close reopened");
+
+    let (fresh_policy, _, _) = setup_policy_store_at(&fixture, "cedar-watermark-restart.json");
+    let profile2 = start_restore_profile(
+        fixture.open_existing(),
+        AdmissionGate::new(),
+        &fixture,
+        fresh_policy,
+    );
+    let dispatcher2 = profile2.control_dispatcher();
+
+    // After restart, both replay and fresh rollback with index 14 are rejected.
+    match dispatch_switch(&dispatcher2, &fixture, key, A_ID, 2, B_ID, &auth_14) {
+        RollbackOutcome::Refused { error, .. } => {
+            assert_eq!(
+                error,
+                RestoreCommandError::Restore("metadata_rollback".to_owned())
+            );
+        }
+        other => panic!("expected metadata_rollback on replay at 14 after restart, got {other:?}"),
+    }
+    match dispatch_switch(
+        &dispatcher2,
+        &fixture,
+        "opk-watermark-fresh-14-00001",
+        B_ID,
+        3,
+        A_ID,
+        &auth_14,
+    ) {
+        RollbackOutcome::Refused { error, .. } => {
+            assert_eq!(
+                error,
+                RestoreCommandError::Restore("metadata_rollback".to_owned())
+            );
+        }
+        other => panic!("expected metadata_rollback on fresh switch at 14, got {other:?}"),
+    }
+
+    // Boot begins at 15, confirm_boot rejects 14, boot_begin at 14 enters Protected keeping 15,
+    // and boot_begin in Protected mode at 16 persists 16 across restart.
+    let decision = profile2
+        .boot_begin(
+            fixture.channel.clone(),
+            trusted_core(),
+            op_key("opk-watermark-boot-15-000001"),
+            auth_15.clone(),
+        )
+        .expect("boot_begin at 15");
+    assert_eq!(
+        profile2.confirm_boot(
+            fixture.channel.clone(),
+            trusted_core(),
+            op_key("opk-watermark-confirm-14-001"),
+            ConfirmBootRequest {
+                generation_id: B_ID.to_owned(),
+                attempt_epoch: decision.attempt_epoch,
+                attempt_sequence: decision.attempt_sequence,
+            },
+            auth_14.clone(),
+        ),
+        Err(RestoreCommandError::Restore("metadata_rollback".to_owned()))
+    );
+    let protected = profile2
+        .boot_begin(
+            fixture.channel.clone(),
+            trusted_core(),
+            op_key("opk-watermark-boot-14-000001"),
+            auth_14,
+        )
+        .expect("boot_begin at 14 enters protected");
+    assert_eq!(protected.mode, RestoreMode::Protected);
+    assert!(!protected.admission_open);
+    let st_prot = profile2
+        .query_state(
+            fixture.channel.clone(),
+            trusted_core(),
+            op_key("opk-watermark-state-prot-001"),
+            WorkClass::Control,
+            None,
+        )
+        .expect("state in protected mode");
+    assert_eq!(st_prot.index_metadata_version, 15);
+    assert_eq!(st_prot.last_reason.as_deref(), Some("metadata_rollback"));
+
+    let _ = profile2
+        .boot_begin(
+            fixture.channel.clone(),
+            trusted_core(),
+            op_key("opk-watermark-boot-16-000001"),
+            auth_16,
+        )
+        .expect("boot_begin in protected advances watermark to 16");
+    profile2.shutdown_drain().expect("shutdown profile2");
+
+    let mut final_store = fixture.open_existing();
+    let final_state = run_state(&mut final_store, &fixture.channel).expect("final state");
+    assert_eq!(final_state.mode, RestoreMode::Protected);
+    assert_eq!(final_state.index_metadata_version, 16);
+    assert_eq!(
+        table_count(&mut final_store, "SELECT COUNT(*) FROM restore_journal;"),
+        1
+    );
+    assert_eq!(
+        table_count(&mut final_store, "SELECT COUNT(*) FROM atomic_receipts;"),
+        1
+    );
+    assert_eq!(
+        table_count(&mut final_store, "SELECT COUNT(*) FROM atomic_outbox;"),
+        1
+    );
+    final_store.close().expect("close final store");
+}
+
+fn make_authority_with_revoked(
+    fixture: &RestoreFixture,
+    revoked_build_digests: Vec<String>,
+) -> TrustedRecoveryAuthority {
+    let pins = [&fixture.safe, &fixture.a, &fixture.b]
+        .iter()
+        .map(|build| {
+            TrustedBuildPin::new(
+                fixture.profile.as_str(),
+                build.envelope.generation_id.as_str(),
+                build.digest_sha256.as_str(),
+                envelope_sha256(build),
+                build.envelope.build_metadata_version,
+            )
+            .expect("valid pin")
+        })
+        .collect();
+    TrustedRecoveryAuthority::new(15, pins, revoked_build_digests, vec![], vec![], vec![])
+        .expect("valid authority")
+}
+
+#[test]
+fn oversized_authority_is_rejected_before_writer_for_rollback_boot_and_confirm() {
+    let fixture = RestoreFixture::new("authority-byte-limit");
+    let (policy_store, _, _) = setup_policy_store(&fixture);
+    let mut store = init_atomic_and_restore(&fixture, true);
+    run_switch(
+        &mut store,
+        &fixture.channel,
+        &fixture.root,
+        &switch_request(SAFE_ID, 1, A_ID),
+        &fixture.authority,
+    )
+    .expect("SAFE -> A");
+    let started_decision = run_boot_begin(
+        &mut store,
+        &fixture.channel,
+        &fixture.root,
+        &fixture.authority,
+    )
+    .expect("boot_begin leaving Started phase");
+    store.close().expect("close seeded store");
+
+    let reserve_limit = 4096usize;
+    let single_cmd_limit = 16 * 1024usize;
+    let cfg = WriterConfig {
+        control_reserve_bytes: reserve_limit,
+        per_source_control_max_bytes: reserve_limit,
+        max_single_command_bytes: single_cmd_limit,
+        ..WriterConfig::default()
+    };
+    let profile = start_restore_profile_with_config(
+        fixture.open_existing(),
+        AdmissionGate::new(),
+        &fixture,
+        policy_store,
+        cfg,
+    );
+    let dispatcher = profile.control_dispatcher();
+
+    let string_size = std::mem::size_of::<String>();
+    let digest_entry_bytes = string_size + 64;
+    let over_reserve_count = (reserve_limit / digest_entry_bytes).saturating_add(16);
+    let spare_vec_cap = (reserve_limit / string_size).saturating_add(16);
+    let over_single_count = (single_cmd_limit / digest_entry_bytes).saturating_add(16);
+
+    let many_digests = |count: usize| {
+        let mut revoked = Vec::with_capacity(count);
+        for idx in 0..count {
+            revoked.push(format!("{idx:064x}"));
+        }
+        make_authority_with_revoked(&fixture, revoked)
+    };
+    let spare_digest = |cap: usize| {
+        let mut digest = String::with_capacity(cap);
+        digest.push_str(&format!("{:064x}", 1));
+        make_authority_with_revoked(&fixture, vec![digest])
+    };
+    let cases = [
+        (
+            "many_digests",
+            QueueError::ByteLimitExceeded,
+            many_digests(over_reserve_count),
+            many_digests(over_reserve_count),
+            many_digests(over_reserve_count),
+        ),
+        (
+            "spare_vec_cap",
+            QueueError::ByteLimitExceeded,
+            make_authority_with_revoked(&fixture, Vec::with_capacity(spare_vec_cap)),
+            make_authority_with_revoked(&fixture, Vec::with_capacity(spare_vec_cap)),
+            make_authority_with_revoked(&fixture, Vec::with_capacity(spare_vec_cap)),
+        ),
+        (
+            "spare_string_cap",
+            QueueError::ByteLimitExceeded,
+            spare_digest(reserve_limit),
+            spare_digest(reserve_limit),
+            spare_digest(reserve_limit),
+        ),
+        (
+            "over_single_cmd",
+            QueueError::CommandTooLarge,
+            many_digests(over_single_count),
+            many_digests(over_single_count),
+            many_digests(over_single_count),
+        ),
+    ];
+
+    for (idx, (label, expected_err, rb_auth, begin_auth, confirm_auth)) in
+        cases.into_iter().enumerate()
+    {
+        let rb_key = op_key(&format!("opk-auth-rb-{idx}-0000000001"));
+        let rb_cmd = RollbackCommand::new(
+            fixture.channel.clone(),
+            ctx_for(&fixture.owner, &fixture.profile, 1),
+            rb_key.clone(),
+            switch_request(A_ID, 2, B_ID),
+            rb_auth,
+        )
+        .expect("build rollback command");
+        match dispatcher.dispatch_rollback(control_spec(&fixture.profile, &rb_key), rb_cmd) {
+            RollbackOutcome::Refused { error, .. } => {
+                assert_eq!(
+                    error,
+                    RestoreCommandError::Queue(expected_err.clone()),
+                    "rollback {label}"
+                );
+            }
+            other => panic!("expected {expected_err:?} for rollback {label}, got {other:?}"),
+        }
+
+        let begin_res = profile.boot_begin(
+            fixture.channel.clone(),
+            trusted_core(),
+            op_key(&format!("opk-auth-bg-{idx}-0000000001")),
+            begin_auth,
+        );
+        assert_eq!(
+            begin_res,
+            Err(RestoreCommandError::Queue(expected_err.clone())),
+            "boot_begin {label}"
+        );
+
+        let confirm_res = profile.confirm_boot(
+            fixture.channel.clone(),
+            trusted_core(),
+            op_key(&format!("opk-auth-cf-{idx}-0000000001")),
+            ConfirmBootRequest {
+                generation_id: A_ID.to_owned(),
+                attempt_epoch: started_decision.attempt_epoch,
+                attempt_sequence: started_decision.attempt_sequence,
+            },
+            confirm_auth,
+        );
+        assert_eq!(
+            confirm_res,
+            Err(RestoreCommandError::Queue(expected_err)),
+            "confirm_boot {label}"
+        );
+    }
+
+    let metrics = profile.metrics();
+    let ctrl = metrics.class(WorkClass::Control);
+    assert_eq!(ctrl.admitted_total, 0);
+    assert_eq!(ctrl.completed_committed, 0);
+    assert_eq!(ctrl.rolled_back_before_commit, 0);
+    assert_eq!(ctrl.pre_admission.byte_limit_exceeded, 9);
+    assert_eq!(ctrl.pre_admission.command_too_large, 3);
+    assert_eq!(ctrl.pre_admission.total_rejected, 12);
+
+    profile.shutdown_drain().expect("shutdown profile");
+
+    let mut reopened = fixture.open_existing();
+    let st = run_state(&mut reopened, &fixture.channel).expect("state untouched");
+    assert_eq!(st.active_generation_id, A_ID);
+    assert_eq!(st.generation_epoch, 2);
+    assert!(!st.admission_open);
+    assert_eq!(st.boot_phase, BootPhase::Started);
+    assert_eq!(
+        table_count(&mut reopened, "SELECT COUNT(*) FROM restore_journal;"),
+        0
+    );
+    assert_eq!(
+        table_count(&mut reopened, "SELECT COUNT(*) FROM atomic_receipts;"),
+        0
+    );
+    assert_eq!(
+        table_count(&mut reopened, "SELECT COUNT(*) FROM atomic_outbox;"),
+        0
+    );
+    reopened.close().expect("close reopened");
 }
