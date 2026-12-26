@@ -583,6 +583,35 @@ fn stage3_protected_submit_settle_restart_replay_and_tasks() {
     assert_eq!(delivered["result"]["actual_tokens"], REQ_TOKENS);
     assert_eq!(delivered["result"]["actual_steps"], REQ_STEPS);
 
+    // Authorized caller still gets IDEMPOTENCY_CONFLICT when reusing a protected key in task.*.
+    let auth_create_conflict = send_rpc_value(
+        &mut daemon,
+        &create_req(json!(10), OP_PROTECTED_1, "stage3-auth-conflict", "nope"),
+    );
+    assert_error(
+        &auth_create_conflict,
+        10,
+        RpcErrorCode::IDEMPOTENCY_CONFLICT,
+    );
+    let auth_append_conflict = send_rpc_value(
+        &mut daemon,
+        &append_req(
+            json!(11),
+            OP_PROTECTED_1,
+            "missing-auth-task",
+            "j-auth-bad",
+            1,
+            1,
+            1,
+            "nope",
+        ),
+    );
+    assert_error(
+        &auth_append_conflict,
+        11,
+        RpcErrorCode::IDEMPOTENCY_CONFLICT,
+    );
+
     shutdown_authorized(daemon.client(), 9);
     assert!(daemon.wait_exit(EXIT_TIMEOUT).success());
 
@@ -1568,10 +1597,24 @@ fn stage3_revocation_cedar_fault_absent_subject_and_isolation() {
     );
     shutdown_authorized(rev_bind_after.client(), 2);
     assert!(rev_bind_after.wait_exit(EXIT_TIMEOUT).success());
-    assert!(has_denied_reason(
-        &rev_bind_after.stderr_text(),
+    let rev_bind_after_stderr = rev_bind_after.stderr_text();
+    assert!(has_denied_reason(&rev_bind_after_stderr, "revoked"));
+    assert!(!has_denied_reason(
+        &rev_bind_after_stderr,
         "hmac_or_binding_invalid"
     ));
+    let bind_key_hex = to_lower_hex(&bind_profile.key);
+    let bind_hmac_hex = to_lower_hex(&bind_hmac);
+    for forbidden in [
+        bind_key_hex.as_str(),
+        bind_hmac_hex.as_str(),
+        OP_PROTECTED_1,
+    ] {
+        assert!(
+            !rev_bind_after_stderr.contains(forbidden),
+            "stderr leaked marker"
+        );
+    }
     let bind_counts = inspect_protected_counts(&bind_profile);
     assert_eq!(bind_counts.grant_revocations, 0);
     assert_eq!(bind_counts.trust_journal, 2);
@@ -2428,6 +2471,60 @@ fn stage3_no_idempotency_oracle_after_restart_with_revoked_grant_binding_or_fore
         );
     };
 
+    let run_reverse_oracle = |daemon: &mut Daemon, conf_id: &str| {
+        // task.append_journal on absent task must match for existing and unseen protected keys.
+        let app_existing = send_rpc_value(
+            daemon,
+            &append_req(
+                json!(11),
+                OP_PROTECTED_1,
+                "missing-oracle-task",
+                "j-ora-1",
+                1,
+                1,
+                1,
+                "probe",
+            ),
+        );
+        let app_missing = send_rpc_value(
+            daemon,
+            &append_req(
+                json!(12),
+                OP_PROTECTED_2,
+                "missing-oracle-task",
+                "j-ora-2",
+                1,
+                1,
+                1,
+                "probe",
+            ),
+        );
+        assert_error(&app_existing, 11, RpcErrorCode::NOT_FOUND);
+        assert_error(&app_missing, 12, RpcErrorCode::NOT_FOUND);
+        assert_eq!(app_existing["error"], app_missing["error"]);
+        assert!(app_existing["error"].get("data").is_none());
+        assert!(!app_existing.to_string().contains(conf_id));
+
+        // task.create on an already-existing task must match for existing and unseen protected keys.
+        let cr_existing = send_rpc_value(
+            daemon,
+            &create_req(json!(13), OP_PROTECTED_1, TASK_ID, "probe task"),
+        );
+        let cr_missing = send_rpc_value(
+            daemon,
+            &create_req(json!(14), OP_PROTECTED_2, TASK_ID, "probe task"),
+        );
+        assert!(cr_existing.get("result").is_none());
+        assert!(cr_missing.get("result").is_none());
+        assert_eq!(cr_existing["error"], cr_missing["error"]);
+        assert_ne!(
+            cr_existing["error"]["code"],
+            json!(RpcErrorCode::IDEMPOTENCY_CONFLICT.code())
+        );
+        assert!(cr_existing["error"].get("data").is_none());
+        assert!(!cr_existing.to_string().contains(conf_id));
+    };
+
     // A. Revoked grant persists across restart without oracle on matching/mutated/cross-method/unknown keys.
     let grant_profile = TestProfile::new("s3orcg");
     let grant_hmac = hmac_key_for(&grant_profile, "hmac-s3orcg");
@@ -2465,6 +2562,55 @@ fn stage3_no_idempotency_oracle_after_restart_with_revoked_grant_binding_or_fore
         V3Opts::open_existing(Some(SUBJECT)),
     );
     run_matrix(&mut g3, &g_conf);
+    run_reverse_oracle(&mut g3, &g_conf);
+    // Independent allowed task.* commands still work after grant revocation, and
+    // create/append key separation remains enforced.
+    let g3_sep = send_rpc_value(
+        &mut g3,
+        &append_req(json!(15), K_CREATE, TASK_ID, "j-sep", 1, 1, 1, "bad"),
+    );
+    assert_error(&g3_sep, 15, RpcErrorCode::IDEMPOTENCY_CONFLICT);
+    let g3_app = send_rpc_value(
+        &mut g3,
+        &append_req(json!(16), K_APPEND_1, TASK_ID, "j-ok", 1, 1, 1, "allowed"),
+    );
+    assert!(
+        g3_app.get("error").is_none(),
+        "task.append failed: {g3_app}"
+    );
+    let g3_cr1 = send_rpc_value(
+        &mut g3,
+        &create_req(json!(17), OP_PROTECTED_1, "ora-fresh-1", "fresh one"),
+    );
+    let g3_cr2 = send_rpc_value(
+        &mut g3,
+        &create_req(json!(18), OP_PROTECTED_2, "ora-fresh-2", "fresh two"),
+    );
+    assert!(
+        g3_cr1.get("error").is_none(),
+        "task.create 1 failed: {g3_cr1}"
+    );
+    assert!(
+        g3_cr2.get("error").is_none(),
+        "task.create 2 failed: {g3_cr2}"
+    );
+    // Still cannot replay protected submit or read protected receipt after task.create reused key.
+    assert_no_oracle(
+        &send_rpc_value(
+            &mut g3,
+            &submit_req(json!(19), OP_PROTECTED_1, valid_params()),
+        ),
+        19,
+        &g_conf,
+    );
+    assert_no_oracle(
+        &send_rpc_value(
+            &mut g3,
+            &receipt_req(json!(20), "vault.use_domain_binding", OP_PROTECTED_1),
+        ),
+        20,
+        &g_conf,
+    );
     shutdown_authorized(g3.client(), 7);
     assert!(g3.wait_exit(EXIT_TIMEOUT).success());
     assert!(has_denied_reason(&g3.stderr_text(), "revoked"));
@@ -2506,6 +2652,7 @@ fn stage3_no_idempotency_oracle_after_restart_with_revoked_grant_binding_or_fore
         opts.anchor_row_seq = seq;
         let (mut b_rst, _ready) = spawn_v3_ready(&bind_profile, &bind_hmac, opts);
         run_matrix(&mut b_rst, &b_conf);
+        run_reverse_oracle(&mut b_rst, &b_conf);
         shutdown_authorized(b_rst.client(), 7);
         assert!(b_rst.wait_exit(EXIT_TIMEOUT).success());
         assert!(has_denied_reason(&b_rst.stderr_text(), "revoked"));
@@ -2542,6 +2689,7 @@ fn stage3_no_idempotency_oracle_after_restart_with_revoked_grant_binding_or_fore
     stale_opts.flags |= FLAG_STALE_BINDING_ANCHOR;
     let (mut s2, _ready) = spawn_v3_ready(&stale_profile, &stale_hmac, stale_opts);
     run_matrix(&mut s2, &s_conf);
+    run_reverse_oracle(&mut s2, &s_conf);
     shutdown_authorized(s2.client(), 7);
     assert!(s2.wait_exit(EXIT_TIMEOUT).success());
     assert!(has_denied_reason(

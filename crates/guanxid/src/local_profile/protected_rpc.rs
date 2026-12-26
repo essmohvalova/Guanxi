@@ -3189,6 +3189,30 @@ fn handle_settle_ack(
     }
 }
 
+fn build_protected_access(
+    session: &ProtectedSession,
+    channel: &TrustedChannelFacts,
+) -> ProtectedReceiptAccess {
+    ProtectedReceiptAccess {
+        owner: channel.owner.clone(),
+        grant_id: PROTECTED_ROOT_GRANT_ID.to_owned(),
+        grant_version: 1,
+        binding_id: PROTECTED_BINDING_ID.to_owned(),
+        expected_binding_version: session.anchor_binding_version,
+        expected_policy: session.policy_binding.clone(),
+        action_id: PROTECTED_ACTION_ID.to_owned(),
+        anchor: BindingAnchor {
+            owner_id: channel.owner.user_id.clone(),
+            profile_id: channel.profile_id.as_str().to_owned(),
+            binding_id: PROTECTED_BINDING_ID.to_owned(),
+            version: session.anchor_binding_version,
+            row_sequence: session.anchor_row_seq,
+            revoked: false,
+            revoked_at_ms: None,
+        },
+    }
+}
+
 fn handle_task_method(
     session: &ProtectedSession,
     method: &str,
@@ -3262,6 +3286,7 @@ fn handle_task_method(
                 prepared,
                 PROTECTED_GENERATION_ID.to_owned(),
                 session.restore_generation_epoch,
+                Some(build_protected_access(session, channel)),
             ) {
                 Ok(record) => {
                     if session.exit_after_task_commit_before_reply {
@@ -3281,6 +3306,7 @@ fn handle_task_method(
                 prepared,
                 PROTECTED_GENERATION_ID.to_owned(),
                 session.restore_generation_epoch,
+                Some(build_protected_access(session, channel)),
             ) {
                 Ok(ack) => {
                     if session.exit_after_task_commit_before_reply {
@@ -3308,24 +3334,7 @@ fn handle_task_method(
                 Err(err) => return Some(task_error_frame(method, resp_id, err)),
             };
             let protected_access =
-                (req.method == TRUST_METHOD_USE).then(|| ProtectedReceiptAccess {
-                    owner: channel.owner.clone(),
-                    grant_id: PROTECTED_ROOT_GRANT_ID.to_owned(),
-                    grant_version: 1,
-                    binding_id: PROTECTED_BINDING_ID.to_owned(),
-                    expected_binding_version: session.anchor_binding_version,
-                    expected_policy: session.policy_binding.clone(),
-                    action_id: PROTECTED_ACTION_ID.to_owned(),
-                    anchor: BindingAnchor {
-                        owner_id: channel.owner.user_id.clone(),
-                        profile_id: channel.profile_id.as_str().to_owned(),
-                        binding_id: PROTECTED_BINDING_ID.to_owned(),
-                        version: session.anchor_binding_version,
-                        row_sequence: session.anchor_row_seq,
-                        revoked: false,
-                        revoked_at_ms: None,
-                    },
-                });
+                (req.method == TRUST_METHOD_USE).then(|| build_protected_access(session, channel));
             match service.get_receipt(ctx, req, result_budget, protected_access) {
                 Ok(receipt) => Some(encode_ok_value(resp_id, &receipt)),
                 Err(err) => Some(task_error_frame(method, resp_id, err)),

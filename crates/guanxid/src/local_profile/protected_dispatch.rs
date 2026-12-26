@@ -30,8 +30,8 @@ use crate::authorization::{
 };
 use crate::rpc::fits_result_budget_with;
 use crate::storage::atomic::{
-    append_journal_in_protected_tx, begin_command, commit_command_usage,
-    create_task_in_protected_tx, get_handoff_in_protected_tx, plan_command_usage,
+    append_journal_in_protected_tx_with_key_scope, begin_command, commit_command_usage,
+    create_task_in_protected_tx_with_key_scope, get_handoff_in_protected_tx, plan_command_usage,
     plan_outbox_event, verify_command_access, write_command_receipt, write_outbox_event,
     AtomicError, CommandRequest, CommandStart, PreparedAppendJournal, PreparedCreateTask,
     PreparedGetHandoff, TrustedContext, ATOMIC_METHOD_APPEND_JOURNAL, ATOMIC_METHOD_CREATE,
@@ -1032,11 +1032,13 @@ enum ProtectedCommand {
         prepared: Box<PreparedCreateTask>,
         expected_generation_id: String,
         expected_generation_epoch: u64,
+        protected_access: Option<Box<ResolvedProtectedAccess>>,
     },
     TaskAppend {
         prepared: Box<PreparedAppendJournal>,
         expected_generation_id: String,
         expected_generation_epoch: u64,
+        protected_access: Option<Box<ResolvedProtectedAccess>>,
     },
     TaskGetHandoff {
         prepared: Box<PreparedGetHandoff>,
@@ -1209,6 +1211,33 @@ impl ProtectedHandler {
             ));
         }
         Ok(AccessCheckOutcome::Allowed)
+    }
+
+    fn can_check_protected_key_scope(
+        &self,
+        tx: &mut StorageTx<'_>,
+        ctx: &TrustedContext,
+        protected_access: Option<ResolvedProtectedAccess>,
+    ) -> Result<bool, StorageError> {
+        let Some(access) = protected_access else {
+            return Ok(false);
+        };
+        let check = ProtectedAccessRef {
+            owner: &access.owner,
+            grant_id: &access.grant_id,
+            grant_version: access.grant_version,
+            binding_id: &access.binding_id,
+            expected_binding_version: access.expected_binding_version,
+            expected_policy: &access.expected_policy,
+            action_id: &access.action_id,
+            hmac_key: &access.hmac_key,
+            anchor: &access.anchor,
+            now_ms: access.now_ms,
+        };
+        Ok(matches!(
+            self.verify_protected_read_access(tx, ctx, &check)?,
+            AccessCheckOutcome::Allowed
+        ))
     }
 
     fn exec_submit_and_mark(
@@ -2128,30 +2157,48 @@ impl ProfileTxHandler for ProtectedHandler {
                 prepared,
                 expected_generation_id,
                 expected_generation_epoch,
-            } => create_task_in_protected_tx(
-                tx,
-                &self.profile_id,
-                *prepared,
-                ExpectedGeneration {
-                    generation_id: &expected_generation_id,
-                    generation_epoch: expected_generation_epoch,
-                },
-            )
-            .map(|record| ProtectedOutput::TaskCreated { record }),
+                protected_access,
+            } => {
+                let check_trust_key = self.can_check_protected_key_scope(
+                    tx,
+                    prepared.trusted_context(),
+                    protected_access.map(|access| *access),
+                )?;
+                create_task_in_protected_tx_with_key_scope(
+                    tx,
+                    &self.profile_id,
+                    *prepared,
+                    ExpectedGeneration {
+                        generation_id: &expected_generation_id,
+                        generation_epoch: expected_generation_epoch,
+                    },
+                    check_trust_key,
+                )
+                .map(|record| ProtectedOutput::TaskCreated { record })
+            }
             ProtectedCommand::TaskAppend {
                 prepared,
                 expected_generation_id,
                 expected_generation_epoch,
-            } => append_journal_in_protected_tx(
-                tx,
-                &self.profile_id,
-                *prepared,
-                ExpectedGeneration {
-                    generation_id: &expected_generation_id,
-                    generation_epoch: expected_generation_epoch,
-                },
-            )
-            .map(|ack| ProtectedOutput::TaskAppended { ack }),
+                protected_access,
+            } => {
+                let check_trust_key = self.can_check_protected_key_scope(
+                    tx,
+                    prepared.trusted_context(),
+                    protected_access.map(|access| *access),
+                )?;
+                append_journal_in_protected_tx_with_key_scope(
+                    tx,
+                    &self.profile_id,
+                    *prepared,
+                    ExpectedGeneration {
+                        generation_id: &expected_generation_id,
+                        generation_epoch: expected_generation_epoch,
+                    },
+                    check_trust_key,
+                )
+                .map(|ack| ProtectedOutput::TaskAppended { ack })
+            }
             ProtectedCommand::TaskGetHandoff { prepared } => {
                 get_handoff_in_protected_tx(tx, &self.profile_id, *prepared)
                     .map(ProtectedOutput::Handoff)
@@ -2727,12 +2774,81 @@ impl ProtectedDispatchService {
         }
     }
 
+    fn resolve_protected_access(
+        &self,
+        ctx: &TrustedContext,
+        access: ProtectedReceiptAccess,
+    ) -> Result<Box<ResolvedProtectedAccess>, AtomicError> {
+        if ctx.profile_id() != &self.profile_id
+            || access.owner.profile_id != self.profile_id.as_str()
+        {
+            return Err(AtomicError::ProfileMismatch);
+        }
+        if ctx.owner_id() != access.owner.user_id.as_str() {
+            return Err(AtomicError::PolicyDenied);
+        }
+        let hmac_key = self
+            .hmac_resolver
+            .resolve_hmac_key(&self.profile_id)
+            .map_err(|_| AtomicError::PolicyDenied)?;
+        let now_ms = self.clock.now_ms();
+        Ok(Box::new(ResolvedProtectedAccess {
+            owner: access.owner,
+            grant_id: access.grant_id,
+            grant_version: access.grant_version,
+            binding_id: access.binding_id,
+            expected_binding_version: access.expected_binding_version,
+            expected_policy: access.expected_policy,
+            action_id: access.action_id,
+            hmac_key,
+            anchor: access.anchor,
+            now_ms,
+        }))
+    }
+
+    fn resolve_optional_protected_access(
+        &self,
+        ctx: &TrustedContext,
+        access: Option<ProtectedReceiptAccess>,
+    ) -> Result<Option<Box<ResolvedProtectedAccess>>, AtomicError> {
+        let Some(access) = access else {
+            return Ok(None);
+        };
+        if ctx.profile_id() != &self.profile_id
+            || access.owner.profile_id != self.profile_id.as_str()
+        {
+            return Err(AtomicError::ProfileMismatch);
+        }
+        if ctx.owner_id() != access.owner.user_id.as_str() {
+            return Err(AtomicError::PolicyDenied);
+        }
+        let Ok(hmac_key) = self.hmac_resolver.resolve_hmac_key(&self.profile_id) else {
+            return Ok(None);
+        };
+        let now_ms = self.clock.now_ms();
+        Ok(Some(Box::new(ResolvedProtectedAccess {
+            owner: access.owner,
+            grant_id: access.grant_id,
+            grant_version: access.grant_version,
+            binding_id: access.binding_id,
+            expected_binding_version: access.expected_binding_version,
+            expected_policy: access.expected_policy,
+            action_id: access.action_id,
+            hmac_key,
+            anchor: access.anchor,
+            now_ms,
+        })))
+    }
+
     pub(super) fn task_create(
         &self,
         prepared: PreparedCreateTask,
         expected_generation_id: String,
         expected_generation_epoch: u64,
+        protected_access: Option<ProtectedReceiptAccess>,
     ) -> Result<TaskRecord, AtomicError> {
+        let resolved_access =
+            self.resolve_optional_protected_access(prepared.trusted_context(), protected_access)?;
         match self.submit_tx(
             WorkClass::NewCommand,
             "task-create",
@@ -2740,6 +2856,7 @@ impl ProtectedDispatchService {
                 prepared: Box::new(prepared),
                 expected_generation_id,
                 expected_generation_epoch,
+                protected_access: resolved_access,
             },
         ) {
             Ok(ProtectedOutput::TaskCreated { record }) => Ok(record),
@@ -2755,7 +2872,10 @@ impl ProtectedDispatchService {
         prepared: PreparedAppendJournal,
         expected_generation_id: String,
         expected_generation_epoch: u64,
+        protected_access: Option<ProtectedReceiptAccess>,
     ) -> Result<AppendJournalAck, AtomicError> {
+        let resolved_access =
+            self.resolve_optional_protected_access(prepared.trusted_context(), protected_access)?;
         match self.submit_tx(
             WorkClass::NewCommand,
             "task-append",
@@ -2763,6 +2883,7 @@ impl ProtectedDispatchService {
                 prepared: Box::new(prepared),
                 expected_generation_id,
                 expected_generation_epoch,
+                protected_access: resolved_access,
             },
         ) {
             Ok(ProtectedOutput::TaskAppended { ack }) => Ok(ack),
@@ -2803,31 +2924,7 @@ impl ProtectedDispatchService {
             let Some(access) = protected_access else {
                 return Err(AtomicError::PolicyDenied);
             };
-            if ctx.profile_id() != &self.profile_id
-                || access.owner.profile_id != self.profile_id.as_str()
-            {
-                return Err(AtomicError::ProfileMismatch);
-            }
-            if ctx.owner_id() != access.owner.user_id.as_str() {
-                return Err(AtomicError::PolicyDenied);
-            }
-            let hmac_key = self
-                .hmac_resolver
-                .resolve_hmac_key(&self.profile_id)
-                .map_err(|_| AtomicError::PolicyDenied)?;
-            let now_ms = self.clock.now_ms();
-            Some(Box::new(ResolvedProtectedAccess {
-                owner: access.owner,
-                grant_id: access.grant_id,
-                grant_version: access.grant_version,
-                binding_id: access.binding_id,
-                expected_binding_version: access.expected_binding_version,
-                expected_policy: access.expected_policy,
-                action_id: access.action_id,
-                hmac_key,
-                anchor: access.anchor,
-                now_ms,
-            }))
+            Some(self.resolve_protected_access(&ctx, access)?)
         } else {
             None
         };
