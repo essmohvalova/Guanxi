@@ -971,10 +971,8 @@ pub(super) enum SettleOutcomeKind {
     Denied(&'static str),
 }
 
-pub(super) enum ReceiverDelivery {
-    Delivered { receipt: VerifiedReceiverReceipt },
-    ResponseLost,
-}
+pub(super) struct ResponseLost;
+pub(super) type ReceiverDelivery = Result<VerifiedReceiverReceipt, ResponseLost>;
 
 enum ProtectedCommand {
     SubmitAndMark {
@@ -2871,13 +2869,13 @@ impl ProtectedDispatchService {
         };
         let mut captured: Option<VerifiedReceiverReceipt> = None;
         let delivery = deliver_marked_attempt(attempt, &mut barrier, |view| match deliver(view) {
-            ReceiverDelivery::Delivered { receipt } => {
+            Ok(receipt) => {
                 captured = Some(receipt);
                 SendObservation::Ambiguous {
                     code: "ack_captured",
                 }
             }
-            ReceiverDelivery::ResponseLost => SendObservation::Ambiguous {
+            Err(ResponseLost) => SendObservation::Ambiguous {
                 code: "response_lost",
             },
         });

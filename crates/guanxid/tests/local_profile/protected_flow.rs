@@ -3783,7 +3783,7 @@ mod legacy_receiver_compat {
         let orig = read_receiver_records(&settled);
         assert_eq!(orig.len(), 1);
         let legacy_line = to_legacy_e23d462_record(&orig[0]);
-        rewrite_receiver_records(&settled, &[legacy_line.clone()]);
+        rewrite_receiver_records(&settled, std::slice::from_ref(&legacy_line));
         simulate_e23d462_schema(&settled);
 
         let (mut d2, _ready) = spawn_v3_ready(

@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use guanxi_contract::{is_clean_identifier, is_js_safe_u64, parse_json_unique};
 use serde::{Deserialize, Serialize};
 
-use super::super::protected_dispatch::ReceiverDelivery;
+use super::super::protected_dispatch::{ReceiverDelivery, ResponseLost};
 use crate::authorization::to_lower_hex;
 use crate::storage::budgets::BudgetUsage;
 use crate::storage::dispatch::AttemptView;
@@ -99,11 +99,6 @@ struct LegacyReceiverRecordV1 {
     policy_generation: u64,
     revocation_epoch: u64,
     confirmation_id: String,
-}
-
-enum ParsedReceiverLine {
-    Current(ReceiverRecord, [u8; 32]),
-    LegacyV1(LegacyReceiverRecordV1),
 }
 
 pub(super) struct ReceiverAckClaim<'a> {
@@ -442,18 +437,28 @@ fn scan_locked_receiver_log(
         if index.line_count > MAX_RECEIVER_RECORDS {
             return Err("receiver_log_too_large");
         }
-        match parse_receiver_line(line)? {
-            ParsedReceiverLine::Current(record, action_sha256) => {
-                index.insert_current(&record)?;
-                if target_op_key == Some(record.operation_key.as_str()) {
-                    matched = Some((record, action_sha256));
-                }
+        if line.is_empty() || line.contains('\r') {
+            return Err("receiver_log_corrupt");
+        }
+        let value = parse_json_unique(line).map_err(|_| "receiver_log_corrupt")?;
+        let Some(obj) = value.as_object() else {
+            return Err("receiver_log_corrupt");
+        };
+        if obj.contains_key("attempt_id") {
+            let record: ReceiverRecord =
+                serde_json::from_value(value).map_err(|_| "receiver_log_corrupt")?;
+            let action_sha256 = record.validate()?;
+            index.insert_current(&record)?;
+            if target_op_key == Some(record.operation_key.as_str()) {
+                matched = Some((record, action_sha256));
             }
-            ParsedReceiverLine::LegacyV1(legacy) => {
-                index.insert_legacy(&legacy)?;
-                if target_op_key == Some(legacy.operation_key.as_str()) {
-                    legacy_matched = true;
-                }
+        } else {
+            let legacy: LegacyReceiverRecordV1 =
+                serde_json::from_value(value).map_err(|_| "receiver_log_corrupt")?;
+            legacy.validate()?;
+            index.insert_legacy(&legacy)?;
+            if target_op_key == Some(legacy.operation_key.as_str()) {
+                legacy_matched = true;
             }
         }
     }
@@ -612,27 +617,6 @@ impl LegacyReceiverRecordV1 {
     }
 }
 
-fn parse_receiver_line(line: &str) -> Result<ParsedReceiverLine, &'static str> {
-    if line.is_empty() || line.contains('\r') {
-        return Err("receiver_log_corrupt");
-    }
-    let value = parse_json_unique(line).map_err(|_| "receiver_log_corrupt")?;
-    let Some(obj) = value.as_object() else {
-        return Err("receiver_log_corrupt");
-    };
-    if obj.contains_key("attempt_id") {
-        let record: ReceiverRecord =
-            serde_json::from_value(value).map_err(|_| "receiver_log_corrupt")?;
-        let action_sha256 = record.validate()?;
-        Ok(ParsedReceiverLine::Current(record, action_sha256))
-    } else {
-        let legacy: LegacyReceiverRecordV1 =
-            serde_json::from_value(value).map_err(|_| "receiver_log_corrupt")?;
-        legacy.validate()?;
-        Ok(ParsedReceiverLine::LegacyV1(legacy))
-    }
-}
-
 impl LocalFileReceiver {
     pub(super) fn new(
         path: PathBuf,
@@ -690,18 +674,18 @@ impl LocalFileReceiver {
             confirmation_id: confirmation_id.clone(),
         };
         let Ok(mut line) = serde_json::to_vec(&record) else {
-            return ReceiverDelivery::ResponseLost;
+            return Err(ResponseLost);
         };
         line.push(b'\n');
 
         let Ok(mut locked) = append_receiver_record(&self.path, &self.dir, &record, &line) else {
-            return ReceiverDelivery::ResponseLost;
+            return Err(ResponseLost);
         };
         if self.exit_after_write {
             std::process::exit(86);
         }
         if self.lose_ack_after_write {
-            return ReceiverDelivery::ResponseLost;
+            return Err(ResponseLost);
         }
         let claim = ReceiverAckClaim {
             owner_id: &record.owner_id,
@@ -712,12 +696,9 @@ impl LocalFileReceiver {
             actual_tokens: record.tokens,
             actual_steps: u64::from(record.steps),
         };
-        match scan_locked_receiver_log(&mut locked, Some(claim.operation_key))
+        scan_locked_receiver_log(&mut locked, Some(claim.operation_key))
             .and_then(|scanned| verify_scanned_receipt(scanned, &claim))
-        {
-            Ok(receipt) => ReceiverDelivery::Delivered { receipt },
-            Err(_) => ReceiverDelivery::ResponseLost,
-        }
+            .map_err(|_| ResponseLost)
     }
 
     pub(super) fn verify_receipt(
