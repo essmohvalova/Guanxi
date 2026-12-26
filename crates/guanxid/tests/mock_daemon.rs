@@ -25,11 +25,13 @@ use guanxi_contract::{BANK_CARD_DENY, CONTRACT_VERSION};
 use guanxi_contract::{CONTRACT_PORTS, SCHEMA_NAMESPACE};
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 #[cfg(unix)]
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 #[cfg(unix)]
 use std::sync::{Arc, Barrier};
 
@@ -196,6 +198,28 @@ impl RunningDaemon {
     }
 }
 
+// The concurrent test runner may still have a live listener after a parent-side bind/drop.
+// Let only the fixture process own it and prove staleness before starting either challenger.
+#[cfg(unix)]
+fn create_stale_socket(sock_path: &Path) {
+    let sock_str = sock_path.to_str().expect("UTF-8 test path");
+    let daemon = RunningDaemon::spawn(&["--mock", "--socket", sock_str], false);
+    assert_eq!(daemon.ready["transport"], "unix");
+    assert_eq!(daemon.ready["endpoint"], sock_str);
+    daemon.send_signal(libc::SIGKILL);
+    let (status, _) = daemon.wait_exit(CI_TIMEOUT);
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    assert!(fs::symlink_metadata(sock_path)
+        .unwrap()
+        .file_type()
+        .is_socket());
+    assert_eq!(
+        UnixStream::connect(sock_path).unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused,
+        "expected a stale socket before startup"
+    );
+}
+
 fn wait_child_with_timeout(mut child: Child, timeout: Duration) -> (ExitStatus, u128) {
     let start = Instant::now();
     let pid = child.id();
@@ -354,10 +378,7 @@ fn uds_full_21_methods_permissions_stale_live_symlink_and_shutdown() {
     assert_eq!(fs::read(&sym_target).unwrap(), b"safe");
 
     // 3. Create stale socket on disk -> guanxid MUST detect ConnectionRefused, clean it, and bind.
-    {
-        let _stale = UnixListener::bind(&sock_path).expect("bind stale socket");
-    }
-    assert!(fs::symlink_metadata(&sock_path).is_ok());
+    create_stale_socket(&sock_path);
 
     let ready_path = tmp.join("ready.json");
     let daemon = RunningDaemon::spawn(
@@ -1172,11 +1193,8 @@ fn uds_concurrent_stale_socket_startup_serializes_cleanly() {
         let sock_path = tmp.join(&format!("r{round}.sock"));
         let sock_str = sock_path.to_str().unwrap().to_owned();
 
-        // Create a stale socket on disk.
-        {
-            let _stale = UnixListener::bind(&sock_path).expect("bind stale socket");
-        }
-        assert!(fs::symlink_metadata(&sock_path).is_ok());
+        // Create a stale socket on disk and verify ConnectionRefused before starting the race.
+        create_stale_socket(&sock_path);
 
         let barrier = Arc::new(Barrier::new(2));
         let mut workers = Vec::new();
@@ -1223,23 +1241,33 @@ fn uds_concurrent_stale_socket_startup_serializes_cleanly() {
 
         let mut winners = Vec::new();
         let mut losers = Vec::new();
-        for h in workers {
+        let mut diag_lines = Vec::new();
+        for (idx, h) in workers.into_iter().enumerate() {
             let (guard, is_ready, first_line) = h.join().expect("worker thread joined");
+            diag_lines.push(format!(
+                "daemon[{idx}] ready={is_ready}: {:?}",
+                first_line.trim().chars().take(256).collect::<String>()
+            ));
             if is_ready {
                 winners.push(guard);
             } else {
                 losers.push((guard, first_line));
             }
         }
+        let diag = diag_lines.join("; ");
 
         assert_eq!(
             winners.len(),
             1,
-            "round {round}: expected exactly 1 winning daemon, got {} winners and {} losers",
+            "round {round}: expected exactly 1 winning daemon, got {} winners and {} losers ({diag})",
             winners.len(),
             losers.len()
         );
-        assert_eq!(losers.len(), 1);
+        assert_eq!(
+            losers.len(),
+            1,
+            "round {round}: expected exactly 1 losing daemon ({diag})"
+        );
 
         // Wait for the losing process to exit completely and verify non-zero exit without `ready`.
         let (loser, loser_line) = losers.pop().unwrap();
