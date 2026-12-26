@@ -1171,6 +1171,28 @@ class CedarVerifyTests(unittest.TestCase):
             self.assertEqual(t_entry["late_allow_executor_calls"], 0)
             self.assertEqual(t_entry["decision_mismatches"], 0)
 
+            # The adapter allowed every request, but one Allow expired at handoff.
+            handoff = Path(td) / "handoff"
+            shutil.copytree(timeout, handoff)
+            samples = _read_ndjson(handoff / "samples.ndjson")
+            for row in samples:
+                row["raw_allow_execution"] = True
+                if row["outcome"] == "fault":
+                    row["e2e_ns"] = 5_000_000
+            _write_ndjson(handoff / "samples.ndjson", samples)
+            report = cv.verify_run_dir(handoff, enforce_slo=False)
+            self.assertTrue(report["ok"], msg=report["errors"])
+            self.assertEqual(report["series"][0]["loss_count"], 1)
+            self.assertEqual(report["series"][0]["executor_calls"], 199)
+            self.assertEqual(report["series"][0]["late_allow_executor_calls"], 0)
+
+            series = _read_ndjson(handoff / "series.ndjson")
+            series[0]["late_allow_executor_calls"] = 1
+            _write_ndjson(handoff / "series.ndjson", series)
+            wrong_count = cv.verify_run_dir(handoff, enforce_slo=False)
+            self.assertFalse(wrong_count["ok"])
+            self.assertIn("late_allow_executor_calls mismatch", " ".join(wrong_count["errors"]))
+
             early_timeout = Path(td) / "early_timeout"
             shutil.copytree(timeout, early_timeout)
 

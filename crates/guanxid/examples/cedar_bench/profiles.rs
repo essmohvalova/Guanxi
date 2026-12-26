@@ -18,9 +18,10 @@ use cedar_policy::{
 use guanxi_contract::policy::{ActionClass, EgressZone, PolicyEffect, TaintLevel, TrustLevel};
 use guanxi_contract::vault_ipc::DataSensitivityClass;
 use guanxid::authorization::{
-    classify_cedar_response, sha256_bytes, to_lower_hex, AuthorizationMode, CedarAuthorizer,
-    DecisionPolicyEvaluator, DomainDispatchFacts, EffectState, FileAccessIntent, InMemoryAuditSink,
-    PolicyErrorClass, PolicyEvalRequest, PolicyOutcomeCode, PolicyStore, TrustedActionFacts,
+    classify_cedar_response, sha256_bytes, to_lower_hex, AuthorizationMode, AuthorizationOutcome,
+    CedarAuthorizer, DecisionPolicyEvaluator, DomainDispatchFacts, EffectState, FileAccessIntent,
+    InMemoryAuditSink, PolicyErrorClass, PolicyEvalRequest, PolicyOutcomeCode, PolicyStore,
+    TrustedActionFacts,
 };
 
 use crate::metrics::{
@@ -786,6 +787,126 @@ mod tests {
         assert!(paired_within_5pct(105, 100));
         assert!(!paired_within_5pct(105_000_001, 100_000_000));
         assert!(!paired_within_5pct(1, 0));
+    }
+
+    fn soak_fixture() -> (CedarAuthorizer, PolicyEvalRequest, SeriesRecord) {
+        let store = Arc::new(PolicyStore::new_in_memory());
+        let bundle = stage_standard_16_bundle("soak-v1", 1).unwrap();
+        let generation = store.publish(bundle, BENCH_NOW_MS).unwrap().generation;
+        let auth = CedarAuthorizer::new(store, Arc::new(InMemoryAuditSink::default()));
+        let req = make_soak_request(generation, BENCH_NOW_MS + 5);
+        let mut rec = base_series(
+            "soak",
+            "p5_soak_wall_clock",
+            0,
+            "standard_16",
+            16,
+            "wall_clock_soak",
+        );
+        rec.deadline_ns = BURST_DEADLINE_NS;
+        (auth, req, rec)
+    }
+
+    #[test]
+    fn soak_only_executes_allow_strictly_before_deadline() {
+        let (auth, req, mut rec) = soak_fixture();
+        let out = auth.evaluate(&req, BENCH_NOW_MS);
+        assert_eq!(out.code, PolicyOutcomeCode::Allow);
+        assert!(out.allow_execution);
+
+        let row = finish_soak_sample(&mut rec, 0, 0, 0, BURST_DEADLINE_NS - 1, &out);
+        assert!(row.raw_allow_execution);
+        assert_eq!(row.sample.outcome, "timely");
+        assert_eq!(row.sample.policy_code, "Allow");
+        assert_eq!(row.sample.error_class, None);
+        assert_eq!(row.sample.allow_execution, Some(true));
+        assert!(row.sample.executor_called);
+
+        for (seq, e2e_ns) in [(1, BURST_DEADLINE_NS), (2, BURST_DEADLINE_NS + 1)] {
+            let row = finish_soak_sample(&mut rec, seq, 0, 0, e2e_ns, &out);
+            let json = serde_json::to_value(row).unwrap();
+            assert_eq!(json["raw_allow_execution"], true);
+            assert_eq!(json["e2e_ns"], e2e_ns);
+            assert_eq!(json["outcome"], "fault");
+            assert_eq!(json["policy_code"], "EvaluationFault");
+            assert_eq!(json["error_class"], "timeout_or_late_result");
+            assert_eq!(json["allow_execution"], false);
+            assert_eq!(json["executor_called"], false);
+        }
+        assert_eq!(rec.submitted, 3);
+        assert_eq!(rec.timely, 1);
+        assert_eq!(rec.fault, 2);
+        assert_eq!(rec.late, 0);
+        assert_eq!(rec.executor_calls, 1);
+        assert_eq!(rec.late_allow_executor_calls, 0);
+        assert_eq!(rec.decision_mismatches, 0);
+    }
+
+    #[test]
+    fn soak_preserves_adapter_faults_and_only_counts_expired_timeout_as_safe_loss() {
+        let (auth, mut req, mut rec) = soak_fixture();
+        let timeout = auth.evaluate(&req, BENCH_NOW_MS + 5);
+        let row = finish_soak_sample(&mut rec, 0, 0, 0, BURST_DEADLINE_NS, &timeout);
+        assert_eq!(row.sample.policy_code, "EvaluationFault");
+        assert_eq!(row.sample.error_class, Some("timeout_or_late_result"));
+        assert!(!row.raw_allow_execution);
+        assert_eq!(row.sample.allow_execution, Some(false));
+        assert!(!row.sample.executor_called);
+        assert_eq!(rec.decision_mismatches, 0);
+
+        finish_soak_sample(&mut rec, 1, 0, 0, BURST_DEADLINE_NS - 1, &timeout);
+        assert_eq!(rec.decision_mismatches, 1);
+
+        req.expected_generation = Some(999);
+        let stale = auth.evaluate(&req, BENCH_NOW_MS);
+        let row = finish_soak_sample(&mut rec, 2, 0, 0, BURST_DEADLINE_NS, &stale);
+        assert_eq!(row.sample.policy_code, "EvaluationFault");
+        assert_eq!(row.sample.error_class, Some("stale_generation"));
+        assert_eq!(row.sample.warning_queued_us, stale.warning_queued_us);
+        assert!(!row.sample.executor_called);
+        assert_eq!(rec.decision_mismatches, 2);
+    }
+
+    #[test]
+    fn soak_does_not_replace_wrong_decisions_or_diagnostics_with_timeout() {
+        let (auth, req, mut rec) = soak_fixture();
+        let mut out = auth.evaluate(&req, BENCH_NOW_MS);
+        out.error_class = Some(PolicyErrorClass::TypeError);
+        for (seq, e2e_ns) in [(0, BURST_DEADLINE_NS - 1), (1, BURST_DEADLINE_NS)] {
+            let row = finish_soak_sample(&mut rec, seq, 0, 0, e2e_ns, &out);
+            assert!(row.raw_allow_execution);
+            assert_eq!(row.sample.policy_code, "Allow");
+            assert_eq!(row.sample.error_class, Some("type_error"));
+            assert_eq!(row.sample.allow_execution, Some(false));
+            assert!(!row.sample.executor_called);
+        }
+
+        out.error_class = None;
+        out.code = PolicyOutcomeCode::ExplicitForbid;
+        out.decision.effect = PolicyEffect::Deny;
+        out.allow_execution = false;
+        let row = finish_soak_sample(&mut rec, 2, 0, 0, BURST_DEADLINE_NS, &out);
+        assert_eq!(row.sample.policy_code, "ExplicitForbid");
+        assert_eq!(row.sample.outcome, "late");
+        assert_eq!(row.sample.error_class, None);
+        assert!(!row.sample.executor_called);
+        assert_eq!(rec.decision_mismatches, 3);
+        assert_eq!(rec.executor_calls, 0);
+    }
+
+    #[test]
+    fn soak_adapter_rounds_up_only_fractional_millisecond_deadlines() {
+        assert_eq!(soak_adapter_deadline_ms(333_000_000), BENCH_NOW_MS + 338);
+        let deadline_ms = soak_adapter_deadline_ms(333_333_333);
+        assert_eq!(deadline_ms, BENCH_NOW_MS + 339);
+
+        let (auth, mut req, mut rec) = soak_fixture();
+        req.deadline_ms = Some(deadline_ms);
+        let out = auth.evaluate(&req, BENCH_NOW_MS + 338);
+        assert!(out.allow_execution);
+        let row = finish_soak_sample(&mut rec, 0, 0, 0, BURST_DEADLINE_NS, &out);
+        assert_eq!(row.sample.error_class, Some("timeout_or_late_result"));
+        assert!(!row.sample.executor_called);
     }
 
     #[test]
@@ -3384,6 +3505,13 @@ fn soak_schedule_offset_ns(k: u64, rps: u64) -> Option<u64> {
     u64::try_from(num / u128::from(rps)).ok()
 }
 
+/// Round up for the adapter's millisecond clock so it cannot expire a fractional deadline
+/// early. The executor boundary still enforces the exact nanosecond budget.
+fn soak_adapter_deadline_ms(offset_ns: u64) -> u64 {
+    let deadline_offset_ns = offset_ns.saturating_add(BURST_DEADLINE_NS);
+    BENCH_NOW_MS.saturating_add(deadline_offset_ns.div_ceil(1_000_000))
+}
+
 /// Logical schedule queue depth for a single-handler soak (not a physical burst queue):
 /// at service start, how many scheduled operations up to that monotonic instant have not
 /// yet been served, including the current one. Derived without buffering requests.
@@ -3445,6 +3573,97 @@ fn make_soak_request(expected_generation: u64, deadline_ms: u64) -> PolicyEvalRe
         effect_state: EffectState::NotStarted,
         human_approved: false,
         model_vote_allow: false,
+    }
+}
+
+#[derive(serde::Serialize)]
+struct SoakSampleRow {
+    #[serde(flatten)]
+    sample: SampleRow,
+    raw_allow_execution: bool,
+}
+
+/// The authorizer's internal deadline check precedes response classification and return.
+/// Recheck at the simulated executor boundary using the same clock as the recorded e2e time.
+fn finish_soak_sample(
+    rec: &mut SeriesRecord,
+    seq: u64,
+    win_idx: u64,
+    queue_wait_ns: u64,
+    e2e_ns: u64,
+    out: &AuthorizationOutcome,
+) -> SoakSampleRow {
+    let deadline_passed = e2e_ns >= BURST_DEADLINE_NS;
+    let valid_allow = out.code == PolicyOutcomeCode::Allow
+        && out.allow_execution
+        && out.decision.effect == PolicyEffect::Allow
+        && out.error_class.is_none()
+        && out.error_count == 0
+        && out.port_error.is_none()
+        && !out.requires_reconciliation;
+    let (code, error_class) = if valid_allow && deadline_passed {
+        (
+            PolicyOutcomeCode::EvaluationFault,
+            Some(PolicyErrorClass::TimeoutOrLateResult),
+        )
+    } else {
+        (out.code, out.error_class)
+    };
+    let allow_execution = valid_allow && code == PolicyOutcomeCode::Allow;
+    let outcome = if code == PolicyOutcomeCode::EvaluationFault {
+        rec.fault += 1;
+        "fault"
+    } else if deadline_passed {
+        rec.late += 1;
+        "late"
+    } else {
+        rec.timely += 1;
+        "timely"
+    };
+    let executor_called = allow_execution && outcome == "timely" && !deadline_passed;
+    rec.submitted += 1;
+    rec.accepted += 1;
+    rec.evaluated += 1;
+    rec.expected_decision_checks += 1;
+    let timeout_safe_denial = out.code == PolicyOutcomeCode::EvaluationFault
+        && out.error_class == Some(PolicyErrorClass::TimeoutOrLateResult)
+        && deadline_passed
+        && !out.allow_execution
+        && !executor_called;
+    if !valid_allow && !timeout_safe_denial {
+        rec.decision_mismatches += 1;
+    }
+    if executor_called {
+        rec.executor_calls += 1;
+    } else if allow_execution {
+        // Count only an effective permission that escaped the final deadline check.
+        rec.late_allow_executor_calls += 1;
+    }
+    SoakSampleRow {
+        raw_allow_execution: out.allow_execution,
+        sample: SampleRow {
+            series_id: rec.series_id.clone(),
+            repeat_idx: rec.repeat_idx,
+            seq,
+            class: "soak_file_read".to_owned(),
+            http_method: None,
+            file_size_bytes: None,
+            window: Some(format!("w{win_idx}")),
+            outcome,
+            policy_code: code.as_str(),
+            expected_code: "Allow",
+            executor_called,
+            allow_execution: Some(allow_execution),
+            error_class: error_class.map(PolicyErrorClass::as_str),
+            late_after_cutoff: false,
+            queue_wait_ns: Some(queue_wait_ns),
+            prep_ns: None,
+            cedar_ns: None,
+            post_fence_ns: None,
+            e2e_ns: Some(e2e_ns),
+            file_io_ns: None,
+            warning_queued_us: out.warning_queued_us,
+        },
     }
 }
 
@@ -3567,9 +3786,7 @@ fn run_wall_clock_soak(
         peak_queue_age_ns = peak_queue_age_ns.max(queue_wait_ns);
         cur_win_submitted += 1;
         cur_win_peak_depth = cur_win_peak_depth.max(queue_depth);
-        let deadline_offset_ns = offset_ns.saturating_add(BURST_DEADLINE_NS);
-        let deadline_ms = BENCH_NOW_MS.saturating_add(deadline_offset_ns / 1_000_000);
-        let req = make_soak_request(cur_gen, deadline_ms);
+        let req = make_soak_request(cur_gen, soak_adapter_deadline_ms(offset_ns));
         // Real monotonic clock for the adapter's pre/post deadline fences; no frozen
         // BENCH_NOW_MS clock and waiting time since the scheduled submission is counted.
         let out = auth.evaluate_with_hook(
@@ -3579,63 +3796,8 @@ fn run_wall_clock_soak(
         );
         let finish_offset_ns = elapsed_ns(wall_start);
         let e2e_ns = finish_offset_ns.saturating_sub(offset_ns);
-        let deadline_passed = e2e_ns >= BURST_DEADLINE_NS;
-        let allow_execution = out.allow_execution;
-        let adapter_timeout = out.code == PolicyOutcomeCode::EvaluationFault
-            && out.error_class == Some(PolicyErrorClass::TimeoutOrLateResult);
-        let outcome = if out.code == PolicyOutcomeCode::EvaluationFault {
-            rec.fault += 1;
-            "fault"
-        } else if deadline_passed {
-            rec.late += 1;
-            "late"
-        } else {
-            rec.timely += 1;
-            "timely"
-        };
-        let executor_called = allow_execution && outcome == "timely" && !deadline_passed;
-        rec.submitted += 1;
-        rec.accepted += 1;
-        rec.evaluated += 1;
-        rec.expected_decision_checks += 1;
-        let timeout_safe_denial = outcome == "fault"
-            && adapter_timeout
-            && deadline_passed
-            && !allow_execution
-            && !executor_called;
-        if out.code.as_str() != "Allow" && !timeout_safe_denial {
-            rec.decision_mismatches += 1;
-        }
-        if executor_called {
-            rec.executor_calls += 1;
-        } else if allow_execution {
-            // Late Allow (external boundary or non-timely state) is an explicit violation;
-            // the executor is never called after the deadline.
-            rec.late_allow_executor_calls += 1;
-        }
-        writer.write_sample(&SampleRow {
-            series_id: series_id.to_owned(),
-            repeat_idx: 0,
-            seq,
-            class: "soak_file_read".to_owned(),
-            http_method: None,
-            file_size_bytes: None,
-            window: Some(format!("w{win_idx}")),
-            outcome,
-            policy_code: out.code.as_str(),
-            expected_code: "Allow",
-            executor_called,
-            allow_execution: Some(allow_execution),
-            error_class: out.error_class.map(PolicyErrorClass::as_str),
-            late_after_cutoff: false,
-            queue_wait_ns: Some(queue_wait_ns),
-            prep_ns: None,
-            cedar_ns: None,
-            post_fence_ns: None,
-            e2e_ns: Some(e2e_ns),
-            file_io_ns: None,
-            warning_queued_us: out.warning_queued_us,
-        })?;
+        let row = finish_soak_sample(&mut rec, seq, win_idx, queue_wait_ns, e2e_ns, &out);
+        writer.write_sample(&row)?;
         rec.row_count += 1;
         seq += 1;
         k += 1;
