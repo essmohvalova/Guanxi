@@ -16,7 +16,10 @@ use guanxid::storage::{
     CoalescePolicy, GatePhase, OpenMode, OperationKey, OrderingKey, ProfileId, ProfileResolver,
     ProfileStorage, ProfileTxHandler, ProfileWriter, QueueError, ResolvedProfile, SourceId,
     SqlValue, StorageConfig, StorageError, StorageKey, SubmitOutcome, UncertaintyReason, WorkClass,
-    WorkSpec, WriterCommand, WriterConfig, WriterHandle, ENTRY_OVERHEAD_BYTES, WAITER_SLOT_BYTES,
+    WorkSpec, WriterCommand, WriterConfig, WriterHandle, DEFAULT_BACKGROUND_MAX_BYTES,
+    DEFAULT_DELIVERY_ASSIGN_MAX_BYTES, DEFAULT_NORMAL_MAX_COMMANDS,
+    DEFAULT_PER_SOURCE_NORMAL_MAX_BYTES, DEFAULT_PER_SOURCE_NORMAL_MAX_COMMANDS,
+    ENTRY_OVERHEAD_BYTES, WAITER_SLOT_BYTES,
 };
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -84,6 +87,11 @@ fn sidecar(db_path: &Path, suffix: &str) -> PathBuf {
 
 const TEST_WAIT: Duration = Duration::from_secs(5);
 const STALL_FALLBACK_WAIT: Duration = Duration::from_secs(10);
+const UPSERT_STOP_EPOCH_SQL: &str =
+    "INSERT INTO stop_state (singleton_id, stop_epoch) VALUES (1, ?1)
+     ON CONFLICT(singleton_id) DO UPDATE SET stop_epoch = excluded.stop_epoch
+     WHERE excluded.stop_epoch > stop_state.stop_epoch;";
+const CRASH_CHILD_DB_ENV: &str = "GUANXI_WRITER_CRASH_CHILD_DB";
 
 #[derive(Default)]
 struct StallState {
@@ -420,8 +428,7 @@ impl ProfileTxHandler for TestHandler {
                     return Ok(TestOut::Done);
                 }
                 tx.execute(
-                    "INSERT INTO stop_state (singleton_id, stop_epoch) VALUES (1, ?1)
-                     ON CONFLICT(singleton_id) DO UPDATE SET stop_epoch = excluded.stop_epoch;",
+                    UPSERT_STOP_EPOCH_SQL,
                     &[SqlValue::Integer(i64::try_from(epoch).unwrap_or(i64::MAX))],
                 )?;
                 Ok(TestOut::Done)
@@ -473,20 +480,7 @@ impl ProfileTxHandler for TestHandler {
                 }
                 Ok(TestOut::Order(out))
             }
-            TestCmd::ReadStopEpoch => {
-                match tx.query_row(
-                    "SELECT stop_epoch FROM stop_state WHERE singleton_id = 1;",
-                    &[],
-                ) {
-                    Ok(row) => Ok(TestOut::StopEpoch(Some(row.get_i64(0)?))),
-                    Err(StorageError::TransactionFailed(msg))
-                        if msg == "query returned no rows" =>
-                    {
-                        Ok(TestOut::StopEpoch(None))
-                    }
-                    Err(err) => Err(err),
-                }
-            }
+            TestCmd::ReadStopEpoch => Ok(TestOut::StopEpoch(read_stop_epoch_tx(tx)?)),
             TestCmd::TriggerPanic => {
                 panic!("synthetic writer panic for fault isolation test");
             }
@@ -494,6 +488,77 @@ impl ProfileTxHandler for TestHandler {
                 panic!("metadata-panic command must never reach execution");
             }
         }
+    }
+}
+
+fn read_stop_epoch_tx(tx: &guanxid::storage::StorageTx<'_>) -> Result<Option<i64>, StorageError> {
+    match tx.query_row(
+        "SELECT stop_epoch FROM stop_state WHERE singleton_id = 1;",
+        &[],
+    ) {
+        Ok(row) => Ok(Some(row.get_i64(0)?)),
+        Err(StorageError::TransactionFailed(msg)) if msg == "query returned no rows" => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn restore_gate_from_storage(storage: &mut ProfileStorage) -> Result<AdmissionGate, String> {
+    let persisted_epoch = storage
+        .with_transaction(|tx| {
+            let has_table = match tx.query_row(
+                "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'stop_state';",
+                &[],
+            ) {
+                Ok(_) => true,
+                Err(StorageError::TransactionFailed(msg)) if msg == "query returned no rows" => {
+                    false
+                }
+                Err(err) => return Err(err),
+            };
+            if !has_table {
+                return Ok(None);
+            }
+            read_stop_epoch_tx(tx)
+        })
+        .map_err(|err| format!("read persisted stop_state: {err:?}"))?;
+
+    match persisted_epoch {
+        None => Ok(AdmissionGate::new()),
+        Some(raw) => {
+            let epoch = u64::try_from(raw)
+                .map_err(|_| format!("invalid negative stop_epoch in stop_state: {raw}"))?;
+            AdmissionGate::closed_persisted(epoch)
+                .map_err(|err| format!("restore closed gate for stop_epoch={epoch}: {err}"))
+        }
+    }
+}
+
+fn assert_restored_closed_gate(
+    handle: &WriterHandle<TestCmd, TestOut>,
+    gate: &AdmissionGate,
+    pid: &ProfileId,
+    expected_epoch: u64,
+) {
+    let snap = gate.snapshot();
+    assert!(!gate.is_open());
+    assert!(!snap.is_open);
+    assert_eq!(snap.phase, GatePhase::ClosedPersisted);
+    assert_eq!(snap.stop_epoch, expected_epoch);
+    assert_eq!(snap.persisted_stop_epoch, expected_epoch);
+    assert!(snap.durably_persisted);
+
+    let peer = SourceId::peer("peer-restarted").unwrap();
+    for class in [
+        WorkClass::NewCommand,
+        WorkClass::DeliveryAssign,
+        WorkClass::Background,
+    ] {
+        assert_eq!(
+            handle
+                .try_reserve(spec(pid, peer.clone(), class, "blocked-after-restart"), 0)
+                .unwrap_err(),
+            QueueError::AdmissionClosed
+        );
     }
 }
 
@@ -510,14 +575,19 @@ fn open_test_writer(
         path: db_path.to_path_buf(),
         key_byte: 0x6A,
     };
-    let storage = ProfileStorage::open(
+    let mut storage = ProfileStorage::open(
         &resolver,
         profile_id.clone(),
         mode,
         StorageConfig::default(),
     )
     .expect("open real SQLCipher ProfileStorage");
-    let gate = AdmissionGate::new();
+    let gate = match mode {
+        OpenMode::CreateNew => AdmissionGate::new(),
+        OpenMode::OpenExisting => {
+            restore_gate_from_storage(&mut storage).expect("restore admission gate from storage")
+        }
+    };
     let writer = ProfileWriter::spawn(
         storage,
         TestHandler {
@@ -1806,9 +1876,9 @@ fn admission_gate_fast_stop_disk_full_commit_fail_repeated_stop_and_restart() {
         .try_reserve(spec(&pid, peer, WorkClass::NewCommand, "reopened-ok"), 0)
         .is_ok());
 
-    // Restart: reopen encrypted SQLCipher file and reconcile stop_epoch.
+    // Restart: reopen encrypted SQLCipher file, restore closed gate before admission, and verify.
     writer.shutdown_drain().unwrap();
-    let (writer2, _gate2) = open_test_writer(
+    let (writer2, gate2) = open_test_writer(
         &db,
         &pid,
         OpenMode::OpenExisting,
@@ -1816,6 +1886,7 @@ fn admission_gate_fast_stop_disk_full_commit_fail_repeated_stop_and_restart() {
         StallGate::default(),
         Arc::new(Mutex::new(Vec::new())),
     );
+    assert_restored_closed_gate(&writer2.handle(), &gate2, &pid, 1);
     let read_stop = submit_ok(
         &writer2.handle(),
         spec(&pid, core, WorkClass::Control, "read-stop"),
@@ -2051,15 +2122,20 @@ fn stream_vs_burst_default_calibration_and_metrics_privacy() {
     let pid_stream = ProfileId::new("prof-stream").unwrap();
     let pid_burst = ProfileId::new("prof-burst").unwrap();
     let peer = SourceId::peer("peer-load").unwrap();
+    let core_gate = SourceId::trusted_core("burst-gate").unwrap();
     let secret_marker = "SYNTH_WRITER_SECRET_PAYLOAD_DO_NOT_LEAK_9F3A";
+    let entry_bytes = ENTRY_OVERHEAD_BYTES + secret_marker.len();
 
     let count = 24usize;
+    let count_u64 = u64::try_from(count).expect("count fits u64");
     let service_delay = Duration::from_millis(3);
-    // Real SQLCipher COMMIT (synchronous = FULL) adds ~3.5 ms per ADR-0007 model; 12 ms spacing
-    // keeps stream utilization below saturation (ρ ≈ 0.54) so burst vs stream stays stable.
+    let service_delay_ns = u64::try_from(service_delay.as_nanos()).expect("delay fits u64");
+    // Stream enforces both actual completion of each previous command and >= 12 ms spacing
+    // between sends, keeping queue depth non-accumulating even when SQLCipher COMMIT
+    // (`synchronous = FULL`) varies across machines/CI runners.
     let interval = Duration::from_millis(12);
 
-    // 1. Steady stream with default WriterConfig bounds (count=24 < per-source cap 64).
+    // 1. Steady stream with default WriterConfig bounds (count=24 < per-source cap 32).
     let (w_stream, _) = open_test_writer(
         &db_stream,
         &pid_stream,
@@ -2070,9 +2146,9 @@ fn stream_vs_burst_default_calibration_and_metrics_privacy() {
     );
     let hs = w_stream.handle();
     init_schema(&hs, &pid_stream);
-    let mut stream_handles = Vec::with_capacity(count);
     for i in 0..count {
-        stream_handles.push(submit_ok(
+        let send_started = Instant::now();
+        let sh = submit_ok(
             &hs,
             spec(
                 &pid_stream,
@@ -2086,30 +2162,54 @@ fn stream_vs_burst_default_calibration_and_metrics_privacy() {
                 payload: secret_marker.as_bytes().to_vec(),
                 service_delay,
             },
-        ));
-        if i + 1 < count {
-            thread::sleep(interval);
-        }
-    }
-    for sh in stream_handles {
+        );
         assert!(matches!(
             sh.wait_timeout(TEST_WAIT),
             SubmitOutcome::Committed { .. }
         ));
+        let mid = hs.metrics();
+        let mid_nc = *mid.class(WorkClass::NewCommand);
+        assert_eq!(mid_nc.depth, 0);
+        assert_eq!(mid_nc.in_flight, 0);
+        assert_eq!(mid_nc.reserved_commands, 0);
+        assert_eq!(mid_nc.bytes, 0);
+        assert_eq!(mid.profile_total_commands, 0);
+        assert_eq!(mid.profile_total_bytes, 0);
+        if i + 1 < count {
+            thread::sleep(interval.saturating_sub(send_started.elapsed()));
+        }
     }
     let m_stream = hs.metrics();
 
     // 2. Simultaneous burst of the exact same command count and service delay.
+    // Hold the writer with a separate Control blocker so all `count` NewCommand entries are
+    // queued simultaneously without polluting NewCommand class metrics.
+    let burst_stall = StallGate::default();
     let (w_burst, _) = open_test_writer(
         &db_burst,
         &pid_burst,
         OpenMode::CreateNew,
         WriterConfig::default(),
-        StallGate::default(),
+        burst_stall.clone(),
         Arc::new(Mutex::new(Vec::new())),
     );
+    let _burst_release = AutoReleaseGuard(burst_stall.clone());
     let hb = w_burst.handle();
     init_schema(&hb, &pid_burst);
+
+    let g_blk = burst_stall.arm_for_key("burst-gate");
+    let blocker = submit_ok(
+        &hb,
+        spec(&pid_burst, core_gate, WorkClass::Control, "burst-gate"),
+        TestCmd::WriteOp {
+            op_key: "burst-gate".to_owned(),
+            tag: "gate".to_owned(),
+            payload: Vec::new(),
+            service_delay: Duration::ZERO,
+        },
+    );
+    burst_stall.wait_entered(g_blk, TEST_WAIT);
+
     let mut burst_handles = Vec::with_capacity(count);
     for i in 0..count {
         burst_handles.push(submit_ok(
@@ -2128,6 +2228,31 @@ fn stream_vs_burst_default_calibration_and_metrics_privacy() {
             },
         ));
     }
+
+    let m_burst_queued = hb.metrics();
+    let cb_queued = *m_burst_queued.class(WorkClass::NewCommand);
+    assert_eq!(cb_queued.depth, count);
+    assert_eq!(cb_queued.in_flight, 0);
+    assert_eq!(cb_queued.reserved_commands, 0);
+    assert_eq!(cb_queued.bytes, count * entry_bytes);
+    assert_eq!(cb_queued.admitted_total, count_u64);
+    assert_eq!(cb_queued.sample_count, 0);
+    assert_eq!(cb_queued.total_wait_observations, 0);
+    assert_eq!(m_burst_queued.class(WorkClass::Control).in_flight, 1);
+    assert_eq!(m_burst_queued.profile_total_commands, count + 1);
+    assert_eq!(m_burst_queued.peak_total_commands, count + 1);
+    assert_eq!(
+        m_burst_queued.peak_total_bytes,
+        ENTRY_OVERHEAD_BYTES + count * entry_bytes
+    );
+    assert_eq!(m_burst_queued.pre_admission_total.total_rejected, 0);
+
+    burst_stall.release();
+    burst_stall.wait_exited(g_blk, TEST_WAIT);
+    assert!(matches!(
+        blocker.wait_timeout(TEST_WAIT),
+        SubmitOutcome::Committed { .. }
+    ));
     for sh in burst_handles {
         assert!(matches!(
             sh.wait_timeout(TEST_WAIT),
@@ -2138,48 +2263,103 @@ fn stream_vs_burst_default_calibration_and_metrics_privacy() {
 
     let cs = *m_stream.class(WorkClass::NewCommand);
     let cb = *m_burst.class(WorkClass::NewCommand);
-    assert_eq!(cs.sample_count, count);
-    assert_eq!(cb.sample_count, count);
-    assert!(cs.wait_p50_ns <= cs.wait_p95_ns && cs.wait_p95_ns <= cs.wait_p99_ns);
-    assert!(cb.wait_p50_ns <= cb.wait_p95_ns && cb.wait_p95_ns <= cb.wait_p99_ns);
-    assert!(cb.wait_p99_ns <= cb.wait_max_ns);
+    let queued_count = cb_queued.depth;
+    assert_eq!(m_stream.class(WorkClass::Control).completed_committed, 1);
+    assert_eq!(m_burst.class(WorkClass::Control).completed_committed, 2);
+    assert_eq!(m_stream.peak_total_commands, 1);
+    assert_eq!(m_stream.peak_total_bytes, entry_bytes);
+    assert_eq!(m_stream.profile_total_commands, 0);
+    assert_eq!(m_stream.profile_total_bytes, 0);
+    assert_eq!(m_stream.active_sources, 0);
+    assert_eq!(m_burst.profile_total_commands, 0);
+    assert_eq!(m_burst.profile_total_bytes, 0);
+    assert_eq!(m_burst.active_sources, 0);
+    assert_eq!(m_burst.peak_total_commands, queued_count + 1);
     assert!(
         m_burst.peak_total_commands > m_stream.peak_total_commands,
         "burst peak ({}) must exceed stream peak ({})",
         m_burst.peak_total_commands,
         m_stream.peak_total_commands
     );
+
+    for cs in [cs, cb] {
+        assert_eq!(cs.depth, 0);
+        assert_eq!(cs.in_flight, 0);
+        assert_eq!(cs.reserved_commands, 0);
+        assert_eq!(cs.bytes, 0);
+        assert_eq!(cs.oldest_wait_ns, 0);
+        assert_eq!(cs.admitted_total, count_u64);
+        assert_eq!(cs.completed_committed, count_u64);
+        assert_eq!(cs.sample_count, count);
+        assert_eq!(cs.total_wait_observations, count_u64);
+        assert_eq!(cs.timeouts, 0);
+        assert_eq!(
+            cs.overrun_ratio,
+            Some(cs.overruns as f64 / cs.total_wait_observations as f64)
+        );
+        assert!(cs.wait_p50_ns.is_some());
+        assert!(cs.wait_p50_ns <= cs.wait_p95_ns && cs.wait_p95_ns <= cs.wait_p99_ns);
+        assert!(cs.wait_p99_ns <= cs.wait_max_ns);
+    }
+    // Deterministic wait lower bounds from `service_delay` and the simultaneously queued count.
+    // Every burst item was admitted before `burst_stall.release()`, so for any dispatch order the
+    // item at 1-based nearest rank `r` waited through at least `r - 1` prior sleeps.
+    // Do not assert ordering between two independent wall-clock runs (PR #145 Linux CI failure:
+    // burst p95 76.6 ms < un-awaited stream p95 109.1 ms).
+    let min_wait_ns = |pct: u8| {
+        let rank = (queued_count as u128 * u128::from(pct)).div_ceil(100);
+        let prior = u64::try_from(rank.saturating_sub(1)).expect("rank fits u64");
+        prior.saturating_mul(service_delay_ns)
+    };
+    let min_p50_ns = min_wait_ns(50);
+    let min_p95_ns = min_wait_ns(95);
+    let min_p99_ns = min_wait_ns(99);
+    let burst_p50_ns = cb.wait_p50_ns.expect("burst p50 present");
+    let burst_p95_ns = cb.wait_p95_ns.expect("burst p95 present");
+    let burst_p99_ns = cb.wait_p99_ns.expect("burst p99 present");
     assert!(
-        cb.wait_p95_ns.unwrap() > cs.wait_p95_ns.unwrap(),
-        "burst p95 ({:?}) must exceed stream p95 ({:?})",
-        cb.wait_p95_ns,
-        cs.wait_p95_ns
+        burst_p50_ns >= min_p50_ns,
+        "burst p50 ({burst_p50_ns}) below bound ({min_p50_ns}) for queued={queued_count}"
     );
-    assert_eq!(
-        cb.overrun_ratio,
-        Some(cb.overruns as f64 / cb.total_wait_observations as f64)
+    assert!(
+        burst_p95_ns >= min_p95_ns,
+        "burst p95 ({burst_p95_ns}) below bound ({min_p95_ns}) for queued={queued_count}"
     );
-    assert!(cb.max_gap_ns > 0);
+    assert!(
+        burst_p99_ns >= min_p99_ns,
+        "burst p99 ({burst_p99_ns}) below bound ({min_p99_ns}) for queued={queued_count}"
+    );
+    assert!(
+        cb.max_gap_ns >= service_delay_ns,
+        "burst max_gap_ns ({}) below service_delay ({service_delay_ns})",
+        cb.max_gap_ns
+    );
+    assert_eq!(m_stream.pre_admission_total.total_rejected, 0);
     assert_eq!(m_burst.pre_admission_total.total_rejected, 0);
 
-    // Zero payload bodies or secret markers in metrics Debug output.
-    let dbg = format!("{m_burst:?}");
-    assert!(!dbg.contains(secret_marker));
-    assert!(!dbg.contains("b-0"));
-    assert!(!dbg.contains("peer-load"));
+    // Zero payload bodies, keys, source ids, or secret markers in metrics Debug output.
+    for dbg in [format!("{m_stream:?}"), format!("{m_burst:?}")] {
+        assert!(!dbg.contains(secret_marker));
+        assert!(!dbg.contains("s-0"));
+        assert!(!dbg.contains("b-0"));
+        assert!(!dbg.contains("peer-load"));
+        assert!(!dbg.contains("burst-gate"));
+    }
 
     // Print sanitized summary for calibration records under --nocapture.
     println!(
         "WRITER_STREAM_VS_BURST count={count} service_ms=3 stream_interval_ms=12 \
          stream_peak={} stream_p50_ns={:?} stream_p95_ns={:?} stream_p99_ns={:?} stream_max_ns={:?} \
-         burst_peak={} burst_p50_ns={:?} burst_p95_ns={:?} burst_p99_ns={:?} burst_max_ns={:?} \
-         burst_max_gap_ns={}",
+         burst_peak={} burst_queued_depth={} burst_p50_ns={:?} burst_p95_ns={:?} \
+         burst_p99_ns={:?} burst_max_ns={:?} burst_min_p50_ns={min_p50_ns} \
+         burst_min_p95_ns={min_p95_ns} burst_min_p99_ns={min_p99_ns} burst_max_gap_ns={}",
         m_stream.peak_total_commands,
         cs.wait_p50_ns,
         cs.wait_p95_ns,
         cs.wait_p99_ns,
         cs.wait_max_ns,
         m_burst.peak_total_commands,
+        queued_count,
         cb.wait_p50_ns,
         cb.wait_p95_ns,
         cb.wait_p99_ns,
@@ -3117,4 +3297,822 @@ fn waiter_source_and_pool_quotas_protect_trusted_pools_and_release_exactly_once(
     assert_eq!(handle0.metrics().pending_waiters, 0);
     drop(hold_zero);
     writer0.shutdown_drain().unwrap();
+}
+
+#[test]
+fn default_budget_sub_limits_prevent_single_source_capture_of_delivery_and_background() {
+    let tmp = TempDirGuard::new("default-sublimits");
+    let db = tmp.join("sublimits.db");
+    let pid = ProfileId::new("prof-sublimits").unwrap();
+    let stall = StallGate::default();
+    let log = Arc::new(Mutex::new(Vec::new()));
+
+    let (writer, _gate) = open_test_writer(
+        &db,
+        &pid,
+        OpenMode::CreateNew,
+        WriterConfig::default(),
+        stall.clone(),
+        log,
+    );
+    let _release = AutoReleaseGuard(stall.clone());
+    let handle = writer.handle();
+    init_schema(&handle, &pid);
+
+    let peer_a = SourceId::peer("peer-a").unwrap();
+    let peer_b = SourceId::peer("peer-b").unwrap();
+
+    for (class, class_byte_cap) in [
+        (WorkClass::DeliveryAssign, DEFAULT_DELIVERY_ASSIGN_MAX_BYTES),
+        (WorkClass::Background, DEFAULT_BACKGROUND_MAX_BYTES),
+    ] {
+        // 1. Count sub-limit: peer-a fills its default per-source command cap, +1 rejected with
+        //    SourceLimitExceeded, and peer-b still admits immediately.
+        let mut a_permits = Vec::with_capacity(DEFAULT_PER_SOURCE_NORMAL_MAX_COMMANDS);
+        for i in 0..DEFAULT_PER_SOURCE_NORMAL_MAX_COMMANDS {
+            let s = spec(&pid, peer_a.clone(), class, &format!("cnt-a-{i}"));
+            let p = handle
+                .try_reserve(s, 0)
+                .expect("peer-a slot within default cap");
+            a_permits.push(p);
+        }
+        assert_eq!(
+            handle
+                .try_reserve(spec(&pid, peer_a.clone(), class, "cnt-a-over"), 0)
+                .unwrap_err(),
+            QueueError::SourceLimitExceeded
+        );
+        let b_permit = handle
+            .try_reserve(spec(&pid, peer_b.clone(), class, "cnt-b-ok"), 0)
+            .expect("peer-b must have count headroom under default config");
+        let m_cnt = handle.metrics();
+        assert_eq!(
+            m_cnt.normal_pool_commands,
+            DEFAULT_PER_SOURCE_NORMAL_MAX_COMMANDS + 1
+        );
+        assert!(m_cnt.normal_pool_commands < DEFAULT_NORMAL_MAX_COMMANDS);
+        drop(a_permits);
+        drop(b_permit);
+        let m_cnt_freed = handle.metrics();
+        assert_eq!(m_cnt_freed.profile_total_commands, 0);
+        assert_eq!(m_cnt_freed.profile_total_bytes, 0);
+        assert_eq!(m_cnt_freed.active_sources, 0);
+
+        // 2. Byte sub-limit: peer-a hits exact default per-source byte cap with chunked payloads,
+        //    +0-payload fails with SourceLimitExceeded, and peer-b gets full byte headroom.
+        let chunk_payload = 160 * 1024;
+        let chunk_entry = chunk_payload + ENTRY_OVERHEAD_BYTES;
+        let mut a_byte_permits = Vec::new();
+        for i in 0..3 {
+            a_byte_permits.push(
+                handle
+                    .try_reserve(
+                        spec(&pid, peer_a.clone(), class, &format!("byt-a-{i}")),
+                        chunk_payload,
+                    )
+                    .expect("peer-a chunk within default byte cap"),
+            );
+        }
+        let used = 3 * chunk_entry;
+        let rem_payload = DEFAULT_PER_SOURCE_NORMAL_MAX_BYTES - used - ENTRY_OVERHEAD_BYTES;
+        let rem_spec = spec(&pid, peer_a.clone(), class, "byt-a-rem");
+        let rem_permit = handle
+            .try_reserve(rem_spec, rem_payload)
+            .expect("peer-a exact remaining default byte cap");
+        a_byte_permits.push(rem_permit);
+        assert_eq!(
+            handle
+                .try_reserve(spec(&pid, peer_a.clone(), class, "byt-a-over"), 0)
+                .unwrap_err(),
+            QueueError::SourceLimitExceeded
+        );
+        let b_max_payload = DEFAULT_PER_SOURCE_NORMAL_MAX_BYTES - ENTRY_OVERHEAD_BYTES;
+        let b_byte_spec = spec(&pid, peer_b.clone(), class, "byt-b-ok");
+        let b_byte_permit = handle
+            .try_reserve(b_byte_spec, b_max_payload)
+            .expect("peer-b must have byte headroom under default config");
+        let m_byt = handle.metrics();
+        assert_eq!(
+            m_byt.class(class).bytes,
+            2 * DEFAULT_PER_SOURCE_NORMAL_MAX_BYTES
+        );
+        assert!(m_byt.class(class).bytes <= class_byte_cap);
+        drop(a_byte_permits);
+        drop(b_byte_permit);
+        let m_byt_freed = handle.metrics();
+        assert_eq!(m_byt_freed.profile_total_commands, 0);
+        assert_eq!(m_byt_freed.profile_total_bytes, 0);
+        assert_eq!(m_byt_freed.active_sources, 0);
+    }
+
+    assert_eq!(
+        handle.metrics().pre_admission_total.source_limit_exceeded,
+        4
+    );
+    writer.shutdown_drain().unwrap();
+}
+
+#[test]
+fn continuous_delivery_and_background_flood_serves_peer_b_with_stop_and_restart() {
+    let tmp = TempDirGuard::new("continuous-flood");
+    let db = tmp.join("flood.db");
+    let pid = ProfileId::new("prof-flood").unwrap();
+    let stall = StallGate::default();
+    let log = Arc::new(Mutex::new(Vec::new()));
+
+    let (writer, gate) = open_test_writer(
+        &db,
+        &pid,
+        OpenMode::CreateNew,
+        WriterConfig::default(),
+        stall.clone(),
+        log.clone(),
+    );
+    let _release = AutoReleaseGuard(stall.clone());
+    let handle = writer.handle();
+    init_schema(&handle, &pid);
+
+    let peer_a = SourceId::peer("peer-a").unwrap();
+    let peer_b = SourceId::peer("peer-b").unwrap();
+    let core_ctl = SourceId::trusted_core("ctl-flood").unwrap();
+    let core_settle = SourceId::trusted_core("settle-flood").unwrap();
+
+    // Pause writer on a blocker so peer-a hits its default byte sub-limit across both
+    // DeliveryAssign and Background before peer-b submits its batch.
+    let g_blk = stall.arm_for_key("flood-blk");
+    let blk = submit_ok(
+        &handle,
+        spec(&pid, peer_a.clone(), WorkClass::NewCommand, "flood-blk"),
+        TestCmd::WriteOp {
+            op_key: "flood-blk".to_owned(),
+            tag: "BLK".to_owned(),
+            payload: Vec::new(),
+            service_delay: Duration::ZERO,
+        },
+    );
+    stall.wait_entered(g_blk, TEST_WAIT);
+
+    // Continuous peer-a flood alternating DeliveryAssign and Background (64 KiB payloads).
+    // Uses reserve_wait with bounded timeout on backpressure (no busy-loop).
+    let stop_flood = Arc::new(AtomicBool::new(false));
+    let a_rejected = Arc::new(AtomicU64::new(0));
+    let a_admitted = Arc::new(AtomicU64::new(0));
+    let a_handle = handle.clone();
+    let a_pid = pid.clone();
+    let a_src = peer_a.clone();
+    let a_stop = Arc::clone(&stop_flood);
+    let a_rej = Arc::clone(&a_rejected);
+    let a_adm = Arc::clone(&a_admitted);
+    let flood_thread = thread::spawn(move || {
+        let payload_len = 64 * 1024;
+        let mut seq = 0u64;
+        let mut is_da = true;
+        let mut handles = Vec::new();
+        while !a_stop.load(Ordering::Acquire) {
+            let class = if is_da {
+                WorkClass::DeliveryAssign
+            } else {
+                WorkClass::Background
+            };
+            let op_key = format!("a-flood-{seq}");
+            let s = spec(&a_pid, a_src.clone(), class, &op_key);
+            let permit = match a_handle.try_reserve(s.clone(), payload_len) {
+                Ok(p) => p,
+                Err(QueueError::SourceLimitExceeded) => {
+                    a_rej.fetch_add(1, Ordering::Relaxed);
+                    match a_handle.reserve_wait(s, payload_len, Duration::from_millis(5)) {
+                        Ok(p) => p,
+                        Err(QueueError::AdmissionClosed | QueueError::WriterStopped) => break,
+                        Err(_) => continue,
+                    }
+                }
+                Err(QueueError::AdmissionClosed | QueueError::WriterStopped) => break,
+                Err(err) => panic!("unexpected peer-a reserve error: {err:?}"),
+            };
+            let cmd = if is_da {
+                TestCmd::WriteOp {
+                    op_key,
+                    tag: "ADA".to_owned(),
+                    payload: vec![0xA1; payload_len],
+                    service_delay: Duration::ZERO,
+                }
+            } else {
+                TestCmd::WriteBackground {
+                    op_key,
+                    tag: "ABG".to_owned(),
+                    payload: vec![0xA2; payload_len],
+                    recoverable: false,
+                }
+            };
+            match a_handle.submit_reserved(permit, cmd) {
+                Ok(sh) => {
+                    a_adm.fetch_add(1, Ordering::Relaxed);
+                    handles.push(sh);
+                    seq = seq.saturating_add(1);
+                    is_da = !is_da;
+                }
+                Err(QueueError::AdmissionClosed | QueueError::WriterStopped) => break,
+                Err(err) => panic!("unexpected peer-a submit error: {err:?}"),
+            }
+        }
+        for sh in handles {
+            let _ = sh.wait_timeout(TEST_WAIT);
+        }
+    });
+
+    // Wait until peer-a hits its default sub-limit while the writer is stalled.
+    let wait_deadline = Instant::now() + TEST_WAIT;
+    while a_rejected.load(Ordering::Relaxed) == 0 {
+        assert!(
+            Instant::now() < wait_deadline,
+            "peer-a never saturated its default sub-limit"
+        );
+        thread::yield_now();
+    }
+
+    // While peer-a is actively saturated on both DeliveryAssign and Background, peer-b submits
+    // 4 DeliveryAssign + 4 Background (32 KiB each, total < default per-source 512 KiB), plus
+    // protected Settlement and Control from trusted core sources.
+    let b_payload = 32 * 1024;
+    let mut b_handles = Vec::new();
+    for i in 0..4 {
+        b_handles.push(submit_ok(
+            &handle,
+            spec(
+                &pid,
+                peer_b.clone(),
+                WorkClass::DeliveryAssign,
+                &format!("b-da-{i}"),
+            ),
+            TestCmd::WriteOp {
+                op_key: format!("b-da-{i}"),
+                tag: "BDA".to_owned(),
+                payload: vec![0xB1; b_payload],
+                service_delay: Duration::ZERO,
+            },
+        ));
+        b_handles.push(submit_ok(
+            &handle,
+            spec(
+                &pid,
+                peer_b.clone(),
+                WorkClass::Background,
+                &format!("b-bg-{i}"),
+            ),
+            TestCmd::WriteBackground {
+                op_key: format!("b-bg-{i}"),
+                tag: "BBG".to_owned(),
+                payload: vec![0xB2; b_payload],
+                recoverable: false,
+            },
+        ));
+    }
+    let b_settle = submit_ok(
+        &handle,
+        spec(&pid, core_settle, WorkClass::Settlement, "b-settle"),
+        TestCmd::WriteOp {
+            op_key: "b-settle".to_owned(),
+            tag: "SET".to_owned(),
+            payload: Vec::new(),
+            service_delay: Duration::ZERO,
+        },
+    );
+    let b_ctl = submit_ok(
+        &handle,
+        spec(&pid, core_ctl.clone(), WorkClass::Control, "b-ctl"),
+        TestCmd::WriteOp {
+            op_key: "b-ctl".to_owned(),
+            tag: "CTL".to_owned(),
+            payload: Vec::new(),
+            service_delay: Duration::ZERO,
+        },
+    );
+
+    // Release the stall and wait for all peer-b, Settlement, and Control items to commit while
+    // peer-a keeps flooding continuously.
+    stall.release();
+    stall.wait_exited(g_blk, TEST_WAIT);
+    assert!(matches!(
+        blk.wait_timeout(TEST_WAIT),
+        SubmitOutcome::Committed { .. }
+    ));
+    assert!(matches!(
+        b_ctl.wait_timeout(TEST_WAIT),
+        SubmitOutcome::Committed { .. }
+    ));
+    assert!(matches!(
+        b_settle.wait_timeout(TEST_WAIT),
+        SubmitOutcome::Committed { .. }
+    ));
+    for sh in b_handles {
+        assert!(matches!(
+            sh.wait_timeout(TEST_WAIT),
+            SubmitOutcome::Committed { .. }
+        ));
+    }
+
+    // Trigger independent stop while peer-a is still running: must close immediately and never
+    // report durable persistence before SQLCipher COMMIT.
+    let stop_snap = gate.close_admissions();
+    assert!(!stop_snap.is_open);
+    assert_eq!(stop_snap.phase, GatePhase::ClosedPendingPersist);
+    assert!(!stop_snap.durably_persisted);
+    stop_flood.store(true, Ordering::Release);
+    flood_thread.join().expect("peer-a flood thread joined");
+
+    // Failed durable stop persistence keeps gate ClosedPersistFailed (no false success).
+    assert_eq!(gate.snapshot().phase, GatePhase::ClosedPendingPersist);
+    assert!(!gate.snapshot().durably_persisted);
+    let stop_fail = submit_ok(
+        &handle,
+        spec(
+            &pid,
+            core_ctl.clone(),
+            WorkClass::Control,
+            "flood-stop-fail",
+        ),
+        TestCmd::PersistStop {
+            epoch: 1,
+            fail_disk_full: true,
+            fail_at_commit_fk: false,
+        },
+    );
+    assert!(matches!(
+        stop_fail.wait_timeout(TEST_WAIT),
+        SubmitOutcome::RolledBackBeforeCommit { .. }
+    ));
+    assert_eq!(gate.snapshot().phase, GatePhase::ClosedPersistFailed);
+    assert!(!gate.snapshot().durably_persisted);
+    assert!(gate.reopen_if_persisted(&core_ctl, 1).is_err());
+
+    // Retrying stop persists durably in SQLCipher.
+    let stop_ok = submit_ok(
+        &handle,
+        spec(&pid, core_ctl.clone(), WorkClass::Control, "flood-stop-ok"),
+        TestCmd::PersistStop {
+            epoch: 1,
+            fail_disk_full: false,
+            fail_at_commit_fk: false,
+        },
+    );
+    assert!(matches!(
+        stop_ok.wait_timeout(TEST_WAIT),
+        SubmitOutcome::Committed { .. }
+    ));
+    assert_eq!(gate.snapshot().phase, GatePhase::ClosedPersisted);
+    assert!(gate.snapshot().durably_persisted);
+
+    // Check strict fairness bounds in dispatch_log.
+    let order = log.lock().unwrap().clone();
+    assert_eq!(order[0], "BLK:flood-blk");
+    assert_eq!(order[1], "CTL:b-ctl");
+    let settle_pos = order.iter().position(|e| e == "SET:b-settle").unwrap();
+    assert!(
+        settle_pos <= 4,
+        "Settlement delayed beyond CLASS_SCHEDULE bound: order={order:?}"
+    );
+    let bda_positions: Vec<usize> = order
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, e)| e.starts_with("BDA:").then_some(idx))
+        .collect();
+    assert_eq!(bda_positions.len(), 4);
+    for pair in bda_positions.windows(2) {
+        let a_between = order[pair[0] + 1..pair[1]]
+            .iter()
+            .filter(|e| e.starts_with("ADA:"))
+            .count();
+        assert!(
+            a_between <= 1,
+            "peer-a took {a_between} DeliveryAssign turns between consecutive peer-b items"
+        );
+    }
+    let bbg_positions: Vec<usize> = order
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, e)| e.starts_with("BBG:").then_some(idx))
+        .collect();
+    assert_eq!(bbg_positions.len(), 4);
+    for pair in bbg_positions.windows(2) {
+        let a_between = order[pair[0] + 1..pair[1]]
+            .iter()
+            .filter(|e| e.starts_with("ABG:"))
+            .count();
+        assert!(
+            a_between <= 1,
+            "peer-a took {a_between} Background turns between consecutive peer-b items"
+        );
+    }
+
+    // All reserves, waiter slots, and source entries returned cleanly to zero.
+    let final_m = handle.metrics();
+    assert_eq!(final_m.profile_total_commands, 0);
+    assert_eq!(final_m.profile_total_bytes, 0);
+    assert_eq!(final_m.normal_pool_commands, 0);
+    assert_eq!(final_m.normal_pool_bytes, 0);
+    assert_eq!(final_m.pending_waiters, 0);
+    assert_eq!(final_m.waiter_bytes, 0);
+    assert_eq!(final_m.active_sources, 0);
+    assert!(final_m.pre_admission_total.source_limit_exceeded >= 1);
+    assert!(a_admitted.load(Ordering::Relaxed) >= 4);
+
+    // Restart and confirm persisted stop epoch survived cleanly in encrypted SQLCipher storage,
+    // with the admission gate restored closed before admitting any normal work.
+    writer.shutdown_drain().unwrap();
+    let (writer2, gate2) = open_test_writer(
+        &db,
+        &pid,
+        OpenMode::OpenExisting,
+        WriterConfig::default(),
+        StallGate::default(),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    assert_restored_closed_gate(&writer2.handle(), &gate2, &pid, 1);
+    let read_stop = submit_ok(
+        &writer2.handle(),
+        spec(&pid, core_ctl, WorkClass::Control, "flood-read-stop"),
+        TestCmd::ReadStopEpoch,
+    )
+    .wait_timeout(TEST_WAIT);
+    assert_eq!(
+        read_stop,
+        SubmitOutcome::Committed {
+            operation_key: OperationKey::new("flood-read-stop").unwrap(),
+            value: TestOut::StopEpoch(Some(1)),
+        }
+    );
+    assert!(!sidecar(&db, "-shm").exists());
+    writer2.shutdown_drain().unwrap();
+}
+
+#[test]
+fn control_stop_reordering_skips_stale_epoch_and_keeps_disk_monotonic() {
+    let tmp = TempDirGuard::new("stop-reorder");
+    let db = tmp.join("stop-reorder.db");
+    let pid = ProfileId::new("prof-stop-reorder").unwrap();
+    let stall = StallGate::default();
+    let log = Arc::new(Mutex::new(Vec::new()));
+
+    let (writer, gate) = open_test_writer(
+        &db,
+        &pid,
+        OpenMode::CreateNew,
+        WriterConfig::default(),
+        stall.clone(),
+        log.clone(),
+    );
+    let _release = AutoReleaseGuard(stall.clone());
+    let handle = writer.handle();
+    init_schema(&handle, &pid);
+
+    let peer = SourceId::peer("peer-r").unwrap();
+    let core_a = SourceId::trusted_core("core-a").unwrap();
+    let core_b = SourceId::trusted_core("core-b").unwrap();
+
+    // Stall writer so Control round-robin executes [ReadStopEpoch(A), PersistStop(2)(B), PersistStop(1)(A)].
+    let g_blk = stall.arm_for_key("blk");
+    let blk = submit_ok(
+        &handle,
+        spec(&pid, peer, WorkClass::NewCommand, "blk"),
+        TestCmd::WriteOp {
+            op_key: "blk".to_owned(),
+            tag: "BLK".to_owned(),
+            payload: Vec::new(),
+            service_delay: Duration::ZERO,
+        },
+    );
+    stall.wait_entered(g_blk, TEST_WAIT);
+
+    let read_h = submit_ok(
+        &handle,
+        spec(&pid, core_a.clone(), WorkClass::Control, "read-before-2"),
+        TestCmd::ReadStopEpoch,
+    );
+    let stop_1_h = submit_ok(
+        &handle,
+        spec(&pid, core_a.clone(), WorkClass::Control, "stop-1"),
+        TestCmd::PersistStop {
+            epoch: 1,
+            fail_disk_full: false,
+            fail_at_commit_fk: false,
+        },
+    );
+    let stop_2_h = submit_ok(
+        &handle,
+        spec(&pid, core_b, WorkClass::Control, "stop-2"),
+        TestCmd::PersistStop {
+            epoch: 2,
+            fail_disk_full: false,
+            fail_at_commit_fk: false,
+        },
+    );
+
+    stall.release();
+    stall.wait_exited(g_blk, TEST_WAIT);
+
+    assert!(matches!(
+        blk.wait_timeout(TEST_WAIT),
+        SubmitOutcome::Committed { .. }
+    ));
+    assert_eq!(
+        read_h.wait_timeout(TEST_WAIT),
+        SubmitOutcome::Committed {
+            operation_key: OperationKey::new("read-before-2").unwrap(),
+            value: TestOut::StopEpoch(None),
+        }
+    );
+    assert!(matches!(
+        stop_2_h.wait_timeout(TEST_WAIT),
+        SubmitOutcome::Committed { .. }
+    ));
+    assert_eq!(
+        stop_1_h.wait_timeout(TEST_WAIT),
+        SubmitOutcome::CancelledBeforeStart {
+            operation_key: OperationKey::new("stop-1").unwrap(),
+            reason: CancelReason::CoalescedSuperseded,
+        }
+    );
+
+    // Writer skipped stale PersistStop(1) strictly before execute_tx.
+    assert_eq!(
+        log.lock().unwrap().clone(),
+        vec!["BLK:blk".to_owned(), "stop-2".to_owned()]
+    );
+    let snap = gate.snapshot();
+    assert!(!snap.is_open);
+    assert_eq!(snap.phase, GatePhase::ClosedPersisted);
+    assert_eq!(snap.stop_epoch, 2);
+    assert_eq!(snap.persisted_stop_epoch, 2);
+    assert!(snap.durably_persisted);
+
+    let ctl_metrics = *handle.metrics().class(WorkClass::Control);
+    assert_eq!(ctl_metrics.cancelled_before_start, 1);
+    assert_eq!(ctl_metrics.completed_committed, 3);
+
+    writer.shutdown_drain().unwrap();
+
+    // Reopen restores ClosedPersisted(2) before admitting normal work.
+    let (writer2, gate2) = open_test_writer(
+        &db,
+        &pid,
+        OpenMode::OpenExisting,
+        WriterConfig::default(),
+        StallGate::default(),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    assert_restored_closed_gate(&writer2.handle(), &gate2, &pid, 2);
+    assert_eq!(
+        submit_ok(
+            &writer2.handle(),
+            spec(&pid, core_a, WorkClass::Control, "read-after-reopen"),
+            TestCmd::ReadStopEpoch,
+        )
+        .wait_timeout(TEST_WAIT),
+        SubmitOutcome::Committed {
+            operation_key: OperationKey::new("read-after-reopen").unwrap(),
+            value: TestOut::StopEpoch(Some(2)),
+        }
+    );
+    writer2.shutdown_drain().unwrap();
+
+    // Defense-in-depth: direct monotonic UPSERT with stale epoch 1 leaves disk at 2.
+    let mut storage = ProfileStorage::open(
+        &StaticResolver {
+            path: db,
+            key_byte: 0x6A,
+        },
+        pid,
+        OpenMode::OpenExisting,
+        StorageConfig::default(),
+    )
+    .expect("reopen storage for monotonic UPSERT check");
+    storage
+        .with_transaction(|tx| {
+            let affected = tx.execute(UPSERT_STOP_EPOCH_SQL, &[SqlValue::Integer(1)])?;
+            assert_eq!(affected, 0);
+            assert_eq!(read_stop_epoch_tx(tx)?, Some(2));
+            Ok(())
+        })
+        .expect("monotonic UPSERT preserves epoch 2");
+    storage.close().unwrap();
+}
+
+#[test]
+fn abrupt_child_exit_helper() {
+    use std::io::Write as _;
+
+    let Some(db_raw) = std::env::var_os(CRASH_CHILD_DB_ENV) else {
+        return;
+    };
+    let db = PathBuf::from(db_raw);
+    let pid = ProfileId::new("prof-crash").unwrap();
+    let stall = StallGate::default();
+    let (writer, gate) = open_test_writer(
+        &db,
+        &pid,
+        OpenMode::CreateNew,
+        WriterConfig::default(),
+        stall.clone(),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let handle = writer.handle();
+    init_schema(&handle, &pid);
+
+    let peer = SourceId::peer("peer-crash").unwrap();
+    let core = SourceId::trusted_core("core-crash").unwrap();
+
+    let pre = submit_ok(
+        &handle,
+        spec(&pid, peer, WorkClass::NewCommand, "pre-crash-op"),
+        TestCmd::WriteOp {
+            op_key: "pre-crash-op".to_owned(),
+            tag: "pre".to_owned(),
+            payload: Vec::new(),
+            service_delay: Duration::ZERO,
+        },
+    );
+    assert!(matches!(
+        pre.wait_timeout(TEST_WAIT),
+        SubmitOutcome::Committed { .. }
+    ));
+
+    let stop_snap = gate.close_admissions();
+    assert_eq!(stop_snap.stop_epoch, 1);
+    let stop_ok = submit_ok(
+        &handle,
+        spec(&pid, core.clone(), WorkClass::Control, "crash-stop-1"),
+        TestCmd::PersistStop {
+            epoch: 1,
+            fail_disk_full: false,
+            fail_at_commit_fk: false,
+        },
+    );
+    assert!(matches!(
+        stop_ok.wait_timeout(TEST_WAIT),
+        SubmitOutcome::Committed { .. }
+    ));
+    assert!(gate.snapshot().durably_persisted);
+
+    // Park an uncommitted Settlement write strictly before COMMIT, then exit abruptly (no Drop).
+    let g_inf = stall.arm_for_key("inflight-crash");
+    let _inflight = submit_ok(
+        &handle,
+        spec(&pid, core, WorkClass::Settlement, "inflight-crash"),
+        TestCmd::WriteOp {
+            op_key: "inflight-crash".to_owned(),
+            tag: "uncommitted".to_owned(),
+            payload: Vec::new(),
+            service_delay: Duration::ZERO,
+        },
+    );
+    stall.wait_entered(g_inf, TEST_WAIT);
+
+    let _ = writeln!(std::io::stdout(), "CRASH_READY");
+    let _ = std::io::stdout().flush();
+    std::process::exit(99);
+}
+
+#[test]
+fn abrupt_child_exit_and_reopen_restores_closed_gate_and_rolls_back_inflight() {
+    let tmp = TempDirGuard::new("crash");
+    let db = tmp.join("crash.db");
+    let pid = ProfileId::new("prof-crash").unwrap();
+
+    let exe = std::env::current_exe().expect("current test executable");
+    let output = std::process::Command::new(exe)
+        .args(["--exact", "abrupt_child_exit_helper", "--nocapture"])
+        .env(CRASH_CHILD_DB_ENV, &db)
+        .output()
+        .expect("spawn crash child process");
+    assert_eq!(
+        output.status.code(),
+        Some(99),
+        "child did not exit abruptly as expected: status={:?} stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("CRASH_READY"),
+        "child exited before reaching uncommitted stall: stdout={stdout}"
+    );
+    assert!(!sidecar(&db, "-shm").exists());
+
+    // Reopen must restore ClosedPersisted(1) before any NewCommand/DeliveryAssign/Background admission.
+    let (writer, gate) = open_test_writer(
+        &db,
+        &pid,
+        OpenMode::OpenExisting,
+        WriterConfig::default(),
+        StallGate::default(),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let handle = writer.handle();
+    assert_restored_closed_gate(&handle, &gate, &pid, 1);
+
+    let peer = SourceId::peer("peer-crash").unwrap();
+    let core = SourceId::trusted_core("core-crash").unwrap();
+
+    assert_eq!(
+        submit_ok(
+            &handle,
+            spec(&pid, core.clone(), WorkClass::Control, "chk-stop"),
+            TestCmd::ReadStopEpoch,
+        )
+        .wait_timeout(TEST_WAIT),
+        SubmitOutcome::Committed {
+            operation_key: OperationKey::new("chk-stop").unwrap(),
+            value: TestOut::StopEpoch(Some(1)),
+        }
+    );
+    assert_eq!(
+        submit_ok(
+            &handle,
+            spec(&pid, core.clone(), WorkClass::Control, "chk-pre"),
+            TestCmd::ReadOp {
+                op_key: "pre-crash-op".to_owned(),
+            },
+        )
+        .wait_timeout(TEST_WAIT),
+        SubmitOutcome::Committed {
+            operation_key: OperationKey::new("chk-pre").unwrap(),
+            value: TestOut::Found(Some("pre".to_owned())),
+        }
+    );
+    assert_eq!(
+        submit_ok(
+            &handle,
+            spec(&pid, core.clone(), WorkClass::Control, "chk-inflight"),
+            TestCmd::ReadOp {
+                op_key: "inflight-crash".to_owned(),
+            },
+        )
+        .wait_timeout(TEST_WAIT),
+        SubmitOutcome::Committed {
+            operation_key: OperationKey::new("chk-inflight").unwrap(),
+            value: TestOut::Found(None),
+        }
+    );
+
+    // Stale stop epoch and unauthorized/mismatched reopen remain rejected.
+    let stale_permit = handle
+        .try_reserve(
+            spec(&pid, core.clone(), WorkClass::Control, "stale-after-crash"),
+            0,
+        )
+        .unwrap();
+    assert!(matches!(
+        handle.submit_reserved(
+            stale_permit,
+            TestCmd::PersistStop {
+                epoch: 1,
+                fail_disk_full: false,
+                fail_at_commit_fk: false,
+            },
+        ),
+        Err(QueueError::InvalidWorkSpec(_))
+    ));
+    assert_eq!(
+        gate.reopen_if_persisted(&peer, 1),
+        Err(QueueError::UnauthorizedControl)
+    );
+    assert!(matches!(
+        gate.reopen_if_persisted(&core, 2),
+        Err(QueueError::InvalidWorkSpec(_))
+    ));
+
+    // Only authorized reopen with persisted epoch 1 allows new commands again.
+    assert!(gate.reopen_if_persisted(&core, 1).unwrap().is_open);
+    assert!(matches!(
+        submit_ok(
+            &handle,
+            spec(&pid, peer, WorkClass::NewCommand, "after-reopen"),
+            TestCmd::WriteOp {
+                op_key: "after-reopen".to_owned(),
+                tag: "post".to_owned(),
+                payload: Vec::new(),
+                service_delay: Duration::ZERO,
+            },
+        )
+        .wait_timeout(TEST_WAIT),
+        SubmitOutcome::Committed { .. }
+    ));
+
+    writer.shutdown_drain().unwrap();
+    assert!(!sidecar(&db, "-shm").exists());
+    let storage = ProfileStorage::open(
+        &StaticResolver {
+            path: db,
+            key_byte: 0x6A,
+        },
+        pid,
+        OpenMode::OpenExisting,
+        StorageConfig::default(),
+    )
+    .expect("reopen after crash recovery");
+    storage
+        .verify_integrity()
+        .expect("integrity ok after crash");
+    storage.close().unwrap();
 }
