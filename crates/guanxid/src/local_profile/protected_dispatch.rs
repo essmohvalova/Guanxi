@@ -24,6 +24,7 @@ use guanxi_contract::rpc::{
 use guanxi_contract::task_handoff::HandoffEnvelope;
 use serde_json::Value;
 
+use super::protected_rpc::VerifiedReceiverReceipt;
 use crate::authorization::{
     sha256_bytes, to_lower_hex, AuditSink, CedarAuthorizer, OwnerContext, PolicyClock, PolicyStore,
 };
@@ -971,10 +972,7 @@ pub(super) enum SettleOutcomeKind {
 }
 
 pub(super) enum ReceiverDelivery {
-    Delivered {
-        confirmation_id: String,
-        actual_usage: BudgetUsage,
-    },
+    Delivered { receipt: VerifiedReceiverReceipt },
     ResponseLost,
 }
 
@@ -1006,9 +1004,7 @@ enum ProtectedCommand {
     },
     SettleAck {
         ctx: TrustedContext,
-        operation_key: String,
-        confirmation_id: String,
-        actual: BudgetUsage,
+        receipt: Box<VerifiedReceiverReceipt>,
         now_ms: u64,
     },
     Recover {
@@ -1605,11 +1601,18 @@ impl ProtectedHandler {
         &mut self,
         tx: &mut StorageTx<'_>,
         ctx: TrustedContext,
-        operation_key: String,
-        confirmation_id: String,
-        actual: BudgetUsage,
+        receipt: VerifiedReceiverReceipt,
         now_ms: u64,
     ) -> Result<ProtectedOutput, StorageError> {
+        let operation_key = receipt.operation_key().to_owned();
+        if receipt.owner_id() != ctx.owner_id()
+            || receipt.profile_id() != ctx.profile_id().as_str()
+            || receipt.rpc_method() != TRUST_METHOD_USE
+        {
+            return Ok(ProtectedOutput::Settled(SettleOutcomeKind::Disputed(
+                "receipt_scope_mismatch",
+            )));
+        }
         let Some(event) = load_dispatch_event_ref(tx, &ctx, TRUST_METHOD_USE, &operation_key)?
         else {
             return Ok(ProtectedOutput::Settled(SettleOutcomeKind::Denied(
@@ -1626,21 +1629,116 @@ impl ProtectedHandler {
                 "attempt_not_found",
             )));
         }
+        if receipt.event_id() != event.event_id
+            || receipt.attempt_no() != event.current_attempt
+            || receipt.fencing_epoch() != event.fencing_epoch
+            || receipt.reservation_id() != reservation_id
+            || receipt.recipient() != event.recipient
+            || receipt.action_sha256() != event.action_sha256
+            || receipt.effect_key() != event.effect_key
+            || receipt.billing_key() != event.billing_key
+        {
+            return Ok(ProtectedOutput::Settled(SettleOutcomeKind::Disputed(
+                "receipt_scope_mismatch",
+            )));
+        }
+        let att_scope = [
+            SqlValue::Text(ctx.owner_id().to_owned()),
+            SqlValue::Text(ctx.profile_id().as_str().to_owned()),
+            SqlValue::Text(event.event_id.clone()),
+            SqlValue::Integer(
+                i64::try_from(receipt.attempt_no())
+                    .map_err(|_| StorageError::InvalidConfig("attempt overflow"))?,
+            ),
+        ];
+        let att_count = tx
+            .query_row(
+                "SELECT COUNT(*) FROM dispatch_attempts
+                 WHERE owner_id = ?1 AND profile_id = ?2 AND event_id = ?3 AND attempt_no = ?4;",
+                &att_scope,
+            )?
+            .get_i64(0)?;
+        if att_count != 1 {
+            return Ok(ProtectedOutput::Settled(SettleOutcomeKind::Disputed(
+                "attempt_not_found",
+            )));
+        }
         let att_row = tx.query_row(
-            "SELECT attempt_id, executor_id FROM dispatch_attempts
+            "SELECT attempt_id, executor_id, method, operation_key, fencing_epoch,
+                    recipient, action_sha256, effect_key, billing_key, reservation_id
+             FROM dispatch_attempts
              WHERE owner_id = ?1 AND profile_id = ?2 AND event_id = ?3 AND attempt_no = ?4;",
-            &[
-                SqlValue::Text(ctx.owner_id().to_owned()),
-                SqlValue::Text(ctx.profile_id().as_str().to_owned()),
-                SqlValue::Text(event.event_id.clone()),
-                SqlValue::Integer(
-                    i64::try_from(event.current_attempt)
-                        .map_err(|_| StorageError::InvalidConfig("attempt overflow"))?,
-                ),
-            ],
+            &att_scope,
         )?;
         let attempt_id = att_row.get_text(0)?.to_owned();
         let executor_id = att_row.get_text(1)?.to_owned();
+        let att_method = att_row.get_text(2)?;
+        let att_op_key = att_row.get_text(3)?;
+        let att_fencing_epoch =
+            u64::try_from(att_row.get_i64(4)?).map_err(|_| StorageError::IntegrityCheckFailed {
+                detail: "invalid attempt fencing_epoch".to_owned(),
+            })?;
+        let att_recipient = att_row.get_text(5)?;
+        let Some(SqlValue::Blob(att_digest_bytes)) = att_row.get(6) else {
+            return Err(StorageError::IntegrityCheckFailed {
+                detail: "invalid attempt action_sha256".to_owned(),
+            });
+        };
+        if att_digest_bytes.len() != 32 {
+            return Err(StorageError::IntegrityCheckFailed {
+                detail: "invalid attempt action_sha256 length".to_owned(),
+            });
+        }
+        let mut att_action_sha256 = [0u8; 32];
+        att_action_sha256.copy_from_slice(att_digest_bytes);
+        let att_effect_key = att_row.get_text(7)?;
+        let att_billing_key = att_row.get_text(8)?;
+        let att_reservation_id = att_row.get_text(9)?;
+        if att_method != TRUST_METHOD_USE
+            || att_op_key != operation_key
+            || receipt.attempt_id() != attempt_id
+            || receipt.executor_id() != executor_id
+            || receipt.fencing_epoch() != att_fencing_epoch
+            || receipt.recipient() != att_recipient
+            || receipt.action_sha256() != att_action_sha256
+            || receipt.effect_key() != att_effect_key
+            || receipt.billing_key() != att_billing_key
+            || receipt.reservation_id() != att_reservation_id
+        {
+            return Ok(ProtectedOutput::Settled(SettleOutcomeKind::Disputed(
+                "receipt_scope_mismatch",
+            )));
+        }
+        let Some((receipt_json, _, outbox_event_id)) =
+            load_atomic_receipt_row(tx, &ctx, TRUST_METHOD_USE, &operation_key)?
+        else {
+            return Ok(ProtectedOutput::Settled(SettleOutcomeKind::Disputed(
+                "receipt_scope_mismatch",
+            )));
+        };
+        if outbox_event_id.as_deref() != Some(event.event_id.as_str()) {
+            return Ok(ProtectedOutput::Settled(SettleOutcomeKind::Disputed(
+                "receipt_scope_mismatch",
+            )));
+        }
+        let receipt_val: Value = serde_json::from_str(&receipt_json).map_err(|_| {
+            StorageError::IntegrityCheckFailed {
+                detail: "invalid stored receipt result".to_owned(),
+            }
+        })?;
+        let receipt_meta = parse_receipt_access_meta(&receipt_val)?;
+        if receipt.binding_id() != receipt_meta.binding_id
+            || receipt.binding_version() != receipt_meta.binding_version
+            || receipt.grant_id() != receipt_meta.grant_id
+            || receipt.grant_version() != receipt_meta.grant_version
+            || receipt.policy_generation() != receipt_meta.policy_generation
+        {
+            return Ok(ProtectedOutput::Settled(SettleOutcomeKind::Disputed(
+                "receipt_scope_mismatch",
+            )));
+        }
+        let confirmation_id = receipt.confirmation_id().to_owned();
+        let actual = receipt.actual();
         let actual_units = i64::try_from(actual.usd_micros)
             .map_err(|_| StorageError::InvalidConfig("actual_units overflow"))?;
         let result_sha256 = ack_result_sha256(&confirmation_id, &event.event_id, &attempt_id);
@@ -1965,11 +2063,9 @@ impl ProfileTxHandler for ProtectedHandler {
             }
             ProtectedCommand::SettleAck {
                 ctx,
-                operation_key,
-                confirmation_id,
-                actual,
+                receipt,
                 now_ms,
-            } => self.exec_settle_ack(tx, ctx, operation_key, confirmation_id, actual, now_ms),
+            } => self.exec_settle_ack(tx, ctx, *receipt, now_ms),
             ProtectedCommand::Recover { ctx, now_ms } => {
                 let recovered = recover_tx(tx, &ctx, now_ms, MAX_DISPATCH_BATCH)?;
                 self.leases
@@ -2488,13 +2584,10 @@ impl ProtectedDispatchService {
             clock: self.clock.as_ref(),
             denied_reason: None,
         };
-        let mut captured: Option<(String, BudgetUsage)> = None;
+        let mut captured: Option<VerifiedReceiverReceipt> = None;
         let delivery = deliver_marked_attempt(attempt, &mut barrier, |view| match deliver(view) {
-            ReceiverDelivery::Delivered {
-                confirmation_id,
-                actual_usage,
-            } => {
-                captured = Some((confirmation_id, actual_usage));
+            ReceiverDelivery::Delivered { receipt } => {
+                captured = Some(receipt);
                 SendObservation::Ambiguous {
                     code: "ack_captured",
                 }
@@ -2545,14 +2638,8 @@ impl ProtectedDispatchService {
             }
             FirstByteDelivery::Observed(_) => {
                 let ack_now = self.clock.now_ms().max(now_ms);
-                if let Some((confirmation_id, actual_usage)) = captured {
-                    match self.settle_ack(
-                        ctx_for_post,
-                        op_key_str,
-                        confirmation_id,
-                        actual_usage,
-                        ack_now,
-                    ) {
+                if let Some(receipt) = captured {
+                    match self.settle_ack(ctx_for_post, receipt, ack_now) {
                         Ok(SettleOutcomeKind::Settled {
                             event_id: settled_ev,
                             confirmation_id: settled_conf,
@@ -2621,9 +2708,7 @@ impl ProtectedDispatchService {
     pub(super) fn settle_ack(
         &self,
         ctx: TrustedContext,
-        operation_key: String,
-        confirmation_id: String,
-        actual: BudgetUsage,
+        receipt: VerifiedReceiverReceipt,
         now_ms: u64,
     ) -> Result<SettleOutcomeKind, StorageError> {
         match self.submit_tx(
@@ -2631,9 +2716,7 @@ impl ProtectedDispatchService {
             "settle-ack",
             ProtectedCommand::SettleAck {
                 ctx,
-                operation_key,
-                confirmation_id,
-                actual,
+                receipt: Box::new(receipt),
                 now_ms,
             },
         )? {

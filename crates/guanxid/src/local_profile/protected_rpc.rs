@@ -9,9 +9,9 @@
 //!
 //! Does **not** touch `v1`, `v2`, CLI flags, `guanxi-contract`, or `--mock` Gate 1.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,16 +28,17 @@ use guanxi_contract::rpc::{
 use guanxi_contract::task_handoff::TaskId;
 use guanxi_contract::vault_ipc::{DataSensitivityClass, DomainTrustBinding, PeerTrustScope};
 use guanxi_contract::{is_clean_identifier, is_js_safe_u64, parse_json_unique, CONTRACT_VERSION};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::authorization::{
     compute_bundle_sha256, compute_bundle_signature_hex, sha256_bytes, stage_and_validate,
     standard_policy_bundle_candidate, standard_trusted_policy_config, strictest_taint,
     to_lower_hex, AuthorizationMode, CedarAuthorizer, DecisionPolicyEvaluator, EffectState,
-    ExpectedDecision, InMemoryAuditSink, OwnerContext, PolicyBundleCandidate, PolicyClock,
-    PolicyDocument, PolicyErrorClass, PolicyEvalRequest, PolicyExample, PolicyOutcomeCode,
-    PolicyStore, RawDecisionKind, RevocationTarget, SchemaFormat, SecretKey, SystemPolicyClock,
+    ExpectedDecision, InMemoryAuditSink, InMemoryRevocationPersistence, OwnerContext,
+    PolicyBundleCandidate, PolicyClock, PolicyDocument, PolicyErrorClass, PolicyEvalRequest,
+    PolicyExample, PolicyOutcomeCode, PolicyStore, RawDecisionKind, RevocationPersistence,
+    RevocationState, RevocationTarget, SchemaFormat, SecretKey, SystemPolicyClock,
     STANDARD_SCHEMA_VERSION_V1,
 };
 use crate::rpc::{encode_error_frame, ok_result_byte_budget, BoundedVecWriter};
@@ -108,7 +109,13 @@ const FAULT_EXIT_AFTER_TASK_COMMIT_BEFORE_REPLY: u8 = 5;
 const BOOTSTRAP_V3_TAIL_LEN: usize = 32 + 5;
 
 const PROTECTED_META_TABLE: &str = "local_test_protected_meta";
+const PROTECTED_SCHEMA_TABLE: &str = "local_test_protected_schema";
+const PROTECTED_POLICY_REVOCATIONS_TABLE: &str = "local_test_policy_revocations";
+const PROTECTED_SCHEMA_VERSION_V2: i64 = 2;
+const PROTECTED_REVOKED_ACTION: &str = "domain.send";
 const RECEIVER_FILE_NAME: &str = "receiver.jsonl";
+const MAX_RECEIVER_LOG_BYTES: u64 = 256 * 1024;
+const MAX_RECEIVER_RECORDS: usize = 1024;
 
 const PROTECTED_BINDING_ID: &str = "local-test-domain-binding-1";
 const PROTECTED_ROOT_GRANT_ID: &str = "local-test-root-grant-1";
@@ -388,24 +395,246 @@ struct LocalFileReceiver {
     lose_ack_after_write: bool,
 }
 
-#[derive(Serialize)]
-struct ReceiverRecord<'a> {
-    operation_key: &'a str,
-    origin: &'a str,
-    method: &'a str,
-    path: &'a str,
-    intent: &'a str,
-    body_sha256: &'a str,
-    grant_id: &'a str,
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiverRecord {
+    owner_id: String,
+    profile_id: String,
+    rpc_method: String,
+    operation_key: String,
+    event_id: String,
+    attempt_id: String,
+    attempt_no: u64,
+    executor_id: String,
+    fencing_epoch: u64,
+    reservation_id: String,
+    recipient: String,
+    action_sha256: String,
+    effect_key: String,
+    billing_key: String,
+    origin: String,
+    method: String,
+    path: String,
+    intent: String,
+    body_sha256: String,
+    grant_id: String,
     grant_version: u64,
-    binding_id: &'a str,
+    binding_id: String,
     binding_version: u64,
     usd_micros: u64,
     tokens: u64,
+    wall_time_ms: u64,
     steps: u32,
     policy_generation: u64,
     revocation_epoch: u64,
+    confirmation_id: String,
+}
+
+struct ReceiverAckClaim<'a> {
+    owner_id: &'a str,
+    profile_id: &'a str,
+    operation_key: &'a str,
     confirmation_id: &'a str,
+    actual_usd_micros: u64,
+    actual_tokens: u64,
+    actual_steps: u64,
+}
+
+/// Verified receipt loaded from the controlled local receiver log outside any SQLCipher
+/// transaction. Private fields prevent constructing a receipt directly from RPC client input.
+pub(super) struct VerifiedReceiverReceipt {
+    owner_id: String,
+    profile_id: String,
+    rpc_method: String,
+    operation_key: String,
+    event_id: String,
+    attempt_id: String,
+    attempt_no: u64,
+    executor_id: String,
+    fencing_epoch: u64,
+    reservation_id: String,
+    recipient: String,
+    action_sha256: [u8; 32],
+    effect_key: String,
+    billing_key: String,
+    grant_id: String,
+    grant_version: u64,
+    binding_id: String,
+    binding_version: u64,
+    policy_generation: u64,
+    confirmation_id: String,
+    actual: BudgetUsage,
+}
+
+impl VerifiedReceiverReceipt {
+    pub(super) fn owner_id(&self) -> &str {
+        &self.owner_id
+    }
+
+    pub(super) fn profile_id(&self) -> &str {
+        &self.profile_id
+    }
+
+    pub(super) fn rpc_method(&self) -> &str {
+        &self.rpc_method
+    }
+
+    pub(super) fn operation_key(&self) -> &str {
+        &self.operation_key
+    }
+
+    pub(super) fn event_id(&self) -> &str {
+        &self.event_id
+    }
+
+    pub(super) fn attempt_id(&self) -> &str {
+        &self.attempt_id
+    }
+
+    pub(super) fn attempt_no(&self) -> u64 {
+        self.attempt_no
+    }
+
+    pub(super) fn executor_id(&self) -> &str {
+        &self.executor_id
+    }
+
+    pub(super) fn fencing_epoch(&self) -> u64 {
+        self.fencing_epoch
+    }
+
+    pub(super) fn reservation_id(&self) -> &str {
+        &self.reservation_id
+    }
+
+    pub(super) fn recipient(&self) -> &str {
+        &self.recipient
+    }
+
+    pub(super) fn action_sha256(&self) -> [u8; 32] {
+        self.action_sha256
+    }
+
+    pub(super) fn effect_key(&self) -> &str {
+        &self.effect_key
+    }
+
+    pub(super) fn billing_key(&self) -> &str {
+        &self.billing_key
+    }
+
+    pub(super) fn grant_id(&self) -> &str {
+        &self.grant_id
+    }
+
+    pub(super) fn grant_version(&self) -> u64 {
+        self.grant_version
+    }
+
+    pub(super) fn binding_id(&self) -> &str {
+        &self.binding_id
+    }
+
+    pub(super) fn binding_version(&self) -> u64 {
+        self.binding_version
+    }
+
+    pub(super) fn policy_generation(&self) -> u64 {
+        self.policy_generation
+    }
+
+    pub(super) fn confirmation_id(&self) -> &str {
+        &self.confirmation_id
+    }
+
+    pub(super) fn actual(&self) -> BudgetUsage {
+        self.actual
+    }
+}
+
+fn expected_confirmation_id(action_hex: &str) -> String {
+    format!("local-rx-{}", &action_hex[..16])
+}
+
+fn from_lower_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn parse_lower_sha256_hex(value: &str) -> Option<[u8; 32]> {
+    if value.len() != 64 {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let mut out = [0u8; 32];
+    for (idx, slot) in out.iter_mut().enumerate() {
+        let hi = from_lower_hex_nibble(bytes[idx * 2])?;
+        let lo = from_lower_hex_nibble(bytes[idx * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn check_receiver_file_metadata(file: &File) -> Result<u64, &'static str> {
+    let meta = file.metadata().map_err(|_| "receiver_log_invalid")?;
+    // SAFETY: `geteuid()` takes no pointers and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if !meta.file_type().is_file()
+        || meta.nlink() != 1
+        || meta.uid() != euid
+        || (meta.mode() & 0o077) != 0
+    {
+        return Err("receiver_log_invalid");
+    }
+    Ok(meta.len())
+}
+
+impl ReceiverRecord {
+    fn validate(&self) -> Result<[u8; 32], &'static str> {
+        let valid_ids = is_clean_identifier(&self.owner_id, 256)
+            && is_clean_identifier(&self.profile_id, 256)
+            && is_clean_identifier(&self.rpc_method, 128)
+            && is_clean_identifier(&self.operation_key, 128)
+            && is_clean_identifier(&self.event_id, 256)
+            && is_clean_identifier(&self.attempt_id, 256)
+            && is_clean_identifier(&self.executor_id, 256)
+            && is_clean_identifier(&self.reservation_id, 256)
+            && is_clean_identifier(&self.recipient, 256)
+            && is_clean_identifier(&self.effect_key, 256)
+            && is_clean_identifier(&self.billing_key, 256)
+            && is_clean_identifier(&self.grant_id, 256)
+            && is_clean_identifier(&self.binding_id, 256)
+            && is_clean_identifier(&self.confirmation_id, 256);
+        if !valid_ids
+            || self.rpc_method != TRUST_METHOD_USE
+            || self.attempt_no == 0
+            || self.fencing_epoch == 0
+            || self.grant_version == 0
+            || self.binding_version == 0
+            || self.policy_generation == 0
+            || !is_js_safe_u64(self.usd_micros)
+            || !is_js_safe_u64(self.tokens)
+            || !is_js_safe_u64(self.wall_time_ms)
+            || self.origin.is_empty()
+            || self.method.is_empty()
+            || !self.path.starts_with('/')
+            || self.intent.is_empty()
+            || parse_lower_sha256_hex(&self.body_sha256).is_none()
+        {
+            return Err("receiver_log_corrupt");
+        }
+        let action_sha256 =
+            parse_lower_sha256_hex(&self.action_sha256).ok_or("receiver_log_corrupt")?;
+        if self.confirmation_id != expected_confirmation_id(&self.action_sha256)
+            || self.recipient != format!("{}{}", self.origin, self.path)
+        {
+            return Err("receiver_log_corrupt");
+        }
+        Ok(action_sha256)
+    }
 }
 
 impl LocalFileReceiver {
@@ -417,24 +646,38 @@ impl LocalFileReceiver {
         revocation_epoch: u64,
     ) -> ReceiverDelivery {
         let action_hex = to_lower_hex(&view.action_sha256);
-        let confirmation_id = format!("local-rx-{}", &action_hex[..16]);
+        let confirmation_id = expected_confirmation_id(&action_hex);
         let record = ReceiverRecord {
-            operation_key: request.operation_key.as_str(),
-            origin: &request.prepared.origin,
-            method: &request.prepared.method,
-            path: &request.prepared.path,
-            intent: &request.prepared.operation_intent,
-            body_sha256: &request.prepared.body_sha256,
-            grant_id: &request.grant_id,
+            owner_id: request.channel.owner.user_id.clone(),
+            profile_id: request.channel.profile_id.as_str().to_owned(),
+            rpc_method: TRUST_METHOD_USE.to_owned(),
+            operation_key: request.operation_key.as_str().to_owned(),
+            event_id: view.event_id.to_owned(),
+            attempt_id: view.attempt_id.to_owned(),
+            attempt_no: view.attempt_no,
+            executor_id: view.executor_id.to_owned(),
+            fencing_epoch: view.fencing_epoch,
+            reservation_id: view.reservation_id.to_owned(),
+            recipient: view.recipient.to_owned(),
+            action_sha256: action_hex,
+            effect_key: view.effect_key.to_owned(),
+            billing_key: view.billing_key.to_owned(),
+            origin: request.prepared.origin.clone(),
+            method: request.prepared.method.clone(),
+            path: request.prepared.path.clone(),
+            intent: request.prepared.operation_intent.clone(),
+            body_sha256: request.prepared.body_sha256.clone(),
+            grant_id: request.grant_id.clone(),
             grant_version: request.expected_grant_version,
-            binding_id: &request.binding_id,
+            binding_id: request.binding_id.clone(),
             binding_version,
             usd_micros: request.request_budget.max_usd_micros,
             tokens: request.request_budget.max_tokens,
+            wall_time_ms: 100,
             steps: request.request_budget.max_steps,
             policy_generation: request.expected_policy.generation,
             revocation_epoch,
-            confirmation_id: &confirmation_id,
+            confirmation_id: confirmation_id.clone(),
         };
         let Ok(mut line) = serde_json::to_vec(&record) else {
             return ReceiverDelivery::ResponseLost;
@@ -450,16 +693,10 @@ impl LocalFileReceiver {
         let Ok(mut file) = open_res else {
             return ReceiverDelivery::ResponseLost;
         };
-        let Ok(meta) = file.metadata() else {
+        let Ok(file_len) = check_receiver_file_metadata(&file) else {
             return ReceiverDelivery::ResponseLost;
         };
-        // SAFETY: `geteuid()` takes no pointers and cannot fail.
-        let euid = unsafe { libc::geteuid() };
-        if !meta.file_type().is_file()
-            || meta.nlink() != 1
-            || meta.uid() != euid
-            || (meta.mode() & 0o077) != 0
-        {
+        if file_len.saturating_add(line.len() as u64) > MAX_RECEIVER_LOG_BYTES {
             return ReceiverDelivery::ResponseLost;
         }
         if file.write_all(&line).is_err() || file.sync_all().is_err() {
@@ -474,15 +711,127 @@ impl LocalFileReceiver {
         if self.lose_ack_after_write {
             return ReceiverDelivery::ResponseLost;
         }
-        ReceiverDelivery::Delivered {
-            confirmation_id,
-            actual_usage: BudgetUsage {
-                usd_micros: request.request_budget.max_usd_micros,
-                tokens: request.request_budget.max_tokens,
-                wall_time_ms: 100,
-                steps: u64::from(request.request_budget.max_steps),
-            },
+        let claim = ReceiverAckClaim {
+            owner_id: &record.owner_id,
+            profile_id: &record.profile_id,
+            operation_key: &record.operation_key,
+            confirmation_id: &confirmation_id,
+            actual_usd_micros: record.usd_micros,
+            actual_tokens: record.tokens,
+            actual_steps: u64::from(record.steps),
+        };
+        match self.verify_receipt(&claim) {
+            Ok(receipt) => ReceiverDelivery::Delivered { receipt },
+            Err(_) => ReceiverDelivery::ResponseLost,
         }
+    }
+
+    fn verify_receipt(
+        &self,
+        claim: &ReceiverAckClaim<'_>,
+    ) -> Result<VerifiedReceiverReceipt, &'static str> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Err("receiver_receipt_missing");
+            }
+            Err(_) => return Err("receiver_log_invalid"),
+        };
+        let file_len = check_receiver_file_metadata(&file)?;
+        if file_len == 0 {
+            return Err("receiver_receipt_missing");
+        }
+        if file_len > MAX_RECEIVER_LOG_BYTES {
+            return Err("receiver_log_too_large");
+        }
+        let mut buf = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
+        file.take(MAX_RECEIVER_LOG_BYTES.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|_| "receiver_log_invalid")?;
+        if buf.is_empty() {
+            return Err("receiver_receipt_missing");
+        }
+        if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_RECEIVER_LOG_BYTES {
+            return Err("receiver_log_too_large");
+        }
+        if !buf.ends_with(b"\n") || buf.contains(&0) {
+            return Err("receiver_log_corrupt");
+        }
+        let text = std::str::from_utf8(&buf).map_err(|_| "receiver_log_corrupt")?;
+        let body = text.strip_suffix('\n').ok_or("receiver_log_corrupt")?;
+        let mut seen_op_keys = BTreeSet::new();
+        let mut seen_conf_ids = BTreeSet::new();
+        let mut seen_event_ids = BTreeSet::new();
+        let mut seen_attempt_ids = BTreeSet::new();
+        let mut matched: Option<(ReceiverRecord, [u8; 32])> = None;
+        let mut line_count = 0usize;
+        for line in body.split('\n') {
+            line_count += 1;
+            if line_count > MAX_RECEIVER_RECORDS {
+                return Err("receiver_log_too_large");
+            }
+            if line.is_empty() || line.contains('\r') {
+                return Err("receiver_log_corrupt");
+            }
+            let value = parse_json_unique(line).map_err(|_| "receiver_log_corrupt")?;
+            let record: ReceiverRecord =
+                serde_json::from_value(value).map_err(|_| "receiver_log_corrupt")?;
+            let action_sha256 = record.validate()?;
+            if !seen_op_keys.insert(record.operation_key.clone())
+                || !seen_conf_ids.insert(record.confirmation_id.clone())
+                || !seen_event_ids.insert(record.event_id.clone())
+                || !seen_attempt_ids.insert(record.attempt_id.clone())
+            {
+                return Err("receiver_log_ambiguous");
+            }
+            if record.operation_key == claim.operation_key {
+                matched = Some((record, action_sha256));
+            }
+        }
+        let Some((record, action_sha256)) = matched else {
+            return Err("receiver_receipt_missing");
+        };
+        if record.owner_id != claim.owner_id
+            || record.profile_id != claim.profile_id
+            || record.confirmation_id != claim.confirmation_id
+            || record.usd_micros != claim.actual_usd_micros
+            || record.tokens != claim.actual_tokens
+            || u64::from(record.steps) != claim.actual_steps
+        {
+            return Err("receiver_receipt_mismatch");
+        }
+        Ok(VerifiedReceiverReceipt {
+            owner_id: record.owner_id,
+            profile_id: record.profile_id,
+            rpc_method: record.rpc_method,
+            operation_key: record.operation_key,
+            event_id: record.event_id,
+            attempt_id: record.attempt_id,
+            attempt_no: record.attempt_no,
+            executor_id: record.executor_id,
+            fencing_epoch: record.fencing_epoch,
+            reservation_id: record.reservation_id,
+            recipient: record.recipient,
+            action_sha256,
+            effect_key: record.effect_key,
+            billing_key: record.billing_key,
+            grant_id: record.grant_id,
+            grant_version: record.grant_version,
+            binding_id: record.binding_id,
+            binding_version: record.binding_version,
+            policy_generation: record.policy_generation,
+            confirmation_id: record.confirmation_id,
+            actual: BudgetUsage {
+                usd_micros: record.usd_micros,
+                tokens: record.tokens,
+                wall_time_ms: record.wall_time_ms,
+                steps: u64::from(record.steps),
+            },
+        })
     }
 }
 
@@ -917,6 +1266,7 @@ fn build_prepared_restore_build(
 
 fn build_protected_policy(
     fixture_t0_ms: u64,
+    persisted_revocations: Option<&RevocationState>,
 ) -> ProfileResult<(Arc<PolicyStore>, LocalPolicy, PolicyBinding)> {
     let now_ms = PolicyClock::now_ms(&SystemPolicyClock);
     let secret = SecretKey::new(PROTECTED_POLICY_KEY_BYTES.to_vec())
@@ -936,7 +1286,19 @@ fn build_protected_policy(
         standard_trusted_policy_config(POLICY_ISSUER, POLICY_KEY_ID, secret, now_ms, 48 * HOUR_MS);
     let validated = stage_and_validate(&config, candidate)
         .map_err(|err| fail(format!("protected policy validation failed: {err}")))?;
-    let store = Arc::new(PolicyStore::new_in_memory());
+    let persistence = Arc::new(InMemoryRevocationPersistence::default());
+    if let Some(state) = persisted_revocations {
+        persistence
+            .save(state)
+            .map_err(|err| fail(format!("persisted policy revocations invalid: {err}")))?;
+    }
+    let (store, load_res) = PolicyStore::open(persistence);
+    load_res.map_err(|err| {
+        fail(format!(
+            "failed to load persisted policy revocations: {err}"
+        ))
+    })?;
+    let store = Arc::new(store);
     let generation = store
         .publish(validated, now_ms)
         .map_err(|err| fail(format!("protected policy publish failed: {err}")))?;
@@ -1061,6 +1423,307 @@ fn write_protected_meta(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtectedSchemaState {
+    LegacyV1,
+    CurrentV2,
+}
+
+struct PersistedPolicyRevocations {
+    max_epoch: u64,
+    targets: Vec<RevocationTarget>,
+}
+
+fn table_exists(tx: &crate::storage::StorageTx<'_>, name: &str) -> Result<bool, StorageError> {
+    Ok(tx
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = ?1;",
+            &[SqlValue::Text(name.to_owned())],
+        )?
+        .get_i64(0)?
+        == 1)
+}
+
+fn init_protected_schema_v2(tx: &mut crate::storage::StorageTx<'_>) -> Result<(), StorageError> {
+    let create_schema_sql = format!(
+        "CREATE TABLE {PROTECTED_SCHEMA_TABLE} (
+            singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+            version INTEGER NOT NULL CHECK (version >= 1)
+        ) STRICT;"
+    );
+    let insert_schema_sql =
+        format!("INSERT INTO {PROTECTED_SCHEMA_TABLE} (singleton_id, version) VALUES (1, ?1);");
+    let create_rev_sql = format!(
+        "CREATE TABLE {PROTECTED_POLICY_REVOCATIONS_TABLE} (
+            profile_id TEXT NOT NULL,
+            target_kind TEXT NOT NULL CHECK (target_kind IN ('grant', 'peer', 'action', 'scope', 'bundle')),
+            target_id TEXT NOT NULL,
+            revocation_epoch INTEGER NOT NULL CHECK (revocation_epoch >= 1),
+            PRIMARY KEY (profile_id, target_kind, target_id)
+        ) STRICT;"
+    );
+    let no_update_trigger = format!(
+        "CREATE TRIGGER {PROTECTED_POLICY_REVOCATIONS_TABLE}_no_update
+            BEFORE UPDATE ON {PROTECTED_POLICY_REVOCATIONS_TABLE}
+            BEGIN SELECT RAISE(ABORT, 'policy revocations are append-only'); END;"
+    );
+    let no_delete_trigger = format!(
+        "CREATE TRIGGER {PROTECTED_POLICY_REVOCATIONS_TABLE}_no_delete
+            BEFORE DELETE ON {PROTECTED_POLICY_REVOCATIONS_TABLE}
+            BEGIN SELECT RAISE(ABORT, 'policy revocations are append-only'); END;"
+    );
+    tx.execute(&create_schema_sql, &[])?;
+    tx.execute(
+        &insert_schema_sql,
+        &[SqlValue::Integer(PROTECTED_SCHEMA_VERSION_V2)],
+    )?;
+    tx.execute(&create_rev_sql, &[])?;
+    tx.execute(&no_update_trigger, &[])?;
+    tx.execute(&no_delete_trigger, &[])?;
+    Ok(())
+}
+
+fn inspect_protected_schema_state(
+    tx: &crate::storage::StorageTx<'_>,
+) -> Result<ProtectedSchemaState, StorageError> {
+    let has_schema = table_exists(tx, PROTECTED_SCHEMA_TABLE)?;
+    let has_rev = table_exists(tx, PROTECTED_POLICY_REVOCATIONS_TABLE)?;
+    match (has_schema, has_rev) {
+        (false, false) => Ok(ProtectedSchemaState::LegacyV1),
+        (false, true) => Err(StorageError::IntegrityCheckFailed {
+            detail: "protected schema version table missing".to_owned(),
+        }),
+        (true, false) => Err(StorageError::IntegrityCheckFailed {
+            detail: "protected policy revocation table missing".to_owned(),
+        }),
+        (true, true) => {
+            let count_sql = format!("SELECT COUNT(*) FROM {PROTECTED_SCHEMA_TABLE};");
+            if tx.query_row(&count_sql, &[])?.get_i64(0)? != 1 {
+                return Err(StorageError::IntegrityCheckFailed {
+                    detail: "invalid protected schema version row".to_owned(),
+                });
+            }
+            let ver_sql =
+                format!("SELECT version FROM {PROTECTED_SCHEMA_TABLE} WHERE singleton_id = 1;");
+            let version = tx.query_row(&ver_sql, &[])?.get_i64(0)?;
+            if version == PROTECTED_SCHEMA_VERSION_V2 {
+                Ok(ProtectedSchemaState::CurrentV2)
+            } else {
+                Err(StorageError::IntegrityCheckFailed {
+                    detail: "unsupported protected schema version".to_owned(),
+                })
+            }
+        }
+    }
+}
+
+/// One-shot migration from implicit `e23d462` `v1` to `v2`: creates version and durable policy
+/// revocation tables and inserts only the newly introduced `grant.revoke` authority if absent,
+/// preserving all existing authority rows and revocations. Never called for `CurrentV2`.
+fn migrate_legacy_v1_to_v2_tx(
+    tx: &mut crate::storage::StorageTx<'_>,
+    owner_id: &str,
+    profile_id: &ProfileId,
+) -> Result<(), StorageError> {
+    if inspect_protected_schema_state(tx)? != ProtectedSchemaState::LegacyV1 {
+        return Err(StorageError::IntegrityCheckFailed {
+            detail: "legacy protected schema migration precondition failed".to_owned(),
+        });
+    }
+    init_protected_schema_v2(tx)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO atomic_authority (owner_id, profile_id, method, revision, revoked)
+         VALUES (?1, ?2, ?3, 1, 0);",
+        &[
+            SqlValue::Text(owner_id.to_owned()),
+            SqlValue::Text(profile_id.as_str().to_owned()),
+            SqlValue::Text(GRANT_METHOD_REVOKE.to_owned()),
+        ],
+    )?;
+    Ok(())
+}
+
+fn load_policy_revocations_tx(
+    tx: &crate::storage::StorageTx<'_>,
+    expected_profile_id: &ProfileId,
+) -> Result<PersistedPolicyRevocations, StorageError> {
+    match inspect_protected_schema_state(tx)? {
+        ProtectedSchemaState::LegacyV1 => {
+            return Ok(PersistedPolicyRevocations {
+                max_epoch: 0,
+                targets: Vec::new(),
+            });
+        }
+        ProtectedSchemaState::CurrentV2 => {}
+    }
+    let foreign_sql = format!(
+        "SELECT COUNT(*) FROM {PROTECTED_POLICY_REVOCATIONS_TABLE} WHERE profile_id != ?1;"
+    );
+    let foreign = tx
+        .query_row(
+            &foreign_sql,
+            &[SqlValue::Text(expected_profile_id.as_str().to_owned())],
+        )?
+        .get_i64(0)?;
+    if foreign != 0 {
+        return Err(StorageError::IntegrityCheckFailed {
+            detail: "policy revocation profile mismatch".to_owned(),
+        });
+    }
+    let count_sql =
+        format!("SELECT COUNT(*) FROM {PROTECTED_POLICY_REVOCATIONS_TABLE} WHERE profile_id = ?1;");
+    let count = tx
+        .query_row(
+            &count_sql,
+            &[SqlValue::Text(expected_profile_id.as_str().to_owned())],
+        )?
+        .get_i64(0)?;
+    let count = usize::try_from(count).map_err(|_| StorageError::IntegrityCheckFailed {
+        detail: "invalid policy revocation count".to_owned(),
+    })?;
+    let select_sql = format!(
+        "SELECT target_kind, target_id, revocation_epoch
+         FROM {PROTECTED_POLICY_REVOCATIONS_TABLE}
+         WHERE profile_id = ?1
+         ORDER BY revocation_epoch ASC, target_kind ASC, target_id ASC
+         LIMIT 1 OFFSET ?2;"
+    );
+    let mut max_epoch = 0u64;
+    let mut targets = Vec::with_capacity(count);
+    for offset in 0..count {
+        let offset_i64 = i64::try_from(offset).map_err(|_| StorageError::IntegrityCheckFailed {
+            detail: "policy revocation offset overflow".to_owned(),
+        })?;
+        let row = tx.query_row(
+            &select_sql,
+            &[
+                SqlValue::Text(expected_profile_id.as_str().to_owned()),
+                SqlValue::Integer(offset_i64),
+            ],
+        )?;
+        let kind = row.get_text(0)?;
+        let target_id = row.get_text(1)?.to_owned();
+        let epoch =
+            u64::try_from(row.get_i64(2)?).map_err(|_| StorageError::IntegrityCheckFailed {
+                detail: "invalid policy revocation epoch".to_owned(),
+            })?;
+        if epoch == 0 || !is_js_safe_u64(epoch) || !is_clean_identifier(&target_id, 256) {
+            return Err(StorageError::IntegrityCheckFailed {
+                detail: "invalid policy revocation entry".to_owned(),
+            });
+        }
+        let target = match kind {
+            "grant" => RevocationTarget::Grant(target_id),
+            "peer" => RevocationTarget::Peer(target_id),
+            "action" => RevocationTarget::Action(target_id),
+            "scope" => RevocationTarget::Scope(target_id),
+            "bundle" => RevocationTarget::Bundle(target_id),
+            _ => {
+                return Err(StorageError::IntegrityCheckFailed {
+                    detail: "invalid policy revocation target kind".to_owned(),
+                });
+            }
+        };
+        max_epoch = max_epoch.max(epoch);
+        targets.push(target);
+    }
+    Ok(PersistedPolicyRevocations { max_epoch, targets })
+}
+
+fn persist_policy_revocation_tx(
+    tx: &mut crate::storage::StorageTx<'_>,
+    profile_id: &ProfileId,
+    target_kind: &str,
+    target_id: &str,
+) -> Result<bool, StorageError> {
+    if !is_clean_identifier(target_id, 256) {
+        return Err(StorageError::InvalidConfig(
+            "invalid policy revocation target",
+        ));
+    }
+    let exists_sql = format!(
+        "SELECT COUNT(*) FROM {PROTECTED_POLICY_REVOCATIONS_TABLE}
+         WHERE profile_id = ?1 AND target_kind = ?2 AND target_id = ?3;"
+    );
+    let exists = tx
+        .query_row(
+            &exists_sql,
+            &[
+                SqlValue::Text(profile_id.as_str().to_owned()),
+                SqlValue::Text(target_kind.to_owned()),
+                SqlValue::Text(target_id.to_owned()),
+            ],
+        )?
+        .get_i64(0)?;
+    if exists != 0 {
+        return Ok(false);
+    }
+    let max_sql = format!(
+        "SELECT COALESCE(MAX(revocation_epoch), 0)
+         FROM {PROTECTED_POLICY_REVOCATIONS_TABLE}
+         WHERE profile_id = ?1;"
+    );
+    let current_epoch = tx
+        .query_row(&max_sql, &[SqlValue::Text(profile_id.as_str().to_owned())])?
+        .get_i64(0)?;
+    let next_epoch = current_epoch
+        .checked_add(1)
+        .ok_or(StorageError::InvalidConfig(
+            "policy revocation epoch overflow",
+        ))?;
+    let insert_sql = format!(
+        "INSERT INTO {PROTECTED_POLICY_REVOCATIONS_TABLE}
+             (profile_id, target_kind, target_id, revocation_epoch)
+         VALUES (?1, ?2, ?3, ?4);"
+    );
+    let inserted = tx.execute(
+        &insert_sql,
+        &[
+            SqlValue::Text(profile_id.as_str().to_owned()),
+            SqlValue::Text(target_kind.to_owned()),
+            SqlValue::Text(target_id.to_owned()),
+            SqlValue::Integer(next_epoch),
+        ],
+    )?;
+    if inserted != 1 {
+        return Err(StorageError::TransactionFailed(
+            "policy revocation insert failed".to_owned(),
+        ));
+    }
+    Ok(true)
+}
+
+fn build_revocation_state(persisted: &PersistedPolicyRevocations) -> Option<RevocationState> {
+    if persisted.targets.is_empty() {
+        return None;
+    }
+    let mut state = RevocationState {
+        revocation_epoch: persisted.max_epoch,
+        ..RevocationState::default()
+    };
+    for target in &persisted.targets {
+        match target {
+            RevocationTarget::Grant(id) => {
+                state.revoked_grants.insert(id.clone());
+            }
+            RevocationTarget::Peer(id) => {
+                state.revoked_peers.insert(id.clone());
+            }
+            RevocationTarget::Action(id) => {
+                state.revoked_actions.insert(id.clone());
+            }
+            RevocationTarget::Scope(id) => {
+                state.revoked_scopes.insert(id.clone());
+            }
+            RevocationTarget::Bundle(id) => {
+                state.revoked_bundles.insert(id.clone());
+            }
+        }
+    }
+    state.reseal();
+    Some(state)
+}
+
 fn read_protected_meta(
     tx: &crate::storage::StorageTx<'_>,
     expected_profile_id: &ProfileId,
@@ -1134,7 +1797,6 @@ fn build_task_evaluator(
 
 fn apply_post_start_options(
     service: &ProtectedDispatchService,
-    policy_store: &PolicyStore,
     policy_binding: &PolicyBinding,
     owner: &OwnerContext,
     profile_id: &ProfileId,
@@ -1185,11 +1847,6 @@ fn apply_post_start_options(
             )
             .map_err(|err| fail(format!("failed to revoke local test grant: {err}")))?;
     }
-    if options.revoke_policy_action {
-        policy_store
-            .revoke(RevocationTarget::Action("domain.send".to_owned()))
-            .map_err(|err| fail(format!("failed to apply policy action revocation: {err}")))?;
-    }
     Ok(())
 }
 
@@ -1232,7 +1889,7 @@ impl ProtectedSession {
                     .ok_or_else(|| fail("protected CreateNew requires confirmed subject"))?;
                 let fixture_t0_ms = current_unix_u64_ms()?;
                 let (policy_store, local_policy, policy_binding) =
-                    build_protected_policy(fixture_t0_ms)?;
+                    build_protected_policy(fixture_t0_ms, None)?;
                 let (prepared_build, recovery_authority) = build_prepared_restore_build(
                     profile_id,
                     fixture_t0_ms,
@@ -1291,6 +1948,15 @@ impl ProtectedSession {
                             fixture_t0_ms,
                             &policy_binding.bundle_sha256,
                         )?;
+                        init_protected_schema_v2(tx)?;
+                        if options.revoke_policy_action {
+                            persist_policy_revocation_tx(
+                                tx,
+                                profile_id,
+                                "action",
+                                PROTECTED_REVOKED_ACTION,
+                            )?;
+                        }
                         trust::migrate_domain_trust_bindings(tx)?;
                         grants::ensure_grant_schema(tx)?;
                         budgets::ensure_budget_schema(tx, profile_id.as_str())?;
@@ -1403,6 +2069,16 @@ impl ProtectedSession {
                 storage
                     .verify_integrity()
                     .map_err(|err| fail(format!("protected profile integrity failed: {err}")))?;
+                if options.revoke_policy_action {
+                    if let Err(err) = policy_store.revoke(RevocationTarget::Action(
+                        PROTECTED_REVOKED_ACTION.to_owned(),
+                    )) {
+                        let _ = storage.close();
+                        return Err(fail(format!(
+                            "failed to apply policy action revocation: {err}"
+                        )));
+                    }
+                }
                 let service = ProtectedDispatchService::new(
                     storage,
                     Arc::clone(&policy_store),
@@ -1422,7 +2098,6 @@ impl ProtectedSession {
                 };
                 if let Err(err) = apply_post_start_options(
                     &service,
-                    &policy_store,
                     &policy_binding,
                     &channel.owner,
                     profile_id,
@@ -1472,14 +2147,18 @@ impl ProtectedSession {
             OpenMode::OpenExisting => {
                 verify_migrated_for_local_test(&mut storage)
                     .map_err(|err| fail(format!("protected atomic schema check failed: {err}")))?;
-                let meta = storage
+                let (meta, schema_state, persisted_revocations) = storage
                     .with_transaction(|tx| {
                         verify_required_tables(tx)?;
-                        read_protected_meta(tx, profile_id)
+                        let meta = read_protected_meta(tx, profile_id)?;
+                        let schema_state = inspect_protected_schema_state(tx)?;
+                        let persisted = load_policy_revocations_tx(tx, profile_id)?;
+                        Ok((meta, schema_state, persisted))
                     })
                     .map_err(|err| fail(format!("protected profile schema check failed: {err}")))?;
+                let persisted_rev_state = build_revocation_state(&persisted_revocations);
                 let (policy_store, local_policy, policy_binding) =
-                    build_protected_policy(meta.fixture_t0_ms)?;
+                    build_protected_policy(meta.fixture_t0_ms, persisted_rev_state.as_ref())?;
                 if policy_binding.bundle_sha256 != meta.policy_sha256 {
                     return Err(fail("protected policy bundle digest mismatch"));
                 }
@@ -1637,58 +2316,82 @@ impl ProtectedSession {
                     .map_err(|err| fail(format!("hmac key unavailable: {err}")))?;
                 let trust_ctx = TrustedContext::new(owner_id, profile_id.clone(), 1)
                     .map_err(|err| fail(format!("invalid trust context: {err}")))?;
-                let (restore_epoch, dispatch_generation, stored_binding_state) = storage
-                    .with_transaction(|tx| {
-                        let rstate = restore::confirm_boot_tx(
-                            tx,
-                            &restore_channel,
-                            profile_dir,
-                            PROTECTED_GENERATION_ID,
-                            decision.attempt_epoch,
-                            decision.attempt_sequence,
-                            &recovery_authority,
-                        )?;
-                        restore::check_epoch_tx(
-                            tx,
-                            &restore_channel,
-                            PROTECTED_GENERATION_ID,
-                            options.expected_restore_epoch,
-                        )?;
-                        dispatch::inspect_events_tx(tx, &trust_ctx, 1)?;
-                        if subject.is_some() {
-                            restore::sync_dispatch_generation_if_present_tx(
-                                tx, &trust_ctx, now_ms,
+                let (restore_epoch, dispatch_generation, stored_binding_state, newly_revoked) =
+                    storage
+                        .with_transaction(|tx| {
+                            let rstate = restore::confirm_boot_tx(
+                                tx,
+                                &restore_channel,
+                                profile_dir,
+                                PROTECTED_GENERATION_ID,
+                                decision.attempt_epoch,
+                                decision.attempt_sequence,
+                                &recovery_authority,
                             )?;
-                        }
-                        let verified_epoch = restore::verify_admission_epoch_tx(
-                            tx,
-                            &trust_ctx,
-                            Some(ExpectedGeneration {
-                                generation_id: PROTECTED_GENERATION_ID,
-                                generation_epoch: rstate.generation_epoch,
-                            }),
-                        )?
-                        .ok_or_else(|| {
-                            StorageError::TransactionFailed("restore:not_initialized".to_owned())
+                            restore::check_epoch_tx(
+                                tx,
+                                &restore_channel,
+                                PROTECTED_GENERATION_ID,
+                                options.expected_restore_epoch,
+                            )?;
+                            dispatch::inspect_events_tx(tx, &trust_ctx, 1)?;
+                            if subject.is_some() {
+                                restore::sync_dispatch_generation_if_present_tx(
+                                    tx, &trust_ctx, now_ms,
+                                )?;
+                            }
+                            let verified_epoch = restore::verify_admission_epoch_tx(
+                                tx,
+                                &trust_ctx,
+                                Some(ExpectedGeneration {
+                                    generation_id: PROTECTED_GENERATION_ID,
+                                    generation_epoch: rstate.generation_epoch,
+                                }),
+                            )?
+                            .ok_or_else(|| {
+                                StorageError::TransactionFailed(
+                                    "restore:not_initialized".to_owned(),
+                                )
+                            })?;
+                            // Ensure additive domain trust schema updates (including
+                            // `domain_trust_consumed_consents` once updated in `storage::trust`)
+                            // are applied before publishing readiness.
+                            trust::migrate_domain_trust_bindings(tx)?;
+                            let access = TrustAccessContext {
+                                ctx: &trust_ctx,
+                                owner: &channel.owner,
+                                profile_id,
+                            };
+                            let stored = trust::get_domain_binding(
+                                tx,
+                                &access,
+                                &hmac_key,
+                                PROTECTED_BINDING_ID,
+                            )?;
+                            let mut newly_revoked = false;
+                            if subject.is_some() {
+                                if schema_state == ProtectedSchemaState::LegacyV1 {
+                                    migrate_legacy_v1_to_v2_tx(tx, owner_id, profile_id)?;
+                                }
+                                if options.revoke_policy_action {
+                                    newly_revoked = persist_policy_revocation_tx(
+                                        tx,
+                                        profile_id,
+                                        "action",
+                                        PROTECTED_REVOKED_ACTION,
+                                    )?;
+                                }
+                            }
+                            Ok((
+                                rstate.generation_epoch,
+                                verified_epoch,
+                                (stored.version, stored.binding.revoked),
+                                newly_revoked,
+                            ))
+                        })
+                        .map_err(|err| {
+                            fail(format!("failed to verify protected profile: {err}"))
                         })?;
-                        let access = TrustAccessContext {
-                            ctx: &trust_ctx,
-                            owner: &channel.owner,
-                            profile_id,
-                        };
-                        let stored = trust::get_domain_binding(
-                            tx,
-                            &access,
-                            &hmac_key,
-                            PROTECTED_BINDING_ID,
-                        )?;
-                        Ok((
-                            rstate.generation_epoch,
-                            verified_epoch,
-                            (stored.version, stored.binding.revoked),
-                        ))
-                    })
-                    .map_err(|err| fail(format!("failed to verify protected profile: {err}")))?;
                 drop(hmac_key);
                 storage
                     .verify_integrity()
@@ -1722,6 +2425,16 @@ impl ProtectedSession {
                         ready_info,
                     ));
                 }
+                if newly_revoked {
+                    if let Err(err) = policy_store.revoke(RevocationTarget::Action(
+                        PROTECTED_REVOKED_ACTION.to_owned(),
+                    )) {
+                        let _ = storage.close();
+                        return Err(fail(format!(
+                            "failed to apply policy action revocation: {err}"
+                        )));
+                    }
+                }
                 let service = ProtectedDispatchService::new(
                     storage,
                     Arc::clone(&policy_store),
@@ -1741,7 +2454,6 @@ impl ProtectedSession {
                 };
                 if let Err(err) = apply_post_start_options(
                     &service,
-                    &policy_store,
                     &policy_binding,
                     &channel.owner,
                     profile_id,
@@ -2408,20 +3120,29 @@ fn handle_settle_ack(
             None,
         ));
     };
-    let now_ms = PolicyClock::now_ms(&SystemPolicyClock);
-    let actual = BudgetUsage {
-        usd_micros: actual_usd_micros,
-        tokens: actual_tokens,
-        wall_time_ms: 100,
-        steps: actual_steps,
+    let claim = ReceiverAckClaim {
+        owner_id: &channel.owner.user_id,
+        profile_id: channel.profile_id.as_str(),
+        operation_key: operation_key.as_str(),
+        confirmation_id: &confirmation_id,
+        actual_usd_micros,
+        actual_tokens,
+        actual_steps,
     };
-    match service.settle_ack(
-        trust_ctx,
-        operation_key.as_str().to_owned(),
-        confirmation_id,
-        actual,
-        now_ms,
-    ) {
+    let receipt = match session.receiver.verify_receipt(&claim) {
+        Ok(receipt) => receipt,
+        Err(tag) => {
+            log_protected_method_event(PROTECTED_SETTLE_ACK_METHOD, tag, true);
+            return Some(encode_error_frame(
+                resp_id,
+                RpcErrorCode::FENCING_CONFLICT,
+                "settlement disputed".to_owned(),
+                None,
+            ));
+        }
+    };
+    let now_ms = PolicyClock::now_ms(&SystemPolicyClock);
+    match service.settle_ack(trust_ctx, receipt, now_ms) {
         Ok(SettleOutcomeKind::Settled {
             event_id,
             confirmation_id,
@@ -2875,7 +3596,7 @@ mod tests {
         .expect("open unit SQLCipher");
         let fixture_t0_ms = current_unix_u64_ms().expect("unix ms");
         let (policy_store, local_policy, policy_binding) =
-            build_protected_policy(fixture_t0_ms).expect("policy");
+            build_protected_policy(fixture_t0_ms, None).expect("policy");
         let (prepared_build, recovery_authority) = build_prepared_restore_build(
             &profile_id,
             fixture_t0_ms,
