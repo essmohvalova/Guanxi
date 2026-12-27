@@ -95,6 +95,7 @@ const SQLCIPHER_KEY_BYTE: u8 = 0x4B;
 const HMAC_KEY_BYTE: u8 = 0x6D;
 const LIMIT_NS: u64 = 1_000_000_000;
 const LIMIT: Duration = Duration::from_secs(1);
+const PROBE_WAIT: Duration = Duration::from_millis(200);
 const QMEAS_SAMPLES: usize = 20;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -282,8 +283,15 @@ impl SingleWriterHost {
     where
         F: FnOnce(&mut StorageTx<'_>) -> Result<T, StorageError> + Send + 'static,
     {
-        let (res, _) = submit_on_handle(&self.handle, &self.profile_id, class, key, None, func)
-            .expect("single writer submit");
+        let (res, _) = submit_on_handle(
+            &self.handle,
+            &self.profile_id,
+            class,
+            key,
+            WaitMode::Immediate,
+            func,
+        )
+        .expect("single writer submit");
         res
     }
 
@@ -301,12 +309,18 @@ struct TxDurations {
     full: Duration,
 }
 
+enum WaitMode<'a> {
+    Immediate,
+    Probe(&'a AtomicU64),
+    Rollback,
+}
+
 fn submit_on_handle<T: Send + 'static, F>(
     handle: &WriterHandle<HostCmd, Box<dyn std::any::Any + Send>>,
     profile_id: &ProfileId,
     class: WorkClass,
     key: &str,
-    timeout: Option<Duration>,
+    mode: WaitMode<'_>,
     func: F,
 ) -> Result<(Result<T, StorageError>, Option<TxDurations>), QueueError>
 where
@@ -329,31 +343,32 @@ where
         extra_buffer_bytes: 0,
     };
     let t0 = Instant::now();
-    let deadline = timeout.and_then(|dur| t0.checked_add(dur));
     let slot = Arc::new(Mutex::new(None));
     let cmd = HostCmd {
         op_key: operation_key,
         declared_bytes: 128,
-        timing_slot: timeout.map(|_| Arc::clone(&slot)),
+        timing_slot: matches!(mode, WaitMode::Rollback).then(|| Arc::clone(&slot)),
         func: Box::new(move |tx| {
             let val = func(tx)?;
             Ok(Box::new(val) as Box<dyn std::any::Any + Send>)
         }),
     };
-    let permit = match timeout {
-        Some(dur) => handle.reserve_wait(spec, cmd.declared_bytes, dur)?,
-        None => handle.try_reserve(spec, cmd.declared_bytes)?,
+    let permit = match mode {
+        WaitMode::Immediate => handle.try_reserve(spec, cmd.declared_bytes)?,
+        WaitMode::Probe(_) => handle.reserve_wait(spec, cmd.declared_bytes, PROBE_WAIT)?,
+        WaitMode::Rollback => handle.reserve_wait(spec, cmd.declared_bytes, LIMIT)?,
     };
     let t1 = Instant::now();
     let submitted = handle.submit_reserved(permit, cmd)?;
-    let outcome = match timeout {
-        Some(dur) => {
-            let remaining = deadline
-                .map(|dl| dl.saturating_duration_since(Instant::now()))
-                .unwrap_or(dur);
-            submitted.wait_timeout(remaining)
+    let outcome = match mode {
+        WaitMode::Rollback => submitted.wait_timeout(LIMIT.saturating_sub(t0.elapsed())),
+        // A probe can queue behind the entire series. This watchdog bounds failure
+        // cleanup only. A timeout is a test failure, never an epoch refusal.
+        WaitMode::Probe(admitted) => {
+            admitted.fetch_add(1, Ordering::SeqCst);
+            submitted.wait_timeout(LIMIT * (QMEAS_SAMPLES as u32 + 1))
         }
-        None => submitted.wait(),
+        WaitMode::Immediate => submitted.wait(),
     };
     let t_done = Instant::now();
     let timings = slot
@@ -372,18 +387,24 @@ where
         }
         SubmitOutcome::RolledBackBeforeCommit { error, .. } => Ok((Err(error), timings)),
         SubmitOutcome::RejectedPreAdmission(err) => Err(err),
-        SubmitOutcome::CancelledBeforeStart { reason, .. } => Ok((
-            Err(StorageError::TransactionFailed(format!(
-                "cancelled:{reason:?}"
-            ))),
-            timings,
-        )),
-        SubmitOutcome::UncertainOutcome { reason, .. } => Ok((
-            Err(StorageError::TransactionFailed(format!(
-                "uncertain:{reason:?}"
-            ))),
-            timings,
-        )),
+        SubmitOutcome::CancelledBeforeStart { reason, .. } => {
+            eprintln!("{class:?} cancelled before start ({reason:?})");
+            Ok((
+                Err(StorageError::TransactionFailed(format!(
+                    "cancelled:{reason:?}"
+                ))),
+                timings,
+            ))
+        }
+        SubmitOutcome::UncertainOutcome { reason, .. } => {
+            eprintln!("{class:?} uncertain outcome ({reason:?})");
+            Ok((
+                Err(StorageError::TransactionFailed(format!(
+                    "uncertain:{reason:?}"
+                ))),
+                timings,
+            ))
+        }
     }
 }
 
@@ -2855,6 +2876,87 @@ fn nearest_rank(samples: &[u64], pct: usize) -> u64 {
 }
 
 #[test]
+fn queued_probe_waits_for_epoch_refusal_after_control_delay() {
+    let (bundle, host, _, _) = setup_full_profile("qlink-hold", true);
+    let root = bundle.dir.path().to_path_buf();
+    let ch = bundle.channel.clone();
+    let auth = bundle.authority.clone();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (probe_done, done_rx) = std::sync::mpsc::channel::<()>();
+    let handle = host.handle.clone();
+    let admitted = AtomicU64::new(0);
+    let result = thread::scope(|scope| {
+        let control = scope.spawn(|| {
+            host.run(WorkClass::Control, "opk-ql-hold-control", move |tx| {
+                let switched = do_switch_with_journal_tx(
+                    tx,
+                    &ch,
+                    &root,
+                    &auth,
+                    SwitchSpec {
+                        switch_op_key: "opk-ql-hold-switch",
+                        expected_gen: SAFE_ID,
+                        expected_epoch: 1,
+                        target_gen: A_ID,
+                        now_ms: T0 + 1,
+                    },
+                )?;
+                entered_tx.send(()).expect("control entered");
+                // Start the hold only once the real writer has admitted the probe.
+                let deadline = Instant::now() + LIMIT;
+                while handle.metrics().class(WorkClass::NewCommand).admitted_total == 0 {
+                    assert!(Instant::now() < deadline, "probe not queued");
+                    thread::yield_now();
+                }
+                assert_eq!(
+                    done_rx.recv_timeout(PROBE_WAIT + Duration::from_millis(50)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+                    "probe completed before the switch could commit"
+                );
+                Ok(switched)
+            })
+        });
+        entered_rx.recv_timeout(LIMIT).expect("control started");
+        let pid = bundle.profile_id.clone();
+        let result = submit_on_handle(
+            &host.handle,
+            &bundle.profile_id,
+            WorkClass::NewCommand,
+            "opk-ql-hold-probe",
+            WaitMode::Probe(&admitted),
+            move |tx| {
+                let ctx = TrustedContext::new(OWNER, pid, 1).expect("ctx");
+                verify_admission_epoch_tx(
+                    tx,
+                    &ctx,
+                    Some(ExpectedGeneration {
+                        generation_id: SAFE_ID,
+                        generation_epoch: 1,
+                    }),
+                )
+            },
+        );
+        drop(probe_done);
+        assert_eq!(
+            control.join().expect("control worker").expect("switch"),
+            (A_ID.to_owned(), 2)
+        );
+        result
+    });
+    let metrics = host.handle.metrics();
+    let probes = metrics.class(WorkClass::NewCommand);
+    host.shutdown();
+    expect_restore_code(result.expect("probe submitted").0, "admission_closed");
+    assert_eq!(admitted.load(Ordering::SeqCst), 1);
+    assert_eq!(probes.admitted_total, 1);
+    assert_eq!(probes.rolled_back_before_commit, 1);
+    assert_eq!(probes.cancelled_before_start, 0);
+    assert_eq!(probes.uncertain_outcomes, 0);
+    assert_eq!(probes.response_lost, 0);
+    assert!(probes.wait_max_ns.expect("queue wait") >= dur_ns(PROBE_WAIT));
+}
+
+#[test]
 fn queued_rollback_lt_1s_halts_old_epoch_finalgate_and_dispatch() {
     let (bundle, host, b_ver, b_seq) = setup_full_profile("qlink-1s", true);
     let root = bundle.dir.path().to_path_buf();
@@ -2966,11 +3068,13 @@ fn queued_rollback_lt_1s_halts_old_epoch_finalgate_and_dispatch() {
 
     let stop = Arc::new(AtomicBool::new(false));
     let observed_gen = Arc::new(AtomicU64::new(3));
+    let admitted106 = Arc::new(AtomicU64::new(0));
+    let admitted107 = Arc::new(AtomicU64::new(0));
     let old106_rejected = Arc::new(AtomicU64::new(0));
     let old107_rejected = Arc::new(AtomicU64::new(0));
     let queue_rejected = Arc::new(AtomicU64::new(0));
     let unexpected = Arc::new(AtomicU64::new(0));
-    let exec_calls = Arc::new(AtomicUsize::new(0));
+    let exec_calls = Arc::new(AtomicU64::new(0));
 
     let mut workers = Vec::new();
     for tid in 0..4usize {
@@ -2987,6 +3091,8 @@ fn queued_rollback_lt_1s_halts_old_epoch_finalgate_and_dispatch() {
         let eid = old_evt_id.clone();
         let stop = Arc::clone(&stop);
         let observed_gen = Arc::clone(&observed_gen);
+        let admitted106 = Arc::clone(&admitted106);
+        let admitted107 = Arc::clone(&admitted107);
         let old106_rejected = Arc::clone(&old106_rejected);
         let old107_rejected = Arc::clone(&old107_rejected);
         let queue_rejected = Arc::clone(&queue_rejected);
@@ -2994,9 +3100,15 @@ fn queued_rollback_lt_1s_halts_old_epoch_finalgate_and_dispatch() {
         let exec_calls = Arc::clone(&exec_calls);
         workers.push(thread::spawn(move || {
             let mut iter: u64 = 0;
+            let mut late = 0;
+            // Only admit probes after the first measured rollback has committed.
+            while !stop.load(Ordering::Relaxed) && observed_gen.load(Ordering::Acquire) == 3 {
+                thread::yield_now();
+            }
             while !stop.load(Ordering::Relaxed) {
                 iter = iter.wrapping_add(1);
                 let key = format!("opk-ql-w{tid}-{iter:012}");
+                let started = Instant::now();
                 if tid % 2 == 0 {
                     let req = admission_request(&pid, ROOT_GRANT_V1, BINDING_V1, b_ver, &pol, &key);
                     let f = freshness_for(&pid, BINDING_V1, b_ver, b_seq);
@@ -3010,7 +3122,7 @@ fn queued_rollback_lt_1s_halts_old_epoch_finalgate_and_dispatch() {
                         &pid,
                         WorkClass::NewCommand,
                         &key,
-                        Some(Duration::from_millis(200)),
+                        WaitMode::Probe(&admitted106),
                         move |tx| {
                             admit_with_epoch_in_tx(
                                 tx,
@@ -3046,7 +3158,12 @@ fn queued_rollback_lt_1s_halts_old_epoch_finalgate_and_dispatch() {
                         ) => {
                             queue_rejected.fetch_add(1, Ordering::Relaxed);
                         }
-                        _ => {
+                        Err(err) => {
+                            eprintln!("#106 unexpected pre-admission rejection {err:?}");
+                            unexpected.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok((Err(_), _)) => {
+                            eprintln!("#106 unexpected transaction failure");
                             unexpected.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -3066,7 +3183,7 @@ fn queued_rollback_lt_1s_halts_old_epoch_finalgate_and_dispatch() {
                         &pid,
                         WorkClass::NewCommand,
                         &key,
-                        Some(Duration::from_millis(200)),
+                        WaitMode::Probe(&admitted107),
                         move |tx| {
                             let ctx = TrustedContext::new(OWNER, pid_inner, 1).expect("ctx");
                             let mut guard = EpochCheckedDispatchGuard::new(ch, ig);
@@ -3114,12 +3231,25 @@ fn queued_rollback_lt_1s_halts_old_epoch_finalgate_and_dispatch() {
                         ) => {
                             queue_rejected.fetch_add(1, Ordering::Relaxed);
                         }
-                        _ => {
+                        Err(err) => {
+                            eprintln!("#107 unexpected pre-admission rejection {err:?}");
+                            unexpected.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok((Err(_), _)) => {
+                            eprintln!("#107 unexpected transaction failure");
+                            unexpected.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok((Ok(AttemptDecision::Refused(_)), _)) => {
+                            eprintln!("#107 unexpected refusal code");
                             unexpected.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 }
+                if started.elapsed() >= PROBE_WAIT {
+                    late += 1;
+                }
             }
+            (iter, late)
         }));
     }
 
@@ -3128,8 +3258,9 @@ fn queued_rollback_lt_1s_halts_old_epoch_finalgate_and_dispatch() {
     let mut full_ns = Vec::with_capacity(QMEAS_SAMPLES);
     let mut queue_ns = Vec::with_capacity(QMEAS_SAMPLES);
     let mut commit_ns = Vec::with_capacity(QMEAS_SAMPLES);
+    let mut window_end = None;
 
-    for idx in 0..QMEAS_SAMPLES {
+    let rollbacks = (0..QMEAS_SAMPLES).try_for_each(|idx| -> Result<(), &'static str> {
         let target = if cur_gen == A_ID { B_ID } else { A_ID };
         let key = format!("opk-ql-roll-{idx:06}");
         let key_inner = key.clone();
@@ -3143,7 +3274,7 @@ fn queued_rollback_lt_1s_halts_old_epoch_finalgate_and_dispatch() {
             &host.profile_id,
             WorkClass::Control,
             &key,
-            Some(LIMIT),
+            WaitMode::Rollback,
             move |tx| {
                 do_switch_with_journal_tx(
                     tx,
@@ -3160,23 +3291,64 @@ fn queued_rollback_lt_1s_halts_old_epoch_finalgate_and_dispatch() {
                 )
             },
         )
-        .expect("queued rollback submitted");
-        let (next_gen, next_epoch) = res.expect("queued rollback committed");
-        assert_eq!(next_gen, target);
-        assert_eq!(next_epoch, cur_epoch + 1);
-        observed_gen.store(next_epoch, Ordering::Relaxed);
-        let t = timings.expect("monotonic rollback timings");
+        .map_err(|_| "rollback rejected before admission")?;
+        let (next_gen, next_epoch) = res.map_err(|_| "rollback did not confirm a commit")?;
+        if next_gen != target || next_epoch != cur_epoch + 1 {
+            return Err("wrong generation or epoch");
+        }
+        observed_gen.store(next_epoch, Ordering::Release);
+        let t = timings.ok_or("missing rollback timings")?;
         full_ns.push(dur_ns(t.full));
         queue_ns.push(dur_ns(t.queue));
         commit_ns.push(dur_ns(t.commit));
         cur_gen = next_gen;
         cur_epoch = next_epoch;
-    }
+        // The writer can prioritize all remaining Control commands. Count probes
+        // admitted before the last switch and verify their outcomes after join.
+        if idx + 2 == QMEAS_SAMPLES {
+            window_end = Some((
+                admitted106.load(Ordering::SeqCst),
+                admitted107.load(Ordering::SeqCst),
+            ));
+        }
+        Ok(())
+    });
 
     stop.store(true, Ordering::Relaxed);
+    let mut submitted = 0;
+    let mut late = 0;
+    let mut worker_failures = 0;
     for w in workers {
-        w.join().expect("join worker");
+        match w.join() {
+            Ok((attempts, late_attempts)) => {
+                submitted += attempts;
+                late += late_attempts;
+            }
+            Err(_) => worker_failures += 1,
+        }
     }
+    let metrics = host.handle.metrics();
+    let probes = metrics.class(WorkClass::NewCommand);
+    if rollbacks.is_err() || worker_failures != 0 {
+        let control = metrics.class(WorkClass::Control);
+        eprintln!(
+            "EPOCH_LINK_QMEAS completed={} worker_failures={worker_failures} \
+             control_uncertain={} control_cancelled={} control_timeouts={} control_response_lost={} \
+             submitted={submitted} probe_cancelled={} probe_uncertain={} probe_response_lost={}",
+            full_ns.len(),
+            control.uncertain_outcomes,
+            control.cancelled_before_start,
+            control.timeouts,
+            control.response_lost,
+            probes.cancelled_before_start,
+            probes.uncertain_outcomes,
+            probes.response_lost,
+        );
+        host.shutdown();
+        rollbacks.expect("queued rollback");
+        panic!("probe worker failed");
+    }
+    let (in_window106, in_window107) = window_end.expect("penultimate rollback");
 
     // Post-window check with admission explicitly open on final generation.
     let root = bundle.dir.path().to_path_buf();
@@ -3260,27 +3432,62 @@ fn queued_rollback_lt_1s_halts_old_epoch_finalgate_and_dispatch() {
     let full_viol = full_ns.iter().filter(|&&ns| ns >= LIMIT_NS).count();
     let old106 = old106_rejected.load(Ordering::Relaxed);
     let old107 = old107_rejected.load(Ordering::Relaxed);
+    let queue_rejected = queue_rejected.load(Ordering::Relaxed);
+    let unexpected = unexpected.load(Ordering::Relaxed);
+    let exec_calls = exec_calls.load(Ordering::SeqCst);
     println!(
         "EPOCH_LINK_QMEAS n={QMEAS_SAMPLES} full_p50_ms={:.3} full_p95_ms={:.3} \
          full_p99_ms={:.3} full_max_ms={:.3} queue_max_ms={:.3} commit_max_ms={:.3} \
          violations={full_viol} old106_rejected={old106} old107_rejected={old107} \
-         queue_rejected={} unexpected={} exec_calls={} mark_calls={}",
+         queue_rejected={queue_rejected} unexpected={unexpected} exec_calls={exec_calls} mark_calls={} \
+         submitted={submitted} probe_ge_200ms={late} admitted={} committed={} rolled_back={} \
+         cancelled={} uncertain={} timeouts={} response_lost={} probe_queue_max_ns={:?} \
+         admitted_in_window106={in_window106} admitted_in_window107={in_window107}",
         ns_to_ms(nearest_rank(&full_ns, 50)),
         ns_to_ms(nearest_rank(&full_ns, 95)),
         ns_to_ms(nearest_rank(&full_ns, 99)),
         ns_to_ms(full_max),
         ns_to_ms(queue_max),
         ns_to_ms(commit_max),
-        queue_rejected.load(Ordering::Relaxed),
-        unexpected.load(Ordering::Relaxed),
-        exec_calls.load(Ordering::SeqCst),
         mark_calls.load(Ordering::SeqCst),
+        probes.admitted_total,
+        probes.completed_committed,
+        probes.rolled_back_before_commit,
+        probes.cancelled_before_start,
+        probes.uncertain_outcomes,
+        probes.timeouts,
+        probes.response_lost,
+        probes.wait_max_ns,
     );
-    assert_eq!(unexpected.load(Ordering::Relaxed), 0);
-    assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        submitted,
+        old106 + old107 + queue_rejected + unexpected + exec_calls
+    );
+    assert_eq!(probes.cancelled_before_start, 0);
+    assert_eq!(probes.uncertain_outcomes, 0);
+    assert_eq!(probes.timeouts, 0);
+    assert_eq!(probes.response_lost, 0);
+    assert_eq!(unexpected, 0);
+    assert_eq!(exec_calls, 0);
     assert_eq!(mark_calls.load(Ordering::SeqCst), 0);
+    // Only the two probe paths submit NewCommand. #106 rolls back its rejected
+    // transaction, while #107 commits an explicit AttemptDecision::Refused.
+    assert_eq!(probes.pre_admission.total_rejected, queue_rejected);
+    assert_eq!(probes.admitted_total, old106 + old107);
+    assert_eq!(probes.rolled_back_before_commit, old106);
+    assert_eq!(probes.completed_committed, old107);
+    assert_eq!(admitted106.load(Ordering::SeqCst), old106);
+    assert_eq!(admitted107.load(Ordering::SeqCst), old107);
     assert!(old106 > 0, "expected concurrent old #106 rejections");
     assert!(old107 > 0, "expected concurrent old #107 rejections");
+    assert!(
+        in_window106 > 0,
+        "no #106 probe admitted during rollback series"
+    );
+    assert!(
+        in_window107 > 0,
+        "no #107 probe admitted during rollback series"
+    );
     assert_eq!(full_viol, 0, "rollback full exceeded 1s");
     assert!(full_max < LIMIT_NS, "full_max {full_max}ns >= {LIMIT_NS}ns");
     assert!(
