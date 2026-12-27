@@ -32,7 +32,7 @@
 
 ## Ручной самодостаточный test helper (`bench/keychain_smoke.m`) и подписанный тестовый `.app` bundle
 
-Неподписанный бинарь или бинарь без `keychain-access-groups` получает отказ `-34018` (`errSecMissingEntitlement`). Для ручной проверки реального `crates/guanxid/src/storage/trust/macos_keychain_shim.m` на Data Protection Keychain в пользовательском сеансе macOS добавлен отдельный опциональный helper `bench/keychain_smoke.m` (не собирается Cargo/CI, **не запускается агентом**).
+Неподписанный бинарь или бинарь без `keychain-access-groups` получает отказ `-34018` (`errSecMissingEntitlement`). Для ручной проверки реального `crates/guanxid/src/storage/trust/macos_keychain_shim.m` на Data Protection Keychain в пользовательском сеансе macOS добавлен отдельный опциональный helper `bench/keychain_smoke.m` (вне Cargo и CI, запуск только для явно разрешённой проверки тестового приложения).
 
 ### Что именно проверяет `bench/keychain_smoke.m`
 
@@ -54,7 +54,7 @@ Helper не принимает CLI-аргументы, переменные ок
 - `3` — `result=FAIL` (`macOS < 10.15`);
 - `4` — `result=FAIL` (сбой `SecRandomCopyBytes`, UTF-8 или создания non-interactive `LAContext`).
 
-### Воспроизведение вручную (только пользователь, в подписанном тестовом `.app` bundle)
+### Воспроизведение в подписанном тестовом `.app`
 
 1. Создайте временный каталог вне репозитория и минимальный `.app` bundle (`GuanxiKeychainSmoke.app/Contents/MacOS/` и `Contents/Info.plist` с уникальным тестовым `CFBundleIdentifier`).
 2. Скомпилируйте helper вместе с **реальным** `macos_keychain_shim.m` (требуется macOS `10.15+` SDK):
@@ -82,4 +82,4 @@ Helper не принимает CLI-аргументы, переменные ок
 - **Охват helper:** `bench/keychain_smoke.m` проверяет полный happy-path цикл и отсутствие доступа чужого `account` к случайному тестовому элементу, но **не** создаёт дубли (`AMBIGUOUS`), записи длины `31`/`33` байт или элементы с интерактивной аутентификацией (`errSecInteractionNotAllowed`) — эти сценарии при ручной проверке на реальном Keychain настраиваются отдельно в изолированном тестовом приложении (удаляйте созданные тестовые записи только по их `persistent_ref`).
 - **Защита от массового удаления:** если `SecItemAdd` вернёт `errSecSuccess`, но не вернёт непустой `NSData` `persistent_ref`, helper завершится явной ошибкой без попытки удаления по `service`/`account`.
 - **Очистка памяти:** буферы helper и `NSMutableData` зануляются через `memset_s`, однако внутренние буферы Objective-C runtime, `Security.framework` и XPC находятся вне контроля приложения.
-- **Статус запуска:** 26.12.2026 на macOS arm64 helper собран командой выше с `-Werror`. В `cargo test -p guanxid --locked --lib` прошёл тест `real_ffi_shim_rejects_invalid_inputs_before_keychain_and_zeroizes_buffer`. Он проверяет границу FFI до обращения к Keychain. Для положительного чтения требуется отдельный запуск подписанного приложения. Результат такого запуска пока отсутствует.
+- **Результат 26 декабря 2026 года.** Подписанная Apple Development сборка на macOS arm64 прошла создание, чтение реальной C-функцией, сравнение, отказ для чужого аккаунта и удаление. Отдельная подписанная проверка с Rust прошла цикл выдачи, отзыва и повторного открытия SQLCipher с новым чтением ключа. В обоих случаях подтверждено отсутствие временной записи после удаления. [Протокол и границы](../research/evidence-32/README.md).

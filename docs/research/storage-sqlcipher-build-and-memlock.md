@@ -1,5 +1,8 @@
 # Проверка ограничений сборки SQLCipher и `sqlcipher_mlock` (`#32` / `#79`)
 
+> Начальные результаты приведены на исторической сборке. Итоги CI приведены в разделе 4. [Повторная проверка от 26 декабря](acceptance-32-2026-12-26.md) содержит новые результаты.
+
+
 - **Дата:** `2026-12-23`
 - **Ветка / база:** `9eabbbe2aa2dafc3f0244eabc3eac21b22c7cab5`
 - **Область:** `store` (раунды исправления 1–5: `crates/guanxid/src/storage/`, `crates/guanxid/tests/storage_profile.rs`, `bench/storage_mlock_probe.c`, `.cargo/config.toml`, `docs/external/sqlcipher-sqlite-vec.md`, `docs/external/README.md`)
@@ -152,7 +155,7 @@ USE_URI
 
 ### Ограничения
 
-1. **Внешние runner, CI и кросс-ОС (незакрыты):** подготовлена автоматизированная проверка [check_storage_probe.py](../../bench/check_storage_probe.py) и негативные тесты данных [test_storage_probe.py](../../bench/tests/test_storage_probe.py), подключённые в [.github/scripts/unit.sh](../../.github/scripts/unit.sh) (Linux/macOS; на прочих ОС печатается явный статус `UNVERIFIED` без зачёта успеха) и условным шагом `macos-latest` в [.github/workflows/ci.yml](../../.github/workflows/ci.yml) после `cargo check --workspace --all-targets`. На macOS arm64 26.12.2026 обёртка проверила SQLCipher 4.21.0 community и SQLite 3.54.1. При `RUST_TEST_THREADS=1` два дочерних процесса сначала не распознавали сигнал готовности из-за префикса libtest. После переноса сигналов на отдельные строки прошли все 7 тестов. У восьми процессов 0 вызовов блокировки, контроль показал 2 вызова. Все 21 тест валидатора прошли. Параметры сборки в CI выводятся в строке `STORAGE BUILD`, итог в `STORAGE PROBE PASSED`. Проверки Linux и macOS на GitHub учитываются по результатам соответствующих запусков. Для `windows-latest` в `S1` предусмотрена только сборка (`cargo check`); runtime-проверка, `VirtualLock` и DACL `.gxlock` вынесены в `#53`, измерения не проводились. Следующие этапы (`#33`, `#36`, финальная приёмка `#79`/`#32`) остаются открытыми.
+1. **Проверка сборок 26 декабря.** В [Linux x86_64](evidence-32/storage-linux.json) и [macOS arm64](evidence-32/storage-macos.json) прошли все 7 сценариев с контролем блокировки памяти. После переноса сигналов готовности на отдельную строку локальный запуск с `RUST_TEST_THREADS=1` также прошёл. В CI выводятся строки `STORAGE BUILD` и `STORAGE PROBE PASSED`. На Windows проверяется сборка. Проверки VirtualLock и DACL отнесены к #53.
 2. **Пределы пробы и известные `P2`-ограничения:** интерпозер не покрывает `mmap64` и сырые syscalls; отсутствие маркера в БД/WAL/temp/логах не доказывает отсутствие следов во всей RAM/swap; `SIGKILL` не заменяет потерю питания; `map_sqlite_error` сводит не-`SqliteFailure` ошибки обёртки `rusqlite` к `TransactionFailed("sqlite wrapper error")` без кода (сырой SQL не утекает); `busy_timeout` не перечитывается в `StorageBuildInfo`; `StorageKey::from_raw_bytes([u8; 32])` принимает массив по значению (копия вызывающего вне `Zeroizing`); `create_tmp`/`helper_tmp` проверяются после выхода дочернего процесса.
 
 ## 5. Команды проверки (из корня репозитория на Mac через `agent-dev`)

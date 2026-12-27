@@ -1,0 +1,205 @@
+{
+  "git_sha": "67658284415c351eed1a9db4476eb6efcd3c5fac",
+  "os": "macOS 27.2.1",
+  "cpu": "Apple M5 Pro",
+  "command": [
+    "cargo",
+    "test",
+    "--locked",
+    "-p",
+    "guanxid",
+    "--test",
+    "local_profile",
+    "--no-run",
+    "--message-format=json-render-diagnostics"
+  ],
+  "arguments": [
+    "stage3_protected_submit_settle_restart_replay_and_tasks",
+    "--nocapture",
+    "--test-threads=1"
+  ],
+  "runs": [
+    {
+      "wall_ns": 585432666,
+      "user_us": 118916,
+      "sys_us": 38188,
+      "peak_rss_bytes": 35471360
+    },
+    {
+      "wall_ns": 176695000,
+      "user_us": 114887,
+      "sys_us": 20950,
+      "peak_rss_bytes": 35602432
+    },
+    {
+      "wall_ns": 178252500,
+      "user_us": 116162,
+      "sys_us": 20632,
+      "peak_rss_bytes": 35438592
+    },
+    {
+      "wall_ns": 176362542,
+      "user_us": 115375,
+      "sys_us": 21528,
+      "peak_rss_bytes": 35536896
+    },
+    {
+      "wall_ns": 171454083,
+      "user_us": 114818,
+      "sys_us": 20434,
+      "peak_rss_bytes": 35586048
+    },
+    {
+      "wall_ns": 174376125,
+      "user_us": 114683,
+      "sys_us": 20825,
+      "peak_rss_bytes": 35520512
+    },
+    {
+      "wall_ns": 170537625,
+      "user_us": 114356,
+      "sys_us": 20013,
+      "peak_rss_bytes": 35487744
+    },
+    {
+      "wall_ns": 179660417,
+      "user_us": 115645,
+      "sys_us": 23106,
+      "peak_rss_bytes": 35586048
+    },
+    {
+      "wall_ns": 176089291,
+      "user_us": 114886,
+      "sys_us": 20697,
+      "peak_rss_bytes": 35487744
+    },
+    {
+      "wall_ns": 173806875,
+      "user_us": 114662,
+      "sys_us": 20712,
+      "peak_rss_bytes": 35782656
+    },
+    {
+      "wall_ns": 173440459,
+      "user_us": 114941,
+      "sys_us": 20684,
+      "peak_rss_bytes": 35520512
+    },
+    {
+      "wall_ns": 179645750,
+      "user_us": 118633,
+      "sys_us": 20494,
+      "peak_rss_bytes": 35536896
+    },
+    {
+      "wall_ns": 180104833,
+      "user_us": 119231,
+      "sys_us": 21790,
+      "peak_rss_bytes": 35618816
+    },
+    {
+      "wall_ns": 192133333,
+      "user_us": 122082,
+      "sys_us": 22904,
+      "peak_rss_bytes": 35635200
+    },
+    {
+      "wall_ns": 180395250,
+      "user_us": 120710,
+      "sys_us": 22730,
+      "peak_rss_bytes": 35766272
+    },
+    {
+      "wall_ns": 236145208,
+      "user_us": 137741,
+      "sys_us": 25575,
+      "peak_rss_bytes": 36225024
+    },
+    {
+      "wall_ns": 285090708,
+      "user_us": 142591,
+      "sys_us": 31316,
+      "peak_rss_bytes": 36585472
+    },
+    {
+      "wall_ns": 289496875,
+      "user_us": 145957,
+      "sys_us": 30780,
+      "peak_rss_bytes": 36356096
+    },
+    {
+      "wall_ns": 249712917,
+      "user_us": 143036,
+      "sys_us": 28967,
+      "peak_rss_bytes": 36257792
+    },
+    {
+      "wall_ns": 209479375,
+      "user_us": 138033,
+      "sys_us": 29648,
+      "peak_rss_bytes": 36601856
+    },
+    {
+      "wall_ns": 211287834,
+      "user_us": 138933,
+      "sys_us": 29508,
+      "peak_rss_bytes": 36225024
+    },
+    {
+      "wall_ns": 204514167,
+      "user_us": 138998,
+      "sys_us": 29768,
+      "peak_rss_bytes": 36323328
+    },
+    {
+      "wall_ns": 204728125,
+      "user_us": 139192,
+      "sys_us": 27753,
+      "peak_rss_bytes": 36208640
+    },
+    {
+      "wall_ns": 200647458,
+      "user_us": 133549,
+      "sys_us": 27227,
+      "peak_rss_bytes": 36061184
+    },
+    {
+      "wall_ns": 197120583,
+      "user_us": 131975,
+      "sys_us": 26129,
+      "peak_rss_bytes": 35586048
+    },
+    {
+      "wall_ns": 202178292,
+      "user_us": 131946,
+      "sys_us": 26388,
+      "peak_rss_bytes": 36126720
+    },
+    {
+      "wall_ns": 201710917,
+      "user_us": 132316,
+      "sys_us": 25925,
+      "peak_rss_bytes": 35831808
+    },
+    {
+      "wall_ns": 194737542,
+      "user_us": 127932,
+      "sys_us": 26042,
+      "peak_rss_bytes": 35586048
+    },
+    {
+      "wall_ns": 195945041,
+      "user_us": 129943,
+      "sys_us": 26776,
+      "peak_rss_bytes": 36192256
+    },
+    {
+      "wall_ns": 203346958,
+      "user_us": 131268,
+      "sys_us": 28300,
+      "peak_rss_bytes": 36126720
+    }
+  ],
+  "build": "debug",
+  "executable_sha256": "97b84c4ce5fb9138c0587d8c167bcb86adddf974c3da1a66b34dbf8b3b74d6f5"
+}

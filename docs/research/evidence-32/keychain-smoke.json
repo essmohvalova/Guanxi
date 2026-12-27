@@ -1,0 +1,20 @@
+{
+  "git_sha": "485def551533775c425ffbb04ba8731aa9b05c84",
+  "platform": "macOS arm64",
+  "signing": "Apple Development, test-only keychain-access-groups, sandbox",
+  "sha256": {
+    "bench/keychain_smoke.m": "6d63e5809961800b8c5da75261d37ee78e389f72ca32f30ccb4266c4c6b74d57",
+    "crates/guanxid/src/storage/trust/macos_keychain_shim.m": "2777320c77e1d2fae947ba6fb471c7e5de757f9047dc44dd70a8644e76f7aecd"
+  },
+  "result": [
+    "step=preflight status=ok",
+    "step=absent status=ok code=2",
+    "step=add status=ok",
+    "step=read status=ok code=0",
+    "step=match status=ok",
+    "step=other_account status=ok code=2",
+    "step=cleanup status=ok osstatus=0",
+    "step=post_delete_absent status=ok code=2",
+    "result=PASS"
+  ]
+}

@@ -1,0 +1,2678 @@
+{
+  "baseline": {
+    "enforce_slo": {
+      "git_sha": "e23d4621d4ef66c866841b810b5264e2f0aff1db",
+      "exit_code": 1,
+      "timed_out": false,
+      "started_utc": "2026-12-26T19:34:24.167777+00:00",
+      "finished_utc": "2026-12-26T19:34:50.734472+00:00"
+    },
+    "violations": [
+      "SLO VIOLATION: paired_overhead pair_id=0: overhead=813.52% > 5.0% (t_core=106212500ns, t_control=11626667ns)",
+      "SLO VIOLATION: paired_overhead pair_id=1: overhead=753.80% > 5.0% (t_core=99615667ns, t_control=11667375ns)",
+      "SLO VIOLATION: paired_overhead pair_id=2: overhead=777.49% > 5.0% (t_core=102616959ns, t_control=11694333ns)"
+    ],
+    "series": [
+      {
+        "cedar_stats": {
+          "max_ns": 602042,
+          "n": 1600,
+          "p50_ns": 24167,
+          "p95_ns": 55250,
+          "p99_ns": 104375
+        },
+        "cpu_sys_us": 2097,
+        "cpu_user_us": 43172,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1408958,
+          "n": 1600,
+          "p50_ns": 351125,
+          "p95_ns": 984625,
+          "p99_ns": 1342042
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1600
+        },
+        "queue_wait_stats": {
+          "max_ns": 1391583,
+          "n": 1600,
+          "p50_ns": 324708,
+          "p95_ns": 942167,
+          "p99_ns": 1311792
+        },
+        "repeat_idx": 0,
+        "rss_peak_bytes": 244137984,
+        "series_id": "burst_std16_100",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1600,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 3000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 5000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1600,
+        "timing_scope": "full_stages",
+        "wall_ns": 1539021709
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1695166,
+          "n": 1600,
+          "p50_ns": 17042,
+          "p95_ns": 50334,
+          "p99_ns": 80542
+        },
+        "cpu_sys_us": 3940,
+        "cpu_user_us": 32595,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1721875,
+          "n": 1600,
+          "p50_ns": 289208,
+          "p95_ns": 611458,
+          "p99_ns": 867084
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1600
+        },
+        "queue_wait_stats": {
+          "max_ns": 958750,
+          "n": 1600,
+          "p50_ns": 268708,
+          "p95_ns": 589709,
+          "p99_ns": 824125
+        },
+        "repeat_idx": 1,
+        "rss_peak_bytes": 246939648,
+        "series_id": "burst_std16_100",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1600,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 3000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 5000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1600,
+        "timing_scope": "full_stages",
+        "wall_ns": 1537493208
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 288000,
+          "n": 1600,
+          "p50_ns": 19625,
+          "p95_ns": 61583,
+          "p99_ns": 109334
+        },
+        "cpu_sys_us": 2366,
+        "cpu_user_us": 36491,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1377167,
+          "n": 1600,
+          "p50_ns": 353625,
+          "p95_ns": 892792,
+          "p99_ns": 1267000
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1600
+        },
+        "queue_wait_stats": {
+          "max_ns": 1348125,
+          "n": 1600,
+          "p50_ns": 332125,
+          "p95_ns": 858791,
+          "p99_ns": 1229833
+        },
+        "repeat_idx": 2,
+        "rss_peak_bytes": 246939648,
+        "series_id": "burst_std16_100",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1600,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 3000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 5000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1600,
+        "timing_scope": "full_stages",
+        "wall_ns": 1537946625
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1026250,
+          "n": 500,
+          "p50_ns": 911500,
+          "p95_ns": 953500,
+          "p99_ns": 986708
+        },
+        "cpu_sys_us": 2382,
+        "cpu_user_us": 439288,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1026291,
+          "n": 500,
+          "p50_ns": 911541,
+          "p95_ns": 953583,
+          "p99_ns": 986750
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 0,
+        "rss_peak_bytes": 228884480,
+        "series_id": "pure_dense_1024",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 4,
+            "violation_ratio": 0.008
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 442038334
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1027000,
+          "n": 500,
+          "p50_ns": 929917,
+          "p95_ns": 980667,
+          "p99_ns": 1015083
+        },
+        "cpu_sys_us": 3661,
+        "cpu_user_us": 447871,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1027000,
+          "n": 500,
+          "p50_ns": 929958,
+          "p95_ns": 980708,
+          "p99_ns": 1015249
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 1,
+        "rss_peak_bytes": 246939648,
+        "series_id": "pure_dense_1024",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 11,
+            "violation_ratio": 0.022
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 451965084
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1251667,
+          "n": 500,
+          "p50_ns": 915625,
+          "p95_ns": 954458,
+          "p99_ns": 1004625
+        },
+        "cpu_sys_us": 434,
+        "cpu_user_us": 444098,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1251792,
+          "n": 500,
+          "p50_ns": 915667,
+          "p95_ns": 954458,
+          "p99_ns": 1004750
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 2,
+        "rss_peak_bytes": 246939648,
+        "series_id": "pure_dense_1024",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 6,
+            "violation_ratio": 0.012
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 444993500
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 608584,
+          "n": 500,
+          "p50_ns": 458666,
+          "p95_ns": 490666,
+          "p99_ns": 527708
+        },
+        "cpu_sys_us": 1452,
+        "cpu_user_us": 222262,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 608626,
+          "n": 500,
+          "p50_ns": 458666,
+          "p95_ns": 490666,
+          "p99_ns": 527874
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 0,
+        "rss_peak_bytes": 241516544,
+        "series_id": "pure_dense_512",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 224127166
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 516792,
+          "n": 500,
+          "p50_ns": 456667,
+          "p95_ns": 476625,
+          "p99_ns": 493917
+        },
+        "cpu_sys_us": 576,
+        "cpu_user_us": 220257,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 516834,
+          "n": 500,
+          "p50_ns": 456667,
+          "p95_ns": 476667,
+          "p99_ns": 493959
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 1,
+        "rss_peak_bytes": 246939648,
+        "series_id": "pure_dense_512",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 221032959
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 502750,
+          "n": 500,
+          "p50_ns": 458000,
+          "p95_ns": 472208,
+          "p99_ns": 483833
+        },
+        "cpu_sys_us": 155,
+        "cpu_user_us": 221513,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 502916,
+          "n": 500,
+          "p50_ns": 458000,
+          "p95_ns": 472209,
+          "p99_ns": 483958
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 2,
+        "rss_peak_bytes": 246939648,
+        "series_id": "pure_dense_512",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 221754750
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 14000,
+          "n": 1000,
+          "p50_ns": 6083,
+          "p95_ns": 7083,
+          "p99_ns": 7250
+        },
+        "cpu_sys_us": 15,
+        "cpu_user_us": 6429,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 14041,
+          "n": 1000,
+          "p50_ns": 6084,
+          "p95_ns": 7083,
+          "p99_ns": 7250
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1000
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 0,
+        "rss_peak_bytes": 241516544,
+        "series_id": "pure_standard_16",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1000,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 100000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 250000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1000,
+        "timing_scope": "full_stages",
+        "wall_ns": 6442125
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 21458,
+          "n": 1000,
+          "p50_ns": 6125,
+          "p95_ns": 7125,
+          "p99_ns": 7916
+        },
+        "cpu_sys_us": 9,
+        "cpu_user_us": 6526,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 21499,
+          "n": 1000,
+          "p50_ns": 6125,
+          "p95_ns": 7125,
+          "p99_ns": 7916
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1000
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 1,
+        "rss_peak_bytes": 246939648,
+        "series_id": "pure_standard_16",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1000,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 100000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 250000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1000,
+        "timing_scope": "full_stages",
+        "wall_ns": 6535500
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 24958,
+          "n": 1000,
+          "p50_ns": 6041,
+          "p95_ns": 7042,
+          "p99_ns": 7167
+        },
+        "cpu_sys_us": 18,
+        "cpu_user_us": 6394,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 25000,
+          "n": 1000,
+          "p50_ns": 6042,
+          "p95_ns": 7042,
+          "p99_ns": 7208
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1000
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 2,
+        "rss_peak_bytes": 246939648,
+        "series_id": "pure_standard_16",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1000,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 100000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 250000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1000,
+        "timing_scope": "full_stages",
+        "wall_ns": 6418583
+      }
+    ]
+  },
+  "merged": {
+    "enforce_slo": {
+      "git_sha": "67658284415c351eed1a9db4476eb6efcd3c5fac",
+      "exit_code": 1,
+      "timed_out": false,
+      "started_utc": "2026-12-26T22:31:22.377677+00:00",
+      "finished_utc": "2026-12-26T22:31:52.105893+00:00"
+    },
+    "violations": [
+      "SLO VIOLATION: paired_overhead pair_id=0: overhead=778.13% > 5.0% (t_core=104419208ns, t_control=11891042ns)",
+      "SLO VIOLATION: paired_overhead pair_id=1: overhead=953.04% > 5.0% (t_core=136551500ns, t_control=12967375ns)",
+      "SLO VIOLATION: paired_overhead pair_id=2: overhead=800.82% > 5.0% (t_core=123924959ns, t_control=13756875ns)",
+      "SLO VIOLATION: pure_dense_1024 rep=0: p95=1037500ns >= 1000000ns",
+      "SLO VIOLATION: pure_dense_1024 rep=1: p95=1120625ns >= 1000000ns",
+      "SLO VIOLATION: pure_dense_1024 rep=2: p95=1083792ns >= 1000000ns"
+    ],
+    "series": [
+      {
+        "cedar_stats": {
+          "max_ns": 712708,
+          "n": 1600,
+          "p50_ns": 24584,
+          "p95_ns": 75958,
+          "p99_ns": 182334
+        },
+        "cpu_sys_us": 3453,
+        "cpu_user_us": 40698,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1857834,
+          "n": 1600,
+          "p50_ns": 366250,
+          "p95_ns": 1342375,
+          "p99_ns": 1699958
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1600
+        },
+        "queue_wait_stats": {
+          "max_ns": 1814750,
+          "n": 1600,
+          "p50_ns": 341917,
+          "p95_ns": 1302167,
+          "p99_ns": 1663333
+        },
+        "repeat_idx": 0,
+        "rss_peak_bytes": 243728384,
+        "series_id": "burst_std16_100",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1600,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 3000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 5000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1600,
+        "timing_scope": "full_stages",
+        "wall_ns": 1536531375
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 639833,
+          "n": 1600,
+          "p50_ns": 18000,
+          "p95_ns": 51250,
+          "p99_ns": 86625
+        },
+        "cpu_sys_us": 2460,
+        "cpu_user_us": 36764,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1593000,
+          "n": 1600,
+          "p50_ns": 349792,
+          "p95_ns": 825375,
+          "p99_ns": 1444667
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1600
+        },
+        "queue_wait_stats": {
+          "max_ns": 1556625,
+          "n": 1600,
+          "p50_ns": 329041,
+          "p95_ns": 789500,
+          "p99_ns": 1408959
+        },
+        "repeat_idx": 1,
+        "rss_peak_bytes": 246005760,
+        "series_id": "burst_std16_100",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1600,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 3000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 5000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1600,
+        "timing_scope": "full_stages",
+        "wall_ns": 1530410542
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 171125,
+          "n": 1600,
+          "p50_ns": 16125,
+          "p95_ns": 49709,
+          "p99_ns": 75958
+        },
+        "cpu_sys_us": 2624,
+        "cpu_user_us": 31550,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 689667,
+          "n": 1600,
+          "p50_ns": 310041,
+          "p95_ns": 538666,
+          "p99_ns": 615500
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1600
+        },
+        "queue_wait_stats": {
+          "max_ns": 670833,
+          "n": 1600,
+          "p50_ns": 290375,
+          "p95_ns": 520791,
+          "p99_ns": 602208
+        },
+        "repeat_idx": 2,
+        "rss_peak_bytes": 246005760,
+        "series_id": "burst_std16_100",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1600,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 3000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 5000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1600,
+        "timing_scope": "full_stages",
+        "wall_ns": 1533692208
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1562167,
+          "n": 500,
+          "p50_ns": 927791,
+          "p95_ns": 1037500,
+          "p99_ns": 1206667
+        },
+        "cpu_sys_us": 4906,
+        "cpu_user_us": 450488,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1562375,
+          "n": 500,
+          "p50_ns": 927792,
+          "p95_ns": 1037500,
+          "p99_ns": 1206833
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 0,
+        "rss_peak_bytes": 227639296,
+        "series_id": "pure_dense_1024",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 41,
+            "violation_ratio": 0.082
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 458269208
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1331792,
+          "n": 500,
+          "p50_ns": 957500,
+          "p95_ns": 1120625,
+          "p99_ns": 1285167
+        },
+        "cpu_sys_us": 4206,
+        "cpu_user_us": 469640,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1332042,
+          "n": 500,
+          "p50_ns": 957542,
+          "p95_ns": 1120709,
+          "p99_ns": 1285417
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 1,
+        "rss_peak_bytes": 246005760,
+        "series_id": "pure_dense_1024",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 110,
+            "violation_ratio": 0.22
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 477842917
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1695708,
+          "n": 500,
+          "p50_ns": 950667,
+          "p95_ns": 1083792,
+          "p99_ns": 1271750
+        },
+        "cpu_sys_us": 4885,
+        "cpu_user_us": 465420,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1696083,
+          "n": 500,
+          "p50_ns": 950708,
+          "p95_ns": 1084208,
+          "p99_ns": 1272000
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 2,
+        "rss_peak_bytes": 246005760,
+        "series_id": "pure_dense_1024",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 90,
+            "violation_ratio": 0.18
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 473641084
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 985083,
+          "n": 500,
+          "p50_ns": 469042,
+          "p95_ns": 589917,
+          "p99_ns": 759708
+        },
+        "cpu_sys_us": 2687,
+        "cpu_user_us": 232588,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 985208,
+          "n": 500,
+          "p50_ns": 469042,
+          "p95_ns": 589917,
+          "p99_ns": 759833
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 0,
+        "rss_peak_bytes": 240861184,
+        "series_id": "pure_dense_512",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 237730125
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 868125,
+          "n": 500,
+          "p50_ns": 468875,
+          "p95_ns": 546167,
+          "p99_ns": 705041
+        },
+        "cpu_sys_us": 2924,
+        "cpu_user_us": 230194,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 868375,
+          "n": 500,
+          "p50_ns": 468875,
+          "p95_ns": 546209,
+          "p99_ns": 705249
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 1,
+        "rss_peak_bytes": 246005760,
+        "series_id": "pure_dense_512",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 234640041
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 767625,
+          "n": 500,
+          "p50_ns": 469291,
+          "p95_ns": 540833,
+          "p99_ns": 652833
+        },
+        "cpu_sys_us": 2431,
+        "cpu_user_us": 229402,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 768375,
+          "n": 500,
+          "p50_ns": 469291,
+          "p95_ns": 540917,
+          "p99_ns": 653041
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 2,
+        "rss_peak_bytes": 246005760,
+        "series_id": "pure_dense_512",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 233336625
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 33792,
+          "n": 1000,
+          "p50_ns": 6208,
+          "p95_ns": 7250,
+          "p99_ns": 7583
+        },
+        "cpu_sys_us": 36,
+        "cpu_user_us": 6601,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 34084,
+          "n": 1000,
+          "p50_ns": 6209,
+          "p95_ns": 7250,
+          "p99_ns": 7625
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1000
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 0,
+        "rss_peak_bytes": 240861184,
+        "series_id": "pure_standard_16",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1000,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 100000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 250000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1000,
+        "timing_scope": "full_stages",
+        "wall_ns": 6642750
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 20708,
+          "n": 1000,
+          "p50_ns": 6208,
+          "p95_ns": 7209,
+          "p99_ns": 7625
+        },
+        "cpu_sys_us": 16,
+        "cpu_user_us": 6594,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 20875,
+          "n": 1000,
+          "p50_ns": 6208,
+          "p95_ns": 7250,
+          "p99_ns": 7625
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1000
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 1,
+        "rss_peak_bytes": 246005760,
+        "series_id": "pure_standard_16",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1000,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 100000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 250000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1000,
+        "timing_scope": "full_stages",
+        "wall_ns": 6617625
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 35084,
+          "n": 1000,
+          "p50_ns": 6166,
+          "p95_ns": 7208,
+          "p99_ns": 8167
+        },
+        "cpu_sys_us": 25,
+        "cpu_user_us": 6601,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 35209,
+          "n": 1000,
+          "p50_ns": 6167,
+          "p95_ns": 7250,
+          "p99_ns": 8167
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1000
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 2,
+        "rss_peak_bytes": 246005760,
+        "series_id": "pure_standard_16",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1000,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 100000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 250000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1000,
+        "timing_scope": "full_stages",
+        "wall_ns": 6644167
+      }
+    ]
+  },
+  "confirm": {
+    "enforce_slo": {
+      "git_sha": "67658284415c351eed1a9db4476eb6efcd3c5fac",
+      "exit_code": 1,
+      "timed_out": false,
+      "started_utc": "2026-12-26T22:48:31.063328+00:00",
+      "finished_utc": "2026-12-26T22:49:22.586490+00:00"
+    },
+    "violations": [
+      "SLO VIOLATION: paired_overhead pair_id=0: overhead=732.73% > 5.0% (t_core=127467875ns, t_control=15307291ns)",
+      "SLO VIOLATION: paired_overhead pair_id=1: overhead=733.33% > 5.0% (t_core=119981125ns, t_control=14397833ns)",
+      "SLO VIOLATION: paired_overhead pair_id=2: overhead=836.71% > 5.0% (t_core=131049541ns, t_control=13990417ns)",
+      "SLO VIOLATION: paired_overhead pair_id=3: overhead=749.11% > 5.0% (t_core=137612083ns, t_control=16206625ns)",
+      "SLO VIOLATION: paired_overhead pair_id=4: overhead=769.26% > 5.0% (t_core=124036709ns, t_control=14269250ns)",
+      "SLO VIOLATION: pure_dense_1024 rep=0: p95=1278750ns >= 1000000ns",
+      "SLO VIOLATION: pure_dense_1024 rep=1: p95=1295209ns >= 1000000ns",
+      "SLO VIOLATION: pure_dense_1024 rep=2: p95=1323625ns >= 1000000ns",
+      "SLO VIOLATION: pure_dense_1024 rep=3: p95=1421833ns >= 1000000ns",
+      "SLO VIOLATION: pure_dense_1024 rep=4: p95=1415000ns >= 1000000ns"
+    ],
+    "series": [
+      {
+        "cedar_stats": {
+          "max_ns": 162167,
+          "n": 1600,
+          "p50_ns": 17042,
+          "p95_ns": 49209,
+          "p99_ns": 84083
+        },
+        "cpu_sys_us": 2758,
+        "cpu_user_us": 31645,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 723708,
+          "n": 1600,
+          "p50_ns": 287583,
+          "p95_ns": 546417,
+          "p99_ns": 629750
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1600
+        },
+        "queue_wait_stats": {
+          "max_ns": 698833,
+          "n": 1600,
+          "p50_ns": 269291,
+          "p95_ns": 526042,
+          "p99_ns": 610292
+        },
+        "repeat_idx": 0,
+        "rss_peak_bytes": 240287744,
+        "series_id": "burst_std16_100",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1600,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 3000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 5000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1600,
+        "timing_scope": "full_stages",
+        "wall_ns": 1546917792
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1176250,
+          "n": 1600,
+          "p50_ns": 17334,
+          "p95_ns": 59750,
+          "p99_ns": 130000
+        },
+        "cpu_sys_us": 3485,
+        "cpu_user_us": 31214,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1651042,
+          "n": 1600,
+          "p50_ns": 311000,
+          "p95_ns": 1194791,
+          "p99_ns": 1519417
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1600
+        },
+        "queue_wait_stats": {
+          "max_ns": 1627625,
+          "n": 1600,
+          "p50_ns": 291916,
+          "p95_ns": 1166958,
+          "p99_ns": 1495584
+        },
+        "repeat_idx": 1,
+        "rss_peak_bytes": 243843072,
+        "series_id": "burst_std16_100",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1600,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 3000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 5000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1600,
+        "timing_scope": "full_stages",
+        "wall_ns": 1548170417
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 978958,
+          "n": 1600,
+          "p50_ns": 17250,
+          "p95_ns": 79541,
+          "p99_ns": 236500
+        },
+        "cpu_sys_us": 3618,
+        "cpu_user_us": 33828,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1429459,
+          "n": 1600,
+          "p50_ns": 338792,
+          "p95_ns": 1238167,
+          "p99_ns": 1371666
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1600
+        },
+        "queue_wait_stats": {
+          "max_ns": 1417708,
+          "n": 1600,
+          "p50_ns": 312000,
+          "p95_ns": 1199167,
+          "p99_ns": 1341000
+        },
+        "repeat_idx": 2,
+        "rss_peak_bytes": 243843072,
+        "series_id": "burst_std16_100",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1600,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 3000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 5000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1600,
+        "timing_scope": "full_stages",
+        "wall_ns": 1549068625
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 952833,
+          "n": 1600,
+          "p50_ns": 14500,
+          "p95_ns": 59833,
+          "p99_ns": 151000
+        },
+        "cpu_sys_us": 2494,
+        "cpu_user_us": 29651,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 2373959,
+          "n": 1600,
+          "p50_ns": 267292,
+          "p95_ns": 1011000,
+          "p99_ns": 1813750
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1600
+        },
+        "queue_wait_stats": {
+          "max_ns": 2330292,
+          "n": 1600,
+          "p50_ns": 252709,
+          "p95_ns": 973625,
+          "p99_ns": 1716834
+        },
+        "repeat_idx": 3,
+        "rss_peak_bytes": 243843072,
+        "series_id": "burst_std16_100",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1600,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 3000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 5000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1600,
+        "timing_scope": "full_stages",
+        "wall_ns": 1546401375
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 124417,
+          "n": 1600,
+          "p50_ns": 18125,
+          "p95_ns": 52084,
+          "p99_ns": 82542
+        },
+        "cpu_sys_us": 2938,
+        "cpu_user_us": 34159,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 714750,
+          "n": 1600,
+          "p50_ns": 336875,
+          "p95_ns": 592875,
+          "p99_ns": 664250
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1600
+        },
+        "queue_wait_stats": {
+          "max_ns": 682917,
+          "n": 1600,
+          "p50_ns": 315958,
+          "p95_ns": 571667,
+          "p99_ns": 636000
+        },
+        "repeat_idx": 4,
+        "rss_peak_bytes": 243843072,
+        "series_id": "burst_std16_100",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1600,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 3000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 5000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1600,
+        "timing_scope": "full_stages",
+        "wall_ns": 1546759041
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1647208,
+          "n": 500,
+          "p50_ns": 1069917,
+          "p95_ns": 1278750,
+          "p99_ns": 1461500
+        },
+        "cpu_sys_us": 5699,
+        "cpu_user_us": 524874,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1647417,
+          "n": 500,
+          "p50_ns": 1070042,
+          "p95_ns": 1279166,
+          "p99_ns": 1461667
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 0,
+        "rss_peak_bytes": 240287744,
+        "series_id": "pure_dense_1024",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 389,
+            "violation_ratio": 0.778
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 536311333
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1757625,
+          "n": 500,
+          "p50_ns": 1064542,
+          "p95_ns": 1295209,
+          "p99_ns": 1576250
+        },
+        "cpu_sys_us": 6226,
+        "cpu_user_us": 521161,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1758000,
+          "n": 500,
+          "p50_ns": 1064542,
+          "p95_ns": 1295334,
+          "p99_ns": 1576458
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 1,
+        "rss_peak_bytes": 243236864,
+        "series_id": "pure_dense_1024",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 384,
+            "violation_ratio": 0.768
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 533414292
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1719000,
+          "n": 500,
+          "p50_ns": 1096375,
+          "p95_ns": 1323625,
+          "p99_ns": 1544250
+        },
+        "cpu_sys_us": 6626,
+        "cpu_user_us": 537693,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1719250,
+          "n": 500,
+          "p50_ns": 1096458,
+          "p95_ns": 1323667,
+          "p99_ns": 1544250
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 2,
+        "rss_peak_bytes": 243843072,
+        "series_id": "pure_dense_1024",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 396,
+            "violation_ratio": 0.792
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 550341333
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1867958,
+          "n": 500,
+          "p50_ns": 1102875,
+          "p95_ns": 1421833,
+          "p99_ns": 1634875
+        },
+        "cpu_sys_us": 8440,
+        "cpu_user_us": 546220,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1868333,
+          "n": 500,
+          "p50_ns": 1103000,
+          "p95_ns": 1421833,
+          "p99_ns": 1635125
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 3,
+        "rss_peak_bytes": 243843072,
+        "series_id": "pure_dense_1024",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 402,
+            "violation_ratio": 0.804
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 564059375
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1725291,
+          "n": 500,
+          "p50_ns": 1085958,
+          "p95_ns": 1415000,
+          "p99_ns": 1581875
+        },
+        "cpu_sys_us": 7190,
+        "cpu_user_us": 536502,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1725583,
+          "n": 500,
+          "p50_ns": 1086000,
+          "p95_ns": 1415250,
+          "p99_ns": 1582375
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 4,
+        "rss_peak_bytes": 243843072,
+        "series_id": "pure_dense_1024",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 401,
+            "violation_ratio": 0.802
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 551559709
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1092625,
+          "n": 500,
+          "p50_ns": 524333,
+          "p95_ns": 672250,
+          "p99_ns": 886958
+        },
+        "cpu_sys_us": 3421,
+        "cpu_user_us": 259356,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1092833,
+          "n": 500,
+          "p50_ns": 524375,
+          "p95_ns": 672292,
+          "p99_ns": 887208
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 0,
+        "rss_peak_bytes": 240287744,
+        "series_id": "pure_dense_512",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 2,
+            "violation_ratio": 0.004
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 266479542
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1391417,
+          "n": 500,
+          "p50_ns": 535334,
+          "p95_ns": 881875,
+          "p99_ns": 1037917
+        },
+        "cpu_sys_us": 6254,
+        "cpu_user_us": 278275,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1391751,
+          "n": 500,
+          "p50_ns": 535334,
+          "p95_ns": 882333,
+          "p99_ns": 1038250
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 1,
+        "rss_peak_bytes": 240287744,
+        "series_id": "pure_dense_512",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 11,
+            "violation_ratio": 0.022
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 293048209
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1299542,
+          "n": 500,
+          "p50_ns": 554125,
+          "p95_ns": 754917,
+          "p99_ns": 997458
+        },
+        "cpu_sys_us": 4937,
+        "cpu_user_us": 274814,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1299667,
+          "n": 500,
+          "p50_ns": 554167,
+          "p95_ns": 754959,
+          "p99_ns": 997625
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 2,
+        "rss_peak_bytes": 243843072,
+        "series_id": "pure_dense_512",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 5,
+            "violation_ratio": 0.01
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 285949792
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1122333,
+          "n": 500,
+          "p50_ns": 525125,
+          "p95_ns": 653833,
+          "p99_ns": 863500
+        },
+        "cpu_sys_us": 3239,
+        "cpu_user_us": 259641,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1122625,
+          "n": 500,
+          "p50_ns": 525208,
+          "p95_ns": 653916,
+          "p99_ns": 863625
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 3,
+        "rss_peak_bytes": 243843072,
+        "series_id": "pure_dense_512",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 1,
+            "violation_ratio": 0.002
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 266252666
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1019584,
+          "n": 500,
+          "p50_ns": 568250,
+          "p95_ns": 769167,
+          "p99_ns": 942708
+        },
+        "cpu_sys_us": 4392,
+        "cpu_user_us": 285721,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1020167,
+          "n": 500,
+          "p50_ns": 568250,
+          "p95_ns": 769333,
+          "p99_ns": 942791
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 500
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 4,
+        "rss_peak_bytes": 243843072,
+        "series_id": "pure_dense_512",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 2,
+            "violation_ratio": 0.004
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 295924542
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 168667,
+          "n": 1000,
+          "p50_ns": 6625,
+          "p95_ns": 8750,
+          "p99_ns": 15791
+        },
+        "cpu_sys_us": 98,
+        "cpu_user_us": 7342,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 168750,
+          "n": 1000,
+          "p50_ns": 6666,
+          "p95_ns": 8750,
+          "p99_ns": 15833
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1000
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 0,
+        "rss_peak_bytes": 239108096,
+        "series_id": "pure_standard_16",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1000,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 100000,
+            "violation_count": 1,
+            "violation_ratio": 0.001
+          },
+          "p99_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 250000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1000,
+        "timing_scope": "full_stages",
+        "wall_ns": 7620209
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 96917,
+          "n": 1000,
+          "p50_ns": 6917,
+          "p95_ns": 8334,
+          "p99_ns": 25375
+        },
+        "cpu_sys_us": 160,
+        "cpu_user_us": 7688,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 96917,
+          "n": 1000,
+          "p50_ns": 6958,
+          "p95_ns": 8334,
+          "p99_ns": 25458
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1000
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 1,
+        "rss_peak_bytes": 243843072,
+        "series_id": "pure_standard_16",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1000,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 100000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 250000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1000,
+        "timing_scope": "full_stages",
+        "wall_ns": 7994834
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 91042,
+          "n": 1000,
+          "p50_ns": 7208,
+          "p95_ns": 12125,
+          "p99_ns": 18334
+        },
+        "cpu_sys_us": 105,
+        "cpu_user_us": 8248,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 91417,
+          "n": 1000,
+          "p50_ns": 7250,
+          "p95_ns": 12167,
+          "p99_ns": 18376
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1000
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 2,
+        "rss_peak_bytes": 243843072,
+        "series_id": "pure_standard_16",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1000,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 100000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 250000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1000,
+        "timing_scope": "full_stages",
+        "wall_ns": 8405291
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 54500,
+          "n": 1000,
+          "p50_ns": 7083,
+          "p95_ns": 10708,
+          "p99_ns": 17333
+        },
+        "cpu_sys_us": 216,
+        "cpu_user_us": 8112,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 54583,
+          "n": 1000,
+          "p50_ns": 7125,
+          "p95_ns": 10750,
+          "p99_ns": 17416
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1000
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 3,
+        "rss_peak_bytes": 243843072,
+        "series_id": "pure_standard_16",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1000,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 100000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 250000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1000,
+        "timing_scope": "full_stages",
+        "wall_ns": 8424916
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 94750,
+          "n": 1000,
+          "p50_ns": 7000,
+          "p95_ns": 9750,
+          "p99_ns": 33125
+        },
+        "cpu_sys_us": 140,
+        "cpu_user_us": 8021,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 94791,
+          "n": 1000,
+          "p50_ns": 7000,
+          "p95_ns": 9750,
+          "p99_ns": 33334
+        },
+        "late_allow_executor_calls": 0,
+        "load_ns": 0,
+        "loss_count": 0,
+        "outcomes": {
+          "expired_pre_eval": 0,
+          "fault": 0,
+          "incomplete": 0,
+          "late": 0,
+          "rejected": 0,
+          "timely": 1000
+        },
+        "queue_wait_stats": null,
+        "repeat_idx": 4,
+        "rss_peak_bytes": 243843072,
+        "series_id": "pure_standard_16",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1000,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 100000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 250000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1000,
+        "timing_scope": "full_stages",
+        "wall_ns": 8396375
+      }
+    ]
+  }
+}
