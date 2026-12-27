@@ -1,0 +1,608 @@
+diff --git a/crates/guanxid/examples/cedar_est_probe.rs b/crates/guanxid/examples/cedar_est_probe.rs
+new file mode 100644
+index 0000000..d32d874
+--- /dev/null
++++ b/crates/guanxid/examples/cedar_est_probe.rs
+@@ -0,0 +1,602 @@
++//! One process, one paired run of the existing pure Cedar workload.
++//! A uses text policies. B adds a per-policy EST round trip with the original IDs.
++//! Example: cargo run --release -p guanxid --example cedar_est_probe -- dense_512 BA
++
++#[allow(dead_code)]
++#[path = "cedar_bench/metrics.rs"]
++mod metrics;
++#[allow(dead_code)]
++#[path = "cedar_bench/policies.rs"]
++mod policies;
++
++use std::collections::BTreeSet;
++use std::io::Write;
++use std::time::Instant;
++
++use cedar_policy::{
++    AuthorizationError, Authorizer, Context, Decision, Entities, EntityUid, EvaluationError,
++    Policy, PolicyId, PolicySet, Request, Response, Schema, ValidationMode, Validator,
++};
++use guanxid::authorization::{
++    classify_cedar_response, sha256_bytes, standard_policy_documents_v1, to_lower_hex,
++    PolicyDocument, PolicyErrorClass, PolicyOutcomeCode, RawDecisionKind, STANDARD_CEDAR_SCHEMA_V1,
++};
++use metrics::{cpu_delta_us, elapsed_ns, sample_resource_usage, DEFAULT_WARMUP_ITERS};
++use policies::{LoadedPolicyMatrix, PolicyShape, MATRIX_CEDAR_SCHEMA};
++use serde::Serialize;
++use serde_json::{json, Value};
++
++const USAGE: &str = "cedar_est_probe <standard_16|dense_512|dense_1024> <AB|BA>";
++const LOAD_SCOPE: &str = "Warm process. The original matrix loader prepares shared requests, entities and a reference set before timing. Each load_ns starts at PolicySet::new and ends after Strict validation of text (A) or text then EST (B). B conversion_ns covers new set, to_json, from_json and insertion. B strict_ns covers the second Validator and Strict pass. Both sets and the original text are retained through comparison. Hashes and AST checks follow both windows.";
++const DIAGNOSTICS_SCOPE: &str = "Separate synthetic policies validated in Strict mode outside the measurement windows. One deliberately incomplete request bypasses request validation. Error IDs and classes are checked independently of source coordinates. raw_errors_equal compares typed Cedar errors, including source locations. EST does not preserve the original source spans. No raw messages or source snippets are exported.";
++const RESOURCE_SCOPE: &str = "cpu_us is process user plus system CPU during the post-warmup sample loop, including timing and response storage. rss_peak_bytes is the cumulative process high-water mark at the end of that loop.";
++
++fn strict(schema: &Schema, set: &PolicySet) -> Result<(), String> {
++    let result = Validator::new(schema.clone()).validate(set, ValidationMode::Strict);
++    if !result.validation_passed() {
++        return Err(format!(
++            "Strict validation failed: {} errors",
++            result.validation_errors().count()
++        ));
++    }
++    Ok(())
++}
++
++fn parse_text(schema: &Schema, docs: &[PolicyDocument]) -> Result<PolicySet, String> {
++    let mut set = PolicySet::new();
++    for doc in docs {
++        let policy = Policy::parse(Some(PolicyId::new(&doc.id)), &doc.source)
++            .map_err(|e| format!("parse {}: {e}", doc.id))?;
++        set.add(policy)
++            .map_err(|e| format!("insert {}: {e}", doc.id))?;
++    }
++    strict(schema, &set)?;
++    Ok(set)
++}
++
++fn convert(text: &PolicySet) -> Result<PolicySet, String> {
++    let mut set = PolicySet::new();
++    for source in text.policies() {
++        let id = source.id();
++        let est = source.to_json().map_err(|e| format!("to_json {id}: {e}"))?;
++        let policy =
++            Policy::from_json(Some(id.clone()), est).map_err(|e| format!("from_json {id}: {e}"))?;
++        set.add(policy)
++            .map_err(|e| format!("insert EST {id}: {e}"))?;
++    }
++    Ok(set)
++}
++
++fn verify_policies(reference: &PolicySet, candidate: &PolicySet) -> Result<(), String> {
++    if reference.policies().count() != candidate.policies().count() {
++        return Err("policy count mismatch".into());
++    }
++    for (expected, actual) in reference.policies().zip(candidate.policies()) {
++        if expected.id() != actual.id() {
++            return Err(format!(
++                "policy order or ID mismatch: {} vs {}",
++                expected.id(),
++                actual.id()
++            ));
++        }
++        // Cedar 4.16 Policy::eq compares the AST, excluding source locations.
++        if expected != actual {
++            return Err(format!("AST mismatch for {}", expected.id()));
++        }
++    }
++    Ok(())
++}
++
++fn ordered_hash(text: &PolicySet) -> Result<String, String> {
++    let docs = text
++        .policies()
++        .map(|policy| {
++            let source = policy
++                .to_cedar()
++                .ok_or_else(|| format!("missing text for {}", policy.id()))?;
++            Ok((policy.id().to_string(), source))
++        })
++        .collect::<Result<Vec<_>, String>>()?;
++    let bytes = serde_json::to_vec(&docs).map_err(|e| e.to_string())?;
++    Ok(to_lower_hex(&sha256_bytes(&bytes)))
++}
++
++#[derive(Serialize)]
++struct Series {
++    load_ns: u64,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    conversion_ns: Option<u64>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    strict_ns: Option<u64>,
++    cpu_us: u64,
++    rss_peak_bytes: u64,
++    ns: Vec<u64>,
++    #[serde(skip)]
++    text: PolicySet,
++    #[serde(skip)]
++    est: Option<PolicySet>,
++    #[serde(skip)]
++    responses: Vec<Response>,
++}
++
++fn measure(
++    matrix: &LoadedPolicyMatrix,
++    schema: &Schema,
++    docs: &[PolicyDocument],
++    iters: usize,
++    use_est: bool,
++) -> Result<Series, String> {
++    let start = Instant::now();
++    let text = parse_text(schema, docs)?;
++    let (est, conversion_ns, strict_ns) = if use_est {
++        let conversion_start = Instant::now();
++        let set = convert(&text)?;
++        let conversion_ns = elapsed_ns(conversion_start);
++        let strict_start = Instant::now();
++        strict(schema, &set)?;
++        let strict_ns = elapsed_ns(strict_start);
++        (Some(set), Some(conversion_ns), Some(strict_ns))
++    } else {
++        (None, None, None)
++    };
++    let load_ns = elapsed_ns(start);
++    let set = est.as_ref().unwrap_or(&text);
++    let authorizer = Authorizer::new();
++    let mut responses = Vec::with_capacity(DEFAULT_WARMUP_ITERS + iters);
++    let mut ns = Vec::with_capacity(iters);
++    for i in 0..DEFAULT_WARMUP_ITERS {
++        let request = &matrix.probes[i % matrix.probes.len()].request;
++        responses.push(authorizer.is_authorized(request, set, &matrix.entities));
++    }
++    let before = sample_resource_usage();
++    for i in 0..iters {
++        let request = &matrix.probes[i % matrix.probes.len()].request;
++        let start = Instant::now();
++        let response = authorizer.is_authorized(request, set, &matrix.entities);
++        let elapsed = elapsed_ns(start);
++        ns.push(elapsed);
++        responses.push(response);
++    }
++    let after = sample_resource_usage();
++    let (user, sys) = cpu_delta_us(before, after);
++    let cpu_us = user
++        .zip(sys)
++        .map(|(u, s)| u + s)
++        .ok_or("missing CPU sample")?;
++    let rss_peak_bytes = after.rss_peak_bytes.ok_or("missing RSS sample")?;
++    Ok(Series {
++        load_ns,
++        conversion_ns,
++        strict_ns,
++        cpu_us,
++        rss_peak_bytes,
++        ns,
++        text,
++        est,
++        responses,
++    })
++}
++
++fn reasons(response: &Response) -> Vec<String> {
++    let mut ids = response
++        .diagnostics()
++        .reason()
++        .map(ToString::to_string)
++        .collect::<Vec<_>>();
++    ids.sort_unstable();
++    ids
++}
++
++fn decision_name(decision: Decision) -> &'static str {
++    match decision {
++        Decision::Allow => "Allow",
++        Decision::Deny => "Deny",
++    }
++}
++
++fn expected_reasons(matrix: &LoadedPolicyMatrix) -> Vec<String> {
++    if matrix.name == "standard_16" {
++        [
++            "permit_readonly_clean",
++            "permit_worktree_l2_reversible",
++            "permit_external_write_or_domain_send",
++            "forbid_bank_card_deny",
++            "forbid_tainted_high_trust_or_egress",
++            "forbid_unverified_domain_egress",
++            "",
++        ]
++        .map(str::to_owned)
++        .to_vec()
++    } else {
++        vec![
++            "permit_0".into(),
++            "permit_0".into(),
++            format!("forbid_{}", matrix.rule_count / 2 - 1),
++            String::new(),
++        ]
++    }
++}
++
++fn verify_responses(
++    matrix: &LoadedPolicyMatrix,
++    a: &Series,
++    b: &Series,
++    iters: usize,
++) -> Result<Vec<Value>, String> {
++    let expected = expected_reasons(matrix);
++    if matrix.probes.len() != expected.len()
++        || a.ns.len() != iters
++        || b.ns.len() != iters
++        || a.responses.len() != DEFAULT_WARMUP_ITERS + iters
++        || b.responses.len() != a.responses.len()
++    {
++        return Err("incomplete probe or sample sequence".into());
++    }
++    let mut signatures = Vec::with_capacity(expected.len());
++    for (index, (left, right)) in a.responses.iter().zip(&b.responses).enumerate() {
++        let sequence = if index < DEFAULT_WARMUP_ITERS {
++            index
++        } else {
++            index - DEFAULT_WARMUP_ITERS
++        };
++        let slot = sequence % expected.len();
++        let probe = &matrix.probes[slot];
++        let ids = reasons(left);
++        let code = match (left.decision(), ids.is_empty()) {
++            (Decision::Allow, _) => "Allow",
++            (Decision::Deny, true) => "ImplicitDeny",
++            (Decision::Deny, false) => "ExplicitForbid",
++        };
++        let expected_ids = if expected[slot].is_empty() {
++            &[][..]
++        } else {
++            &expected[slot..=slot]
++        };
++        if left.decision() != right.decision()
++            || ids != reasons(right)
++            || left.diagnostics().errors().next().is_some()
++            || right.diagnostics().errors().next().is_some()
++            || code != probe.expected_code
++            || ids.as_slice() != expected_ids
++        {
++            return Err(format!(
++                "unexpected or unequal outcomes at call {index} ({})",
++                probe.class
++            ));
++        }
++        if index < expected.len() {
++            signatures.push(json!({
++                "class": probe.class, "http_method": probe.http_method,
++                "expected_code": probe.expected_code, "decision": decision_name(left.decision()),
++                "reasons": ids, "errors": []
++            }));
++        }
++    }
++    Ok(signatures)
++}
++
++fn typed_errors(response: &Response) -> Result<Vec<(&str, PolicyErrorClass)>, String> {
++    let mut errors = Vec::new();
++    for error in response.diagnostics().errors() {
++        let AuthorizationError::PolicyEvaluationError(fault) = error;
++        let class = match fault.inner() {
++            EvaluationError::RecordAttrDoesNotExist(_) => PolicyErrorClass::MissingAttribute,
++            EvaluationError::EntityDoesNotExist(_) => PolicyErrorClass::MissingEntity,
++            EvaluationError::IntegerOverflow(_) => PolicyErrorClass::IntegerOverflow,
++            _ => return Err("unexpected Cedar diagnostic variant".into()),
++        };
++        let id: &str = fault.policy_id().as_ref();
++        errors.push((id, class));
++    }
++    errors.sort_unstable();
++    Ok(errors)
++}
++
++struct FaultCase<'a> {
++    class: &'static str,
++    request: &'a Request,
++    rules: &'a [(&'static str, &'static str)],
++    decision: Decision,
++    reasons: &'a [&'static str],
++    errors: &'a [(&'static str, PolicyErrorClass)],
++    selected: (&'static str, PolicyErrorClass),
++    secondary: &'static str,
++}
++
++fn diagnose(schema: &Schema, case: &FaultCase<'_>) -> Result<Value, String> {
++    let docs = case
++        .rules
++        .iter()
++        .map(|(id, source)| PolicyDocument {
++            id: (*id).into(),
++            source: (*source).into(),
++        })
++        .collect::<Vec<_>>();
++    let known = docs
++        .iter()
++        .map(|doc| doc.id.clone())
++        .collect::<BTreeSet<_>>();
++    let text = parse_text(schema, &docs)?;
++    let est = convert(&text)?;
++    strict(schema, &est)?;
++    verify_policies(&text, &est)?;
++    let authorizer = Authorizer::new();
++    let entities = Entities::empty();
++    let a = authorizer.is_authorized(case.request, &text, &entities);
++    let b = authorizer.is_authorized(case.request, &est, &entities);
++    let classified = classify_cedar_response(&a, &known);
++    let expected_raw = match case.decision {
++        Decision::Allow => RawDecisionKind::Allow,
++        Decision::Deny => RawDecisionKind::Deny,
++    };
++    for response in [&a, &b] {
++        if response.decision() != case.decision
++            || reasons(response).as_slice() != case.reasons
++            || typed_errors(response)?.as_slice() != case.errors
++            || classify_cedar_response(response, &known) != classified
++        {
++            return Err(format!("diagnostic mismatch: {}", case.class));
++        }
++    }
++    if classified.code != PolicyOutcomeCode::EvaluationFault
++        || classified.allow_execution
++        || classified.raw_decision != expected_raw
++        || classified.error_count != case.errors.len()
++        || classified.matched_policy_id.as_deref() != Some(case.selected.0)
++        || classified.error_class != Some(case.selected.1)
++        || classified.secondary_reason.as_deref() != Some(case.secondary)
++    {
++        return Err(format!(
++            "unexpected fail-closed classification: {}",
++            case.class
++        ));
++    }
++    let errors = case
++        .errors
++        .iter()
++        .map(|(id, class)| json!({"id": id, "class": class.as_str()}))
++        .collect::<Vec<_>>();
++    let mut raw_a = a.diagnostics().errors().collect::<Vec<_>>();
++    let mut raw_b = b.diagnostics().errors().collect::<Vec<_>>();
++    let policy_id = |error: &&AuthorizationError| {
++        let AuthorizationError::PolicyEvaluationError(fault) = error;
++        fault.policy_id().to_string()
++    };
++    raw_a.sort_by_key(policy_id);
++    raw_b.sort_by_key(policy_id);
++    Ok(json!({
++        "class": case.class, "decision": decision_name(a.decision()), "reasons": case.reasons,
++        "errors": errors, "raw_errors_equal": raw_a == raw_b, "code": classified.code.as_str(),
++        "error_class": case.selected.1.as_str(), "matched_policy_id": classified.matched_policy_id,
++        "secondary_reason": classified.secondary_reason, "allow_execution": classified.allow_execution
++    }))
++}
++
++fn diagnostics() -> Result<Vec<Value>, String> {
++    use PolicyErrorClass::{IntegerOverflow, MissingAttribute, MissingEntity};
++    let (schema, _) =
++        Schema::from_cedarschema_str(MATRIX_CEDAR_SCHEMA).map_err(|e| e.to_string())?;
++    let principal: EntityUid = r#"GuanxiBench::Agent::"bench-agent""#
++        .parse()
++        .map_err(|e: cedar_policy::ParseErrors| e.to_string())?;
++    let action: EntityUid = r#"GuanxiBench::Action::"file.read""#
++        .parse()
++        .map_err(|e: cedar_policy::ParseErrors| e.to_string())?;
++    let resource: EntityUid = r#"GuanxiBench::Resource::"bench-res""#
++        .parse()
++        .map_err(|e: cedar_policy::ParseErrors| e.to_string())?;
++    let incomplete = Request::new(
++        principal.clone(),
++        action.clone(),
++        resource.clone(),
++        Context::empty(),
++        None,
++    )
++    .map_err(|e| e.to_string())?;
++    let context = Context::from_json_value(
++        policies::matrix_ctx_json("GET", "https://safe.example.com", 0, 2, false),
++        Some((&schema, &action)),
++    )
++    .map_err(|e| e.to_string())?;
++    let valid = Request::new(principal, action, resource, context, Some(&schema))
++        .map_err(|e| e.to_string())?;
++    let overflow = ("permit_overflow", "permit(principal, action, resource) when { context.trust_rank + 9223372036854775807 > 0 };");
++    let missing = (
++        "forbid_missing_entity",
++        "forbid(principal, action, resource) when { principal.owner_ok };",
++    );
++    let cases = [
++        FaultCase {
++            class: "allow_with_forbid_error",
++            request: &incomplete,
++            rules: &[
++                ("permit_all", "permit(principal, action, resource);"),
++                (
++                    "forbid_missing_fact",
++                    "forbid(principal, action, resource) when { context.owner_matches };",
++                ),
++            ],
++            decision: Decision::Allow,
++            reasons: &["permit_all"],
++            errors: &[("forbid_missing_fact", MissingAttribute)],
++            selected: ("forbid_missing_fact", MissingAttribute),
++            secondary: "cedar_allow_suppressed_by_error",
++        },
++        FaultCase {
++            class: "implicit_deny_with_error",
++            request: &valid,
++            rules: &[missing],
++            decision: Decision::Deny,
++            reasons: &[],
++            errors: &[("forbid_missing_entity", MissingEntity)],
++            selected: ("forbid_missing_entity", MissingEntity),
++            secondary: "implicit_deny",
++        },
++        FaultCase {
++            class: "explicit_forbid_with_two_errors",
++            request: &valid,
++            rules: &[
++                ("forbid_all", "forbid(principal, action, resource);"),
++                missing,
++                overflow,
++            ],
++            decision: Decision::Deny,
++            reasons: &["forbid_all"],
++            errors: &[
++                ("forbid_missing_entity", MissingEntity),
++                ("permit_overflow", IntegerOverflow),
++            ],
++            selected: ("permit_overflow", IntegerOverflow),
++            secondary: "explicit_forbid",
++        },
++    ];
++    cases.iter().map(|case| diagnose(&schema, case)).collect()
++}
++
++fn run(profile: &str, order: &str) -> Result<Value, String> {
++    if !matches!(order, "AB" | "BA") {
++        return Err(USAGE.into());
++    }
++    let (count, iters) = match profile {
++        "standard_16" => (16, 1000),
++        "dense_512" => (512, 500),
++        "dense_1024" => (1024, 500),
++        _ => return Err(USAGE.into()),
++    };
++    let (matrix, docs, schema_src) = if count == 16 {
++        (
++            policies::load_standard_16_matrix()?,
++            standard_policy_documents_v1(),
++            STANDARD_CEDAR_SCHEMA_V1,
++        )
++    } else {
++        (
++            policies::load_shape_matrix(PolicyShape::Dense, count)?,
++            policies::generate_shape_docs(PolicyShape::Dense, count),
++            MATRIX_CEDAR_SCHEMA,
++        )
++    };
++    if matrix.name != profile
++        || matrix.rule_count != count
++        || docs.len() != count
++        || matrix.probes.is_empty()
++    {
++        return Err("invalid workload".into());
++    }
++    let (schema, _) = Schema::from_cedarschema_str(schema_src).map_err(|e| e.to_string())?;
++    let a = || measure(&matrix, &schema, &docs, iters, false);
++    let b = || measure(&matrix, &schema, &docs, iters, true);
++    let (a, b) = if order == "AB" {
++        (a()?, b()?)
++    } else {
++        let b = b()?;
++        (a()?, b)
++    };
++    verify_policies(&matrix.policy_set, &a.text)?;
++    verify_policies(&a.text, &b.text)?;
++    verify_policies(&b.text, b.est.as_ref().ok_or("missing EST set")?)?;
++    let ordered_docs_sha256 = ordered_hash(&a.text)?;
++    if ordered_docs_sha256 != ordered_hash(&b.text)?
++        || ordered_docs_sha256 != ordered_hash(&matrix.policy_set)?
++    {
++        return Err("ordered source document hash mismatch".into());
++    }
++    let probes = verify_responses(&matrix, &a, &b, iters)?;
++    let diagnostics = diagnostics()?;
++    Ok(json!({
++        "profile": profile, "order": order, "rule_count": count,
++        "warmup_iters": DEFAULT_WARMUP_ITERS, "iters": iters,
++        "policy_sha256": matrix.policy_sha256, "ordered_docs_sha256": ordered_docs_sha256,
++        "probes": probes, "A": a, "B": b, "diagnostics": diagnostics,
++        "load_scope": LOAD_SCOPE, "resource_scope": RESOURCE_SCOPE, "diagnostics_scope": DIAGNOSTICS_SCOPE
++    }))
++}
++
++fn main() -> Result<(), String> {
++    let args = std::env::args().skip(1).collect::<Vec<_>>();
++    let [profile, order] = args.as_slice() else {
++        return Err(USAGE.into());
++    };
++    let report = run(profile, order)?;
++    let mut stdout = std::io::stdout().lock();
++    serde_json::to_writer(&mut stdout, &report).map_err(|e| e.to_string())?;
++    stdout
++        .write_all(b"\n")
++        .and_then(|_| stdout.flush())
++        .map_err(|e| e.to_string())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn rejects_unknown_profiles_and_orders() {
++        assert!(run("dense_16", "AB").is_err());
++        assert!(run("standard_16", "AA").is_err());
++    }
++
++    #[test]
++    fn verifies_source_order_and_ast_even_with_equal_ids() {
++        let (schema, _) = Schema::from_cedarschema_str(MATRIX_CEDAR_SCHEMA).unwrap();
++        let mut docs = policies::generate_shape_docs(PolicyShape::Dense, 16);
++        let original = parse_text(&schema, &docs).unwrap();
++        let est = convert(&original).unwrap();
++        verify_policies(&original, &est).unwrap();
++        docs.swap(0, 1);
++        let reordered = parse_text(&schema, &docs).unwrap();
++        assert!(verify_policies(&original, &reordered).is_err());
++        assert_ne!(
++            ordered_hash(&original).unwrap(),
++            ordered_hash(&reordered).unwrap()
++        );
++        docs.swap(0, 1);
++        docs[0].source = docs[0].source.replace(">= 0", ">= 1");
++        let modified = parse_text(&schema, &docs).unwrap();
++        assert!(verify_policies(&original, &modified).is_err());
++        assert_ne!(
++            ordered_hash(&original).unwrap(),
++            ordered_hash(&modified).unwrap()
++        );
++        docs[0].source.push(' ');
++        let whitespace = parse_text(&schema, &docs).unwrap();
++        verify_policies(&modified, &whitespace).unwrap();
++        assert_ne!(
++            ordered_hash(&modified).unwrap(),
++            ordered_hash(&whitespace).unwrap()
++        );
++    }
++
++    #[test]
++    fn rejects_invalid_schema_access_before_conversion() {
++        let (schema, _) = Schema::from_cedarschema_str(MATRIX_CEDAR_SCHEMA).unwrap();
++        let bad = PolicyDocument {
++            id: "invalid".into(),
++            source: "forbid(principal, action, resource) when { context.not_in_schema };".into(),
++        };
++        assert!(parse_text(&schema, &[bad]).unwrap_err().contains("Strict"));
++    }
++
++    #[test]
++    fn raw_allow_with_a_faulting_forbid_never_authorizes_execution() {
++        let rows = diagnostics().unwrap();
++        assert_eq!(rows[0]["decision"], "Allow");
++        assert_eq!(rows[0]["code"], "EvaluationFault");
++        assert_eq!(rows[0]["allow_execution"], false);
++        assert_eq!(rows[0]["matched_policy_id"], "forbid_missing_fact");
++        assert_eq!(rows[0]["raw_errors_equal"], false);
++        assert_eq!(rows[2]["matched_policy_id"], "permit_overflow");
++    }
++
++    #[test]
++    fn verifies_every_call_in_both_orders() {
++        for order in ["AB", "BA"] {
++            let report = run("standard_16", order).unwrap();
++            assert_eq!(report["order"], order);
++            assert_eq!(report["probes"].as_array().unwrap().len(), 7);
++            for arm in ["A", "B"] {
++                assert_eq!(report[arm]["ns"].as_array().unwrap().len(), 1000);
++            }
++        }
++    }
++}
