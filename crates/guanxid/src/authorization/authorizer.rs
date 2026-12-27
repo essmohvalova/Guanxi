@@ -152,7 +152,10 @@ pub fn classify_cedar_response(
     };
     let diagnostics = response.diagnostics();
     let reasons: Vec<String> = diagnostics.reason().map(ToString::to_string).collect();
-    let errors: Vec<String> = diagnostics.errors().map(ToString::to_string).collect();
+    let errors = diagnostics.errors();
+    #[cfg(test)]
+    let errors = errors.inspect(|_| super::reaction::detected());
+    let errors: Vec<String> = errors.map(ToString::to_string).collect();
 
     if !errors.is_empty() {
         let mut chosen_class = None;
@@ -549,6 +552,8 @@ impl CedarAuthorizer {
 
         // 5. Mandatory facts check (effective_taint() + N-1 gap + required_context_fields).
         if !req.taint_fact_present {
+            #[cfg(test)]
+            super::reaction::detected();
             return pre_fault(self.emit_fault(
                 started,
                 Some(bundle_ver),

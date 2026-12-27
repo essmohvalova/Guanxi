@@ -13,6 +13,10 @@ python3 -m unittest bench/cedar_verify_test.py -v
 Методология, границы таймеров, оговорка по `ADR-0002` и рецепт сверки `#44`/`#113`: [docs/research/cedar-bench.md](../docs/research/cedar-bench.md).
 
 ```bash
+# Реакция на дефект от обнаружения до записи предупреждения и безопасного отказа
+python3 -B bench/cedar_reaction.py run target/cedar-reaction
+python3 -B bench/cedar_reaction.py verify target/cedar-reaction > target/cedar-reaction/summary.json
+
 # Smoke-прогон и независимая проверка
 cargo run --release -p guanxid --example cedar_bench -- --mode smoke --git-sha "$(git rev-parse HEAD)" --out bench/out/cedar-smoke
 python3 bench/cedar_verify.py verify bench/out/cedar-smoke --out-md bench/out/cedar-smoke/report.md
@@ -30,7 +34,10 @@ cargo run --release -p guanxid --example cedar_bench -- --mode soak --soak-secon
 python3 bench/cedar_verify.py compare-soak bench/out/cedar-full bench/out/cedar-soak --out-json bench/out/cedar-soak/compare.json
 ```
 
-`--git-sha` обязателен и должен быть полным 40-символьным lowercase hex SHA текущего
+Для [профиля реакции на дефект](../docs/research/cedar-reaction.md) обёртка сама определяет SHA.
+Для запуска нужны чистое дерево и новый каталог.
+
+Для `cedar_bench` `--git-sha` обязателен и должен быть полным 40-символьным lowercase hex SHA текущего
 коммита; `unknown`/короткие/некорректные значения отклоняются генератором до записи и
 независимо верификатором. `verify` для исправных `smoke`, `core44` и короткого `soak`
 успешен (SLO-флаг по-прежнему только для release `full`/`core44`). Напротив,
