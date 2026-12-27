@@ -1,0 +1,278 @@
+{
+  "unit": {
+    "git_sha": "67658284415c351eed1a9db4476eb6efcd3c5fac",
+    "rust_targets": [
+      {
+        "target": "guanxi-contract/src/lib.rs",
+        "passed": 62
+      },
+      {
+        "target": "guanxi-contract/src/bin/generate_contract/main.rs",
+        "passed": 9
+      },
+      {
+        "target": "guanxi-contract/tests/drift_check.rs",
+        "passed": 9
+      },
+      {
+        "target": "guanxi-contract/tests/epic32_replay_fixtures.rs",
+        "passed": 4
+      },
+      {
+        "target": "guanxi-contract/tests/golden_fixtures.rs",
+        "passed": 6
+      },
+      {
+        "target": "guanxi-contract/tests/origin_compat.rs",
+        "passed": 4
+      },
+      {
+        "target": "guanxi-contract/tests/replay_canonical_parity.rs",
+        "passed": 2
+      },
+      {
+        "target": "guanxi-dendrem/src/lib.rs",
+        "passed": 2
+      },
+      {
+        "target": "guanxi-orchestrator/src/lib.rs",
+        "passed": 54
+      },
+      {
+        "target": "guanxi-orchestrator/tests/mock_daemon_smoke.rs",
+        "passed": 8
+      },
+      {
+        "target": "guanxid/src/lib.rs",
+        "passed": 258
+      },
+      {
+        "target": "guanxid/src/main.rs",
+        "passed": 0
+      },
+      {
+        "target": "guanxid/tests/budgets.rs",
+        "passed": 29
+      },
+      {
+        "target": "guanxid/tests/grants_atomic.rs",
+        "passed": 6
+      },
+      {
+        "target": "guanxid/tests/grants_domain.rs",
+        "passed": 22
+      },
+      {
+        "target": "guanxid/tests/local_profile.rs",
+        "passed": 49
+      },
+      {
+        "target": "guanxid/tests/mock_daemon.rs",
+        "passed": 10
+      },
+      {
+        "target": "guanxid/tests/outbox_model.rs",
+        "passed": 7
+      },
+      {
+        "target": "guanxid/tests/policy_authorization.rs",
+        "passed": 12
+      },
+      {
+        "target": "guanxid/tests/policy_decision.rs",
+        "passed": 6
+      },
+      {
+        "target": "guanxid/tests/policy_decision_domain_secui.rs",
+        "passed": 6
+      },
+      {
+        "target": "guanxid/tests/restore.rs",
+        "passed": 35
+      },
+      {
+        "target": "guanxid/tests/rpc_compat.rs",
+        "passed": 1
+      },
+      {
+        "target": "guanxid/tests/rpc_executor.rs",
+        "passed": 7
+      },
+      {
+        "target": "guanxid/tests/storage_profile.rs",
+        "passed": 7
+      },
+      {
+        "target": "guanxid/tests/writer_queue.rs",
+        "passed": 18
+      },
+      {
+        "target": "doc/guanxi_contract",
+        "passed": 4
+      },
+      {
+        "target": "doc/guanxi_dendrem",
+        "passed": 0
+      },
+      {
+        "target": "doc/guanxi_orchestrator",
+        "passed": 0
+      },
+      {
+        "target": "doc/guanxid",
+        "passed": 0
+      }
+    ],
+    "rust_passed": 637,
+    "rust_failed": 0,
+    "rust_ignored": 0,
+    "python_scripts": 256,
+    "python_bench": 50,
+    "node_passed": 11,
+    "total": 954,
+    "contract_drift": 0,
+    "mode": "debug",
+    "command": "bash .github/scripts/unit.sh",
+    "python": "3.14.7",
+    "node": "26.9.0",
+    "storage_probe": "passed",
+    "e2e": "missing script, skipped"
+  },
+  "independent_release": {
+    "git_sha": "67658284415c351eed1a9db4476eb6efcd3c5fac",
+    "rust_targets": [
+      {
+        "target": "guanxid/src/lib.rs",
+        "passed": 258
+      },
+      {
+        "target": "guanxid/src/main.rs",
+        "passed": 0
+      },
+      {
+        "target": "guanxid/tests/budgets.rs",
+        "passed": 29
+      },
+      {
+        "target": "guanxid/tests/grants_atomic.rs",
+        "passed": 6
+      },
+      {
+        "target": "guanxid/tests/grants_domain.rs",
+        "passed": 22
+      },
+      {
+        "target": "guanxid/tests/local_profile.rs",
+        "passed": 49
+      },
+      {
+        "target": "guanxid/tests/mock_daemon.rs",
+        "passed": 10
+      },
+      {
+        "target": "guanxid/tests/outbox_model.rs",
+        "passed": 7
+      },
+      {
+        "target": "guanxid/tests/policy_authorization.rs",
+        "passed": 12
+      },
+      {
+        "target": "guanxid/tests/policy_decision.rs",
+        "passed": 6
+      },
+      {
+        "target": "guanxid/tests/policy_decision_domain_secui.rs",
+        "passed": 6
+      },
+      {
+        "target": "guanxid/tests/restore.rs",
+        "passed": 35
+      },
+      {
+        "target": "guanxid/tests/rpc_compat.rs",
+        "passed": 1
+      },
+      {
+        "target": "guanxid/tests/rpc_executor.rs",
+        "passed": 7
+      },
+      {
+        "target": "guanxid/tests/storage_profile.rs",
+        "passed": 7
+      },
+      {
+        "target": "guanxid/tests/writer_queue.rs",
+        "passed": 18
+      },
+      {
+        "target": "doc/guanxid",
+        "passed": 0
+      }
+    ],
+    "rust_passed": 473,
+    "rust_failed": 0,
+    "rust_ignored": 0,
+    "mode": "release",
+    "command": "cargo test --locked --release -p guanxid"
+  },
+  "host": {
+    "os": "macOS 27.2.1",
+    "arch": "arm64",
+    "cpu": "Apple M5 Pro",
+    "memory_gib": 24,
+    "CARGO_BUILD_JOBS": 4,
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)"
+  },
+  "checks": {
+    "fin1-full6": {
+      "git_sha": "67658284415c351eed1a9db4476eb6efcd3c5fac",
+      "exit_code": 0,
+      "timed_out": false,
+      "started_utc": "2026-12-26T22:22:55.640645+00:00",
+      "finished_utc": "2026-12-26T22:25:51.743840+00:00"
+    },
+    "finrel": {
+      "git_sha": "67658284415c351eed1a9db4476eb6efcd3c5fac",
+      "exit_code": 0,
+      "timed_out": false,
+      "started_utc": "2026-12-26T22:25:52.653329+00:00",
+      "finished_utc": "2026-12-26T22:28:14.301504+00:00"
+    },
+    "profile109": {
+      "git_sha": "67658284415c351eed1a9db4476eb6efcd3c5fac",
+      "exit_code": 0,
+      "timed_out": false,
+      "started_utc": "2026-12-26T22:28:14.483235+00:00",
+      "finished_utc": "2026-12-26T22:28:21.192059+00:00"
+    },
+    "fresh108": {
+      "git_sha": "67658284415c351eed1a9db4476eb6efcd3c5fac",
+      "exit_code": 0,
+      "timed_out": false,
+      "started_utc": "2026-12-26T23:02:12.988058+00:00",
+      "finished_utc": "2026-12-26T23:02:16.418949+00:00"
+    },
+    "dual3test": {
+      "git_sha": "67658284415c351eed1a9db4476eb6efcd3c5fac",
+      "exit_code": 0,
+      "timed_out": false,
+      "started_utc": "2026-12-26T22:28:21.851147+00:00",
+      "finished_utc": "2026-12-26T22:29:11.611923+00:00"
+    }
+  },
+  "two_versions": {
+    "legacy_git_sha": "e23d4621d4ef66c866841b810b5264e2f0aff1db",
+    "fixture_patch_sha256": "0f9b7c65f463c35a1863674fcb3cbfc383f54c18b596fd2e329ea9e731108e04",
+    "successful_scenarios": 1,
+    "output": [
+      "starting original e23d462",
+      "starting current version",
+      "starting current version",
+      "starting current version",
+      "starting current version",
+      "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 48 filtered out; finished in 0.91s"
+    ]
+  }
+}

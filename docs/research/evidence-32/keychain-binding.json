@@ -1,0 +1,17 @@
+{
+  "base": "6f52448f9ed049360c19d9d5a224ee97271dd85b",
+  "test": "storage::trust::tests::grant_list_revoke_restart_and_old_consent_replay",
+  "patch_sha256": "c1ced8f2e12af3b346157059ab661dc7a30ff1554223d40bdbeb8d291b571934",
+  "result": [
+    "step=preflight status=ok",
+    "step=absent status=ok code=2",
+    "step=add status=ok",
+    "step=read status=ok code=0",
+    "step=match status=ok",
+    "step=rust_binding status=ok",
+    "step=other_account status=ok code=2",
+    "step=cleanup status=ok osstatus=0",
+    "step=post_delete_absent status=ok code=2",
+    "result=PASS"
+  ]
+}

@@ -1,0 +1,104 @@
+diff --git a/bench/keychain_smoke.m b/bench/keychain_smoke.m
+index a46ffca..1e3bba4 100644
+--- a/bench/keychain_smoke.m
++++ b/bench/keychain_smoke.m
+@@ -210,7 +210,8 @@ static int report_absent_check(const char *step, int32_t code, const uint8_t *bu
+     return 1;
+ }
+
+-int main(void) {
++extern int guanxi_test_binding_cycle(const uint8_t *, size_t, const uint8_t *, size_t);
++int guanxi_test_signed_smoke(void) {
+     @autoreleasepool {
+         if (@available(macOS 10.15, *)) {
+             uint8_t service[kSmokeLabelCap];
+@@ -382,6 +383,12 @@ int main(void) {
+                 }
+                 fputs("step=match status=ok\n", stdout);
+
++                if (guanxi_test_binding_cycle(service, service_len, account_a, account_a_len) != 0) {
++                    exit_code = kSmokeExitFail;
++                    fputs("step=rust_binding status=fail\n", stdout);
++                    break;
++                }
++                fputs("step=rust_binding status=ok\n", stdout);
+                 /* 5. Verify a different account cannot see the item. */
+                 memset(other_key, 0xCC, kSmokeKeyLen);
+                 int32_t other_code = guanxid_macos_copy_trust_hmac_key(
+diff --git a/crates/guanxid/build.rs b/crates/guanxid/build.rs
+index d8c1bda..c149180 100644
+--- a/crates/guanxid/build.rs
++++ b/crates/guanxid/build.rs
+@@ -11,6 +11,7 @@ fn main() {
+
+     cc::Build::new()
+         .file("src/storage/trust/macos_keychain_shim.m")
++        .file("../../bench/keychain_smoke.m")
+         .flag("-fobjc-arc")
+         .flag("-Wall")
+         .flag("-Wextra")
+diff --git a/crates/guanxid/src/storage/trust.rs b/crates/guanxid/src/storage/trust.rs
+index f8a3e1d..e8c5de4 100644
+--- a/crates/guanxid/src/storage/trust.rs
++++ b/crates/guanxid/src/storage/trust.rs
+@@ -2523,12 +2523,36 @@ mod tests {
+
+     #[test]
+     fn grant_list_revoke_restart_and_old_consent_replay() {
++        unsafe extern "C" { fn guanxi_test_signed_smoke() -> i32; }
++        // SAFETY: this test-only C helper accepts no pointers and owns cleanup.
++        assert_eq!(unsafe { guanxi_test_signed_smoke() }, 0);
++    }
++
++    #[unsafe(no_mangle)]
++    unsafe extern "C" fn guanxi_test_binding_cycle(s: *const u8, sl: usize, a: *const u8, al: usize) -> i32 {
++        if s.is_null() || a.is_null() || sl>128 || al>128 {return 1;}
++        let result=std::panic::catch_unwind(||{
++            // SAFETY: helper provides these two synthetic identifiers for the whole callback.
++            let (service,account) = unsafe {
++                (std::slice::from_raw_parts(s,sl),std::slice::from_raw_parts(a,al))
++            };
++            let service=std::str::from_utf8(service).unwrap();
++            let account=std::str::from_utf8(account).unwrap();
++            assert!(service.starts_with("dev.guanxi.dpkc.smoke.svc."));
++            assert!(account.starts_with("dev.guanxi.dpkc.smoke.acct-a."));
++            let resolver=macos::ephemeral_test_resolver(Box::leak(service.to_owned().into_boxed_str()));
++            run_test_binding_cycle(resolver,account);
++        });
++        if result.is_ok() {0} else {1}
++    }
++
++    fn run_test_binding_cycle(resolver: macos::MacosKeychainTrustHmacKeyResolver, account:&str){
+         init_zeroizing_allocator().expect("install zeroizing allocator");
+         let tmp = TempDir::new("lifecycle");
+-        let pid = ProfileId::new("prof-trust-life").expect("profile id");
++        let pid = ProfileId::new(account).expect("profile id");
+         let db_path = tmp.join("profile.db");
+         let owner = owner_context(pid.as_str());
+-        let key = hmac_key(HMAC_KEY_SEED);
++        let key = resolver.resolve_hmac_key(&pid).expect("Keychain initial read");
+         let binding = sample_binding("bind-1");
+
+         let mut store = open_profile(&db_path, &pid, SQLCIPHER_KEY_BYTE, OpenMode::CreateNew);
+@@ -2665,6 +2689,8 @@ mod tests {
+         assert!(stale_revoke.is_err());
+
+         store.close().expect("close before restart");
++        drop(key);
++        let key = resolver.resolve_hmac_key(&pid).expect("Keychain reopen");
+         let mut reopened = open_profile(&db_path, &pid, SQLCIPHER_KEY_BYTE, OpenMode::OpenExisting);
+         let after = reopened
+             .with_transaction(|tx| get_domain_trust_binding(tx, &owner, &pid, &key, "bind-1"))
+diff --git a/crates/guanxid/src/storage/trust/macos.rs b/crates/guanxid/src/storage/trust/macos.rs
+index 6443ffe..405730d 100644
+--- a/crates/guanxid/src/storage/trust/macos.rs
++++ b/crates/guanxid/src/storage/trust/macos.rs
+@@ -1388,3 +1388,8 @@ mod tests {
+         }
+     }
+ }
++
++#[cfg(test)]
++pub(super) fn ephemeral_test_resolver(service: &'static str) -> MacosKeychainTrustHmacKeyResolver {
++    MacosKeychainTrustHmacKeyResolver::with_service_and_lookup(service, shim_lookup)
++}

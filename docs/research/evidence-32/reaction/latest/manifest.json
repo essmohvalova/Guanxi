@@ -1,0 +1,159 @@
+{
+  "schema_version": "guanxi.cedar-reaction.v1",
+  "cedar_policy_version": "4.16.0",
+  "workers": 1,
+  "warmup_iters": 100,
+  "repeats": 3,
+  "samples_per_series": 1000,
+  "seed": 20261223,
+  "schema_sha256": "28e7447698866dff2f2f617d3b553be29983b496a33356be2b898b0d869dc263",
+  "bundle_sha256": "0240572c3c57bfc41eaef2af2284f51bfabbba249e991ffe4504849693eaed7e",
+  "rule_count": 17,
+  "inputs": {
+    "action": "file.read",
+    "scope": "files",
+    "integer_overflow": {
+      "taint_fact_present": true,
+      "grant_max_trust_rank": 9223372036854775807
+    },
+    "missing_required_fact": {
+      "taint_fact_present": false,
+      "grant_max_trust_rank": 2
+    }
+  },
+  "os": "macos",
+  "arch": "aarch64",
+  "os_version": "macOS 27.2.1",
+  "cpu_count": 15,
+  "ram_bytes": 25769803776,
+  "series": [
+    {
+      "case": "missing_required_fact",
+      "warning": "update",
+      "repeat_idx": 0,
+      "wall_ns": 1354000,
+      "cpu_user_us": 1333,
+      "cpu_sys_us": 27,
+      "rss_peak_bytes": 20955136
+    },
+    {
+      "case": "integer_overflow",
+      "warning": "update",
+      "repeat_idx": 0,
+      "wall_ns": 48000875,
+      "cpu_user_us": 47115,
+      "cpu_sys_us": 529,
+      "rss_peak_bytes": 21200896
+    },
+    {
+      "case": "integer_overflow",
+      "warning": "insert",
+      "repeat_idx": 0,
+      "wall_ns": 46367333,
+      "cpu_user_us": 45919,
+      "cpu_sys_us": 405,
+      "rss_peak_bytes": 21200896
+    },
+    {
+      "case": "missing_required_fact",
+      "warning": "insert",
+      "repeat_idx": 0,
+      "wall_ns": 1439083,
+      "cpu_user_us": 1389,
+      "cpu_sys_us": 51,
+      "rss_peak_bytes": 21200896
+    },
+    {
+      "case": "missing_required_fact",
+      "warning": "update",
+      "repeat_idx": 1,
+      "wall_ns": 1401125,
+      "cpu_user_us": 1402,
+      "cpu_sys_us": 2,
+      "rss_peak_bytes": 21200896
+    },
+    {
+      "case": "integer_overflow",
+      "warning": "update",
+      "repeat_idx": 1,
+      "wall_ns": 46268084,
+      "cpu_user_us": 45780,
+      "cpu_sys_us": 452,
+      "rss_peak_bytes": 21217280
+    },
+    {
+      "case": "missing_required_fact",
+      "warning": "insert",
+      "repeat_idx": 1,
+      "wall_ns": 1363667,
+      "cpu_user_us": 1364,
+      "cpu_sys_us": 1,
+      "rss_peak_bytes": 21217280
+    },
+    {
+      "case": "integer_overflow",
+      "warning": "insert",
+      "repeat_idx": 1,
+      "wall_ns": 45766042,
+      "cpu_user_us": 45261,
+      "cpu_sys_us": 467,
+      "rss_peak_bytes": 21217280
+    },
+    {
+      "case": "integer_overflow",
+      "warning": "insert",
+      "repeat_idx": 2,
+      "wall_ns": 45763083,
+      "cpu_user_us": 45445,
+      "cpu_sys_us": 289,
+      "rss_peak_bytes": 21217280
+    },
+    {
+      "case": "missing_required_fact",
+      "warning": "update",
+      "repeat_idx": 2,
+      "wall_ns": 1364583,
+      "cpu_user_us": 1358,
+      "cpu_sys_us": 7,
+      "rss_peak_bytes": 21217280
+    },
+    {
+      "case": "integer_overflow",
+      "warning": "update",
+      "repeat_idx": 2,
+      "wall_ns": 45650500,
+      "cpu_user_us": 45381,
+      "cpu_sys_us": 239,
+      "rss_peak_bytes": 21217280
+    },
+    {
+      "case": "missing_required_fact",
+      "warning": "insert",
+      "repeat_idx": 2,
+      "wall_ns": 1367666,
+      "cpu_user_us": 1368,
+      "cpu_sys_us": 0,
+      "rss_peak_bytes": 21217280
+    }
+  ],
+  "git_sha": "21bc75f81c80150d4c2e13c55facd68b0bae33cb",
+  "dirty": false,
+  "build_profile": "release",
+  "command": [
+    "cargo",
+    "test",
+    "--locked",
+    "--offline",
+    "--release",
+    "-p",
+    "guanxid",
+    "--lib",
+    "authorization::reaction::measure",
+    "--",
+    "--exact",
+    "--ignored"
+  ],
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "cpu_model": "Apple M5 Pro",
+  "samples_sha256": "9615f6660e9a57530391f57d68b0b2aafb796ca2bff0190929ce4bf3416610ce"
+}

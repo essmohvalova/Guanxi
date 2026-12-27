@@ -1,0 +1,1278 @@
+{
+  "pgo1": {
+    "git_sha": "67658284415c351eed1a9db4476eb6efcd3c5fac",
+    "flags": [
+      "-Cprofile-use=<merged.profdata>"
+    ],
+    "seed": 20261223,
+    "repeats": 3,
+    "pairs": [
+      {
+        "control_series_id": "paired_core_tax_control",
+        "core_series_id": "paired_core_tax_core",
+        "effects_completed": 500,
+        "overhead_pct": 373.3522429364345,
+        "pair_id": 0,
+        "retries_control": 0,
+        "retries_core": 0,
+        "t_control_ns": 26293166,
+        "t_core_ns": 124459291,
+        "timeouts_control": 0,
+        "timeouts_core": 0,
+        "valid": true,
+        "within_5pct_exact_integer": false
+      },
+      {
+        "control_series_id": "paired_core_tax_control",
+        "core_series_id": "paired_core_tax_core",
+        "effects_completed": 500,
+        "overhead_pct": 354.20868333348403,
+        "pair_id": 1,
+        "retries_control": 0,
+        "retries_core": 0,
+        "t_control_ns": 26878917,
+        "t_core_ns": 122086375,
+        "timeouts_control": 0,
+        "timeouts_core": 0,
+        "valid": true,
+        "within_5pct_exact_integer": false
+      },
+      {
+        "control_series_id": "paired_core_tax_control",
+        "core_series_id": "paired_core_tax_core",
+        "effects_completed": 500,
+        "overhead_pct": 362.22463239639467,
+        "pair_id": 2,
+        "retries_control": 0,
+        "retries_core": 0,
+        "t_control_ns": 28554875,
+        "t_core_ns": 131987666,
+        "timeouts_control": 0,
+        "timeouts_core": 0,
+        "valid": true,
+        "within_5pct_exact_integer": false
+      }
+    ],
+    "validation": true,
+    "n_total": 4560402,
+    "selected": [
+      {
+        "cedar_stats": {
+          "max_ns": 568125,
+          "n": 1600,
+          "p50_ns": 15791,
+          "p95_ns": 43708,
+          "p99_ns": 76208
+        },
+        "cpu_sys_us": 2957,
+        "cpu_user_us": 30223,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 826166,
+          "n": 1600,
+          "p50_ns": 286084,
+          "p95_ns": 528084,
+          "p99_ns": 583667
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 0,
+        "rss_peak_bytes": 242204672,
+        "series_id": "burst_std16_100",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1600,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 3000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 5000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1600,
+        "timing_scope": "full_stages",
+        "wall_ns": 1540068417
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 283250,
+          "n": 1600,
+          "p50_ns": 16958,
+          "p95_ns": 48667,
+          "p99_ns": 73917
+        },
+        "cpu_sys_us": 2444,
+        "cpu_user_us": 30920,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 801792,
+          "n": 1600,
+          "p50_ns": 276042,
+          "p95_ns": 521709,
+          "p99_ns": 715333
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 1,
+        "rss_peak_bytes": 242204672,
+        "series_id": "burst_std16_100",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1600,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 3000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 5000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1600,
+        "timing_scope": "full_stages",
+        "wall_ns": 1537512875
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 113250,
+          "n": 1600,
+          "p50_ns": 15375,
+          "p95_ns": 43625,
+          "p99_ns": 77375
+        },
+        "cpu_sys_us": 2692,
+        "cpu_user_us": 28707,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 622583,
+          "n": 1600,
+          "p50_ns": 279042,
+          "p95_ns": 513083,
+          "p99_ns": 581792
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 2,
+        "rss_peak_bytes": 242204672,
+        "series_id": "burst_std16_100",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1600,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 3000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 5000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1600,
+        "timing_scope": "full_stages",
+        "wall_ns": 1532421125
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1664334,
+          "n": 500,
+          "p50_ns": 941916,
+          "p95_ns": 1223875,
+          "p99_ns": 1349250
+        },
+        "cpu_sys_us": 7068,
+        "cpu_user_us": 466993,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1664918,
+          "n": 500,
+          "p50_ns": 942083,
+          "p95_ns": 1223917,
+          "p99_ns": 1349583
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 0,
+        "rss_peak_bytes": 228327424,
+        "series_id": "pure_dense_1024",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 152,
+            "violation_ratio": 0.304
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 481932250
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 4015208,
+          "n": 500,
+          "p50_ns": 889417,
+          "p95_ns": 1360375,
+          "p99_ns": 1577042
+        },
+        "cpu_sys_us": 6894,
+        "cpu_user_us": 459126,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 4015666,
+          "n": 500,
+          "p50_ns": 889417,
+          "p95_ns": 1360583,
+          "p99_ns": 1577458
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 1,
+        "rss_peak_bytes": 242204672,
+        "series_id": "pure_dense_1024",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 136,
+            "violation_ratio": 0.272
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 1,
+            "violation_ratio": 0.002
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 478782500
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1821625,
+          "n": 500,
+          "p50_ns": 883667,
+          "p95_ns": 1282917,
+          "p99_ns": 1452750
+        },
+        "cpu_sys_us": 9465,
+        "cpu_user_us": 441989,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1822125,
+          "n": 500,
+          "p50_ns": 883709,
+          "p95_ns": 1296374,
+          "p99_ns": 1453375
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 2,
+        "rss_peak_bytes": 242204672,
+        "series_id": "pure_dense_1024",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 109,
+            "violation_ratio": 0.218
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 463342292
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 966750,
+          "n": 500,
+          "p50_ns": 427458,
+          "p95_ns": 670208,
+          "p99_ns": 804792
+        },
+        "cpu_sys_us": 3780,
+        "cpu_user_us": 218881,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 967125,
+          "n": 500,
+          "p50_ns": 427458,
+          "p95_ns": 670541,
+          "p99_ns": 804917
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 0,
+        "rss_peak_bytes": 240173056,
+        "series_id": "pure_dense_512",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 227915417
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 827000,
+          "n": 500,
+          "p50_ns": 423917,
+          "p95_ns": 549500,
+          "p99_ns": 682375
+        },
+        "cpu_sys_us": 3069,
+        "cpu_user_us": 209157,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 827167,
+          "n": 500,
+          "p50_ns": 423917,
+          "p95_ns": 549750,
+          "p99_ns": 682458
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 1,
+        "rss_peak_bytes": 242204672,
+        "series_id": "pure_dense_512",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 215444500
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1065500,
+          "n": 500,
+          "p50_ns": 423750,
+          "p95_ns": 635250,
+          "p99_ns": 788500
+        },
+        "cpu_sys_us": 4418,
+        "cpu_user_us": 213120,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1065750,
+          "n": 500,
+          "p50_ns": 423750,
+          "p95_ns": 635250,
+          "p99_ns": 788917
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 2,
+        "rss_peak_bytes": 242204672,
+        "series_id": "pure_dense_512",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 1,
+            "violation_ratio": 0.002
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 223103750
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 70292,
+          "n": 1000,
+          "p50_ns": 5833,
+          "p95_ns": 6833,
+          "p99_ns": 7709
+        },
+        "cpu_sys_us": 31,
+        "cpu_user_us": 6253,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 70584,
+          "n": 1000,
+          "p50_ns": 5833,
+          "p95_ns": 6834,
+          "p99_ns": 7709
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 0,
+        "rss_peak_bytes": 240173056,
+        "series_id": "pure_standard_16",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1000,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 100000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 250000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1000,
+        "timing_scope": "full_stages",
+        "wall_ns": 6311208
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 44208,
+          "n": 1000,
+          "p50_ns": 5833,
+          "p95_ns": 6834,
+          "p99_ns": 8625
+        },
+        "cpu_sys_us": 50,
+        "cpu_user_us": 6236,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 44291,
+          "n": 1000,
+          "p50_ns": 5834,
+          "p95_ns": 6875,
+          "p99_ns": 8625
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 1,
+        "rss_peak_bytes": 242204672,
+        "series_id": "pure_standard_16",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1000,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 100000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 250000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1000,
+        "timing_scope": "full_stages",
+        "wall_ns": 6326250
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 15791,
+          "n": 1000,
+          "p50_ns": 5833,
+          "p95_ns": 6834,
+          "p99_ns": 7208
+        },
+        "cpu_sys_us": 21,
+        "cpu_user_us": 6192,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 15833,
+          "n": 1000,
+          "p50_ns": 5834,
+          "p95_ns": 6875,
+          "p99_ns": 7250
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 2,
+        "rss_peak_bytes": 242204672,
+        "series_id": "pure_standard_16",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1000,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 100000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 250000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1000,
+        "timing_scope": "full_stages",
+        "wall_ns": 6212958
+      }
+    ],
+    "raw_sha256": "b6c61a52f4a8a2b704ed8529565685316ce6a82d9d9168c8287e05213d358c98",
+    "profile_sha256": "d4929e329b12b8eb8731c9f4458f95de6184323108dc7c191aa2e0053e15fc0f"
+  },
+  "nativefat": {
+    "git_sha": "67658284415c351eed1a9db4476eb6efcd3c5fac",
+    "flags": [
+      "-Ctarget-cpu=native",
+      "CARGO_PROFILE_RELEASE_LTO=fat",
+      "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1"
+    ],
+    "seed": 20261223,
+    "repeats": 3,
+    "pairs": [
+      {
+        "control_series_id": "paired_core_tax_control",
+        "core_series_id": "paired_core_tax_core",
+        "effects_completed": 500,
+        "overhead_pct": 731.4140138262269,
+        "pair_id": 0,
+        "retries_control": 0,
+        "retries_core": 0,
+        "t_control_ns": 12629042,
+        "t_core_ns": 104999625,
+        "timeouts_control": 0,
+        "timeouts_core": 0,
+        "valid": true,
+        "within_5pct_exact_integer": false
+      },
+      {
+        "control_series_id": "paired_core_tax_control",
+        "core_series_id": "paired_core_tax_core",
+        "effects_completed": 500,
+        "overhead_pct": 768.9904722438056,
+        "pair_id": 1,
+        "retries_control": 0,
+        "retries_core": 0,
+        "t_control_ns": 14478750,
+        "t_core_ns": 125818958,
+        "timeouts_control": 0,
+        "timeouts_core": 0,
+        "valid": true,
+        "within_5pct_exact_integer": false
+      },
+      {
+        "control_series_id": "paired_core_tax_control",
+        "core_series_id": "paired_core_tax_core",
+        "effects_completed": 500,
+        "overhead_pct": 736.769235387935,
+        "pair_id": 2,
+        "retries_control": 0,
+        "retries_core": 0,
+        "t_control_ns": 13323750,
+        "t_core_ns": 111489041,
+        "timeouts_control": 0,
+        "timeouts_core": 0,
+        "valid": true,
+        "within_5pct_exact_integer": false
+      }
+    ],
+    "validation": true,
+    "n_total": 4560402,
+    "selected": [
+      {
+        "cedar_stats": {
+          "max_ns": 284500,
+          "n": 1600,
+          "p50_ns": 13750,
+          "p95_ns": 37834,
+          "p99_ns": 80250
+        },
+        "cpu_sys_us": 1698,
+        "cpu_user_us": 26676,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 896333,
+          "n": 1600,
+          "p50_ns": 224333,
+          "p95_ns": 560334,
+          "p99_ns": 812375
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 0,
+        "rss_peak_bytes": 231292928,
+        "series_id": "burst_std16_100",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1600,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 3000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 5000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1600,
+        "timing_scope": "full_stages",
+        "wall_ns": 1539944209
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 116000,
+          "n": 1600,
+          "p50_ns": 16000,
+          "p95_ns": 43333,
+          "p99_ns": 65959
+        },
+        "cpu_sys_us": 2106,
+        "cpu_user_us": 30828,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 609000,
+          "n": 1600,
+          "p50_ns": 285750,
+          "p95_ns": 523250,
+          "p99_ns": 581500
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 1,
+        "rss_peak_bytes": 231292928,
+        "series_id": "burst_std16_100",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1600,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 3000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 5000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1600,
+        "timing_scope": "full_stages",
+        "wall_ns": 1537452458
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 275083,
+          "n": 1600,
+          "p50_ns": 14250,
+          "p95_ns": 42250,
+          "p99_ns": 80417
+        },
+        "cpu_sys_us": 2882,
+        "cpu_user_us": 26938,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 667792,
+          "n": 1600,
+          "p50_ns": 249500,
+          "p95_ns": 517958,
+          "p99_ns": 587708
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 2,
+        "rss_peak_bytes": 231292928,
+        "series_id": "burst_std16_100",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1600,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 3000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_e2e": {
+            "n": 1600,
+            "threshold_strict_lt_ns": 5000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1600,
+        "timing_scope": "full_stages",
+        "wall_ns": 1537791375
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1623000,
+          "n": 500,
+          "p50_ns": 830917,
+          "p95_ns": 1036375,
+          "p99_ns": 1191625
+        },
+        "cpu_sys_us": 4164,
+        "cpu_user_us": 411417,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1623417,
+          "n": 500,
+          "p50_ns": 831042,
+          "p95_ns": 1036583,
+          "p99_ns": 1192000
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 0,
+        "rss_peak_bytes": 226852864,
+        "series_id": "pure_dense_1024",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 37,
+            "violation_ratio": 0.074
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 420828541
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1604375,
+          "n": 500,
+          "p50_ns": 950667,
+          "p95_ns": 1255958,
+          "p99_ns": 1401375
+        },
+        "cpu_sys_us": 7609,
+        "cpu_user_us": 469744,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1604625,
+          "n": 500,
+          "p50_ns": 950792,
+          "p95_ns": 1256292,
+          "p99_ns": 1401500
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 1,
+        "rss_peak_bytes": 231292928,
+        "series_id": "pure_dense_1024",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 167,
+            "violation_ratio": 0.334
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 487731375
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1692708,
+          "n": 500,
+          "p50_ns": 893584,
+          "p95_ns": 1163458,
+          "p99_ns": 1416208
+        },
+        "cpu_sys_us": 6221,
+        "cpu_user_us": 442821,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1692917,
+          "n": 500,
+          "p50_ns": 893584,
+          "p95_ns": 1163583,
+          "p99_ns": 1416583
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 2,
+        "rss_peak_bytes": 231292928,
+        "series_id": "pure_dense_1024",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 76,
+            "violation_ratio": 0.152
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 455160584
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 1212625,
+          "n": 500,
+          "p50_ns": 434834,
+          "p95_ns": 753125,
+          "p99_ns": 993833
+        },
+        "cpu_sys_us": 5340,
+        "cpu_user_us": 230685,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 1212833,
+          "n": 500,
+          "p50_ns": 434917,
+          "p95_ns": 753292,
+          "p99_ns": 993874
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 0,
+        "rss_peak_bytes": 231292928,
+        "series_id": "pure_dense_512",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 5,
+            "violation_ratio": 0.01
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 246886292
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 945500,
+          "n": 500,
+          "p50_ns": 436416,
+          "p95_ns": 606625,
+          "p99_ns": 770708
+        },
+        "cpu_sys_us": 3869,
+        "cpu_user_us": 222801,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 945583,
+          "n": 500,
+          "p50_ns": 436417,
+          "p95_ns": 606667,
+          "p99_ns": 770875
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 1,
+        "rss_peak_bytes": 231292928,
+        "series_id": "pure_dense_512",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 231438167
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 921584,
+          "n": 500,
+          "p50_ns": 428792,
+          "p95_ns": 556584,
+          "p99_ns": 721958
+        },
+        "cpu_sys_us": 2643,
+        "cpu_user_us": 213167,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 921751,
+          "n": 500,
+          "p50_ns": 428834,
+          "p95_ns": 556626,
+          "p99_ns": 722000
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 2,
+        "rss_peak_bytes": 231292928,
+        "series_id": "pure_dense_512",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 500,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 1000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 500,
+            "threshold_strict_lt_ns": 2000000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 500,
+        "timing_scope": "full_stages",
+        "wall_ns": 218484750
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 74417,
+          "n": 1000,
+          "p50_ns": 5417,
+          "p95_ns": 9083,
+          "p99_ns": 27500
+        },
+        "cpu_sys_us": 153,
+        "cpu_user_us": 6433,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 74584,
+          "n": 1000,
+          "p50_ns": 5458,
+          "p95_ns": 9083,
+          "p99_ns": 27542
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 0,
+        "rss_peak_bytes": 231292928,
+        "series_id": "pure_standard_16",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1000,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 100000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 250000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1000,
+        "timing_scope": "full_stages",
+        "wall_ns": 6782125
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 74416,
+          "n": 1000,
+          "p50_ns": 5875,
+          "p95_ns": 9667,
+          "p99_ns": 33083
+        },
+        "cpu_sys_us": 159,
+        "cpu_user_us": 6987,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 74624,
+          "n": 1000,
+          "p50_ns": 5917,
+          "p95_ns": 9667,
+          "p99_ns": 33124
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 1,
+        "rss_peak_bytes": 231292928,
+        "series_id": "pure_standard_16",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1000,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 100000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 250000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1000,
+        "timing_scope": "full_stages",
+        "wall_ns": 7460042
+      },
+      {
+        "cedar_stats": {
+          "max_ns": 96709,
+          "n": 1000,
+          "p50_ns": 5584,
+          "p95_ns": 6875,
+          "p99_ns": 15708
+        },
+        "cpu_sys_us": 126,
+        "cpu_user_us": 6317,
+        "decision_mismatches": 0,
+        "e2e_accepted_stats": {
+          "max_ns": 97084,
+          "n": 1000,
+          "p50_ns": 5625,
+          "p95_ns": 6875,
+          "p99_ns": 15708
+        },
+        "load_ns": 0,
+        "loss_count": 0,
+        "repeat_idx": 2,
+        "rss_peak_bytes": 231292928,
+        "series_id": "pure_standard_16",
+        "slo_violations": {
+          "loss": {
+            "limit": "<=1/1000 of submitted",
+            "n": 1000,
+            "passed": true,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p95_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 100000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          },
+          "p99_cedar": {
+            "n": 1000,
+            "threshold_strict_lt_ns": 250000,
+            "violation_count": 0,
+            "violation_ratio": 0.0
+          }
+        },
+        "submitted": 1000,
+        "timing_scope": "full_stages",
+        "wall_ns": 6564042
+      }
+    ],
+    "raw_sha256": "55226bc51162abb7d5e13915d62ef121f806527997a072ca87c8f5233dea9d06",
+    "binary_sha256": "bc7dccfa19c741089afbc14881e340848b11ad9c7c82699f2d8621504824805b"
+  }
+}

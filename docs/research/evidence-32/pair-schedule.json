@@ -1,0 +1,34 @@
+{
+  "git_sha": "21bc75f81c80150d4c2e13c55facd68b0bae33cb",
+  "release_sha256": "8e76a1049e8df32d02b1c378e74a9a36a1c58cf3e67fc35d712c75b3d87a9058",
+  "runs": [
+    {
+      "name": "pair1a",
+      "condition": "A",
+      "settle_ns": 30010068042,
+      "duration_ns": 85307797458,
+      "background_name": null
+    },
+    {
+      "name": "pair2b",
+      "condition": "B",
+      "settle_ns": 30007868750,
+      "duration_ns": 86540393542,
+      "background_name": "pair2bbg"
+    },
+    {
+      "name": "pair3b",
+      "condition": "B",
+      "settle_ns": 30013470333,
+      "duration_ns": 85737868667,
+      "background_name": "pair3bbg"
+    },
+    {
+      "name": "pair4a",
+      "condition": "A",
+      "settle_ns": 30005646916,
+      "duration_ns": 84803796542,
+      "background_name": null
+    }
+  ]
+}

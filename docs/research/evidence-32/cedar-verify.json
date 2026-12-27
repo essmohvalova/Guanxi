@@ -1,0 +1,12 @@
+{
+  "series": 147,
+  "observations": 4560402,
+  "quantile_groups": 288,
+  "omitted_series_failed": true,
+  "hashes": {
+    "series.ndjson": "ebe271fcf7c484ac4f82615dc02b0e78e34782574702ea8035bdfe9b1f4cc4d2",
+    "samples.ndjson": "15c08fb58d1db9c57e22ad275f728ddd7f7b78ab439f276e29cef7646f616dde",
+    "manifest-local-only-not-published.json": "278813f02605b3234bd983fa202bcb0701a8e9ae5aad7792cf619a05282b2755",
+    "cedar-inputs.json": "5cab2913e330b59ab5908dc71a7e161a1c306651c489311a5cb5bc4ecccf4ee0"
+  }
+}

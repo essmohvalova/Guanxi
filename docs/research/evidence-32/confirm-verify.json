@@ -1,0 +1,90 @@
+{
+  "series": 245,
+  "observations": 7600670,
+  "quantile_groups": 480,
+  "omitted_series_failed": true,
+  "hashes": {
+    "series.ndjson": "f0f1f44284ccec48acc721ae885ca7301ba61520c0144eba122dd830a2edc145",
+    "samples.ndjson": "9db4a71d53bccfa697ce4071da7804ed99714f5628ce8330a09a3e83e107ed0b",
+    "manifest-local-only-not-published.json": "e02c3e52b266c9d795331b4f709ae21d95fe6f8770d1144b3f8b1862742b4bae",
+    "confirm-inputs.json": "be8da3f08c0c8f8fe4cf0a829e09f670d88b110fdbc6a2ce51fd5f315000f84c"
+  },
+  "release_binary_sha256": "bd748ad72a3520ea0abeaabfd144b59b63275ea7a64320cb9769f96189454795",
+  "effects": [
+    {
+      "control_series_id": "paired_core_tax_control",
+      "core_series_id": "paired_core_tax_core",
+      "effects_completed": 500,
+      "overhead_pct": 732.7265418812513,
+      "pair_id": 0,
+      "retries_control": 0,
+      "retries_core": 0,
+      "t_control_ns": 15307291,
+      "t_core_ns": 127467875,
+      "timeouts_control": 0,
+      "timeouts_core": 0,
+      "valid": true,
+      "within_5pct_exact_integer": false
+    },
+    {
+      "control_series_id": "paired_core_tax_control",
+      "core_series_id": "paired_core_tax_core",
+      "effects_completed": 500,
+      "overhead_pct": 733.3276611834572,
+      "pair_id": 1,
+      "retries_control": 0,
+      "retries_core": 0,
+      "t_control_ns": 14397833,
+      "t_core_ns": 119981125,
+      "timeouts_control": 0,
+      "timeouts_core": 0,
+      "valid": true,
+      "within_5pct_exact_integer": false
+    },
+    {
+      "control_series_id": "paired_core_tax_control",
+      "core_series_id": "paired_core_tax_core",
+      "effects_completed": 500,
+      "overhead_pct": 836.7093275346974,
+      "pair_id": 2,
+      "retries_control": 0,
+      "retries_core": 0,
+      "t_control_ns": 13990417,
+      "t_core_ns": 131049541,
+      "timeouts_control": 0,
+      "timeouts_core": 0,
+      "valid": true,
+      "within_5pct_exact_integer": false
+    },
+    {
+      "control_series_id": "paired_core_tax_control",
+      "core_series_id": "paired_core_tax_core",
+      "effects_completed": 500,
+      "overhead_pct": 749.1100583866165,
+      "pair_id": 3,
+      "retries_control": 0,
+      "retries_core": 0,
+      "t_control_ns": 16206625,
+      "t_core_ns": 137612083,
+      "timeouts_control": 0,
+      "timeouts_core": 0,
+      "valid": true,
+      "within_5pct_exact_integer": false
+    },
+    {
+      "control_series_id": "paired_core_tax_control",
+      "core_series_id": "paired_core_tax_core",
+      "effects_completed": 500,
+      "overhead_pct": 769.2587837482699,
+      "pair_id": 4,
+      "retries_control": 0,
+      "retries_core": 0,
+      "t_control_ns": 14269250,
+      "t_core_ns": 124036709,
+      "timeouts_control": 0,
+      "timeouts_core": 0,
+      "valid": true,
+      "within_5pct_exact_integer": false
+    }
+  ]
+}
