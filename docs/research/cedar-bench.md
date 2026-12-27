@@ -13,7 +13,7 @@
 - `post_fence_ns` — пост-проверка дедлайна, `generation`, `revocation_epoch`, `SecUiApproval` и запечатывания `VerifiedTarget`.
 - `e2e_ns` — полный путь проверки без времени человека и модели; для очереди включает `queue_wait_ns`.
 - `file_io_ns` — фактическое чтение/запись через `VerifiedTarget` (учитывается отдельно от задержки авторизации). В `p2_adapter_files` `file_size_bytes` и `file_io_ns` обязательны только для `file.read`/`file.extract`/`draft.write`; у нефайловых классов (включая `domain.send` `POST`, `browser.input`, `external.write`, `critical.op`) оба поля равны `null`.
-- Реакция на дефект (`defect_probe`): время до безопасного `EvaluationFault` (`allow_execution = false`) и `warning_queued_us` в `InMemoryAuditSink`.
+- `defect_probe` измеряет полный вызов. Для `Allow` с ошибкой это вызов Cedar и классификация без записи предупреждения. При отсутствии факта `CedarAuthorizer::evaluate` возвращает `warning_queued_us` от входа в адаптер. В этой ветке `unwrap_or(0)` подставляет ноль при отсутствии измерения. Поэтому ноль может также означать задержку меньше 1 мкс. [Отдельный профиль реакции на дефект](cedar-reaction.md) отсчитывает от обнаружения два интервала до записи предупреждения и до возврата безопасного отказа.
 - Недоступные стадии (`generation_swap`, `shared_vs_per_worker`, `soak` кроме `queue_wait_ns` по расписанию, полный `evaluate` без `evaluate_with_hook_timed`) явно помечаются `timing_scope = "e2e_only"` и `null` в замерах; нулевые заглушки не входят в статистику. `p2_adapter_files` измеряет полный вызов `evaluate_action` монотонно отдельно от стадий, а `file_io_ns` — отдельно.
 
 ## Принятые SLO ([ADR-0010](../adrs/ADR-0010-runtime-measurement-and-c7.md))

@@ -412,6 +412,8 @@ impl AuditSink for InMemoryAuditSink {
                 .started
                 .map_or(input.warning_queued_us, elapsed_us)
                 .max(input.duration_us);
+            #[cfg(test)]
+            super::reaction::warned(super::reaction::Warning::Update);
             return existing.clone();
         }
 
@@ -444,6 +446,8 @@ impl AuditSink for InMemoryAuditSink {
             warning_queued_us: input.warning_queued_us,
         };
         guard.groups.insert(key.clone(), event.clone());
+        #[cfg(test)]
+        super::reaction::warned(super::reaction::Warning::Insert);
         let queued_us = input
             .started
             .map_or(input.warning_queued_us, elapsed_us)

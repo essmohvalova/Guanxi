@@ -20,6 +20,8 @@ pub mod decision;
 pub mod domain;
 pub mod policy_bundle_v1;
 pub mod providers;
+#[cfg(test)]
+mod reaction;
 pub mod store;
 pub mod target_guard;
 
