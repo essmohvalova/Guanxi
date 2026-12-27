@@ -896,6 +896,9 @@ mod imp {
         verify_socket_stream_type(file.as_fd())?;
         let stream = UnixStream::from(OwnedFd::from(file));
         verify_unnamed_unix_stream(&stream)?;
+        stream
+            .set_write_timeout(Some(RESPONSE_WRITE_TIMEOUT))
+            .map_err(|_| fail("failed to configure RPC write timeout"))?;
         Ok(stream)
     }
 
@@ -1327,62 +1330,100 @@ mod imp {
         Deadline,
     }
 
+    #[derive(Default)]
+    struct FrameBuffer {
+        bytes: Vec<u8>,
+        // Only the unfinished suffix is timed. Lines already received in full may
+        // wait for earlier requests to finish without changing this deadline.
+        tail_deadline: Option<Instant>,
+    }
+
+    impl FrameBuffer {
+        fn expired(&self, now: Instant) -> bool {
+            self.tail_deadline.is_some_and(|deadline| now >= deadline)
+        }
+
+        fn append(&mut self, chunk: &[u8], now: Instant) -> bool {
+            debug_assert!(!chunk.is_empty());
+            if self.expired(now) {
+                return false;
+            }
+            if chunk.ends_with(b"\n") {
+                self.tail_deadline = None;
+            } else if self.tail_deadline.is_none() || chunk.contains(&b'\n') {
+                // A line break finishes the previous tail. The next partial line
+                // starts in this read, even if it is behind several complete lines.
+                self.tail_deadline = Some(now + FRAME_DEADLINE);
+            }
+            self.bytes.extend_from_slice(chunk);
+            true
+        }
+
+        fn finish_at_eof(&mut self, now: Instant) -> FrameRead {
+            if self.expired(now) {
+                return FrameRead::Deadline;
+            }
+            self.tail_deadline = None;
+            if self.bytes.is_empty() {
+                FrameRead::Eof
+            } else {
+                FrameRead::Frame(std::mem::take(&mut self.bytes))
+            }
+        }
+    }
+
     fn read_next_frame(
         stream: &mut UnixStream,
-        pending: &mut Vec<u8>,
+        pending: &mut FrameBuffer,
         scratch: &mut [u8],
     ) -> ProfileResult<FrameRead> {
-        let mut frame_deadline = if pending.is_empty() {
-            None
-        } else {
-            Some(Instant::now() + FRAME_DEADLINE)
-        };
         loop {
-            if let Some(newline_pos) = pending.iter().position(|&byte| byte == b'\n') {
+            if let Some(newline_pos) = pending.bytes.iter().position(|&byte| byte == b'\n') {
                 let frame_len = newline_pos + 1;
                 if frame_len > MAX_FRAME_BYTES {
                     return Ok(FrameRead::TooLarge);
                 }
-                if frame_deadline.is_some_and(|deadline| Instant::now() > deadline) {
-                    return Ok(FrameRead::Deadline);
-                }
-                let frame: Vec<u8> = pending.drain(..frame_len).collect();
-                return Ok(FrameRead::Frame(frame));
+                return Ok(FrameRead::Frame(pending.bytes.drain(..frame_len).collect()));
             }
-            if pending.len() >= MAX_FRAME_BYTES {
+            if pending.bytes.len() >= MAX_FRAME_BYTES {
                 return Ok(FrameRead::TooLarge);
             }
             let now = Instant::now();
-            let timeout = match frame_deadline {
-                Some(deadline) => {
-                    if now >= deadline {
-                        return Ok(FrameRead::Deadline);
-                    }
-                    let remaining = deadline.duration_since(now);
-                    if pending.is_empty() {
-                        remaining.min(FRAME_IDLE_TIMEOUT)
-                    } else {
-                        remaining
-                    }
-                }
+            let timeout = match pending.tail_deadline {
+                Some(deadline) if now >= deadline => return Ok(FrameRead::Deadline),
+                Some(deadline) => deadline.duration_since(now),
                 None => FRAME_IDLE_TIMEOUT,
             };
-            stream
-                .set_read_timeout(Some(timeout))
-                .map_err(|_| fail("failed to configure RPC read timeout"))?;
-            match stream.read(scratch) {
-                Ok(0) => {
-                    if pending.is_empty() {
-                        return Ok(FrameRead::Eof);
+            let read = match stream.set_read_timeout(Some(timeout)) {
+                Ok(()) => stream.read(scratch),
+                Err(err)
+                    if cfg!(target_vendor = "apple")
+                        && err.raw_os_error() == Some(libc::EINVAL) =>
+                {
+                    // Darwin rejects SO_RCVTIMEO after the peer closes. Only a read
+                    // can distinguish queued bytes from EOF. Never block without a timeout.
+                    // SAFETY: the live socket is borrowed and scratch is writable for its length.
+                    let count = unsafe {
+                        libc::recv(
+                            stream.as_raw_fd(),
+                            scratch.as_mut_ptr().cast(),
+                            scratch.len(),
+                            libc::MSG_DONTWAIT,
+                        )
+                    };
+                    if count < 0 {
+                        return Err(fail("failed to configure RPC read timeout"));
                     }
-                    let frame = std::mem::take(pending);
-                    return Ok(FrameRead::Frame(frame));
+                    Ok(count as usize)
                 }
+                Err(_) => return Err(fail("failed to configure RPC read timeout")),
+            };
+            match read {
+                Ok(0) => return Ok(pending.finish_at_eof(Instant::now())),
                 Ok(read_bytes) => {
-                    if frame_deadline.is_none() {
-                        frame_deadline = Some(Instant::now() + FRAME_DEADLINE);
+                    if !pending.append(&scratch[..read_bytes], Instant::now()) {
+                        return Ok(FrameRead::Deadline);
                     }
-                    pending.extend_from_slice(&scratch[..read_bytes]);
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err)
@@ -1391,7 +1432,7 @@ mod imp {
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
                 {
-                    if frame_deadline.is_some() {
+                    if pending.tail_deadline.is_some() {
                         return Ok(FrameRead::Deadline);
                     }
                     return Ok(FrameRead::IdleTimeout);
@@ -1414,10 +1455,7 @@ mod imp {
         mut atomic_session: Option<&mut AtomicSession>,
         protected_session: Option<&ProtectedSession>,
     ) -> ProfileResult<()> {
-        stream
-            .set_write_timeout(Some(RESPONSE_WRITE_TIMEOUT))
-            .map_err(|_| fail("failed to configure RPC write timeout"))?;
-        let mut pending = Vec::new();
+        let mut pending = FrameBuffer::default();
         let mut scratch = [0u8; STREAM_CHUNK_BYTES];
         loop {
             match read_next_frame(stream, &mut pending, &mut scratch)? {
@@ -1553,6 +1591,99 @@ mod imp {
                 eprintln!("guanxid: local-test-profile failed: {error}");
                 ExitCode::FAILURE
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn unfinished_line_expires_on_the_exact_boundary() {
+            let start = Instant::now();
+            let mut pending = FrameBuffer::default();
+            assert!(pending.append(b"part", start));
+            assert!(pending.append(b"ial", start + FRAME_DEADLINE / 2));
+            assert!(!pending.append(b"\n", start + FRAME_DEADLINE));
+            assert!(matches!(
+                pending.finish_at_eof(start + FRAME_DEADLINE),
+                FrameRead::Deadline
+            ));
+        }
+
+        #[test]
+        fn buffered_lines_preserve_the_original_tail_deadline() {
+            let (mut server, _client) = UnixStream::pair().unwrap();
+            let mut pending = FrameBuffer::default();
+            let start = Instant::now() - FRAME_DEADLINE;
+            assert!(pending.append(b"first\nsecond\ntail", start));
+            for expected in [b"first\n".as_slice(), b"second\n"] {
+                let next = read_next_frame(&mut server, &mut pending, &mut [0; 8]).unwrap();
+                assert!(matches!(next, FrameRead::Frame(frame) if frame == expected));
+            }
+            let next = read_next_frame(&mut server, &mut pending, &mut [0; 8]).unwrap();
+            assert!(matches!(next, FrameRead::Deadline));
+            assert_eq!(pending.tail_deadline, Some(start + FRAME_DEADLINE));
+        }
+
+        #[test]
+        fn new_partial_line_gets_its_own_deadline() {
+            let start = Instant::now();
+            let mut pending = FrameBuffer::default();
+            assert!(pending.append(b"fir", start));
+            let next = start + FRAME_DEADLINE / 2;
+            assert!(pending.append(b"st\nnew", next));
+            assert_eq!(pending.tail_deadline, Some(next + FRAME_DEADLINE));
+            assert!(pending.append(b"er\n", start + FRAME_DEADLINE));
+            assert_eq!(pending.tail_deadline, None);
+            assert_eq!(pending.bytes, b"first\nnewer\n");
+        }
+
+        #[test]
+        fn closed_peer_after_reply_yields_eof() {
+            let (mut server, mut client) = UnixStream::pair().unwrap();
+            server.set_read_timeout(Some(FRAME_IDLE_TIMEOUT)).unwrap();
+            write_all_frame(&mut server, b"reply\n").unwrap();
+            let mut reply = [0; 6];
+            client.read_exact(&mut reply).unwrap();
+            drop(client);
+
+            let result =
+                read_next_frame(&mut server, &mut FrameBuffer::default(), &mut [0; 8]).unwrap();
+            assert!(matches!(result, FrameRead::Eof));
+        }
+
+        #[test]
+        fn closed_peer_keeps_queued_frames_before_eof() {
+            let (mut server, mut client) = UnixStream::pair().unwrap();
+            client.write_all(b"first\nsecond\ntail").unwrap();
+            drop(client);
+
+            let mut pending = FrameBuffer::default();
+            let mut scratch = [0; 8];
+            for expected in [b"first\n".as_slice(), b"second\n", b"tail"] {
+                let result = read_next_frame(&mut server, &mut pending, &mut scratch).unwrap();
+                assert!(matches!(result, FrameRead::Frame(frame) if frame == expected));
+            }
+            let result = read_next_frame(&mut server, &mut pending, &mut scratch).unwrap();
+            assert!(matches!(result, FrameRead::Eof));
+        }
+
+        #[test]
+        fn closed_peer_with_request_reports_write_error() {
+            let (mut server, mut client) = UnixStream::pair().unwrap();
+            server
+                .set_write_timeout(Some(RESPONSE_WRITE_TIMEOUT))
+                .unwrap();
+            client
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"system.health\"}\n")
+                .unwrap();
+            drop(client);
+
+            let id = ProfileId::new("local-test-unit01").unwrap();
+            let engine = LocalTestExecutor::new(None, None, &id, false);
+            let error = serve_local_rpc(&mut server, &engine, None, None).unwrap_err();
+            assert_eq!(error.to_string(), "failed to write RPC response");
         }
     }
 }
