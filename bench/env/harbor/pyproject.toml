@@ -1,0 +1,10 @@
+[project]
+name = "guanxi-bench-harbor"
+version = "0.1.0"
+requires-python = "==3.12.16"
+dependencies = ["harbor==0.32.0"]
+
+[tool.uv]
+required-version = "==0.14.0"
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]

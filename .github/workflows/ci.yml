@@ -67,6 +67,17 @@ jobs:
       - name: Run unit suite
         run: bash .github/scripts/unit.sh
 
+  harbor-environment:
+    name: Native Harbor environment
+    needs: repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - run: bash bench/env/harbor/check.sh
+
   cross-os:
     name: Cross-OS check (${{ matrix.os }})
     needs: repository
