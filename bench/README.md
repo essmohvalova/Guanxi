@@ -59,3 +59,18 @@ Cedar `prep_ns = null`. В `p2_adapter_files` файловые классы об
 фактическими сменами generation/версий. Поздний `Allow` (`allow_execution=true` после
 дедлайна) — ошибка серии/верификатора; `TimeoutOrLateResult` даёт безопасный отказ
 (`allow_execution=false`, `executor_called=false`) и учитывается как потеря.
+
+## Реестр M0 и закрытое хранение A2
+
+[Протокол #156](../docs/experiments/raw-retention.md) описывает границы контроллера и восстановление.
+Базовые тесты работают без Harbor и без установки пакетов A2. Для обязательного прогона A2
+на Linux x86_64 или macOS arm64 используйте отдельное окружение CPython 3.12 вне Git.
+
+```bash
+A2_ENV="$(mktemp -d)"
+python3.12 -m venv "$A2_ENV"
+"$A2_ENV/bin/python" -m pip install --only-binary=:all: --require-hashes -r bench/requirements-a2.lock
+GUANXI_REQUIRE_A2=1 "$A2_ENV/bin/python" -m unittest discover -s bench/tests -p test_registry.py -v
+```
+
+В тестах используются только временные синтетические данные. Наличие успешного теста не разрешает запуск Oracle.
