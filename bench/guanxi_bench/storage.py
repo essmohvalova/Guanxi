@@ -14,6 +14,15 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 STATE = "registry.a2"
 PENDING = ".registry.a2.pending"
 MAX_BYTES = 16 * 1024 * 1024
+OVERHEAD = 12 + 16  # nonce и тег AES-GCM
+
+
+def encoded(value):
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+
+
+def check_size(size):
+    check(size + OVERHEAD <= MAX_BYTES, "Переполнение реестра")
 
 
 def check(ok, reason):
@@ -73,21 +82,30 @@ class Store:
         fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            info = os.fstat(fd)
-            _private(info, 0o700)
-            check((info.st_dev, info.st_ino) == self._identity and
-                  os.path.samestat(info, self.path.lstat()), "Каталог заменён")
-            check(set(os.listdir(fd)) <= {STATE, PENDING}, "Посторонние файлы")
+            self.verify(fd)
             yield fd
         finally:
             os.close(fd)
+
+    def verify(self, fd):
+        _location(self.path, self.synthetic)
+        info = os.fstat(fd)
+        _private(info, 0o700)
+        check((info.st_dev, info.st_ino) == self._identity and
+              os.path.samestat(info, self.path.lstat()), "Каталог заменён")
+        check(set(os.listdir(fd)) <= {STATE, PENDING}, "Посторонние файлы")
+
+    def confirm(self, fd, expected):
+        self.verify(fd)
+        check(set(os.listdir(fd)) == {STATE}, "Неожиданный файл перед отправкой")
+        check(self._read(fd, STATE) == expected, "Снимок изменён")
 
     def _read(self, fd, name):
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as stream:
             info = os.fstat(stream.fileno())
             _private(info, 0o600)
-            check(28 <= info.st_size <= MAX_BYTES, "Неверный размер снимка")
+            check(OVERHEAD <= info.st_size <= MAX_BYTES, "Неверный размер снимка")
             data = stream.read(MAX_BYTES + 1)
         return json.loads(self._cipher.decrypt(data[:12], data[12:], self._aad))
 
@@ -101,8 +119,8 @@ class Store:
         return result
 
     def save(self, fd, state):
-        body = json.dumps(state, separators=(",", ":"), allow_nan=False).encode()
-        check(len(body) + 28 <= MAX_BYTES, "Переполнение реестра")
+        body = encoded(state)
+        check_size(len(body))
         nonce = secrets.token_bytes(12)
         blob = nonce + self._cipher.encrypt(nonce, body, self._aad)
         flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW

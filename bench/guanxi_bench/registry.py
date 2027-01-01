@@ -10,7 +10,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from uuid import uuid4
 
-from .storage import check
+from .storage import check, check_size, encoded
 
 DAY = 86400
 FINAL = {"finished", "not_accepted", "stopped"}
@@ -23,8 +23,12 @@ def _hash(value):
 
 
 def _id(value):
-    check(isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9._:/-]{1,200}", value),
-          "Недопустимый ID")
+    check(isinstance(value, str) and value, "Недопустимый ID")
+    return value
+
+
+def _digest(value):
+    check(isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value), "Неверный digest")
     return value
 
 
@@ -34,17 +38,59 @@ def _slot(manifest, slot_id):
     plan = manifest["plan"]
     check(_hash(plan) == manifest["plan_digest"], "План изменён")
     _id(plan["plan_id"])
-    slots = plan["slots"]
-    check(len({_id(s["slot_id"]) for s in slots}) == len(slots), "Повтор slot_id")
-    triples = set()
-    for s in slots:
-        profile, task, epoch = _id(s["profile"]), _id(s["task_id"]), s["epoch"]
-        check(profile in plan["profiles"] and type(epoch) is int and epoch > 0, "Слот")
-        check(sum(t["task_id"] == task for t in plan["tasks"]) == 1, "Задача")
-        triples.add((profile, task, epoch))
-    check(len(triples) == len(slots), "Повтор логического слота")
-    check(any(s["slot_id"] == slot_id for s in slots), "Неизвестный слот")
-    return next(s for s in slots if s["slot_id"] == slot_id)
+    profiles = plan.get("profiles")
+    check(isinstance(profiles, dict), "Нужны digest профилей")
+    tasks = {}
+    for task in plan["tasks"]:
+        name = _id(task["task_id"])
+        check(name not in tasks and task.get("suite") in ("TB", "LIVE"), "Задача")
+        tasks[name] = (task["suite"], _id(task.get("revision")), _digest(task.get("task_digest")))
+    slots = {}
+    targets = set()
+    for slot in plan["slots"]:
+        sid = _id(slot["slot_id"])
+        profile, task = _id(slot["profile"]), _id(slot["task_id"])
+        epoch = slot["epoch"]
+        check(sid not in slots and task in tasks and type(epoch) is int and epoch > 0, "Слот")
+        # В 2.0 без отдельного условия используем единое базовое условие.
+        condition = _id(slot.get("condition", "default"))
+        target = _hash([*tasks[task], _digest(profiles.get(profile)), epoch, condition])
+        check(target not in targets, "Повтор логического слота")
+        targets.add(target)
+        slots[sid] = (slot, target)
+    check(slot_id in slots, "Неизвестный слот")
+    return slots[slot_id]
+
+
+# Размер непрозрачного идентификатора на диске вместе с JSON-экранированием.
+MAX_JOB_BYTES = 4096
+
+
+def _job(value):
+    check(isinstance(value, str) and value and len(encoded(value)) <= MAX_JOB_BYTES,
+          "Нужна обратимая привязка внешнего ID")
+    return value
+
+
+def _reserve_snapshot(state):
+    """Верхняя граница всех уже обещанных записей без выделения буферов под raw."""
+    attempts = {}
+    raw = dict(state["raw"])
+    extra = 0
+    for aid, entry in state["attempts"].items():
+        # Резервируем и позднее противоречивое свидетельство после финального исхода.
+        worst = dict(entry, status="not_accepted", conflict="0" * 64, deleted=False)
+        if entry["job_id"] is None and entry["status"] == "unknown":
+            extra += MAX_JOB_BYTES - len(encoded(None))
+        size = entry.get("reserved", 0)
+        if size:
+            raw[aid] = {"size": size, "data": ""}
+            extra += 4 * ((size + 2) // 3)
+            worst["raw_digest"] = "0" * 64
+        attempts[aid] = worst
+    cancelled = sorted(set(state["cancelled"]).union(state["plans"]))
+    projected = dict(state, attempts=attempts, raw=raw, cancelled=cancelled)
+    check_size(len(encoded(projected)) + extra)
 
 
 @dataclass(frozen=True)
@@ -91,9 +137,11 @@ class Registry:
         now = int(self.clock())
         changed = False
         for aid, entry in state["attempts"].items():
-            if now >= entry["expires"] and not entry.get("deleted"):
+            if not entry.get("deleted") and now >= entry["expires"]:
+                if "deleted" not in entry:  # Снимок до введения постоянного флага
+                    entry.pop("expires")
                 state["raw"].pop(aid, None)
-                entry["reserved"] = 0
+                entry.pop("reserved", None)
                 entry["deleted"] = True
                 changed = True
         for aid, debt in list(state["debts"].items()):
@@ -111,22 +159,25 @@ class Registry:
     def start(self, manifest, slot_id, *, backend, reader, expires, raw_limit, preflight, submit):
         """Сохранить намерение и один раз передать его адаптеру под той же блокировкой."""
         manifest = json.loads(json.dumps(manifest, allow_nan=False))
-        slot = _slot(manifest, slot_id)
+        slot, target = _slot(manifest, slot_id)
         pid = manifest["plan"]["plan_id"]
         digest = manifest["plan_digest"]
-        target = _hash([slot["profile"], slot["task_id"], slot["epoch"]])
         check(isinstance(reader, bytes) and len(reader) == 32, "Нужен токен профиля")
         with self.store.locked() as fd:
             state = self._load(fd)
             check(pid not in state["cancelled"], "План отменён")
-            check(state["plans"].setdefault(pid, digest) == digest, "Подмена плана")
+            check(state["plans"].get(pid, digest) == digest, "Подмена плана")
             reader_hash = hashlib.sha256(reader).hexdigest()
+            profile_digest = manifest["plan"]["profiles"][slot["profile"]]
             for previous in state["attempts"].values():
-                check(previous["profile"] == slot["profile"] or previous.get("reader") != reader_hash,
+                check(previous.get("reader") != reader_hash or
+                      (previous["profile"] == slot["profile"] and
+                       previous.get("profile_digest") == profile_digest),
                       "Токен принадлежит другому профилю")
                 old = previous["intent"]
                 check((old["plan_id"], old["slot_id"]) != (pid, slot_id), "Слот занят")
-                check(previous["target"] != target or previous["status"] in FINAL,
+                check(previous["status"] in FINAL or
+                      (previous.get("target_version") == 2 and previous["target"] != target),
                       "Не закрыта прежняя попытка")
             check(not self.store.synthetic or backend == "mock", "В CI только имитатор")
             proof = preflight()
@@ -135,6 +186,7 @@ class Registry:
                   and all(flag is True for flag in
                           (proof.keys_blocked, proof.control_blocked, proof.peer_blocked)),
                   "Не подтверждена изоляция ключей, управления и профилей")
+            self.store.confirm(fd, state)
             now = int(self.clock())
             check(type(expires) is int and now < expires <= now + 30 * DAY, "Срок удаления")
             check(type(raw_limit) is int and 0 < raw_limit <= state["quota"] - self._used(state),
@@ -142,15 +194,23 @@ class Registry:
             aid = str(uuid4())
             intent = Intent(pid, digest, slot_id, aid, 1, f"{os.geteuid()}:{os.getpid()}",
                             f"raw/{aid}", secrets.token_hex(32), _id(backend))
-            entry = {"intent": asdict(intent), "target": target, "status": "unknown",
+            entry = {"intent": asdict(intent), "target": target, "target_version": 2,
+                     "status": "unknown", "deleted": False,
                      "job_id": None, "expires": expires, "profile": slot["profile"],
-                     "reader": reader_hash, "isolation": asdict(proof), "reserved": raw_limit}
+                     "profile_digest": profile_digest, "reader": reader_hash,
+                     "isolation": asdict(proof), "reserved": raw_limit}
+            state["plans"][pid] = digest
             state["attempts"][aid] = entry
+            _reserve_snapshot(state)
             self.store.save(fd, state)
             # При любом разрыве после fsync осталась блокировка с неизвестным исходом.
-            check(int(self.clock()) < expires, "Допуск истёк до отправки")
+            self.store.confirm(fd, state)
+            if int(self.clock()) >= expires:
+                entry.update(status="not_accepted", reserved=0, deleted=True)
+                self.store.save(fd, state)
+                raise PermissionError("Допуск истёк до отправки")
             job = submit(intent)
-            entry.update(status="accepted", job_id=_id(job))
+            entry.update(status="accepted", job_id=_job(job))
             self.store.save(fd, state)
             return aid
 
@@ -159,6 +219,8 @@ class Registry:
             state = self._load(fd)
             if plan_id not in state["cancelled"]:
                 state["cancelled"].append(_id(plan_id))
+                if plan_id not in state["plans"]:
+                    _reserve_snapshot(state)
                 self.store.save(fd, state)
 
     def pending(self):
@@ -178,17 +240,32 @@ class Registry:
                   (intent["backend"], aid, intent["plan_digest"]), "Чужое свидетельство")
             status = evidence.status
             check(status in FINAL | {"accepted"}, "Неизвестный статус")
+            check(e["status"] != "conflict", "Требуется ручная сверка")
             if status == "not_accepted":
-                check(evidence.job_id is None and e["job_id"] is None, "Запрос уже принят")
+                check(evidence.job_id is None, "Лишний job_id")
+                mismatch = e["job_id"] is not None
             else:
-                check(e["job_id"] in (None, _id(evidence.job_id)), "Конфликт job")
+                mismatch = e["job_id"] not in (None, evidence.job_id)
+                if not mismatch and e["status"] != "not_accepted":
+                    _job(evidence.job_id)
+            if not mismatch and status == "accepted" and e["status"] in ("finished", "stopped"):
+                return e["status"]  # Поздняя доставка прежнего подтверждения того же job.
+            if mismatch or (e["status"] in FINAL and e["status"] != status):
+                # У старых записей нет запаса места. Их хеш имён больше не участвует
+                # в проверке цели. Заменяем его более коротким отпечатком конфликта.
+                if "target_version" not in e:
+                    e.pop("target", None)
+                fingerprint = bytes.fromhex(_hash([e["status"], status, evidence.job_id]))
+                e["conflict"] = base64.b64encode(fingerprint).decode()
+                e["status"] = "conflict"
+                self.store.save(fd, state)
+                raise PermissionError("Конфликт свидетельств, требуется ручная сверка")
             if e["status"] in FINAL:
-                check(e["status"] == status, "Конфликт исходов")
                 return status
             e.update(status=status, job_id=evidence.job_id)
-            if status == "not_accepted":
+            if status == "not_accepted" and not e.get("deleted"):
                 e["reserved"] = 0
-            if status in FINAL:
+            if status in FINAL and not e.get("deleted"):
                 e["expires"] = min(e["expires"], int(self.clock()) + 14 * DAY)
             self.store.save(fd, state)
             return status
@@ -196,7 +273,7 @@ class Registry:
     @staticmethod
     def _used(state):
         raw = sum(item["size"] for item in state["raw"].values())
-        return raw + sum(e["reserved"] for e in state["attempts"].values())
+        return raw + sum(e.get("reserved", 0) for e in state["attempts"].values())
 
     def put(self, aid, data):
         """Однократная запись закрытого пакета контроллером."""
@@ -228,4 +305,5 @@ class Registry:
                   and type(expires) is int and expires > self.clock(), "Некорректный долг")
             debt = {"amount": amount, "status": "unsettled", "expires": expires}
             check(state["debts"].setdefault(aid, debt) == debt, "Конфликт долга")
+            _reserve_snapshot(state)
             self.store.save(fd, state)

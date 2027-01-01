@@ -24,14 +24,24 @@ except ModuleNotFoundError as error:
     raise unittest.SkipTest("Для A2 установить requirements-a2.lock") from error
 
 
-def manifest(pid="plan", profile="M0", slot="slot"):
-    plan = {"plan_id": pid, "profiles": {profile: "a" * 64},
-            "tasks": [{"task_id": "tb", "suite": "TB", "k": 1, "weight": "1"}],
-            "slots": [{"slot_id": slot, "profile": profile, "task_id": "tb",
-                       "epoch": 1, "role": "main"}]}
-    digest = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode())
+def example():
+    return json.loads((Path(__file__).parent / "fixtures/a2/run_manifest.json").read_bytes())
+
+
+def seal(plan):
+    digest = hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":"),
+                                      ensure_ascii=False).encode())
     return {"schema_version": "guanxi.bench.run/2.0", "attempt_schema_version": "guanxi.bench.attempt/2.0",
             "plan": plan, "plan_digest": digest.hexdigest()}
+
+
+def manifest(pid="plan", profile="M0", slot="slot"):
+    plan = example()["plan"]
+    plan["plan_id"] = pid
+    plan["profiles"] = {profile: hashlib.sha256(profile.encode()).hexdigest()}
+    plan["tasks"] = [dict(plan["tasks"][0], k=1, weight="1")]
+    plan["slots"] = [dict(plan["slots"][0], slot_id=slot, profile=profile)]
+    return seal(plan)
 
 
 def start(reg, **options):
@@ -231,3 +241,230 @@ class A2(unittest.TestCase):
         (self.path / STATE).write_bytes(b"x"*50)
         with self.assertRaises(InvalidTag):
             start(self.reg)
+
+    def test_full_manifest(self):
+        fixture = example()
+        for slot in fixture["plan"]["slots"]:
+            start(self.reg, manifest=fixture, slot_id=slot["slot_id"], raw_limit=1,
+                  reader=slot["profile"].encode() * 16, submit=lambda i: i.attempt_id)
+        self.assertEqual(len(self.reopen().pending()), 8)
+
+    def test_effect_aliases_survive_restart(self):
+        sent = []
+
+        def lost(intent):
+            sent.append(intent.attempt_id)
+            raise TimeoutError
+
+        original = example()
+        with self.assertRaises(TimeoutError):
+            start(self.reg, manifest=original, slot_id="M0-tb1", submit=lost)
+        for alias in ("profile", "task", "both"):
+            plan = example()["plan"]
+            plan["plan_id"] = "next"
+            if alias != "task":
+                plan["profiles"]["Alias"] = plan["profiles"].pop("M0")
+                for slot in plan["slots"]:
+                    if slot["profile"] == "M0":
+                        slot["profile"] = "Alias"
+            if alias != "profile":
+                plan["tasks"][0]["task_id"] = "renamed"
+                for slot in plan["slots"]:
+                    if slot["task_id"] == "tb":
+                        slot["task_id"] = "renamed"
+            with self.subTest(alias=alias), self.assertRaises(PermissionError):
+                start(self.reopen(), manifest=seal(plan), slot_id="M0-tb1",
+                      reader=b"x"*32, submit=lost)
+        self.assertEqual(len(sent), 1)
+        start(self.reopen(), manifest=original, slot_id="M0-live1")
+
+    def test_missing_target_identity(self):
+        for field in ("task_digest", "revision", "profiles", "profile_digest"):
+            plan = manifest()["plan"]
+            if field == "profiles":
+                plan[field] = ["M0"]
+            elif field == "profile_digest":
+                plan["profiles"]["M0"] = "bad"
+            else:
+                del plan["tasks"][0][field]
+            with self.subTest(field=field), self.assertRaises(PermissionError):
+                start(self.reg, manifest=seal(plan), submit=lambda _: self.fail("submit"))
+
+    def test_durable_conflict(self):
+        with self.assertRaises(TimeoutError):
+            start(self.reg, submit=lambda _: self._timeout())
+        intent, _, _ = self.reg.pending()[0]
+        aid = intent.attempt_id
+        negative = Evidence("mock", aid, intent.plan_digest, "not_accepted", None)
+        positive = Evidence("mock", aid, intent.plan_digest, "accepted", "job")
+        self.reg.reconcile(aid, negative)
+        for proof in (positive, negative, positive):
+            with self.assertRaises(PermissionError):
+                self.reopen().reconcile(aid, proof)
+            self.assertEqual(self.reopen().reconcile(aid, None), "conflict")
+            self.assertEqual(len(self.reopen().pending()), 1)
+            with self.assertRaises(PermissionError):
+                start(self.reopen(), manifest=manifest("other"))
+
+    @staticmethod
+    def _timeout():
+        raise TimeoutError
+
+    def test_long_external_id(self):
+        job = "mock:задача-" + "я"*1000
+        aid = start(self.reg, submit=lambda _: job)
+        intent, observed, _ = self.reopen().pending()[0]
+        self.assertEqual(observed, job)
+        evidence = Evidence("mock", aid, intent.plan_digest, "finished", job)
+        self.assertEqual(self.reopen().reconcile(aid, evidence), "finished")
+
+    def test_replaced_directory(self):
+        def replace():
+            self.path.rename(self.root / "moved")
+            self.path.mkdir(mode=0o700)
+            return Isolation(manifest()["plan_digest"], "slot", "mock", True, True, True)
+
+        with self.assertRaises(PermissionError):
+            start(self.reg, preflight=replace, submit=lambda _: self.fail("submit"))
+
+    def test_expired_before_submit(self):
+        with patch.object(self.reg, "clock", side_effect=[1, 1, 2]), self.assertRaises(PermissionError):
+            start(self.reg, expires=2, submit=lambda _: self.fail("submit"))
+        self.assertFalse(self.reopen().pending())
+        self.assertEqual(Registry._used(self.snapshot()), 0)
+
+    def test_no_room_for_reply(self):
+        with patch("guanxi_bench.storage.MAX_BYTES", 2000), self.assertRaises(PermissionError):
+            start(self.reg, submit=lambda _: self.fail("submit"))
+        self.assertFalse(self.reopen().pending())
+
+    def test_full_snapshot_expiry(self):
+        aid = start(self.reg, raw_limit=1, expires=10)
+        self.reg.put(aid, b"x")
+        for i in range(10):
+            start(self.reg, manifest=manifest(str(i), "P"+str(i)), raw_limit=1,
+                  reader=bytes([i])*32, expires=10, submit=lambda j: j.attempt_id)
+        size = (self.path / STATE).stat().st_size
+        with patch("guanxi_bench.storage.MAX_BYTES", size):
+            self.now = 10
+            self.reopen().sweep()
+            self.assertFalse(self.snapshot()["raw"])
+            self.assertLessEqual((self.path / STATE).stat().st_size, size)
+
+    def test_large_history_blocks_before_submit(self):
+        # Реальный лимит 16 MiB. Счётчик raw свободен, но пакет после base64 не поместится.
+        size = 8 * 1024 * 1024
+        with self.store.locked() as fd:
+            state = self.store.load(fd)
+            state["cancelled"] = [str(i).zfill(200) for i in range(30000)]
+            state["quota"] = size
+            self.store.save(fd, state)
+        with self.assertRaisesRegex(PermissionError, "Переполнение"):
+            start(self.reg, raw_limit=size, submit=lambda _: self.fail("submit"))
+        self.assertFalse(self.reg.pending())
+
+    def test_reserve_cannot_be_consumed_by_other_writes(self):
+        with patch("guanxi_bench.storage.MAX_BYTES", 6500):
+            with self.assertRaises(TimeoutError):
+                start(self.reg, raw_limit=12, submit=lambda _: self._timeout())
+            intent, _, _ = self.reg.pending()[0]
+            aid = intent.attempt_id
+            with self.assertRaisesRegex(PermissionError, "Переполнение"):
+                for i in range(40):
+                    self.reg.cancel(str(i).zfill(200))
+            self.reopen().cancel("plan")
+            job = "я" * 2047
+            self.reg.reconcile(aid, Evidence("mock", aid, intent.plan_digest, "finished", job))
+            self.reg.put(aid, b"x"*12)
+            self.assertEqual(self.reg.read(aid, "M0", b"a"*32), b"x"*12)
+            self.assertEqual(self.reg.reconcile(aid, Evidence("mock", aid, intent.plan_digest,
+                                                             "accepted", job)), "finished")
+            with self.assertRaises(PermissionError):
+                self.reg.reconcile(aid, Evidence("mock", aid, intent.plan_digest, "stopped", job))
+            self.assertEqual(self.reopen().reconcile(aid, None), "conflict")
+
+    def test_legacy_unknown_requires_reconciliation(self):
+        aid = start(self.reg, expires=10)
+        with self.store.locked() as fd:
+            state = self.store.load(fd)
+            e = state["attempts"][aid]
+            for field in ("target_version", "profile_digest", "deleted"):
+                del e[field]
+            self.store.save(fd, state)
+        self.now = 10
+        with self.assertRaises(PermissionError):
+            start(self.reopen(), manifest=manifest("other", "M1"), reader=b"b"*32)
+        self.assertEqual(self.reg.reconcile(aid, Evidence("mock", aid, manifest()["plan_digest"],
+                                                         "finished", "job")), "finished")
+        start(self.reopen(), manifest=manifest("other", "M1"), reader=b"b"*32)
+
+    def test_renamed_profile_cannot_reuse_reader(self):
+        start(self.reg)
+        plan = manifest("second")["plan"]
+        plan["profiles"]["M0"] = "b" * 64
+        with self.assertRaises(PermissionError):
+            start(self.reopen(), manifest=seal(plan))
+        start(self.reopen(), manifest=seal(plan), reader=b"b"*32)
+
+    def test_duplicate_effect_within_plan(self):
+        plan = manifest()["plan"]
+        plan["profiles"]["alias"] = plan["profiles"]["M0"]
+        plan["slots"].append(dict(plan["slots"][0], slot_id="other", profile="alias"))
+        with self.assertRaises(PermissionError):
+            start(self.reg, manifest=seal(plan))
+
+    def test_rights_changed_after_commit(self):
+        save = self.reg.store.save
+
+        def revoke(fd, state):
+            save(fd, state)
+            (self.path / STATE).chmod(0o644)
+
+        with patch.object(self.reg.store, "save", side_effect=revoke), self.assertRaises(PermissionError):
+            start(self.reg, submit=lambda _: self.fail("submit"))
+
+    def test_unexpected_pending_after_commit(self):
+        save = self.reg.store.save
+
+        def leave_pending(fd, state):
+            save(fd, state)
+            (self.path / PENDING).touch(mode=0o600)
+
+        with patch.object(self.reg.store, "save", side_effect=leave_pending), self.assertRaises(PermissionError):
+            start(self.reg, submit=lambda _: self.fail("submit"))
+        self.assertTrue((self.path / PENDING).exists())
+
+    def test_opaque_plan_ids(self):
+        pid = "план №" + "я"*201
+        plan = manifest(pid, "профиль №1", "слот №1")["plan"]
+        plan["tasks"][0].update(task_id="задача №1", revision="ревизия 1")
+        plan["slots"][0].update(task_id="задача №1")
+        start(self.reg, manifest=seal(plan), slot_id="слот №1")
+        self.reg.cancel(pid)
+        intent, _, cancelled = self.reopen().pending()[0]
+        self.assertTrue(cancelled)
+        self.assertEqual((intent.plan_id, intent.slot_id), (pid, "слот №1"))
+
+    def test_legacy_expiry_at_capacity(self):
+        aid = start(self.reg, expires=10)
+        with self.store.locked() as fd:
+            state = self.store.load(fd)
+            for field in ("target_version", "profile_digest", "deleted"):
+                del state["attempts"][aid][field]
+            self.store.save(fd, state)
+        size = (self.path / STATE).stat().st_size
+        with patch("guanxi_bench.storage.MAX_BYTES", size):
+            self.now = 10
+            self.reopen().sweep()
+            self.assertTrue(self.snapshot()["attempts"][aid]["deleted"])
+            self.assertEqual(self.reg._used(self.snapshot()), 0)
+
+    def test_conflicting_job_after_finish(self):
+        aid = start(self.reg)
+        digest = manifest()["plan_digest"]
+        self.reg.reconcile(aid, Evidence("mock", aid, digest, "finished", "job"))
+        self.assertEqual(self.reopen().reconcile(aid, Evidence("mock", aid, digest, "accepted", "job")),
+                         "finished")
+        with self.assertRaises(PermissionError):
+            self.reg.reconcile(aid, Evidence("mock", aid, digest, "accepted", "other"))
+        self.assertEqual(self.reopen().reconcile(aid, None), "conflict")
