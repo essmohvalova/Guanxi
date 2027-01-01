@@ -1,0 +1,174 @@
+{
+  "meta": {
+    "contract_version": "0.9.0",
+    "issue": 96,
+    "priority": "P1",
+    "status": "research_fixture_synthetic",
+    "proposal_target": "issue_35_additive_n_minus_1",
+    "notes": "Additional P1 scope; does not block P0 acceptance. No broker, A2A server, or group UI in #32."
+  },
+  "a2a_checked_spec": {
+    "spec_version": "v1.0.1",
+    "negotiated_wire_version": "1.0",
+    "verified_sections": ["§3.3.1", "§3.5.2", "§3.6", "§4.3"],
+    "send_message_idempotency_optional": true,
+    "concurrent_streams_same_order_per_task": true,
+    "webhook_delivery_best_effort": true
+  },
+  "scoped_stream_contract": {
+    "issue_35_dto": "separate_scoped_stream_dto_without_raw_seq",
+    "required_fields": ["opaque_cursor", "viewer_seq"],
+    "forbidden_fields": ["since_seq", "seq", "next_seq", "hidden_count"],
+    "reject_any_since_seq": true,
+    "rejected_since_seq_values": [0, 1, 10],
+    "error_code": -32001,
+    "owner_local_v090_stream_unchanged": true
+  },
+  "conversation_forms": [
+    {"form": "direct_message", "min_participants": 2, "history_from_membership": false},
+    {"form": "channel_thread", "min_participants": 2, "history_from_membership": false},
+    {"form": "closed_group_4plus", "min_participants": 4, "history_from_membership": false}
+  ],
+  "group_delivery_scenario": {
+    "group_id": "grp-96-review",
+    "owner_id": "owner-synthetic-a",
+    "publisher": "author-a",
+    "publisher_actor_kind": "orchestrator",
+    "report_id": "rep-96-001",
+    "publish_seq": 10,
+    "public_fields": ["report_id", "title", "status"],
+    "restricted_fields": ["sanitized_args", "internal_budget_micros"],
+    "participants": [
+      {
+        "id": "r1_offline",
+        "profile_id": "prof-node-b",
+        "scope_id": "scope-grp-r1",
+        "role": "reviewer",
+        "actor_kind": "orchestrator",
+        "node": "node-b",
+        "online_at_publish": false,
+        "removed_before_read": false,
+        "rejoins_after_publish": true,
+        "allowed_fields": ["report_id", "title", "status", "sanitized_args"],
+        "can_vote": true,
+        "expected_receives_on_reconnect": true,
+        "expected_sees_restricted": ["sanitized_args"]
+      },
+      {
+        "id": "r2_removed",
+        "profile_id": "prof-node-c",
+        "scope_id": "scope-grp-r2",
+        "role": "reviewer",
+        "actor_kind": "subagent",
+        "node": "node-c",
+        "online_at_publish": true,
+        "removed_before_read": true,
+        "rejoins_after_publish": true,
+        "allowed_fields": ["report_id", "title", "status"],
+        "can_vote": false,
+        "expected_receives_while_removed": false,
+        "expected_sees_gap_on_rejoin": false,
+        "expected_hidden_count_leaked": false,
+        "expected_cursor_leaks": false
+      },
+      {
+        "id": "r3_duplicate",
+        "profile_id": "prof-node-a",
+        "scope_id": "scope-grp-r3",
+        "role": "reviewer",
+        "actor_kind": "orchestrator",
+        "node": "node-a",
+        "online_at_publish": true,
+        "removed_before_read": false,
+        "rejoins_after_publish": false,
+        "allowed_fields": ["report_id", "title", "status", "sanitized_args"],
+        "can_vote": true,
+        "replies": [
+          {"operation_key": "vote-r3-1", "message_id": "m-r3-1", "vote": "approve"},
+          {"operation_key": "vote-r3-1", "message_id": "m-r3-1", "vote": "approve"},
+          {"operation_key": "vote-r3-2", "message_id": "m-r3-2", "vote": "approve"}
+        ],
+        "expected_votes_counted": 1
+      },
+      {
+        "id": "r4_observer",
+        "profile_id": "prof-node-d",
+        "scope_id": "scope-grp-r4",
+        "role": "observer",
+        "actor_kind": "human",
+        "node": "node-d",
+        "online_at_publish": true,
+        "removed_before_read": false,
+        "rejoins_after_publish": false,
+        "allowed_fields": ["report_id", "title", "status"],
+        "can_vote": false,
+        "expected_sees_restricted": [],
+        "expected_can_vote": false,
+        "expected_hidden_count_leaked": false
+      }
+    ],
+    "expected_total_votes": 1
+  },
+  "dispatch_patterns": [
+    {"pattern": "broadcast_all", "ack_unit": "per_recipient", "stops_on_first_reply": false},
+    {"pattern": "single_executor", "ack_unit": "assigned_executor", "stops_on_first_reply": true},
+    {
+      "pattern": "gather_multiple",
+      "ack_unit": "per_invited_voter",
+      "eligible_voter_filter": "can_vote_and_not_removed_before_read",
+      "stops_on_first_reply": false,
+      "quorum": 2,
+      "deadline_ms": 30000,
+      "on_quorum": "finalize_quorum_result",
+      "on_deadline_before_quorum": "incomplete_result_with_explicit_refusals",
+      "on_silence": "pending_not_refused",
+      "vote_dedup": "per_verified_participant_identity_and_scoped_operation_key"
+    }
+  ],
+  "auto_reply_limits": {
+    "max_consecutive_agent_turns": 2,
+    "max_chain_depth": 4,
+    "cooldown_ms": 5000,
+    "require_explicit_mention_or_assignment": true,
+    "stop_on_human_pause": true
+  },
+  "a2a_mapping": [
+    {"a2a": "AgentCard", "guanxi": "CapabilityManifest + peer metadata", "grants_session_access": false},
+    {"a2a": "contextId", "guanxi": "session_id (opaque external ref)", "grants_session_access": false},
+    {"a2a": "taskId", "guanxi": "task_id / assignment_id", "grants_session_access": false},
+    {"a2a": "Message", "guanxi": "message_id + projected content", "grants_session_access": false},
+    {"a2a": "Artifact", "guanxi": "artifact_id + data_version + provenance", "grants_session_access": false},
+    {"a2a": "SendMessage", "guanxi": "submit_message (optional idempotency §3.3.1)", "grants_session_access": false},
+    {"a2a": "GetTask", "guanxi": "task status / reconcile read", "grants_session_access": false},
+    {"a2a": "CancelTask", "guanxi": "cancel attempt (no guarantee post-send)", "grants_session_access": false},
+    {"a2a": "SubscribeToTask", "guanxi": "scoped stream (§3.5.2 same events per task)", "grants_session_access": false},
+    {"a2a": "push_webhook", "guanxi": "best-effort Outbox webhook (§4.3)", "grants_session_access": false}
+  ],
+  "a2a_edge_cases": [
+    {
+      "id": "context_task_mismatch",
+      "section": null,
+      "policy_basis": "guanxi_deny_before_param_validation",
+      "section_note": "Exact A2A section not verified in local digest; §3.6 is wire version negotiation 1.0.",
+      "expected_action": "deny_first_then_reject_invalid_params_if_both_authorized"
+    },
+    {
+      "id": "continue_closed_task",
+      "section": null,
+      "policy_basis": "guanxi_task_lifecycle_policy",
+      "section_note": "Exact A2A section for closed-task continuation not verified in local digest; only SendMessage optional idempotency is confirmed for §3.3.1.",
+      "expected_action": "reject_or_new_task_explicit"
+    },
+    {"id": "send_message_disconnect_no_idempotency", "section": "§3.3.1", "idempotent_supported": false, "expected_action": "reconcile_or_unknown_outcome"},
+    {"id": "send_message_disconnect_with_idempotency", "section": "§3.3.1", "idempotent_supported": true, "expected_action": "safe_retry_same_key"},
+    {"id": "webhook_replay", "section": "§4.3", "expected_action": "dedup_and_recheck_auth"},
+    {"id": "divergent_observer_fields", "section": "§3.5.2", "expected_action": "separate_view_or_reject_subscription"},
+    {
+      "id": "agentcard_or_node_trust_only",
+      "section": null,
+      "policy_basis": "ADR-0008_PeerTrustScope_OwnerLocalOnly",
+      "section_note": "Exact A2A section not verified in local digest; §3.6 is wire version negotiation 1.0.",
+      "expected_action": "deny_session_credentials_budget"
+    }
+  ]
+}

@@ -1,0 +1,120 @@
+diff --git a/crates/guanxid/examples/cedar_bench/main.rs b/crates/guanxid/examples/cedar_bench/main.rs
+index fb00479..cd5222d 100644
+--- a/crates/guanxid/examples/cedar_bench/main.rs
++++ b/crates/guanxid/examples/cedar_bench/main.rs
+@@ -199,6 +199,11 @@ fn default_sample_inputs() -> Vec<SampleInputDescriptor> {
+ }
+
+ fn run() -> Result<(), String> {
++    #[cfg(target_os = "macos")]
++    if env::var("GUANXI_CPU_PROFILE").as_deref() == Ok("1") {
++        return profiles::run_cpu_profile();
++    }
++
+     let (cfg, out_dir, git_sha, command) = parse_args()?;
+     let started_at_unix_ms = now_unix_ms();
+     let mut writer = ArtifactWriter::create(&out_dir)?;
+diff --git a/crates/guanxid/examples/cedar_bench/profiles.rs b/crates/guanxid/examples/cedar_bench/profiles.rs
+index f7e0198..ddf66e5 100644
+--- a/crates/guanxid/examples/cedar_bench/profiles.rs
++++ b/crates/guanxid/examples/cedar_bench/profiles.rs
+@@ -647,6 +647,99 @@ pub fn execute_all(cfg: &RunConfig, writer: &mut ArtifactWriter) -> Result<RunOu
+     })
+ }
+
++// Local diagnostic for #93. Use the same bracket for controls and decisions.
++#[cfg(target_os = "macos")]
++fn measure_thread_cpu<T>(work: impl FnOnce() -> T) -> Result<(T, u64, u64), String> {
++    // Darwin SDK usr/include/_time.h, clockid_t and CLOCK_THREAD_CPUTIME_ID.
++    const CLOCK_THREAD_CPUTIME_ID: std::ffi::c_uint = 16;
++    unsafe extern "C" {
++        fn clock_gettime_nsec_np(clock_id: std::ffi::c_uint) -> u64;
++    }
++
++    let wall_start = Instant::now();
++    // SAFETY: Both calls use the Darwin thread clock on the calling thread.
++    let cpu_start = unsafe { clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) };
++    let result = work();
++    let cpu_end = unsafe { clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) };
++    let wall_ns = elapsed_ns(wall_start);
++    if cpu_start == 0 || cpu_end < cpu_start {
++        return Err("invalid Darwin thread clock reading".to_owned());
++    }
++    Ok((result, wall_ns, cpu_end - cpu_start))
++}
++
++#[cfg(target_os = "macos")]
++pub fn run_cpu_profile() -> Result<(), String> {
++    use std::io::Write;
++
++    const BLOCKS: usize = 10;
++    const CALLS: usize = 500;
++    const EMPTY: usize = 1000;
++    let matrix = load_shape_matrix(PolicyShape::Dense, 1024)?;
++    let mut rows = Vec::with_capacity(EMPTY + 2 + BLOCKS * CALLS);
++    for seq in 0..EMPTY {
++        let (_, wall, cpu) = measure_thread_cpu(|| ())?;
++        rows.push(("empty", 0, seq, "", "", "", wall, cpu));
++    }
++    let interval = Duration::from_millis(10);
++    let (_, wall, cpu) = measure_thread_cpu(|| thread::sleep(interval))?;
++    rows.push(("sleep", 0, 0, "", "", "", wall, cpu));
++    let (_, wall, cpu) = measure_thread_cpu(|| {
++        let start = Instant::now();
++        while std::hint::black_box(start.elapsed()) < interval {}
++    })?;
++    rows.push(("busy", 0, 0, "", "", "", wall, cpu));
++
++    let mut mismatches = 0;
++    for block in 0..BLOCKS {
++        let authorizer = Authorizer::new();
++        for i in 0..crate::metrics::DEFAULT_WARMUP_ITERS {
++            let p = &matrix.probes[i % matrix.probes.len()];
++            let _ = authorizer.is_authorized(&p.request, &matrix.policy_set, &matrix.entities);
++        }
++        for seq in 0..CALLS {
++            let p = &matrix.probes[seq % matrix.probes.len()];
++            let (response, wall, cpu) = measure_thread_cpu(|| {
++                authorizer.is_authorized(&p.request, &matrix.policy_set, &matrix.entities)
++            })?;
++            let actual = cedar_code_str(&response);
++            if actual != p.expected_code {
++                mismatches += 1;
++            }
++            rows.push((
++                matrix.name.as_str(),
++                block,
++                seq,
++                p.class,
++                p.expected_code,
++                actual,
++                wall,
++                cpu,
++            ));
++        }
++    }
++
++    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
++    writeln!(
++        out,
++        "kind,block,seq,class,expected,actual,wall_ns,cpu_ns,policy_sha256"
++    )
++    .map_err(|e| e.to_string())?;
++    for (kind, block, seq, class, expected, actual, wall, cpu) in rows {
++        writeln!(
++            out,
++            "{kind},{block},{seq},{class},{expected},{actual},{wall},{cpu},{}",
++            matrix.policy_sha256
++        )
++        .map_err(|e| e.to_string())?;
++    }
++    out.flush().map_err(|e| e.to_string())?;
++    if mismatches != 0 {
++        return Err(format!("{mismatches} mismatched decisions"));
++    }
++    Ok(())
++}
++
+ fn run_pure_series(
+     writer: &mut ArtifactWriter,
+     series_id: &str,

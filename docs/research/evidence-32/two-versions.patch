@@ -1,0 +1,38 @@
+diff --git a/crates/guanxid/tests/local_profile.rs b/crates/guanxid/tests/local_profile.rs
+index 8401d3d..b5e8a6f 100644
+--- a/crates/guanxid/tests/local_profile.rs
++++ b/crates/guanxid/tests/local_profile.rs
+@@ -271,7 +271,14 @@ impl Drop for Daemon {
+ }
+
+ fn base_command() -> Command {
+-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_guanxid"));
++    static LEGACY_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
++    let mut cmd = if LEGACY_NEXT.swap(false, std::sync::atomic::Ordering::SeqCst) {
++        eprintln!("starting original e23d462");
++        Command::new(concat!(env!("CARGO_MANIFEST_DIR"),"/../../../audit/target/debug/guanxid"))
++    } else {
++        eprintln!("starting current version");
++        Command::new(env!("CARGO_BIN_EXE_guanxid"))
++    };
+     cmd.arg("--local-test-profile");
+     cmd
+ }
+diff --git a/crates/guanxid/tests/local_profile/protected_flow.rs b/crates/guanxid/tests/local_profile/protected_flow.rs
+index fb8e4f2..aa5709a 100644
+--- a/crates/guanxid/tests/local_profile/protected_flow.rs
++++ b/crates/guanxid/tests/local_profile/protected_flow.rs
+@@ -4024,10 +4024,9 @@ mod legacy_receiver_compat {
+
+         let orig = read_receiver_records(&settled);
+         assert_eq!(orig.len(), 1);
+-        let legacy_line = to_legacy_e23d462_record(&orig[0]);
+-        rewrite_receiver_records(&settled, std::slice::from_ref(&legacy_line));
+-        simulate_e23d462_schema(&settled);
+-
++        let legacy_line=orig[0].clone();
++        assert!(legacy_line.get("attempt_id").is_none());
++        assert_eq!(legacy_line.as_object().unwrap().len(),16);
+         let (mut d2, _ready) = spawn_v3_ready(
+             &settled,
+             &settled_hmac,

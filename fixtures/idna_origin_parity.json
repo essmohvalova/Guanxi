@@ -1,0 +1,188 @@
+{
+  "description": "Shared Rust (guanxi-contract::vault_ipc::is_canonical_https_origin) and Node.js (node:url IDNA) parity dataset for Gate 1 canonical HTTPS origins and Punycode/IDNA subset validation.",
+  "cases": [
+    {
+      "origin": "https://example.com",
+      "expected_valid": true,
+      "kind": "ascii_valid",
+      "note": "Standard ASCII lowercase HTTPS origin"
+    },
+    {
+      "origin": "https://api.example.com:8443",
+      "expected_valid": true,
+      "kind": "ascii_valid",
+      "note": "Canonical non-443 port"
+    },
+    {
+      "origin": "https://xn--9ca.example",
+      "expected_valid": true,
+      "kind": "idna_valid",
+      "expected_unicode_host": "\u00e9.example",
+      "note": "Canonical NFC U+00E9 (é)"
+    },
+    {
+      "origin": "https://xn--bcher-kva.example",
+      "expected_valid": true,
+      "kind": "idna_valid",
+      "expected_unicode_host": "b\u00fccher.example",
+      "note": "Canonical German U-label (bücher)"
+    },
+    {
+      "origin": "https://xn--80aswg.xn--p1ai",
+      "expected_valid": true,
+      "kind": "idna_valid",
+      "expected_unicode_host": "\u0441\u0430\u0439\u0442.\u0440\u0444",
+      "note": "Canonical Cyrillic IDN + Punycode TLD (сайт.рф)"
+    },
+    {
+      "origin": "https://xn--fsq.example",
+      "expected_valid": true,
+      "kind": "idna_valid",
+      "expected_unicode_host": "\u4f8b.example",
+      "note": "Canonical CJK U-label (例)"
+    },
+    {
+      "origin": "https://xn--3e0b707e.example",
+      "expected_valid": true,
+      "kind": "idna_valid",
+      "expected_unicode_host": "\ud55c\uad6d.example",
+      "note": "Canonical NFC Hangul syllables (한국)"
+    },
+    {
+      "origin": "https://xn--o39a.example",
+      "expected_valid": true,
+      "kind": "idna_valid",
+      "expected_unicode_host": "\uac00.example",
+      "note": "Canonical single Hangul syllable (가)"
+    },
+    {
+      "origin": "https://xn--qlg.example",
+      "expected_valid": true,
+      "kind": "idna_valid",
+      "expected_unicode_host": "\u1ec7.example",
+      "note": "Canonical multi-diacritic NFC U+1EC7 (ệ)"
+    },
+    {
+      "origin": "https://xn---a-wka.example",
+      "expected_valid": true,
+      "kind": "idna_valid",
+      "expected_unicode_host": "\u00fc-a.example",
+      "note": "Valid Punycode with leading basic hyphen (ü-a)"
+    },
+    {
+      "origin": "https://xn--strae-oqa.example",
+      "expected_valid": true,
+      "kind": "idna_valid",
+      "expected_unicode_host": "stra\u00dfe.example",
+      "note": "Valid IDNA2008 lowercase sharp s (straße)"
+    },
+    {
+      "origin": "https://xn--a-wbb.example",
+      "expected_valid": false,
+      "kind": "idna_invalid",
+      "note": "RFC 5891 §4.2.3.2 leading Mn combining mark (U+0301 + 'a')"
+    },
+    {
+      "origin": "https://xn--a-5wd.example",
+      "expected_valid": false,
+      "kind": "idna_invalid",
+      "note": "RFC 5891 §4.2.3.2 leading Mc spacing combining mark (U+093E + 'a')"
+    },
+    {
+      "origin": "https://xn--a-psn.example",
+      "expected_valid": false,
+      "kind": "idna_invalid",
+      "note": "RFC 5891 §4.2.3.2 leading Me enclosing combining mark (U+20DD + 'a')"
+    },
+    {
+      "origin": "https://xn--e-xbb.example",
+      "expected_valid": false,
+      "kind": "idna_invalid",
+      "note": "RFC 5891 §4.2.3.1 non-NFC decomposed sequence ('e' + U+0301)"
+    },
+    {
+      "origin": "https://xn--9ca45i.example",
+      "expected_valid": false,
+      "kind": "idna_invalid",
+      "note": "RFC 5891 §4.2.3.1 non-NFC precomposed + lower-ccc mark ('é' + U+0323 -> ẹ + U+0301)"
+    },
+    {
+      "origin": "https://xn--72g.example",
+      "expected_valid": false,
+      "kind": "idna_invalid",
+      "note": "RFC 5891 §4.2.3.1 non-NFC canonical singleton (U+212B Angstrom sign)"
+    },
+    {
+      "origin": "https://xn--ypd8q.example",
+      "expected_valid": false,
+      "kind": "idna_invalid",
+      "note": "RFC 5891 §4.2.3.1 non-NFC decomposed Hangul Jamo (U+1100 + U+1161)"
+    },
+    {
+      "origin": "https://xn--dca.example",
+      "expected_valid": false,
+      "kind": "idna_invalid",
+      "note": "Non-canonical uppercase U+00C9 ('É') in Punycode"
+    },
+    {
+      "origin": "https://xn--pple-fr20c.example",
+      "expected_valid": false,
+      "kind": "idna_invalid",
+      "note": "Unicode Lu confusable U+1D400 MATHEMATICAL BOLD CAPITAL A ('𝐀pple')"
+    },
+    {
+      "origin": "https://xn--a-tun.example",
+      "expected_valid": false,
+      "kind": "idna_invalid",
+      "note": "Unicode Lu confusable U+2102 DOUBLE-STRUCK CAPITAL C ('ℂa')"
+    },
+    {
+      "origin": "https://xn--a-unb.example",
+      "expected_valid": false,
+      "kind": "idna_invalid",
+      "note": "Unicode Lu confusable U+03D2 GREEK UPSILON WITH HOOK SYMBOL ('ϒa')"
+    },
+    {
+      "origin": "https://xn--ab-r13a.example",
+      "expected_valid": false,
+      "kind": "idna_invalid",
+      "note": "Disallowed ideographic full stop U+3002 inside Punycode label"
+    },
+    {
+      "origin": "https://xn----eha.example",
+      "expected_valid": false,
+      "kind": "idna_invalid",
+      "note": "RFC 5891 §4.2.3.1 decoded U-label starts with hyphen ('-ü')"
+    },
+    {
+      "origin": "https://xn--ab--c-ova.example",
+      "expected_valid": false,
+      "kind": "idna_invalid",
+      "note": "RFC 5891 §4.2.3.1 decoded U-label has '--' at positions 3-4 ('ab--cü')"
+    },
+    {
+      "origin": "https://xn--1ug.example",
+      "expected_valid": false,
+      "kind": "idna_invalid",
+      "note": "Disallowed standalone ZWJ U+200D in Punycode label"
+    },
+    {
+      "origin": "https://xn---tda.example",
+      "expected_valid": false,
+      "kind": "idna_invalid",
+      "note": "RFC 3492 §3.1 non-canonical empty basic prefix before delimiter '-'"
+    },
+    {
+      "origin": "https://example.com:443",
+      "expected_valid": false,
+      "kind": "policy_invalid",
+      "note": "Non-canonical explicit default port 443"
+    },
+    {
+      "origin": "https://router.local",
+      "expected_valid": false,
+      "kind": "policy_invalid",
+      "note": "RFC 6762 special-use .local TLD blocked"
+    }
+  ]
+}

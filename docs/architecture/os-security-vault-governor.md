@@ -1,5 +1,7 @@
 # OS Foundation, Tier-0 TCB, AWS Cedar, 3-Mode Vault и Resource Governor
 
+> Для реализации #32 действуют [ADR-0007](../adrs/ADR-0007-core-persistence-and-delivery.md), [ADR-0009](../adrs/ADR-0009-authority-and-profile-recovery.md) и [ADR-0010](../adrs/ADR-0010-runtime-measurement-and-c7.md). Доверенный путь восстановления должен оставаться доступен при сбое пользовательского UI.
+
 > **Статус:** `Запланировано (v3.1 Freeze-Ready + ADR-0004)` · Владелец: **Матвей (`area:runtime`)** · Связанные ADR: [ADR-0002](../adrs/ADR-0002-tier0-tcb-cedar-and-drop-ebpf-ml.md), [ADR-0004](../adrs/ADR-0004-tier0-dlp-tofu-panel-bounds-and-ui-migration.md).
 
 ## 1. Модель доверия `L0–L4` и AWS Cedar (`4–11 мкс`)

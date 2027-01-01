@@ -1,7 +1,7 @@
 # Inspect AI, inspect-harbor и корпус M0
 
-**MVP (P0) · #66.** В [инструкции стенда](../../bench/README.md) приведены команды установки, проверки импортов и диагностики Docker.
-[pyproject.toml](../../bench/pyproject.toml) задаёт версии библиотек и ограничивает Python веткой 3.12.
+**Историческое окружение Inspect.** Команды и прежние ограничения Python — в [срезе #75](https://github.com/essmohvalova/Guanxi/blob/60bc77c/bench/README.md).
+Основной кандидат #66 описан в [карточке Native Harbor](native-harbor.md).
 [requirements.lock](../../bench/requirements.lock) фиксирует SHA-256 пакетов для Ubuntu 24.04 x86_64.
 
 | Релиз и метаданные PyPI | Лицензия пакета | Требования релиза |
@@ -22,6 +22,6 @@ Python 3.12 — минимальная общая версия. Установк
 [Методика Guanxi](../experiments/evals-methodology-and-budget.md) определяет требования к будущим прогонам M0–M5.
 Документация инструментов — [Inspect AI](https://inspect.aisi.org.uk) и [Terminal-Bench](https://www.tbench.ai).
 
-1. **Состав корпуса `N=80, K=3`:** `66` задач `Terminal-Bench 4.1` + `14` свежих стратифицированных задач `SWE-bench Live` (всегда репортить сводно и раздельно по сьютам).
+1. **Исходный ориентир до исключений и разделения эпох Live:** `66` задач `Terminal-Bench 4.1` + `14` свежих стратифицированных задач `SWE-bench Live` (всегда репортить сводно и раздельно по сьютам).
 2. **Бюджетный ограничитель:** все прогоны обязаны передавать `--max-budget-usd` и писать `run_manifest.json` (`git_sha`, модель, сид `20261215`, железо, стоимость).
 3. **Отделение от PR CI:** тяжёлые LLM-evals запускаются только вручную или по расписанию (`.github/workflows/evals.yml`), никогда на PR (`unit.sh` и `e2e.sh` = `$0` LLM).

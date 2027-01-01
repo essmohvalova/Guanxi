@@ -1,0 +1,150 @@
+{
+  "runs": {
+    "est_probe_build_01": {
+      "started_at": "2026-12-26T23:51:59.382570+00:00",
+      "finished_at": "2026-12-26T23:52:01.680195+00:00",
+      "ok": true,
+      "exit_code": 0,
+      "source_changed": false,
+      "source_verifiable": true,
+      "source_fingerprint": "3d16435cc38ce33528b1776f26b3576092f408bd4a504a5d160979e28759d216"
+    },
+    "est_probe_clippy_01": {
+      "started_at": "2026-12-26T23:51:44.953412+00:00",
+      "finished_at": "2026-12-26T23:51:59.183646+00:00",
+      "ok": true,
+      "exit_code": 0,
+      "source_changed": false,
+      "source_verifiable": true,
+      "source_fingerprint": "3d16435cc38ce33528b1776f26b3576092f408bd4a504a5d160979e28759d216"
+    },
+    "est_probe_fmt_01": {
+      "started_at": "2026-12-26T23:51:43.801468+00:00",
+      "finished_at": "2026-12-26T23:51:44.739804+00:00",
+      "ok": true,
+      "exit_code": 0,
+      "source_changed": false,
+      "source_verifiable": true,
+      "source_fingerprint": "3d16435cc38ce33528b1776f26b3576092f408bd4a504a5d160979e28759d216"
+    },
+    "est_probe_run_01": {
+      "started_at": "2026-12-26T23:52:06.191768+00:00",
+      "finished_at": "2026-12-26T23:52:30.883006+00:00",
+      "ok": true,
+      "exit_code": 0,
+      "source_changed": false,
+      "source_verifiable": true,
+      "source_fingerprint": "3d16435cc38ce33528b1776f26b3576092f408bd4a504a5d160979e28759d216"
+    },
+    "est_probe_test_01": {
+      "started_at": "2026-12-26T23:50:21.527950+00:00",
+      "finished_at": "2026-12-26T23:51:39.656752+00:00",
+      "ok": true,
+      "exit_code": 0,
+      "source_changed": false,
+      "source_verifiable": true,
+      "source_fingerprint": "3d16435cc38ce33528b1776f26b3576092f408bd4a504a5d160979e28759d216"
+    },
+    "est_probe_verify_01": {
+      "started_at": "2026-12-26T23:52:31.065574+00:00",
+      "finished_at": "2026-12-26T23:52:31.183478+00:00",
+      "ok": true,
+      "exit_code": 0,
+      "source_changed": false,
+      "source_verifiable": true,
+      "source_fingerprint": "3d16435cc38ce33528b1776f26b3576092f408bd4a504a5d160979e28759d216"
+    },
+    "est_probe_verify_02": {
+      "started_at": "2026-12-26T23:53:05.160591+00:00",
+      "finished_at": "2026-12-26T23:53:05.330753+00:00",
+      "ok": true,
+      "exit_code": 0,
+      "source_changed": false,
+      "source_verifiable": true,
+      "source_fingerprint": "3d16435cc38ce33528b1776f26b3576092f408bd4a504a5d160979e28759d216"
+    },
+    "est_probe_verifytests_01": {
+      "started_at": "2026-12-26T23:52:31.359969+00:00",
+      "finished_at": "2026-12-26T23:52:31.530864+00:00",
+      "ok": true,
+      "exit_code": 0,
+      "source_changed": false,
+      "source_verifiable": true,
+      "source_fingerprint": "3d16435cc38ce33528b1776f26b3576092f408bd4a504a5d160979e28759d216"
+    },
+    "est_probe_verifytests_02": {
+      "started_at": "2026-12-26T23:53:05.506670+00:00",
+      "finished_at": "2026-12-26T23:53:05.684009+00:00",
+      "ok": true,
+      "exit_code": 0,
+      "source_changed": false,
+      "source_verifiable": true,
+      "source_fingerprint": "3d16435cc38ce33528b1776f26b3576092f408bd4a504a5d160979e28759d216"
+    }
+  },
+  "summed_counts": {
+    "standard_16": {
+      "A": {
+        "ge95": 0,
+        "ge99": 0,
+        "n": 12000,
+        "peak_rss": 16187392,
+        "max_ns": 82917
+      },
+      "B": {
+        "ge95": 0,
+        "ge99": 0,
+        "n": 12000,
+        "peak_rss": 16138240,
+        "max_ns": 55708
+      },
+      "B_p50_lower": 11,
+      "A_only_pass": 0,
+      "B_only_pass": 0,
+      "both_pass": 12,
+      "neither_pass": 0
+    },
+    "dense_512": {
+      "A": {
+        "ge95": 4,
+        "ge99": 1,
+        "n": 6000,
+        "peak_rss": 31211520,
+        "max_ns": 2175667
+      },
+      "B": {
+        "ge95": 3,
+        "ge99": 0,
+        "n": 6000,
+        "peak_rss": 30408704,
+        "max_ns": 1132834
+      },
+      "B_p50_lower": 12,
+      "A_only_pass": 0,
+      "B_only_pass": 0,
+      "both_pass": 12,
+      "neither_pass": 0
+    },
+    "dense_1024": {
+      "A": {
+        "ge95": 561,
+        "ge99": 0,
+        "n": 6000,
+        "peak_rss": 46268416,
+        "max_ns": 1970125
+      },
+      "B": {
+        "ge95": 632,
+        "ge99": 6,
+        "n": 6000,
+        "peak_rss": 46317568,
+        "max_ns": 13325750
+      },
+      "B_p50_lower": 11,
+      "A_only_pass": 3,
+      "B_only_pass": 0,
+      "both_pass": 4,
+      "neither_pass": 5
+    }
+  }
+}

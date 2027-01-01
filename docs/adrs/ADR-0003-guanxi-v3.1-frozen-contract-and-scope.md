@@ -40,3 +40,8 @@
 
 - **Date:** `2026-12-16` · **Reviewer Role:** `Independent Architecture & PR Critic (fresh context)` · **Verdict:** `PASS`
 - **Findings Addressed:** Verified 9-module Contract v1 coverage against all 7 `PROJECT_CONTEXT.md` deliverables, consistent `<=50K` Dendrem cap, clean `v1.1/v2+` quarantine, and zero broken links across `docs/`.
+
+### Дополнение к проверке #97 от 2026-12-23
+
+- **Reviewer Role:** `Independent Critic` · **Verdict:** `PASS` для кандидатного среза после повторной проверки.
+- **Findings Addressed:** Согласованы разбор конвертов и проверка квитанций. Старые клиенты сохраняют 21 метод и версию 0.9.0. Включение повторов требует явного согласования. Ревью обеих сторон по #35 и проверка реального обмена в #109 остаются открытыми.

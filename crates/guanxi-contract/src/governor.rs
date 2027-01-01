@@ -5,6 +5,8 @@ use std::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::{is_js_safe_u64, MAX_SAFE_JS_INT};
+
 /// Layer 1 gate SLA (`< 50 ms` to halt new agent step dispatch).
 pub const GOVERNOR_GATE_SLA_MS: u64 = 50;
 /// Layer 2 OS throttling SLA (`< 200 ms` to lower background priority).
@@ -52,6 +54,7 @@ pub struct PauseAck {
     pub paused: bool,
     pub phase_reached: GovernorPhase,
     pub gate_latency_ms: u64,
+    #[schemars(range(min = 0u32, max = u32::MAX))]
     pub active_leases_parked: u32,
 }
 
@@ -80,7 +83,50 @@ impl Default for SidecarStopPolicy {
     }
 }
 
-/// Validation error returned by [`ResourceSnapshot::validate`].
+/// Validation error returned by `SidecarStopPolicy::validate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidecarStopPolicyError {
+    ZeroGraceTimeout,
+    UnsafeJsInteger,
+    SigKillAsGracefulSignal,
+}
+
+impl fmt::Display for SidecarStopPolicyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroGraceTimeout => {
+                f.write_str("sidecar stop policy grace_timeout_ms must be > 0")
+            }
+            Self::UnsafeJsInteger => write!(
+                f,
+                "sidecar stop policy grace_timeout_ms exceeds MAX_SAFE_JS_INT ({MAX_SAFE_JS_INT})"
+            ),
+            Self::SigKillAsGracefulSignal => {
+                f.write_str("sidecar stop policy graceful_signal must not be SIGKILL")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SidecarStopPolicyError {}
+
+impl SidecarStopPolicy {
+    /// Validates `grace_timeout_ms > 0`, JS-safety, and `graceful_signal != SigKill`.
+    pub fn validate(&self) -> Result<(), SidecarStopPolicyError> {
+        if self.grace_timeout_ms == 0 {
+            return Err(SidecarStopPolicyError::ZeroGraceTimeout);
+        }
+        if !is_js_safe_u64(self.grace_timeout_ms) {
+            return Err(SidecarStopPolicyError::UnsafeJsInteger);
+        }
+        if self.graceful_signal == ProcessSignal::SigKill {
+            return Err(SidecarStopPolicyError::SigKillAsGracefulSignal);
+        }
+        Ok(())
+    }
+}
+
+/// Validation error returned by `ResourceSnapshot::validate`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResourceSnapshotError {
     InvalidCpuPercent,
@@ -101,11 +147,13 @@ impl std::error::Error for ResourceSnapshotError {}
 /// Point-in-time host resource utilization snapshot reported to Placement and Monitoring UI.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ResourceSnapshot {
+    #[schemars(range(min = 0.0))]
     pub cpu_percent: f64,
     pub ram_used_mb: u64,
     pub ram_total_mb: u64,
     pub vram_used_mb: u64,
     pub vram_limit_mb: u64,
+    #[schemars(range(min = 0u32, max = u32::MAX))]
     pub active_workers: u32,
     pub governor_paused: bool,
     pub captured_at_ms: u64,
@@ -151,6 +199,26 @@ mod tests {
         assert_eq!(policy.graceful_signal, ProcessSignal::SigTerm);
         assert_eq!(policy.grace_timeout_ms, 1_500);
         assert_eq!(policy.force_signal, ProcessSignal::SigKill);
+        assert!(policy.validate().is_ok());
+
+        let mut bad_zero = policy;
+        bad_zero.grace_timeout_ms = 0;
+        assert_eq!(
+            bad_zero.validate(),
+            Err(SidecarStopPolicyError::ZeroGraceTimeout)
+        );
+        let mut bad_sig = policy;
+        bad_sig.graceful_signal = ProcessSignal::SigKill;
+        assert_eq!(
+            bad_sig.validate(),
+            Err(SidecarStopPolicyError::SigKillAsGracefulSignal)
+        );
+        let mut bad_ts = policy;
+        bad_ts.grace_timeout_ms = MAX_SAFE_JS_INT + 1;
+        assert_eq!(
+            bad_ts.validate(),
+            Err(SidecarStopPolicyError::UnsafeJsInteger)
+        );
 
         let mut snap = ResourceSnapshot {
             cpu_percent: 42.5,
@@ -165,11 +233,20 @@ mod tests {
         assert!(snap.validate().is_ok());
 
         snap.cpu_percent = f64::NAN;
-        assert_eq!(snap.validate(), Err(ResourceSnapshotError::InvalidCpuPercent));
+        assert_eq!(
+            snap.validate(),
+            Err(ResourceSnapshotError::InvalidCpuPercent)
+        );
         snap.cpu_percent = f64::INFINITY;
-        assert_eq!(snap.validate(), Err(ResourceSnapshotError::InvalidCpuPercent));
+        assert_eq!(
+            snap.validate(),
+            Err(ResourceSnapshotError::InvalidCpuPercent)
+        );
         snap.cpu_percent = -0.1;
-        assert_eq!(snap.validate(), Err(ResourceSnapshotError::InvalidCpuPercent));
+        assert_eq!(
+            snap.validate(),
+            Err(ResourceSnapshotError::InvalidCpuPercent)
+        );
 
         // Round-trip PauseCommand, PauseAck, ResumeAck, SidecarStopPolicy, and ResourceSnapshot
         snap.cpu_percent = 12.5;

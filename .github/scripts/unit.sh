@@ -6,6 +6,23 @@ if ! command -v cargo >/dev/null 2>&1 && [[ -x "${HOME}/.cargo/bin/cargo" ]]; th
   export PATH="${HOME}/.cargo/bin:${PATH}"
 fi
 
+echo "=== 0. Toolchain version checks (Python >= 3.11, Node >= 22.18.0) ==="
+python3 -c '
+import sys
+if sys.version_info < (3, 11):
+    sys.exit(f"ERROR: Python >= 3.11 required, found {sys.version.split()[0]}")
+print(f"python3 {sys.version.split()[0]}")
+'
+node -e '
+const parts = process.versions.node.split(".").map(Number);
+const [maj, min] = parts;
+if (maj < 22 || (maj === 22 && min < 18)) {
+  console.error("ERROR: Node >= 22.18.0 required, found " + process.versions.node);
+  process.exit(1);
+}
+console.log("node v" + process.versions.node);
+'
+
 echo "=== 1. Architecture fitness checks ==="
 python3 scripts/arch_fitness.py
 
@@ -18,6 +35,7 @@ python3 scripts/new_rfc.py smoke-check "Smoke Check" --dry-run
 
 echo "=== 4. Bench Python unit & golden fixture tests ==="
 python3 -m unittest discover -s bench/tests -v
+python3 -m unittest bench/cedar_verify_test.py -v
 
 echo "=== 5. TypeScript contract-ts & golden schema tests ==="
 node --test packages/contract-ts/test/*.mjs
@@ -51,8 +69,26 @@ print(os.path.abspath(exe))
 test -x "${GUANXID_BIN}"
 export GUANXID_BIN
 cargo test --workspace
+cargo test --locked -p guanxid --example cedar_bench
 
 echo "=== 7. Contract 0-drift check (JSON Schema + contract-ts) ==="
 cargo run -p guanxi-contract --bin generate_contract -- --check
 
-echo "=== ALL UNIT CHECKS PASSED ==="
+echo "=== 8. Storage SQLCipher build & mlock runtime probe (#79) ==="
+STORAGE_PROBE_STATUS="passed"
+UNAME_S="$(uname -s)"
+case "${UNAME_S}" in
+  Linux|Darwin)
+    python3 bench/check_storage_probe.py
+    ;;
+  *)
+    STORAGE_PROBE_STATUS="unverified (${UNAME_S})"
+    echo "UNVERIFIED: storage SQLCipher & mlock runtime probe is not implemented for OS '${UNAME_S}'; NOT counted as passed (Windows runtime/VirtualLock/DACL is tracked in #53)." >&2
+    ;;
+esac
+
+if [[ "${STORAGE_PROBE_STATUS}" == "passed" ]]; then
+  echo "=== ALL UNIT CHECKS PASSED ==="
+else
+  echo "=== UNIT CHECKS PASSED WITH UNVERIFIED STORAGE PROBE: ${STORAGE_PROBE_STATUS} ==="
+fi

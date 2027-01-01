@@ -1,8 +1,8 @@
-//! Thin executable entrypoint for `guanxid --mock` (Gate 1 · 3/4).
+//! Thin executable entrypoint for `guanxid --mock` and `--local-test-profile`.
 //!
-//! Strictly follows two-phase startup so `libc::umask(0o177)` executes single-threaded before
-//! `Runtime::build()`, and returns [`ExitCode`] without calling `std::process::exit()` so RAII
-//! socket cleanup guards always run.
+//! Follows two-phase startup so listener binding and socket lock validation complete strictly
+//! before `Runtime::build()` (with zero process-global `umask` mutation), and returns
+//! [`ExitCode`] without calling `std::process::exit()` so RAII socket cleanup guards always run.
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -23,6 +23,17 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Ok(CliCommand::Run(cfg)) => cfg,
+        Ok(CliCommand::RunLocalTestProfile) => {
+            #[cfg(unix)]
+            {
+                return guanxid::local_profile::run_local_test_profile();
+            }
+            #[cfg(not(unix))]
+            {
+                eprintln!("guanxid: --local-test-profile is only supported on Unix platforms");
+                return ExitCode::from(2);
+            }
+        }
         Err(err) => {
             eprintln!("guanxid: {err}");
             return ExitCode::from(2);
@@ -32,12 +43,12 @@ fn main() -> ExitCode {
     // Phase 1 (single-threaded, strictly before Runtime::build()).
     let (prepared, _cleanup_guard) =
         match prepare_transport(&config.transport, config.ready_file.as_deref()) {
-        Ok(ok) => ok,
-        Err(err) => {
-            eprintln!("guanxid: failed to initialize transport: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
+            Ok(ok) => ok,
+            Err(err) => {
+                eprintln!("guanxid: failed to initialize transport: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

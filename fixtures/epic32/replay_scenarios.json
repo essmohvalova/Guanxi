@@ -1,0 +1,4631 @@
+{
+  "schema_version": "epic32.replay.scenarios.v1",
+  "status": "synthetic_specification_examples_not_implemented",
+  "note": "All identifiers, keys, timestamps, and payloads are synthetic; no real secrets or personal paths.",
+  "scenarios": [
+    {
+      "id": "concurrent_duplicate_task_create",
+      "description": "Under 1-tx/cmd SQLCipher EXCLUSIVE serialization, two concurrent task.create requests sharing operation_key execute once and both observe committed (no separate tx1 in_progress row).",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {
+            "active_grants": ["grant-root"],
+            "permission_revision": 1,
+            "tasks": {},
+            "receipts": {}
+          }
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-task-0001",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-syn-1",
+              "goal": "Compare synthetic drafts",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": false,
+            "effect_count": 1,
+            "agui_event_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "concurrent_duplicate": true,
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-task-0001",
+            "params_schema_version": 1,
+            "params": {
+              "lease_scope": "LocalSingleNode",
+              "locality": "migratable",
+              "budget": {"max_steps": 8, "max_wall_time_ms": 60000, "max_tokens": 10000, "max_usd_micros": 100000},
+              "goal": "Compare synthetic drafts",
+              "task_id": "task-syn-1"
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": true,
+            "effect_count": 1,
+            "agui_event_count": 1
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "operation.get_receipt",
+            "params": {"method": "task.create", "operation_key": "opk-synthetic-000000-task-0001"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": true,
+            "effect_count": 1,
+            "agui_event_count": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "parameter_tampering_conflict",
+      "description": "Reusing operation_key with altered goal or params_schema_version returns conflict without extra writes.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {
+            "active_grants": ["grant-root"],
+            "permission_revision": 1,
+            "tasks": {},
+            "receipts": {}
+          }
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-task-0002",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-syn-2",
+              "goal": "Original goal",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {"response_kind": "ok", "receipt_state": "committed", "replayed": false, "effect_count": 1}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-task-0002",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-syn-2",
+              "goal": "Tampered goal",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {"response_kind": "error", "error_code": -32008, "effect_count": 1}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-task-0002",
+            "params_schema_version": 2,
+            "params": {
+              "task_id": "task-syn-2",
+              "goal": "Original goal",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {"response_kind": "error", "error_code": -32008, "effect_count": 1}
+        }
+      ]
+    },
+    {
+      "id": "cross_profile_isolation_no_oracle",
+      "description": "Profile B cannot discover Profile A's receipt even if it spoofs profile_id, and hidden object visibility within the same profile returns identical -32006 absent.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {"active_grants": ["grant-a"], "permission_revision": 1, "tasks": {}, "receipts": {}},
+          "owner-b/prof-2": {"active_grants": ["grant-b"], "permission_revision": 1, "tasks": {}, "receipts": {}}
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-a",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-shared-guess",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-priv-1",
+              "goal": "Private task",
+              "budget": {"max_usd_micros": 50000, "max_tokens": 5000, "max_wall_time_ms": 30000, "max_steps": 4},
+              "locality": "local_bound",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {"response_kind": "ok", "receipt_state": "committed", "effect_count": 1}
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-b", "profile_id": "prof-2"},
+          "connection": "conn-b",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "operation.get_receipt",
+            "params": {
+              "method": "task.create",
+              "operation_key": "opk-synthetic-000000-shared-guess",
+              "profile_id": "prof-1"
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32006,
+            "receipt_state": "absent",
+            "receipt_state_location": "error.data",
+            "leaks_existence": false,
+            "owner_effect_count": 1
+          }
+        },
+        {
+          "action": "hide_object",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "object_id": "task-priv-1"
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-a2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "operation.get_receipt",
+            "params": {
+              "method": "task.create",
+              "operation_key": "opk-synthetic-000000-shared-guess"
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32006,
+            "receipt_state": "absent",
+            "receipt_state_location": "error.data",
+            "leaks_existence": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-a3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-shared-guess",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-priv-1",
+              "goal": "Private task",
+              "budget": {"max_usd_micros": 50000, "max_tokens": 5000, "max_wall_time_ms": 30000, "max_steps": 4},
+              "locality": "local_bound",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32006,
+            "receipt_state": "absent",
+            "receipt_state_location": "error.data",
+            "leaks_existence": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-a3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-shared-guess",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-priv-1",
+              "goal": "Tampered hidden task",
+              "budget": {"max_usd_micros": 50000, "max_tokens": 5000, "max_wall_time_ms": 30000, "max_steps": 4},
+              "locality": "local_bound",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32006,
+            "receipt_state": "absent",
+            "receipt_state_location": "error.data",
+            "leaks_existence": false,
+            "effect_count": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "revoked_rights_on_replay",
+      "description": "After revocation, replaying vault.resolve_ref or reading receipt denies uniformly without receipt_state, handle, secret, or parameter oracle.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {
+            "active_grants": ["grant-v"],
+            "permission_revision": 1,
+            "tasks": {},
+            "receipts": {}
+          }
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "vault.resolve_ref",
+            "operation_key": "opk-synthetic-000000-vault-0001",
+            "params_schema_version": 1,
+            "params": {
+              "vault_ref": "vault://demo/service_key",
+              "requested_mode": "reverse_proxy_oauth2",
+              "target_host": "api.example.com",
+              "target_origin": "https://api.example.com",
+              "sensitivity_class": "secret_credential"
+            }
+          },
+          "expect": {"response_kind": "ok", "receipt_state": "committed", "effect_count": 1}
+        },
+        {
+          "action": "revoke_profile_rights",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "new_permission_revision": 2
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "vault.resolve_ref",
+            "operation_key": "opk-synthetic-000000-vault-0001",
+            "params_schema_version": 1,
+            "params": {
+              "vault_ref": "vault://demo/service_key",
+              "requested_mode": "reverse_proxy_oauth2",
+              "target_host": "api.example.com",
+              "target_origin": "https://api.example.com",
+              "sensitivity_class": "secret_credential"
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32001,
+            "leaked_secret_or_handle": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "vault.resolve_ref",
+            "operation_key": "opk-synthetic-000000-vault-0001",
+            "params_schema_version": 1,
+            "params": {
+              "vault_ref": "vault://demo/different_key",
+              "requested_mode": "reverse_proxy_oauth2",
+              "target_host": "api.example.com",
+              "target_origin": "https://api.example.com",
+              "sensitivity_class": "secret_credential"
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32001,
+            "leaked_secret_or_handle": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "operation.get_receipt",
+            "params": {"method": "vault.resolve_ref", "operation_key": "opk-synthetic-000000-vault-0001"}
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32001,
+            "leaked_secret_or_handle": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "operation.get_receipt",
+            "params": {"method": "vault.resolve_ref", "operation_key": "opk-synthetic-000000-vault-unknown"}
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32001,
+            "leaked_secret_or_handle": false,
+            "effect_count": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "task_append_journal_dedup_vs_replay",
+      "description": "Replaying task.append_journal after a later epoch bump returns the original ack; changing fencing_epoch under the same key conflicts.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {
+            "active_grants": ["grant-root"],
+            "permission_revision": 1,
+            "tasks": {"task-j-1": {"state": "pending", "fencing_epoch": 1, "journal_count": 0}},
+            "receipts": {}
+          }
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "task.append_journal",
+            "operation_key": "opk-synthetic-000000-jrnl-0001",
+            "params_schema_version": 1,
+            "params": {
+              "entry_id": "entry-1",
+              "task_id": "task-j-1",
+              "step_index": 1,
+              "fencing_epoch": 1,
+              "actor_role": "executor",
+              "summary": "Synthetic step 1 completed",
+              "timestamp_ms": 1734437200000
+            }
+          },
+          "expect": {"response_kind": "ok", "replayed": false, "effect_count": 1, "result_epoch": 1}
+        },
+        {
+          "action": "bump_server_epoch",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "task_id": "task-j-1",
+          "new_epoch": 2
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "task.append_journal",
+            "operation_key": "opk-synthetic-000000-jrnl-0001",
+            "params_schema_version": 1,
+            "params": {
+              "entry_id": "entry-1",
+              "task_id": "task-j-1",
+              "step_index": 1,
+              "fencing_epoch": 1,
+              "actor_role": "executor",
+              "summary": "Synthetic step 1 completed",
+              "timestamp_ms": 1734437200000
+            }
+          },
+          "expect": {"response_kind": "ok", "replayed": true, "effect_count": 1, "result_epoch": 1}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "task.append_journal",
+            "operation_key": "opk-synthetic-000000-jrnl-0001",
+            "params_schema_version": 1,
+            "params": {
+              "entry_id": "entry-1",
+              "task_id": "task-j-1",
+              "step_index": 1,
+              "fencing_epoch": 2,
+              "actor_role": "executor",
+              "summary": "Synthetic step 1 completed",
+              "timestamp_ms": 1734437200000
+            }
+          },
+          "expect": {"response_kind": "error", "error_code": -32008, "effect_count": 1}
+        }
+      ]
+    },
+    {
+      "id": "task_acquire_lease_dedup_vs_replay",
+      "description": "Replaying FleetLinearizable task.acquire_lease never bumps epoch or mints a fresh lease, reports lease_still_current=false on both replay and get_receipt, and rejects tampered expected_epoch with -32008.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {
+            "active_grants": ["grant-root"],
+            "permission_revision": 1,
+            "tasks": {"task-l-1": {"state": "pending", "fencing_epoch": 1, "journal_count": 0}},
+            "receipts": {}
+          }
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "task.acquire_lease",
+            "operation_key": "opk-synthetic-000000-lease-0001",
+            "params_schema_version": 1,
+            "params": {"task_id": "task-l-1", "scope": "FleetLinearizable", "expected_epoch": 1}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "replayed": false,
+            "effect_count": 1,
+            "result_epoch": 2,
+            "server_epoch": 2,
+            "lease_still_current": true
+          }
+        },
+        {
+          "action": "bump_server_epoch",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "task_id": "task-l-1",
+          "new_epoch": 3
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "task.acquire_lease",
+            "operation_key": "opk-synthetic-000000-lease-0001",
+            "params_schema_version": 1,
+            "params": {"task_id": "task-l-1", "scope": "FleetLinearizable", "expected_epoch": 1}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "replayed": true,
+            "effect_count": 1,
+            "result_epoch": 2,
+            "server_epoch": 3,
+            "lease_still_current": false,
+            "issued_fresh_lease": false
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "operation.get_receipt",
+            "params": {"method": "task.acquire_lease", "operation_key": "opk-synthetic-000000-lease-0001"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": true,
+            "effect_count": 1,
+            "result_epoch": 2,
+            "lease_still_current": false
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "task.acquire_lease",
+            "operation_key": "opk-synthetic-000000-lease-0001",
+            "params_schema_version": 1,
+            "params": {"task_id": "task-l-1", "scope": "FleetLinearizable", "expected_epoch": 3}
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32008,
+            "effect_count": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "restart_handoff_key_survival",
+      "description": "Orchestrator persists real request_digest computed from request before send, restarts after handoff with id=1, and reconciles the single committed task.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {
+            "active_grants": ["grant-root"],
+            "permission_revision": 1,
+            "tasks": {},
+            "receipts": {}
+          }
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "persist_client_intent",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "operation_key": "opk-synthetic-000000-handoff-0001",
+          "method": "task.create",
+          "params_schema_version": 1,
+          "request_digest_from": "request",
+          "task_id": "task-ho-1",
+          "run_id": "run-1",
+          "previous_run_id": null,
+          "status": "pending_send",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-handoff-0001",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-ho-1",
+              "goal": "Survive restart and handoff",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-before-restart",
+          "fault": "after_commit_before_socket_write",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-handoff-0001",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-ho-1",
+              "goal": "Survive restart and handoff",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "client_error": "disconnected_poisoned",
+            "ui_status": "outcome_unknown",
+            "auto_retry_allowed": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "client_handoff",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "operation_key": "opk-synthetic-000000-handoff-0001",
+          "method": "task.create",
+          "params_schema_version": 1,
+          "request_digest_from": "request",
+          "task_id": "task-ho-1",
+          "run_id": "run-2",
+          "previous_run_id": "run-1",
+          "status": "outcome_unknown",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-handoff-0001",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-ho-1",
+              "goal": "Survive restart and handoff",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "intent_preserved": true,
+            "run_id": "run-2",
+            "previous_run_id": "run-1"
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-after-handoff-run-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "operation.get_receipt",
+            "params": {"method": "task.create", "operation_key": "opk-synthetic-000000-handoff-0001"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": true,
+            "ui_status": "committed_local",
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "resume_from_intent",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-after-handoff-run-2",
+          "method": "task.create",
+          "operation_key": "opk-synthetic-000000-handoff-0001",
+          "new_id": 2,
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": true,
+            "effect_count": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "gap1_disconnect_before_admission",
+      "description": "Explicit synchronous pre-admission rejection returns non-persisted error.data with rejection_code and retry_class; without calling get_receipt (no absent/outcome_unknown), transient_same_key retries with the same key. Lost-response absent blocking new-key retry is covered in gap2_unknown_commit.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {"active_grants": ["grant-root"], "permission_revision": 1, "tasks": {}, "receipts": {}}
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "persist_client_intent",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "operation_key": "opk-synthetic-000000-gap1-0001",
+          "method": "task.create",
+          "params_schema_version": 1,
+          "request_digest_from": "request",
+          "task_id": "task-g1-1",
+          "run_id": "run-1",
+          "previous_run_id": null,
+          "status": "pending_send",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-gap1-0001",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-g1-1",
+              "goal": "Retry after pre-admission reject",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "intent_persisted": true,
+            "operation_key": "opk-synthetic-000000-gap1-0001",
+            "run_id": "run-1",
+            "status": "pending_send"
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "fault": "reject_before_admission",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-gap1-0001",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-g1-1",
+              "goal": "Retry after pre-admission reject",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32002,
+            "receipt_state": "rejected_pre_commit",
+            "receipt_state_location": "error.data",
+            "rejection_code": -32002,
+            "retry_class": "transient_same_key",
+            "ui_status": "rejected_before_admission",
+            "proves_no_effect": true,
+            "effect_count": 0
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-gap1-0001",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-g1-1",
+              "goal": "Retry after pre-admission reject",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {"response_kind": "ok", "receipt_state": "committed", "replayed": false, "effect_count": 1}
+        }
+      ]
+    },
+    {
+      "id": "gap2_unknown_commit",
+      "description": "Rollback branch: timeout around SQLCipher COMMIT sends no wire response or receipt_state to client; reconnecting operation.get_receipt returns -32006 absent, keeping outcome_unknown and blocking a retry with a new key for the same task.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {"active_grants": ["grant-root"], "permission_revision": 1, "tasks": {}, "receipts": {}}
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "fault": "unknown_commit_rolled_back",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-gap2-rb-1",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-g2-rb",
+              "goal": "Unknown commit rollback branch",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "client_error": "timeout_poisoned",
+            "ui_status": "outcome_unknown",
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "effect_count": 0
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "operation.get_receipt",
+            "params": {"method": "task.create", "operation_key": "opk-synthetic-000000-gap2-rb-1"}
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32006,
+            "receipt_state": "absent",
+            "receipt_state_location": "error.data",
+            "proves_no_effect": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "outcome_unknown",
+            "effect_count": 0
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-gap2-rb-2-new",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-g2-rb",
+              "goal": "Blocked retry with new key after absent",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "client_error": "blocked_unresolved_outcome_unknown",
+            "receipt_state": "outcome_unknown",
+            "proves_no_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "outcome_unknown",
+            "effect_count": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "gap2_unknown_commit_committed",
+      "description": "Commit branch: timeout around SQLCipher COMMIT sends no wire response or receipt_state to client, but tx actually committed; reconnecting operation.get_receipt returns committed.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {"active_grants": ["grant-root"], "permission_revision": 1, "tasks": {}, "receipts": {}}
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "fault": "unknown_commit_committed",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-gap2-cm-1",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-g2-cm",
+              "goal": "Unknown commit committed branch",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "client_error": "timeout_poisoned",
+            "ui_status": "outcome_unknown",
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "operation.get_receipt",
+            "params": {"method": "task.create", "operation_key": "opk-synthetic-000000-gap2-cm-1"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "receipt_state_location": "result",
+            "replayed": true,
+            "ui_status": "committed_local",
+            "effect_count": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "gap2_unknown_commit_in_progress",
+      "description": "Multi-step async operation (L4 SecUI approval): timeout yields no wire receipt_state; reconnecting get_receipt returns in_progress until settled to committed.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {"active_grants": ["grant-root"], "permission_revision": 1, "tasks": {}, "receipts": {}}
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "fault": "unknown_commit_in_progress",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "policy.evaluate",
+            "operation_key": "opk-synthetic-000000-gap2-ip-1",
+            "params_schema_version": 1,
+            "params": {
+              "action_id": "act-g2-l4",
+              "task_id": "task-g2-ip",
+              "action_class": "critical_biometric",
+              "required_trust": "L4",
+              "target_resource": "https://shop.example.com",
+              "context": {"egress_zone": "secret_vault"},
+              "action_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            }
+          },
+          "expect": {
+            "client_error": "timeout_poisoned",
+            "ui_status": "outcome_unknown",
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "secui_prompt_count": 1
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "operation.get_receipt",
+            "params": {"method": "policy.evaluate", "operation_key": "opk-synthetic-000000-gap2-ip-1"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "in_progress",
+            "receipt_state_location": "result",
+            "replayed": false,
+            "approval_id": "approval-1",
+            "approval_status": "pending",
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "in_progress",
+            "secui_prompt_count": 1
+          }
+        },
+        {
+          "action": "finish_in_progress",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "method": "policy.evaluate",
+          "operation_key": "opk-synthetic-000000-gap2-ip-1",
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "approval_id": "approval-1",
+            "approval_status": "approved"
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "operation.get_receipt",
+            "params": {"method": "policy.evaluate", "operation_key": "opk-synthetic-000000-gap2-ip-1"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "receipt_state_location": "result",
+            "replayed": true,
+            "approval_id": "approval-1",
+            "approval_status": "approved",
+            "ui_status": "committed_local",
+            "secui_prompt_count": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "gap3_after_commit_before_socket_write",
+      "description": "Drop in transport.rs write_async_frame after COMMIT poisons client; fresh connection recovers committed receipt without duplicate effect.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {
+            "active_grants": ["grant-root"],
+            "permission_revision": 1,
+            "tasks": {"task-g3-1": {"state": "pending", "fencing_epoch": 1, "journal_count": 0}},
+            "receipts": {}
+          }
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "fault": "after_commit_before_socket_write",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "task.append_journal",
+            "operation_key": "opk-synthetic-000000-gap3-0001",
+            "params_schema_version": 1,
+            "params": {
+              "entry_id": "entry-g3-1",
+              "task_id": "task-g3-1",
+              "step_index": 1,
+              "fencing_epoch": 1,
+              "actor_role": "executor",
+              "summary": "Committed before write_async_frame drop",
+              "timestamp_ms": 1734437201000
+            }
+          },
+          "expect": {
+            "client_error": "disconnected_poisoned",
+            "ui_status": "outcome_unknown",
+            "auto_retry_allowed": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "operation.get_receipt",
+            "params": {"method": "task.append_journal", "operation_key": "opk-synthetic-000000-gap3-0001"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": true,
+            "ui_status": "committed_local",
+            "effect_count": 1,
+            "result_epoch": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "gap4_lost_external_ack",
+      "description": "capability.invoke persists maybe_sent and distinct event_id/attempt_id/call_id before first external byte; lost ACK forbids auto-retry, retains reservation, and replaying capability.invoke returns non-replayable -32008 with maybe_sent metadata instead of a fabricated CapabilityInvocationResult.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {"active_grants": ["grant-root"], "capability_grant_bindings": {"mock.echo": "grant-root"}, "permission_revision": 1, "tasks": {}, "receipts": {}}
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "fault": "lost_external_ack",
+          "delivery_ids": {
+            "event_id": "evt-gap4-1",
+            "attempt_id": "att-gap4-1",
+            "call_id": "call-gap4-1"
+          },
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-gap4-0001",
+            "params_schema_version": 1,
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "mock.echo",
+              "payload": {"synthetic_action": "send_note", "idempotency_verified": false}
+            }
+          },
+          "expect": {
+            "client_error": "disconnected_poisoned",
+            "delivery_state": "maybe_sent",
+            "event_id": "evt-gap4-1",
+            "attempt_id": "att-gap4-1",
+            "call_id": "call-gap4-1",
+            "proves_external_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "reservation_held": true,
+            "ui_status": "awaiting_reconciliation"
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "operation.get_receipt",
+            "params": {"method": "capability.invoke", "operation_key": "opk-synthetic-000000-gap4-0001"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "delivery_state": "maybe_sent",
+            "event_id": "evt-gap4-1",
+            "attempt_id": "att-gap4-1",
+            "call_id": "call-gap4-1",
+            "replayed": true,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "awaiting_reconciliation"
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-gap4-0001",
+            "params_schema_version": 1,
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "mock.echo",
+              "payload": {"synthetic_action": "send_note", "idempotency_verified": false}
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32008,
+            "receipt_state": "committed",
+            "receipt_state_location": "error.data",
+            "delivery_state": "maybe_sent",
+            "event_id": "evt-gap4-1",
+            "attempt_id": "att-gap4-1",
+            "call_id": "call-gap4-1",
+            "proves_no_effect": false,
+            "proves_external_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "awaiting_reconciliation",
+            "effect_count": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "late_absent_expired_storage_unavailable",
+      "description": "Late absent, expired_ttl (preserving delivery_state=maybe_sent), and storage_unavailable never prove zero effect or allow retrying with a new key.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {
+            "active_grants": ["grant-root"],
+            "capability_grant_bindings": {"mock.echo": "grant-root"},
+            "permission_revision": 1,
+            "tasks": {},
+            "receipts": {
+              "capability.invoke/opk-synthetic-000000-exp-1": {"state": "expired_ttl", "delivery_state": "maybe_sent", "auth_grant_id": "grant-root"},
+              "capability.invoke/opk-synthetic-000000-io-1": {"state": "storage_unavailable", "auth_grant_id": "grant-root"}
+            }
+          }
+        }
+      },
+      "steps": [
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "operation.get_receipt",
+            "params": {"method": "capability.invoke", "operation_key": "opk-synthetic-000000-late-absent"}
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32006,
+            "receipt_state": "absent",
+            "receipt_state_location": "error.data",
+            "proves_no_effect": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "outcome_unknown"
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "operation.get_receipt",
+            "params": {"method": "capability.invoke", "operation_key": "opk-synthetic-000000-exp-1"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "expired_ttl",
+            "receipt_state_location": "result",
+            "delivery_state": "maybe_sent",
+            "proves_no_effect": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "expired_ttl"
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "operation.get_receipt",
+            "params": {"method": "capability.invoke", "operation_key": "opk-synthetic-000000-io-1"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "storage_unavailable",
+            "receipt_state_location": "result",
+            "proves_no_effect": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "storage_unavailable"
+          }
+        }
+      ]
+    },
+    {
+      "id": "old_server_v0_9_no_blind_retry",
+      "description": "Old v0.9.0 server lacks VersionCapabilitiesResponse/rpc_replay_v1 and returns -32601 for operation.get_receipt; the replay-aware client holds outcome_unknown, does not resend keyed mutations or send keyed capability.invoke while support is unknown, and blocks a subsequent no-key mutation for the unresolved target with sent=false and zero effects.",
+      "initial": {
+        "server_supports_replay": false,
+        "profiles": {
+          "owner-a/prof-1": {"active_grants": ["grant-root"], "permission_revision": 1, "tasks": {}, "receipts": {}}
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "system.version"
+          },
+          "expect": {
+            "response_kind": "ok",
+            "replay_capability_negotiated": false
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "operation.get_receipt",
+            "params": {"method": "task.create", "operation_key": "opk-synthetic-000000-old-srv-1"}
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32601,
+            "receipt_state": "unsupported_server",
+            "proves_no_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "outcome_unknown"
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-old-srv-1",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-old-srv-1",
+              "goal": "No blind resend on old server",
+              "budget": {"max_usd_micros": 10000, "max_tokens": 1000, "max_wall_time_ms": 10000, "max_steps": 2},
+              "locality": "local_bound",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "client_error": "keyed_method_not_advertised_no_send",
+            "sent": false,
+            "receipt_state": "outcome_unknown",
+            "proves_no_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "outcome_unknown",
+            "effect_count": 0
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-old-srv-cap-1",
+            "params_schema_version": 1,
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "cap-old-srv",
+              "payload": {"synthetic": true}
+            }
+          },
+          "expect": {
+            "client_error": "keyed_method_not_advertised_no_send",
+            "sent": false,
+            "receipt_state": "outcome_unknown",
+            "proves_no_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "outcome_unknown",
+            "effect_count": 0
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-4",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "capability.invoke",
+            "client_mode": "legacy",
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "cap-old-srv",
+              "payload": {"synthetic": true}
+            }
+          },
+          "expect": {
+            "client_error": "blocked_unresolved_outcome_unknown",
+            "sent": false,
+            "receipt_state": "outcome_unknown",
+            "proves_no_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "outcome_unknown",
+            "effect_count": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "vault_domain_binding_grant_replay_and_revoke",
+      "description": "Planned #35 vault.grant_domain_binding replay and get_receipt do not re-trigger L4 SecUI or revive a revoked binding; revoke is monotone.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {
+            "active_grants": ["grant-l4"],
+            "permission_revision": 1,
+            "tasks": {},
+            "receipts": {},
+            "domain_bindings": {}
+          }
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "vault.grant_domain_binding",
+            "operation_key": "opk-synthetic-000000-tofu-0001",
+            "params_schema_version": 1,
+            "params": {
+              "binding_id": "tofu-syn-1",
+              "origin": "https://shop.example.com",
+              "peer_scope": "owner_local_only",
+              "allowed_classes": ["secret_credential"],
+              "allowed_methods": ["POST"],
+              "path_prefixes": ["/api"],
+              "approved_by": "owner_touch_id",
+              "verified_at_ms": 1734437200000,
+              "expires_at_ms": 1734523600000,
+              "revoked": false
+            }
+          },
+          "expect": {"response_kind": "ok", "replayed": false, "effect_count": 1, "secui_prompt_count": 1, "binding_revoked": false}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "vault.revoke_domain_binding",
+            "operation_key": "opk-synthetic-000000-tofu-rev-1",
+            "params_schema_version": 1,
+            "params": {"binding_id": "tofu-syn-1", "reason": "owner rotated destination"}
+          },
+          "expect": {"response_kind": "ok", "replayed": false, "binding_revoked": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "vault.grant_domain_binding",
+            "operation_key": "opk-synthetic-000000-tofu-0001",
+            "params_schema_version": 1,
+            "params": {
+              "binding_id": "tofu-syn-1",
+              "origin": "https://shop.example.com",
+              "peer_scope": "owner_local_only",
+              "allowed_classes": ["secret_credential"],
+              "allowed_methods": ["POST"],
+              "path_prefixes": ["/api"],
+              "approved_by": "owner_touch_id",
+              "verified_at_ms": 1734437200000,
+              "expires_at_ms": 1734523600000,
+              "revoked": false
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "replayed": true,
+            "effect_count": 1,
+            "secui_prompt_count": 1,
+            "binding_revoked": true
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "operation.get_receipt",
+            "params": {"method": "vault.grant_domain_binding", "operation_key": "opk-synthetic-000000-tofu-0001"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": true,
+            "effect_count": 1,
+            "secui_prompt_count": 1,
+            "binding_revoked": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "governor_pause_and_resume_ordering",
+      "description": "Delayed resume replay or stale expected_pause_epoch with a new key never undoes a newer pause_all; replay after newer pause returns non-replayable -32008 with committed receipt and explicit actual vs historical state (no contradictory paused=false success); tampered expected_pause_epoch under the same key returns -32008; symmetric pause_all replay stays consistent while the pause is fresh and after a newer resume returns non-replayable -32008 with historical result_paused/result_pause_epoch and current governor_paused/pause_epoch without pausing again.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {
+            "active_grants": ["grant-l4"],
+            "permission_revision": 1,
+            "governor_paused": true,
+            "pause_epoch": 1,
+            "tasks": {},
+            "receipts": {}
+          }
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "governor.resume",
+            "operation_key": "opk-synthetic-000000-res-0001",
+            "params_schema_version": 1,
+            "params": {"expected_pause_epoch": 1}
+          },
+          "expect": {"response_kind": "ok", "replayed": false, "governor_paused": false, "pause_epoch": 1}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "governor.pause_all",
+            "operation_key": "opk-synthetic-000000-pause-0002",
+            "params_schema_version": 1,
+            "params": {
+              "reason": "emergency stop",
+              "requested_by": "owner",
+              "unload_vram": false,
+              "issued_at_ms": 1734437210000
+            }
+          },
+          "expect": {"response_kind": "ok", "replayed": false, "governor_paused": true, "pause_epoch": 2}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2b",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 25,
+            "method": "governor.pause_all",
+            "operation_key": "opk-synthetic-000000-pause-0002",
+            "params_schema_version": 1,
+            "params": {
+              "reason": "emergency stop",
+              "requested_by": "owner",
+              "unload_vram": false,
+              "issued_at_ms": 1734437210000
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "replayed": true,
+            "governor_paused": true,
+            "pause_epoch": 2,
+            "result_paused": true,
+            "result_pause_epoch": 2,
+            "superseded_by_newer_pause": false,
+            "superseded_by_newer_resume": false,
+            "profile_governor_paused": true,
+            "profile_pause_epoch": 2
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "governor.resume",
+            "operation_key": "opk-synthetic-000000-res-0001",
+            "params_schema_version": 1,
+            "params": {"expected_pause_epoch": 1}
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32008,
+            "receipt_state": "committed",
+            "receipt_state_location": "error.data",
+            "proves_no_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "governor_paused": true,
+            "pause_epoch": 2,
+            "result_paused": false,
+            "result_pause_epoch": 1,
+            "superseded_by_newer_pause": true,
+            "ui_status": "committed_local"
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "operation.get_receipt",
+            "params": {"method": "governor.resume", "operation_key": "opk-synthetic-000000-res-0001"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "receipt_state_location": "result",
+            "replayed": true,
+            "governor_paused": true,
+            "pause_epoch": 2,
+            "result_paused": false,
+            "result_pause_epoch": 1,
+            "superseded_by_newer_pause": true
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "governor.resume",
+            "operation_key": "opk-synthetic-000000-res-0001",
+            "params_schema_version": 1,
+            "params": {"expected_pause_epoch": 2}
+          },
+          "expect": {"response_kind": "error", "error_code": -32008, "profile_governor_paused": true, "profile_pause_epoch": 2}
+        },
+        {
+          "action": "persist_client_intent",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "operation_key": "opk-synthetic-000000-res-stale-new",
+          "method": "governor.resume",
+          "params_schema_version": 1,
+          "request_digest_from": "request",
+          "task_id": null,
+          "run_id": "run-1",
+          "previous_run_id": null,
+          "status": "pending_send",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "governor.resume",
+            "operation_key": "opk-synthetic-000000-res-stale-new",
+            "params_schema_version": 1,
+            "params": {"expected_pause_epoch": 1}
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-4",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "governor.resume",
+            "operation_key": "opk-synthetic-000000-res-stale-new",
+            "params_schema_version": 1,
+            "params": {"expected_pause_epoch": 1}
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32003,
+            "receipt_state": "rejected_pre_commit",
+            "receipt_state_location": "error.data",
+            "rejection_code": -32003,
+            "retry_class": "permanent_new_key_after_fix",
+            "ui_status": "rejected_before_admission",
+            "proves_no_effect": true,
+            "profile_governor_paused": true,
+            "profile_pause_epoch": 2
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-5",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "governor.resume",
+            "operation_key": "opk-synthetic-000000-res-fresh",
+            "params_schema_version": 1,
+            "params": {"expected_pause_epoch": 2}
+          },
+          "expect": {"response_kind": "ok", "replayed": false, "governor_paused": false, "pause_epoch": 2}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-5",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "governor.pause_all",
+            "operation_key": "opk-synthetic-000000-pause-0002",
+            "params_schema_version": 1,
+            "params": {
+              "reason": "emergency stop",
+              "requested_by": "owner",
+              "unload_vram": false,
+              "issued_at_ms": 1734437210000
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32008,
+            "receipt_state": "committed",
+            "receipt_state_location": "error.data",
+            "proves_no_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "governor_paused": false,
+            "pause_epoch": 2,
+            "result_paused": true,
+            "result_pause_epoch": 2,
+            "superseded_by_newer_pause": false,
+            "superseded_by_newer_resume": true,
+            "profile_governor_paused": false,
+            "profile_pause_epoch": 2
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-5",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "operation.get_receipt",
+            "params": {"method": "governor.pause_all", "operation_key": "opk-synthetic-000000-pause-0002"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "receipt_state_location": "result",
+            "replayed": true,
+            "governor_paused": false,
+            "pause_epoch": 2,
+            "result_paused": true,
+            "result_pause_epoch": 2,
+            "superseded_by_newer_pause": false,
+            "superseded_by_newer_resume": true,
+            "profile_governor_paused": false,
+            "profile_pause_epoch": 2
+          }
+        }
+      ]
+    },
+    {
+      "id": "policy_evaluate_l4_approval_dedup",
+      "description": "L4 policy.evaluate enters in_progress identically to timeout recovery, emits one ApprovalRequested prompt, keeps replayed=false without result while pending, transitions to committed only after SecUI resolution, and replaying after approved returns committed PolicyDecision without a second approval or SecUI prompt.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {"active_grants": ["grant-root"], "permission_revision": 1, "tasks": {}, "receipts": {}}
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "policy.evaluate",
+            "operation_key": "opk-synthetic-000000-pol-l4-1",
+            "params_schema_version": 1,
+            "params": {
+              "action_id": "act-l4-1",
+              "task_id": "task-l4-1",
+              "action_class": "critical_biometric",
+              "required_trust": "L4",
+              "target_resource": "https://shop.example.com",
+              "context": {"egress_zone": "secret_vault"},
+              "action_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "in_progress",
+            "receipt_state_location": "result",
+            "replayed": false,
+            "effect_count": 1,
+            "secui_prompt_count": 1,
+            "effect": "require_sec_ui_approval",
+            "approval_id": "approval-1",
+            "approval_status": "pending"
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "policy.evaluate",
+            "operation_key": "opk-synthetic-000000-pol-l4-1",
+            "params_schema_version": 1,
+            "params": {
+              "action_id": "act-l4-1",
+              "task_id": "task-l4-1",
+              "action_class": "critical_biometric",
+              "required_trust": "L4",
+              "target_resource": "https://shop.example.com",
+              "context": {"egress_zone": "secret_vault"},
+              "action_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "in_progress",
+            "receipt_state_location": "result",
+            "replayed": false,
+            "effect_count": 1,
+            "secui_prompt_count": 1,
+            "effect": "require_sec_ui_approval",
+            "approval_id": "approval-1",
+            "approval_status": "pending"
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "operation.get_receipt",
+            "params": {"method": "policy.evaluate", "operation_key": "opk-synthetic-000000-pol-l4-1"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "in_progress",
+            "receipt_state_location": "result",
+            "replayed": false,
+            "approval_id": "approval-1",
+            "approval_status": "pending",
+            "ui_status": "in_progress",
+            "secui_prompt_count": 1
+          }
+        },
+        {
+          "action": "finish_in_progress",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "method": "policy.evaluate",
+          "operation_key": "opk-synthetic-000000-pol-l4-1",
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "approval_id": "approval-1",
+            "approval_status": "approved"
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "policy.evaluate",
+            "operation_key": "opk-synthetic-000000-pol-l4-1",
+            "params_schema_version": 1,
+            "params": {
+              "action_id": "act-l4-1",
+              "task_id": "task-l4-1",
+              "action_class": "critical_biometric",
+              "required_trust": "L4",
+              "target_resource": "https://shop.example.com",
+              "context": {"egress_zone": "secret_vault"},
+              "action_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": true,
+            "effect_count": 1,
+            "secui_prompt_count": 1,
+            "effect": "require_sec_ui_approval",
+            "approval_id": "approval-1",
+            "approval_status": "approved"
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "operation.get_receipt",
+            "params": {"method": "policy.evaluate", "operation_key": "opk-synthetic-000000-pol-l4-1"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "receipt_state_location": "result",
+            "replayed": true,
+            "approval_id": "approval-1",
+            "approval_status": "approved",
+            "ui_status": "committed_local",
+            "secui_prompt_count": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "agui_panel_action_view_epoch_conflict",
+      "description": "view_epoch is included in request_digest: identical replay after server bump succeeds, altered view_epoch under same key returns -32008.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {
+            "active_grants": ["grant-ui"],
+            "permission_revision": 1,
+            "view_epoch": 1,
+            "tasks": {},
+            "receipts": {}
+          }
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "agui.submit_panel_action",
+            "operation_key": "opk-synthetic-000000-panel-0001",
+            "params_schema_version": 1,
+            "params": {
+              "panel_id": "panel-1",
+              "action_id": "approve-1",
+              "form_values": {},
+              "submitted_at_ms": 1734437220000,
+              "view_epoch": 1
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": false,
+            "effect_count": 1,
+            "result_view_epoch": 1
+          }
+        },
+        {
+          "action": "bump_view_epoch",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "new_view_epoch": 2,
+          "expect": {"view_epoch": 2}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "agui.submit_panel_action",
+            "operation_key": "opk-synthetic-000000-panel-0001",
+            "params_schema_version": 1,
+            "params": {
+              "panel_id": "panel-1",
+              "action_id": "approve-1",
+              "submitted_at_ms": 1734437220000,
+              "view_epoch": 1
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": true,
+            "effect_count": 1,
+            "result_view_epoch": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "agui.submit_panel_action",
+            "operation_key": "opk-synthetic-000000-panel-0001",
+            "params_schema_version": 1,
+            "params": {
+              "panel_id": "panel-1",
+              "action_id": "approve-1",
+              "form_values": {},
+              "submitted_at_ms": 1734437220000,
+              "view_epoch": 2
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32008,
+            "effect_count": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "system_shutdown_boot_id_conflict",
+      "description": "system.shutdown binds boot_id into request_digest and only the first fresh command on the current boot is a live shutdown signal; after restart to boot-syn-2 an exact replay of K+boot-syn-1 is historical non-executable -32008 committed without stopping the new daemon, get_receipt is historical only, and K+boot-syn-2 still conflicts.",
+      "initial": {
+        "server_supports_replay": true,
+        "current_boot_id": "boot-syn-1",
+        "profiles": {
+          "owner-a/prof-1": {"active_grants": ["grant-owner"], "permission_revision": 1, "tasks": {}, "receipts": {}}
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "system.shutdown",
+            "operation_key": "opk-synthetic-000000-shut-0001",
+            "params_schema_version": 1,
+            "params": {"boot_id": "boot-syn-1"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": false,
+            "shutting_down": true,
+            "boot_id": "boot-syn-1",
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "restart_daemon",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "new_boot_id": "boot-syn-2",
+          "expect": {
+            "current_boot_id": "boot-syn-2"
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "system.shutdown",
+            "operation_key": "opk-synthetic-000000-shut-0001",
+            "params_schema_version": 1,
+            "params": {"reason": null, "boot_id": "boot-syn-1"}
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32008,
+            "receipt_state": "committed",
+            "receipt_state_location": "error.data",
+            "proves_no_effect": false,
+            "shutting_down": false,
+            "boot_id": "boot-syn-1",
+            "historical_shutdown": true,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "operation.get_receipt",
+            "params": {
+              "method": "system.shutdown",
+              "operation_key": "opk-synthetic-000000-shut-0001"
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": true,
+            "boot_id": "boot-syn-1",
+            "historical_shutdown": true,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "system.shutdown",
+            "operation_key": "opk-synthetic-000000-shut-0001",
+            "params_schema_version": 1,
+            "params": {"boot_id": "boot-syn-2"}
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32008,
+            "effect_count": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "mesh_revoke_peer_same_key_diff_peer_conflict",
+      "description": "mesh.revoke_peer normalizes default sla_ms=500, replays monotonically for the same peer, and returns -32008 when the same operation_key targets another peer.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {"active_grants": ["grant-owner"], "permission_revision": 1, "tasks": {}, "receipts": {}}
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "mesh.revoke_peer",
+            "operation_key": "opk-synthetic-000000-rev-0001",
+            "params_schema_version": 1,
+            "params": {
+              "peer_endpoint_id": "peer-syn-a",
+              "reason": "quota limit",
+              "issued_at_ms": 1734437230000
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": false,
+            "revoked": true,
+            "effect_count": 1,
+            "agui_event_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "mesh.revoke_peer",
+            "operation_key": "opk-synthetic-000000-rev-0001",
+            "params_schema_version": 1,
+            "params": {
+              "peer_endpoint_id": "peer-syn-a",
+              "reason": "quota limit",
+              "issued_at_ms": 1734437230000,
+              "sla_ms": 500
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": true,
+            "revoked": true,
+            "effect_count": 1,
+            "agui_event_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "mesh.revoke_peer",
+            "operation_key": "opk-synthetic-000000-rev-0001",
+            "params_schema_version": 1,
+            "params": {
+              "peer_endpoint_id": "peer-syn-b",
+              "reason": "quota limit",
+              "issued_at_ms": 1734437230000,
+              "sla_ms": 500
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32008,
+            "effect_count": 1,
+            "agui_event_count": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "memory_put_and_confirm_t2_replay",
+      "description": "memory.put normalizes defaults and integral float confidence (1 vs 1.0) without duplicate writes; memory.confirm_t2 promotes once and preserves confirmed_by on replay.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {"active_grants": ["grant-root"], "permission_revision": 1, "tasks": {}, "receipts": {}}
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "memory.put",
+            "operation_key": "opk-synthetic-000000-mem-0001",
+            "params_schema_version": 1,
+            "params": {
+              "memory_id": "mem-syn-1",
+              "tier": "T2_PROPOSED",
+              "decay_class": "semantic",
+              "content": "Synthetic preference note",
+              "confidence": 1,
+              "created_at_ms": 1734437240000
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": false,
+            "memory_id": "mem-syn-1",
+            "tier": "T2_PROPOSED",
+            "quarantined": true,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "memory.put",
+            "operation_key": "opk-synthetic-000000-mem-0001",
+            "params_schema_version": 1,
+            "params": {
+              "memory_id": "mem-syn-1",
+              "tier": "T2_PROPOSED",
+              "decay_class": "semantic",
+              "content": "Synthetic preference note",
+              "source_task_id": null,
+              "confidence": 1.0,
+              "created_at_ms": 1734437240000,
+              "confirmed_by": null
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": true,
+            "memory_id": "mem-syn-1",
+            "tier": "T2_PROPOSED",
+            "quarantined": true,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "memory.confirm_t2",
+            "operation_key": "opk-synthetic-000000-mem-t2-0001",
+            "params_schema_version": 1,
+            "params": {
+              "memory_id": "mem-syn-1",
+              "confirmed_by": "owner-a"
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": false,
+            "memory_id": "mem-syn-1",
+            "tier": "T2_CONFIRMED",
+            "confirmed_by": "owner-a",
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "memory.confirm_t2",
+            "operation_key": "opk-synthetic-000000-mem-t2-0001",
+            "params_schema_version": 1,
+            "params": {
+              "memory_id": "mem-syn-1",
+              "confirmed_by": "owner-a"
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": true,
+            "memory_id": "mem-syn-1",
+            "tier": "T2_CONFIRMED",
+            "confirmed_by": "owner-a",
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "memory.confirm_t2",
+            "operation_key": "opk-synthetic-000000-mem-t2-0001",
+            "params_schema_version": 1,
+            "params": {
+              "memory_id": "mem-syn-1",
+              "confirmed_by": "owner-other"
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32008,
+            "effect_count": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "policy_mint_subgrant_replay_and_conflict",
+      "description": "policy.mint_subgrant normalizes nested SubgrantRequest defaults, replays sanitized metadata once, and returns -32008 when budget/trust changes under the same key.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {"active_grants": ["grant-root"], "permission_revision": 1, "tasks": {}, "receipts": {}}
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "policy.mint_subgrant",
+            "operation_key": "opk-synthetic-000000-sub-0001",
+            "params_schema_version": 1,
+            "params": {
+              "parent_grant_id": "grant-root",
+              "request": {
+                "requested_grant_id": "grant-child-1",
+                "max_trust": "L2",
+                "budget": {"max_usd_micros": 10000, "max_tokens": 5000, "max_wall_time_ms": 10000, "max_steps": 4}
+              }
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": false,
+            "grant_id": "grant-child-1",
+            "max_trust": "L2",
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "policy.mint_subgrant",
+            "operation_key": "opk-synthetic-000000-sub-0001",
+            "params_schema_version": 1,
+            "params": {
+              "parent_grant_id": "grant-root",
+              "request": {
+                "requested_grant_id": "grant-child-1",
+                "max_trust": "L2",
+                "allowed_paths": [],
+                "budget": {"max_usd_micros": 10000, "max_tokens": 5000, "max_wall_time_ms": 10000, "max_steps": 4},
+                "expires_at_ms": null
+              }
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": true,
+            "grant_id": "grant-child-1",
+            "max_trust": "L2",
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "policy.mint_subgrant",
+            "operation_key": "opk-synthetic-000000-sub-0001",
+            "params_schema_version": 1,
+            "params": {
+              "parent_grant_id": "grant-root",
+              "request": {
+                "requested_grant_id": "grant-child-1",
+                "max_trust": "L3",
+                "budget": {"max_usd_micros": 10000, "max_tokens": 5000, "max_wall_time_ms": 10000, "max_steps": 4}
+              }
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32008,
+            "effect_count": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "capability_negotiation_and_future_unknown_state",
+      "description": "New full-plan server advertises rpc_replay_v1 and per-method opt-in flags in VersionCapabilitiesResponse.capabilities; client fails closed to outcome_unknown on any unknown future receipt_state.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {
+            "active_grants": ["grant-root"],
+            "permission_revision": 1,
+            "tasks": {},
+            "receipts": {
+              "task.create/opk-synthetic-000000-future-1": {"state": "pending_future_settlement"}
+            }
+          }
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "system.version"
+          },
+          "expect": {
+            "response_kind": "ok",
+            "replay_capability_negotiated": true
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "operation.get_receipt",
+            "params": {"method": "task.create", "operation_key": "opk-synthetic-000000-future-1"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "pending_future_settlement",
+            "client_mapped_state": "outcome_unknown",
+            "proves_no_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "outcome_unknown"
+          }
+        }
+      ]
+    },
+    {
+      "id": "old_v0_9_to_old_v0_9",
+      "description": "Baseline v0.9.0 client and v0.9.0 server: no capabilities, no operation_key, no receipt dedup; duplicate task_id fails with -32602.",
+      "initial": {
+        "server_supports_replay": false,
+        "allow_legacy_no_key": true,
+        "client_mode": "legacy",
+        "profiles": {
+          "owner-a/prof-1": {"active_grants": ["grant-root"], "permission_revision": 1, "tasks": {}, "receipts": {}}
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {"jsonrpc": "2.0", "id": 1, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": false}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "task.create",
+            "params": {
+              "task_id": "task-leg-0",
+              "goal": "Legacy baseline task",
+              "budget": {"max_usd_micros": 10000, "max_tokens": 1000, "max_wall_time_ms": 10000, "max_steps": 2},
+              "locality": "local_bound",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {"response_kind": "ok", "receipt_stored": false, "dedup_active": false, "effect_count": 1}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "task.create",
+            "params": {
+              "task_id": "task-leg-0",
+              "goal": "Legacy baseline task",
+              "budget": {"max_usd_micros": 10000, "max_tokens": 1000, "max_wall_time_ms": 10000, "max_steps": 2},
+              "locality": "local_bound",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {"response_kind": "error", "error_code": -32602, "effect_count": 1}
+        }
+      ]
+    },
+    {
+      "id": "old_v0_9_to_new_v1_0",
+      "description": "N-1 mode allow_without_dedup_single_profile_only: explicit legacy v0.9.0 client (even after calling system.version) without key/version succeeds once on an unambiguous profile without receipt dedup (no duplicate suppression guarantee without support; old client must not blind-retry or auto-retry), never synthesizes key from id, rejects partial key/version (-32602), supports L4 policy.evaluate without key as PolicyDecision with no receipt_state or dedup (no duplicate SecUI suppression without key), accepts real v0.9 PanelActionCallback without view_epoch and ShutdownRequest without boot_id through the normal trusted context with no dedup/receipt/auto-retry and unchanged DTO, rejects ambiguous profile (-32001), and -32700 with id:null remains uncorrelated/unproven with no retry.",
+      "initial": {
+        "server_supports_replay": true,
+        "allow_legacy_no_key": true,
+        "client_mode": "legacy",
+        "current_boot_id": "boot-syn-legacy-1",
+        "profiles": {
+          "owner-a/prof-1": {"active_grants": ["grant-root"], "permission_revision": 1, "tasks": {}, "receipts": {}},
+          "owner-a/ambiguous": {"active_grants": ["grant-root"], "permission_revision": 1, "ambiguous_profile": true, "tasks": {}, "receipts": {}}
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 100, "method": "system.version"},
+          "expect": {"response_kind": "ok"}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "task.create",
+            "params": {
+              "task_id": "task-n1-1",
+              "goal": "Old client N-1 call",
+              "budget": {"max_usd_micros": 10000, "max_tokens": 1000, "max_wall_time_ms": 10000, "max_steps": 2},
+              "locality": "local_bound",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {"response_kind": "ok", "receipt_stored": false, "dedup_active": false, "effect_count": 1}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "task.create",
+            "params": {
+              "task_id": "task-n1-1",
+              "goal": "Old client N-1 call",
+              "budget": {"max_usd_micros": 10000, "max_tokens": 1000, "max_wall_time_ms": 10000, "max_steps": 2},
+              "locality": "local_bound",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {"response_kind": "error", "error_code": -32602, "effect_count": 1}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-partial-key-only",
+            "params": {
+              "task_id": "task-n1-2",
+              "goal": "Partial key only",
+              "budget": {"max_usd_micros": 10000, "max_tokens": 1000, "max_wall_time_ms": 10000, "max_steps": 2},
+              "locality": "local_bound",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {"response_kind": "error", "error_code": -32602, "receipt_state": "outcome_unknown", "proves_no_effect": false, "effect_count": 1}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "task.create",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-n1-3",
+              "goal": "Partial version only",
+              "budget": {"max_usd_micros": 10000, "max_tokens": 1000, "max_wall_time_ms": 10000, "max_steps": 2},
+              "locality": "local_bound",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {"response_kind": "error", "error_code": -32602, "receipt_state": "rejected_pre_commit", "retry_class": "permanent_new_key_after_fix", "effect_count": 1}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "policy.evaluate",
+            "params": {
+              "action_id": "act-n1-l4",
+              "task_id": "task-n1-l4",
+              "action_class": "critical_biometric",
+              "required_trust": "L4",
+              "target_resource": "https://shop.example.com",
+              "context": {"egress_zone": "secret_vault"},
+              "action_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "replayed": false,
+            "receipt_stored": false,
+            "dedup_active": false,
+            "effect": "require_sec_ui_approval",
+            "approval_id": "approval-1",
+            "approval_status": "pending",
+            "secui_prompt_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "ambiguous"},
+          "connection": "conn-3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "task.create",
+            "params": {
+              "task_id": "task-n1-amb",
+              "goal": "Ambiguous profile rejected",
+              "budget": {"max_usd_micros": 10000, "max_tokens": 1000, "max_wall_time_ms": 10000, "max_steps": 2},
+              "locality": "local_bound",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {"response_kind": "error", "error_code": -32001, "effect_count": 0}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-4",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "agui.submit_panel_action",
+            "params": {
+              "panel_id": "panel-legacy-n1",
+              "action_id": "approve-legacy-n1",
+              "form_values": {"note": "synthetic"},
+              "submitted_at_ms": 1734437220000
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "replayed": false,
+            "accepted": true,
+            "receipt_stored": false,
+            "dedup_active": false,
+            "legacy_no_key_compat": true,
+            "auto_retry_allowed": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-5",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "system.shutdown",
+            "params": {"reason": null}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "replayed": false,
+            "shutting_down": true,
+            "receipt_stored": false,
+            "dedup_active": false,
+            "legacy_no_key_compat": true,
+            "auto_retry_allowed": false,
+            "effect_count": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "gap1_permanent_new_key_after_fix",
+      "description": "First-attempt synchronous -32007 with rejection_reason=frame_size_exceeded returns non-persisted rejected_pre_commit (permanent_new_key_after_fix); without calling get_receipt (no absent/outcome_unknown), client fixes payload and uses a new operation_key.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {"active_grants": ["grant-root"], "permission_revision": 1, "tasks": {}, "receipts": {}}
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "persist_client_intent",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "operation_key": "opk-synthetic-000000-gap1-perm-1",
+          "method": "task.create",
+          "params_schema_version": 1,
+          "request_digest_from": "request",
+          "task_id": "task-g1-perm",
+          "run_id": "run-1",
+          "previous_run_id": null,
+          "status": "pending_send",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-gap1-perm-1",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-g1-perm",
+              "goal": "Oversized synthetic draft before fix",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "intent_persisted": true,
+            "operation_key": "opk-synthetic-000000-gap1-perm-1",
+            "run_id": "run-1",
+            "status": "pending_send"
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "fault": "reject_before_admission_capacity_permanent",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-gap1-perm-1",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-g1-perm",
+              "goal": "Oversized synthetic draft before fix",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32007,
+            "receipt_state": "rejected_pre_commit",
+            "receipt_state_location": "error.data",
+            "rejection_code": -32007,
+            "rejection_reason": "frame_size_exceeded",
+            "retry_class": "permanent_new_key_after_fix",
+            "ui_status": "rejected_before_admission",
+            "proves_no_effect": true,
+            "effect_count": 0
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-gap1-perm-2-fixed",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-g1-perm",
+              "goal": "Fixed compact draft",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {"response_kind": "ok", "receipt_state": "committed", "replayed": false, "effect_count": 1}
+        }
+      ]
+    },
+    {
+      "id": "reject_after_unknown_outcome_keeps_unknown",
+      "description": "A pre-admission reject (including pause -32002 and queue_full -32007) is checked before receipt lookup and only rejects the current attempt; after a prior uncertain attempt on the same key the client keeps outcome_unknown (never proves zero effect, never auto-retries or opens a new key), the durable committed receipt is preserved with one effect, and a separate operation.get_receipt on a new RPC id reconciles committed.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {"active_grants": ["grant-root"], "permission_revision": 1, "tasks": {}, "receipts": {}}
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "fault": "unknown_commit_rolled_back",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-after-unk-1",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-after-unk-1",
+              "goal": "Uncertain first attempt",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "client_error": "timeout_poisoned",
+            "ui_status": "outcome_unknown",
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "effect_count": 0
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "fault": "reject_before_admission",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-after-unk-1",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-after-unk-1",
+              "goal": "Uncertain first attempt",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32002,
+            "receipt_state": "outcome_unknown",
+            "proves_no_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "outcome_unknown",
+            "effect_count": 0
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-3",
+          "fault": "unknown_commit_committed",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-after-unk-2",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-after-unk-2",
+              "goal": "Uncertain committed attempt",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "client_error": "timeout_poisoned",
+            "ui_status": "outcome_unknown",
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-4",
+          "fault": "reject_before_admission",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-after-unk-2",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-after-unk-2",
+              "goal": "Uncertain committed attempt",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32002,
+            "receipt_state": "outcome_unknown",
+            "proves_no_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "outcome_unknown",
+            "effect_count": 1,
+            "agui_event_count": 1
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-5",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "operation.get_receipt",
+            "params": {"method": "task.create", "operation_key": "opk-synthetic-000000-after-unk-2"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "receipt_state_location": "result",
+            "replayed": true,
+            "ui_status": "committed_local",
+            "effect_count": 1,
+            "agui_event_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-6",
+          "fault": "unknown_commit_committed",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-after-unk-3",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-after-unk-3",
+              "goal": "Uncertain committed attempt before queue full",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "client_error": "timeout_poisoned",
+            "ui_status": "outcome_unknown",
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "effect_count": 2
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-7",
+          "fault": "reject_before_admission_capacity_transient",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-after-unk-3",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-after-unk-3",
+              "goal": "Uncertain committed attempt before queue full",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32007,
+            "rejection_reason": "queue_full",
+            "receipt_state": "outcome_unknown",
+            "proves_no_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "outcome_unknown",
+            "effect_count": 2,
+            "agui_event_count": 2
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-8",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "operation.get_receipt",
+            "params": {"method": "task.create", "operation_key": "opk-synthetic-000000-after-unk-3"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "receipt_state_location": "result",
+            "replayed": true,
+            "ui_status": "committed_local",
+            "effect_count": 2,
+            "agui_event_count": 2
+          }
+        }
+      ]
+    },
+    {
+      "id": "transient_same_key_single_auto_retry",
+      "description": "Two consecutive transient pre-admission rejects (-32002 pause then -32007 queue_full) on the same live first key stay rejected_pre_commit with one documented automatic same-key retry; the same key then succeeds with one effect.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {"active_grants": ["grant-root"], "permission_revision": 1, "tasks": {}, "receipts": {}}
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "persist_client_intent",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "operation_key": "opk-synthetic-000000-transient-0001",
+          "method": "task.create",
+          "params_schema_version": 1,
+          "request_digest_from": "request",
+          "task_id": "task-transient-1",
+          "run_id": "run-1",
+          "previous_run_id": null,
+          "status": "pending_send",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-transient-0001",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-transient-1",
+              "goal": "Retry once after transient reject",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {"intent_persisted": true, "status": "pending_send"}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "fault": "reject_before_admission",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-transient-0001",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-transient-1",
+              "goal": "Retry once after transient reject",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32002,
+            "receipt_state": "rejected_pre_commit",
+            "receipt_state_location": "error.data",
+            "rejection_code": -32002,
+            "retry_class": "transient_same_key",
+            "proves_no_effect": true,
+            "auto_retry_allowed": true,
+            "single_auto_retry_consumed": false,
+            "ui_status": "rejected_before_admission",
+            "effect_count": 0
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "fault": "reject_before_admission_capacity_transient",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-transient-0001",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-transient-1",
+              "goal": "Retry once after transient reject",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32007,
+            "receipt_state": "rejected_pre_commit",
+            "receipt_state_location": "error.data",
+            "rejection_code": -32007,
+            "rejection_reason": "queue_full",
+            "retry_class": "transient_same_key",
+            "proves_no_effect": true,
+            "auto_retry_allowed": false,
+            "single_auto_retry_consumed": true,
+            "ui_status": "rejected_before_admission",
+            "effect_count": 0
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-transient-0001",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-transient-1",
+              "goal": "Retry once after transient reject",
+              "budget": {"max_usd_micros": 100000, "max_tokens": 10000, "max_wall_time_ms": 60000, "max_steps": 8},
+              "locality": "migratable",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {"response_kind": "ok", "receipt_state": "committed", "replayed": false, "effect_count": 1}
+        }
+      ]
+    },
+    {
+      "id": "vault_resolve_ref_replay_no_new_handle",
+      "description": "Authorized replay of vault.resolve_ref with the same key returns non-replayable -32008 committed without issuing a new handle; operation.get_receipt returns committed metadata with no handle_id or secret.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {"active_grants": ["grant-v"], "permission_revision": 1, "tasks": {}, "receipts": {}}
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "vault.resolve_ref",
+            "operation_key": "opk-synthetic-000000-vault-replay-1",
+            "params_schema_version": 1,
+            "params": {
+              "vault_ref": "vault://demo/svc",
+              "requested_mode": "reverse_proxy_oauth2",
+              "target_host": "api.example.com",
+              "target_origin": "https://api.example.com",
+              "sensitivity_class": "secret_credential"
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "vault.resolve_ref",
+            "operation_key": "opk-synthetic-000000-vault-replay-1",
+            "params_schema_version": 1,
+            "params": {
+              "vault_ref": "vault://demo/svc",
+              "requested_mode": "reverse_proxy_oauth2",
+              "target_host": "api.example.com",
+              "target_origin": "https://api.example.com",
+              "sensitivity_class": "secret_credential"
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32008,
+            "receipt_state": "committed",
+            "receipt_state_location": "error.data",
+            "proves_no_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "issued_new_handle": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "operation.get_receipt",
+            "params": {"method": "vault.resolve_ref", "operation_key": "opk-synthetic-000000-vault-replay-1"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "receipt_state_location": "result",
+            "replayed": true,
+            "effect_count": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "policy_mint_subgrant_revoked_and_expired_suppressed",
+      "description": "policy.mint_subgrant replay suppresses a revoked or expired grant with -32008 committed and does not revive the token; get_receipt never returns a fresh token.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {"active_grants": ["grant-root"], "permission_revision": 1, "tasks": {}, "receipts": {}}
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "policy.mint_subgrant",
+            "operation_key": "opk-synthetic-000000-sub-rev-1",
+            "params_schema_version": 1,
+            "params": {
+              "parent_grant_id": "grant-root",
+              "request": {
+                "requested_grant_id": "grant-child-rev",
+                "max_trust": "L2",
+                "budget": {"max_usd_micros": 100, "max_tokens": 100, "max_wall_time_ms": 1000, "max_steps": 1}
+              }
+            }
+          },
+          "expect": {"response_kind": "ok", "receipt_state": "committed", "replayed": false, "grant_id": "grant-child-rev", "effect_count": 1}
+        },
+        {"action": "revoke_grant", "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"}, "grant_id": "grant-child-rev"},
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "policy.mint_subgrant",
+            "operation_key": "opk-synthetic-000000-sub-rev-1",
+            "params_schema_version": 1,
+            "params": {
+              "parent_grant_id": "grant-root",
+              "request": {
+                "requested_grant_id": "grant-child-rev",
+                "max_trust": "L2",
+                "budget": {"max_usd_micros": 100, "max_tokens": 100, "max_wall_time_ms": 1000, "max_steps": 1}
+              }
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32008,
+            "receipt_state": "committed",
+            "receipt_state_location": "error.data",
+            "proves_no_effect": false,
+            "revived_token": false,
+            "grant_revoked": true,
+            "grant_expired": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "operation.get_receipt",
+            "params": {"method": "policy.mint_subgrant", "operation_key": "opk-synthetic-000000-sub-rev-1"}
+          },
+          "expect": {"response_kind": "ok", "receipt_state": "committed", "replayed": true, "effect_count": 1}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "policy.mint_subgrant",
+            "operation_key": "opk-synthetic-000000-sub-exp-1",
+            "params_schema_version": 1,
+            "params": {
+              "parent_grant_id": "grant-root",
+              "request": {
+                "requested_grant_id": "grant-child-exp",
+                "max_trust": "L2",
+                "budget": {"max_usd_micros": 100, "max_tokens": 100, "max_wall_time_ms": 1000, "max_steps": 1}
+              }
+            }
+          },
+          "expect": {"response_kind": "ok", "receipt_state": "committed", "replayed": false, "grant_id": "grant-child-exp", "effect_count": 2}
+        },
+        {"action": "expire_grant", "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"}, "grant_id": "grant-child-exp"},
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-4",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "policy.mint_subgrant",
+            "operation_key": "opk-synthetic-000000-sub-exp-1",
+            "params_schema_version": 1,
+            "params": {
+              "parent_grant_id": "grant-root",
+              "request": {
+                "requested_grant_id": "grant-child-exp",
+                "max_trust": "L2",
+                "budget": {"max_usd_micros": 100, "max_tokens": 100, "max_wall_time_ms": 1000, "max_steps": 1}
+              }
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32008,
+            "receipt_state": "committed",
+            "receipt_state_location": "error.data",
+            "proves_no_effect": false,
+            "revived_token": false,
+            "grant_revoked": false,
+            "grant_expired": true,
+            "effect_count": 2
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-4",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "operation.get_receipt",
+            "params": {"method": "policy.mint_subgrant", "operation_key": "opk-synthetic-000000-sub-exp-1"}
+          },
+          "expect": {"response_kind": "ok", "receipt_state": "committed", "replayed": true, "effect_count": 2}
+        }
+      ]
+    },
+    {
+      "id": "capability_invoke_acked_replay",
+      "description": "After acked capability.invoke, replaying with the same key returns the stored CapabilityInvocationResult with replayed=true and delivery_state=acked without a second invocation; get_receipt reports committed acked.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {"active_grants": ["grant-root"], "capability_grant_bindings": {"mock.echo": "grant-root"}, "permission_revision": 1, "tasks": {}, "receipts": {}}
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "delivery_ids": {"event_id": "evt-acked-1", "attempt_id": "att-acked-1", "call_id": "call-acked-1"},
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-cap-acked-1",
+            "params_schema_version": 1,
+            "params": {"kind": "typed_invoke", "capability_id": "mock.echo", "payload": {"ping": 1}}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": false,
+            "delivery_state": "acked",
+            "event_id": "evt-acked-1",
+            "attempt_id": "att-acked-1",
+            "call_id": "call-acked-1",
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-cap-acked-1",
+            "params_schema_version": 1,
+            "params": {"kind": "typed_invoke", "capability_id": "mock.echo", "payload": {"ping": 1}}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": true,
+            "delivery_state": "acked",
+            "event_id": "evt-acked-1",
+            "attempt_id": "att-acked-1",
+            "call_id": "call-acked-1",
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "operation.get_receipt",
+            "params": {"method": "capability.invoke", "operation_key": "opk-synthetic-000000-cap-acked-1"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "receipt_state_location": "result",
+            "replayed": true,
+            "delivery_state": "acked",
+            "event_id": "evt-acked-1",
+            "attempt_id": "att-acked-1",
+            "call_id": "call-acked-1",
+            "effect_count": 1
+          }
+        }
+      ]
+    },
+    {
+      "id": "minimal_issue_97_capability_optin_no_send",
+      "description": "Minimal #97 runtime advertises rpc_replay_v1 in VersionCapabilitiesResponse.capabilities only for task.create/task.append_journal plus operation.get_receipt; client does not send keyed capability.invoke without per-method opt-in and no fallback, effect, or blind retry occurs.",
+      "initial": {
+        "server_supports_replay": true,
+        "replay_mode": "minimal_issue_97",
+        "require_capability_negotiation": true,
+        "profiles": {
+          "owner-a/prof-1": {
+            "active_grants": ["grant-root"],
+            "permission_revision": 1,
+            "tasks": {},
+            "receipts": {}
+          }
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {"jsonrpc": "2.0", "id": 1, "method": "system.version"},
+          "expect": {
+            "response_kind": "ok",
+            "replay_capability_negotiated": true,
+            "advertised_capabilities": ["rpc_replay_v1"]
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-min-cap-1",
+            "params_schema_version": 1,
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "mock.echo",
+              "payload": {"ping": 1}
+            }
+          },
+          "expect": {
+            "client_error": "keyed_method_not_advertised_no_send",
+            "sent": false,
+            "ui_status": "outcome_unknown",
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "effect_count": 0
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "task.create",
+            "operation_key": "opk-synthetic-000000-min-task-1",
+            "params_schema_version": 1,
+            "params": {
+              "task_id": "task-min-1",
+              "goal": "Minimal #97 keyed task",
+              "budget": {"max_usd_micros": 1000, "max_tokens": 1000, "max_wall_time_ms": 1000, "max_steps": 2},
+              "locality": "local_bound",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "operation.get_receipt",
+            "params": {"method": "task.create", "operation_key": "opk-synthetic-000000-min-task-1"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": true,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "operation.get_receipt",
+            "params": {"method": "capability.invoke", "operation_key": "opk-synthetic-000000-min-cap-1"}
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32602,
+            "effect_count": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "capability_lost_ack_target_binding_no_cross_target",
+      "description": "After an unknown capability.invoke outcome for capability_a, an invalid retry with capability_b under the same key and a new key for capability_a are both blocked without creating a second effect, while another independent capability target remains allowed.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {
+            "active_grants": ["grant-root"],
+            "capability_grant_bindings": {"cap-a": "grant-root", "cap-b": "grant-root"},
+            "permission_revision": 1,
+            "tasks": {},
+            "receipts": {}
+          }
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "fault": "lost_external_ack",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-cap-target-1",
+            "params_schema_version": 1,
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "cap-a",
+              "payload": {"synthetic": true}
+            }
+          },
+          "expect": {
+            "client_error": "disconnected_poisoned",
+            "delivery_state": "maybe_sent",
+            "ui_status": "awaiting_reconciliation",
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-cap-target-1",
+            "params_schema_version": 0,
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "cap-b",
+              "payload": {"synthetic": true}
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32602,
+            "receipt_state": "outcome_unknown",
+            "proves_no_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-cap-target-2",
+            "params_schema_version": 1,
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "cap-a",
+              "payload": {"synthetic": true}
+            }
+          },
+          "expect": {
+            "client_error": "blocked_unresolved_outcome_unknown",
+            "receipt_state": "outcome_unknown",
+            "proves_no_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-cap-target-3",
+            "params_schema_version": 1,
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "cap-b",
+              "payload": {"synthetic": true}
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": false,
+            "delivery_state": "acked",
+            "effect_count": 2
+          }
+        }
+      ]
+    },
+    {
+      "id": "capability_invoke_two_grants_revoked_bound_grant_hidden",
+      "description": "capability.invoke binds its trusted authorization grant server-side, ignores untrusted DTO grant_id fields, and after the bound grant is revoked while another grant remains active both replay and get_receipt hide the receipt as absent without output or fallback; an invocation under the other active grant still works.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {
+            "active_grants": ["grant-a", "grant-b"],
+            "grants": {
+              "grant-a": {"revoked": false, "expired": false},
+              "grant-b": {"revoked": false, "expired": false}
+            },
+            "capability_grant_bindings": {"cap-a": "grant-a", "cap-b": "grant-b"},
+            "permission_revision": 1,
+            "tasks": {},
+            "receipts": {}
+          }
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-two-grants-1",
+            "params_schema_version": 1,
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "cap-a",
+              "grant_id": "grant-b",
+              "payload": {"synthetic": true}
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": false,
+            "delivery_state": "acked",
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "revoke_grant",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "grant_id": "grant-a"
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-two-grants-1",
+            "params_schema_version": 1,
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "cap-a",
+              "grant_id": "grant-b",
+              "payload": {"synthetic": true}
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32006,
+            "receipt_state": "absent",
+            "receipt_state_location": "error.data",
+            "proves_no_effect": false,
+            "new_key_retry_allowed": false,
+            "leaks_existence": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "operation.get_receipt",
+            "params": {
+              "method": "capability.invoke",
+              "operation_key": "opk-synthetic-000000-two-grants-1"
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32006,
+            "receipt_state": "absent",
+            "receipt_state_location": "error.data",
+            "proves_no_effect": false,
+            "new_key_retry_allowed": false,
+            "leaks_existence": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-two-grants-2",
+            "params_schema_version": 1,
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "cap-b",
+              "grant_id": "grant-a",
+              "payload": {"synthetic": true}
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": false,
+            "delivery_state": "acked",
+            "effect_count": 2
+          }
+        }
+      ]
+    },
+    {
+      "id": "capability_invoke_committed_before_send_marker",
+      "description": "ADR-0007: capability.invoke(K, cap-a) local short transaction commits a receipt and a single Outbox event, then fails before the durable maybe_sent marker. get_receipt sees committed + delivery_state=not_sent (not a ready external result, not acked, no output); the incomplete state blocks K2 for the same capability target even after reconciliation, replaying K preserves the original event and returns non-replayable -32008 without output/acked, and revocation hides the event; pre-admission rejection before commit leaves zero events.",
+      "initial": {
+        "server_supports_replay": true,
+        "profiles": {
+          "owner-a/prof-1": {
+            "active_grants": ["grant-a", "grant-b"],
+            "grants": {
+              "grant-a": {"revoked": false, "expired": false},
+              "grant-b": {"revoked": false, "expired": false}
+            },
+            "capability_grant_bindings": {"cap-a": "grant-a", "cap-b": "grant-b"},
+            "permission_revision": 1,
+            "tasks": {},
+            "receipts": {}
+          }
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "request": {"jsonrpc": "2.0", "id": 0, "method": "system.version"},
+          "expect": {"response_kind": "ok", "replay_capability_negotiated": true}
+        },
+        {
+          "action": "persist_client_intent",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "operation_key": "opk-synthetic-000000-outbox-0001",
+          "method": "capability.invoke",
+          "params_schema_version": 1,
+          "request_digest_from": "request",
+          "task_id": null,
+          "run_id": "run-1",
+          "previous_run_id": null,
+          "status": "pending_send",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-outbox-0001",
+            "params_schema_version": 1,
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "cap-a",
+              "payload": {"synthetic_action": "send_note", "idempotency_verified": false}
+            }
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-0",
+          "fault": "reject_before_admission",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-outbox-0001",
+            "params_schema_version": 1,
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "cap-a",
+              "payload": {"synthetic_action": "send_note", "idempotency_verified": false}
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32002,
+            "receipt_state": "rejected_pre_commit",
+            "proves_no_effect": true,
+            "effect_count": 0
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "fault": "crash_before_send_marker",
+          "delivery_ids": {
+            "event_id": "evt-outbox-1",
+            "attempt_id": "att-outbox-1",
+            "call_id": "call-outbox-1"
+          },
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-outbox-0001",
+            "params_schema_version": 1,
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "cap-a",
+              "payload": {"synthetic_action": "send_note", "idempotency_verified": false}
+            }
+          },
+          "expect": {
+            "client_error": "disconnected_poisoned",
+            "proves_external_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "reservation_held": true,
+            "ui_status": "outcome_unknown",
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "operation.get_receipt",
+            "params": {"method": "capability.invoke", "operation_key": "opk-synthetic-000000-outbox-0001"}
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "receipt_state_location": "result",
+            "delivery_state": "not_sent",
+            "replayed": true,
+            "event_id": "evt-outbox-1",
+            "attempt_id": "att-outbox-1",
+            "call_id": "call-outbox-1",
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "pending_delivery",
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-outbox-0001",
+            "params_schema_version": 1,
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "cap-a",
+              "payload": {"synthetic_action": "send_note", "idempotency_verified": false}
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32008,
+            "receipt_state": "committed",
+            "receipt_state_location": "error.data",
+            "delivery_state": "not_sent",
+            "event_id": "evt-outbox-1",
+            "attempt_id": "att-outbox-1",
+            "call_id": "call-outbox-1",
+            "proves_no_effect": false,
+            "proves_external_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "pending_delivery",
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "revoke_grant",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "grant_id": "grant-a"
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "operation.get_receipt",
+            "params": {"method": "capability.invoke", "operation_key": "opk-synthetic-000000-outbox-0001"}
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32006,
+            "receipt_state": "absent",
+            "receipt_state_location": "error.data",
+            "proves_no_effect": false,
+            "new_key_retry_allowed": false,
+            "leaks_existence": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-outbox-0001",
+            "params_schema_version": 1,
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "cap-a",
+              "payload": {"synthetic_action": "send_note", "idempotency_verified": false}
+            }
+          },
+          "expect": {
+            "response_kind": "error",
+            "error_code": -32006,
+            "receipt_state": "absent",
+            "receipt_state_location": "error.data",
+            "proves_no_effect": false,
+            "new_key_retry_allowed": false,
+            "leaks_existence": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-outbox-0002",
+            "params_schema_version": 1,
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "cap-a",
+              "payload": {"synthetic_action": "send_note", "idempotency_verified": false}
+            }
+          },
+          "expect": {
+            "client_error": "blocked_unresolved_outcome_unknown",
+            "receipt_state": "outcome_unknown",
+            "proves_no_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "outcome_unknown",
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "fault": "reject_before_admission",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-outbox-0003",
+            "params_schema_version": 1,
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "cap-a",
+              "payload": {"synthetic_action": "send_note", "idempotency_verified": false}
+            }
+          },
+          "expect": {
+            "client_error": "blocked_unresolved_outcome_unknown",
+            "receipt_state": "outcome_unknown",
+            "proves_no_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "outcome_unknown",
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-4",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-outbox-capb-1",
+            "params_schema_version": 1,
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "cap-b",
+              "payload": {"synthetic_action": "other_note", "idempotency_verified": false}
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "replayed": false,
+            "delivery_state": "acked",
+            "effect_count": 2
+          }
+        }
+      ]
+    },
+    {
+      "id": "replay_aware_no_key_downgrade_blocked_after_unknown_outcome",
+      "description": "Full replay-capable server with allow_legacy_no_key=true and an explicitly replay-aware client: after keyed capability.invoke(K, cap-a) loses external ACK (1 effect, unknown outcome) and get_receipt reconciliation still reports maybe_sent, a no-key mutation for the same capability target is blocked client-side with sent=false and no wire or second effect; an independent target also requires a key for replay-aware mode. Reconciliation, unknown support and a connection change do not downgrade the client; the capabilities DTO and a forged request DTO field do not decide client mode.",
+      "initial": {
+        "server_supports_replay": true,
+        "allow_legacy_no_key": true,
+        "client_mode": "replay_aware",
+        "profiles": {
+          "owner-a/prof-1": {
+            "active_grants": ["grant-a", "grant-b"],
+            "grants": {
+              "grant-a": {"revoked": false, "expired": false},
+              "grant-b": {"revoked": false, "expired": false}
+            },
+            "capability_grant_bindings": {"cap-a": "grant-a", "cap-b": "grant-b"},
+            "permission_revision": 1,
+            "view_epoch": 1,
+            "tasks": {},
+            "receipts": {}
+          }
+        }
+      },
+      "steps": [
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "request": {"jsonrpc": "2.0", "id": 1, "method": "system.version"},
+          "expect": {
+            "response_kind": "ok",
+            "replay_capability_negotiated": true
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-1",
+          "fault": "lost_external_ack",
+          "delivery_ids": {
+            "event_id": "evt-downgrade-1",
+            "attempt_id": "att-downgrade-1",
+            "call_id": "call-downgrade-1"
+          },
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "capability.invoke",
+            "operation_key": "opk-synthetic-000000-downgrade-0001",
+            "params_schema_version": 1,
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "cap-a",
+              "payload": {"synthetic": true}
+            }
+          },
+          "expect": {
+            "client_error": "disconnected_poisoned",
+            "delivery_state": "maybe_sent",
+            "event_id": "evt-downgrade-1",
+            "attempt_id": "att-downgrade-1",
+            "call_id": "call-downgrade-1",
+            "ui_status": "awaiting_reconciliation",
+            "proves_external_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "get_receipt",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-2",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "operation.get_receipt",
+            "params": {
+              "method": "capability.invoke",
+              "operation_key": "opk-synthetic-000000-downgrade-0001"
+            }
+          },
+          "expect": {
+            "response_kind": "ok",
+            "receipt_state": "committed",
+            "receipt_state_location": "result",
+            "delivery_state": "maybe_sent",
+            "replayed": true,
+            "event_id": "evt-downgrade-1",
+            "attempt_id": "att-downgrade-1",
+            "call_id": "call-downgrade-1",
+            "ui_status": "awaiting_reconciliation",
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-3",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "capability.invoke",
+            "client_mode": "legacy",
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "cap-a",
+              "payload": {"synthetic": true}
+            }
+          },
+          "expect": {
+            "client_error": "blocked_unresolved_outcome_unknown",
+            "sent": false,
+            "receipt_state": "outcome_unknown",
+            "proves_no_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "outcome_unknown",
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-4",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "capability.invoke",
+            "client_mode": "legacy",
+            "params": {
+              "kind": "typed_invoke",
+              "capability_id": "cap-b",
+              "payload": {"synthetic": true}
+            }
+          },
+          "expect": {
+            "client_error": "replay_aware_missing_key_no_send",
+            "sent": false,
+            "receipt_state": "outcome_unknown",
+            "proves_no_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "outcome_unknown",
+            "effect_count": 1
+          }
+        },
+        {
+          "action": "rpc",
+          "channel": {"owner_user_id": "owner-a", "profile_id": "prof-1"},
+          "connection": "conn-5",
+          "request": {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "task.create",
+            "params": {
+              "task_id": "task-downgrade-1",
+              "goal": "No-key replay-aware mutation must not send",
+              "budget": {"max_usd_micros": 1000, "max_tokens": 1000, "max_wall_time_ms": 1000, "max_steps": 2},
+              "locality": "local_bound",
+              "lease_scope": "LocalSingleNode"
+            }
+          },
+          "expect": {
+            "client_error": "replay_aware_missing_key_no_send",
+            "sent": false,
+            "receipt_state": "outcome_unknown",
+            "proves_no_effect": false,
+            "auto_retry_allowed": false,
+            "new_key_retry_allowed": false,
+            "ui_status": "outcome_unknown",
+            "effect_count": 0
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,167 @@
+{
+  "schema_version": 1,
+  "data_kind": "modeled_and_arithmetic_presets",
+  "note": "Synthetic reproducible scenarios for Guanxi #82, #44, and #49. Not measured capacity.",
+  "presets": {
+    "telemetry_200_24h": {
+      "kind": "telemetry_arithmetic",
+      "params": {
+        "nodes": 200,
+        "events_per_node_per_s": 5,
+        "payload_bytes": 1024,
+        "duration_s": 86400,
+        "metadata_bytes": 0,
+        "compression_ratio": 1.0
+      }
+    },
+    "pause_60s_drain_1200": {
+      "kind": "rate_timeline",
+      "params": {
+        "name": "pause_60s_drain_1200",
+        "regime": "pause_recovery",
+        "nodes": 1000,
+        "command_rate_per_node_s": 1.0,
+        "analytics_rate_per_node_s": 0.0,
+        "command_payload_bytes": 1024,
+        "metadata_bytes": 128,
+        "command_tx_per_event": 1.0,
+        "writer_tx_per_s": 1000.0,
+        "recovery_tx_per_s": 1200.0,
+        "duration_s": 360,
+        "pause_start_s": 0,
+        "pause_duration_s": 60,
+        "queue_max_events": 100000,
+        "queue_max_bytes": 268435456
+      }
+    },
+    "pause_60s_hold_1000": {
+      "kind": "rate_timeline",
+      "params": {
+        "name": "pause_60s_hold_1000",
+        "regime": "pause_recovery",
+        "nodes": 1000,
+        "command_rate_per_node_s": 1.0,
+        "analytics_rate_per_node_s": 0.0,
+        "command_payload_bytes": 1024,
+        "metadata_bytes": 128,
+        "command_tx_per_event": 1.0,
+        "writer_tx_per_s": 1000.0,
+        "recovery_tx_per_s": 1000.0,
+        "duration_s": 360,
+        "pause_start_s": 0,
+        "pause_duration_s": 60,
+        "queue_max_events": 100000,
+        "queue_max_bytes": 268435456
+      }
+    },
+    "pause_60s_grow_900": {
+      "kind": "rate_timeline",
+      "params": {
+        "name": "pause_60s_grow_900",
+        "regime": "pause_recovery",
+        "nodes": 1000,
+        "command_rate_per_node_s": 1.0,
+        "analytics_rate_per_node_s": 0.0,
+        "command_payload_bytes": 1024,
+        "metadata_bytes": 128,
+        "command_tx_per_event": 1.0,
+        "writer_tx_per_s": 1000.0,
+        "recovery_tx_per_s": 900.0,
+        "duration_s": 500,
+        "pause_start_s": 0,
+        "pause_duration_s": 60,
+        "queue_max_events": 100000,
+        "queue_max_bytes": 268435456
+      }
+    },
+    "adr0007_three_tx_saturated": {
+      "kind": "rate_timeline",
+      "params": {
+        "name": "adr0007_three_tx_saturated",
+        "regime": "steady",
+        "nodes": 100,
+        "command_rate_per_node_s": 1.0,
+        "analytics_rate_per_node_s": 0.0,
+        "command_payload_bytes": 1024,
+        "metadata_bytes": 128,
+        "command_tx_per_event": 3.0,
+        "service_tx_per_s": 1.0,
+        "writer_tx_per_s": 285.3067,
+        "duration_s": 3600,
+        "queue_max_events": 50000,
+        "queue_max_bytes": 268435456
+      }
+    },
+    "cohort_steady_vs_sync_burst": {
+      "kind": "cohort_comparison",
+      "params": {
+        "name": "cohort_steady_vs_sync_burst",
+        "steady_events": {
+          "count": 100,
+          "window_ms": 1000.0,
+          "event_class": "command",
+          "payload_bytes": 1024,
+          "metadata_bytes": 128,
+          "tx_count": 1
+        },
+        "steady_config": {
+          "name": "steady_100_over_1000ms",
+          "service_time_ms": 3.505,
+          "workers": 1,
+          "queue_max_events": 50,
+          "queue_max_bytes": 1048576,
+          "deadline_ms": 20.0,
+          "cutoff_ms": 1020.0,
+          "expire_in_queue": true
+        },
+        "burst_events": {
+          "count": 100,
+          "burst_at_ms": 0.0,
+          "event_class": "command",
+          "payload_bytes": 1024,
+          "metadata_bytes": 128,
+          "tx_count": 1
+        },
+        "burst_config": {
+          "name": "sync_burst_100_at_0ms",
+          "service_time_ms": 3.505,
+          "workers": 1,
+          "queue_max_events": 50,
+          "queue_max_bytes": 1048576,
+          "deadline_ms": 20.0,
+          "cutoff_ms": 1020.0,
+          "expire_in_queue": true
+        }
+      }
+    },
+    "soak_24h_profile_44_49": {
+      "kind": "rate_timeline",
+      "description": "Fast 1 h synthetic smoke profile (duration_s=3600; preset key retained for compatibility) with a 60 s pause at t=1800 s; scale duration_s to 86400 for #44.",
+      "params": {
+        "name": "soak_24h_profile_44_49",
+        "regime": "sync_burst",
+        "nodes": 200,
+        "command_rate_per_node_s": 0.25,
+        "analytics_rate_per_node_s": 5.0,
+        "command_payload_bytes": 2048,
+        "analytics_payload_bytes": 1024,
+        "metadata_bytes": 128,
+        "compression_ratio": 4.0,
+        "command_tx_per_event": 1.0,
+        "analytics_tx_per_event": 0.01,
+        "service_tx_per_s": 1.0,
+        "writer_tx_per_s": 285.0,
+        "duration_s": 3600,
+        "pause_start_s": 1800,
+        "pause_duration_s": 60,
+        "burst_period_s": 60,
+        "burst_duration_s": 2,
+        "queue_max_events": 100000,
+        "queue_max_bytes": 268435456,
+        "drop_analytics_on_overflow": true,
+        "max_retries": 2,
+        "retry_backoff_s": 2
+      }
+    }
+  }
+}

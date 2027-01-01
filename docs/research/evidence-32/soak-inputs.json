@@ -1,0 +1,83 @@
+{
+  "schema_version": "guanxi.cedar-bench.v1",
+  "mode": "soak",
+  "git_sha": "a97dc96a481af8bc53cbe2e4b9d67599705f9e01",
+  "cedar_policy_version": "4.16.0",
+  "build_profile": "release",
+  "os": "macos",
+  "arch": "aarch64",
+  "os_version": "macOS 27.2.1",
+  "cpu_count": 15,
+  "ram_bytes": 25769803776,
+  "rss_metric": "ru_maxrss_peak_bytes",
+  "workers": 4,
+  "seed": 20261223,
+  "warmup_iters": 100,
+  "repeats": 1,
+  "soak_seconds": 14400,
+  "soak_rps": 100,
+  "soak_window_secs": 60,
+  "no_paid_models": true,
+  "no_network": true,
+  "no_mock_engine": true,
+  "synthetic_only": true,
+  "adr0002_reference": {
+    "median_us_low": 4,
+    "median_us_high": 11,
+    "source": "ADR-0002 / OOPSLA 2024 Cedar benchmark",
+    "caveat": "Historical median measured by upstream authors under separate schema/hardware/input conditions; not directly comparable to p95/p99 or queued burst SLOs."
+  },
+  "policy_hashes": {
+    "standard_16": "03f6f684d5116aae93e3afd7a689c9a8df5cfda8caa05c7a2dd006c7f2c2a99d"
+  },
+  "input_sample_hashes": {
+    "soak": "4dbbcbf9c6220b7ab4d852234d9004ed17377ec787df18fca3f5b479abdbbe02"
+  },
+  "sample_inputs": [
+    {
+      "name": "std16_file_read_clean",
+      "policy_name": "standard_16",
+      "action": "file.read",
+      "expected_decision": "Allow",
+      "notes": "Clean L0 ZeroEgress inside canonical allowed path"
+    },
+    {
+      "name": "std16_domain_send_post_ok",
+      "policy_name": "standard_16",
+      "action": "domain.send (POST)",
+      "expected_decision": "Allow",
+      "notes": "Clean L3 AllowlistedExternal with verified DomainTrustBinding POST"
+    },
+    {
+      "name": "std16_bank_card_deny",
+      "policy_name": "standard_16",
+      "action": "file.read",
+      "expected_decision": "ExplicitForbid",
+      "notes": "BANK_CARD_DENY mandatory forbid"
+    },
+    {
+      "name": "std16_critical_implicit_deny",
+      "policy_name": "standard_16",
+      "action": "critical.op",
+      "expected_decision": "ImplicitDeny",
+      "notes": "L3 clean on L4-only action (matches no permit and no forbid)"
+    }
+  ],
+  "required_series": [
+    "p5_soak_wall_clock"
+  ],
+  "series_order": [
+    [
+      "p5_soak_wall_clock"
+    ]
+  ],
+  "open_profiles": [
+    "linux_cross_os_49",
+    "windows_cross_os_49",
+    "distributed_mesh_49",
+    "soak_24h_113"
+  ],
+  "command": "target/release/examples/cedar_bench --mode soak --soak-seconds 14400 --soak-rps 100 --git-sha a97dc96a481af8bc53cbe2e4b9d67599705f9e01 --out <new-directory>",
+  "started_at_unix_ms": 1798328637440,
+  "finished_at_unix_ms": 1798343037498
+}

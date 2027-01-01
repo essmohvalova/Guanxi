@@ -1,0 +1,916 @@
+{
+  "fixture_version": "epic32-ownership-matrix-draft-1",
+  "issue": 78,
+  "status": "proposal_pending_joint_review_issue_35",
+  "actions": [
+    "list_and_metadata",
+    "read_message",
+    "observe_action",
+    "read_tool_args",
+    "read_tool_result",
+    "inject_result_to_llm",
+    "open_artifact",
+    "write_message",
+    "resume_task",
+    "forward_share"
+  ],
+  "matrix": {
+    "owner": {
+      "list_and_metadata": {
+        "decision": "allow",
+        "exposes_existence": true,
+        "exposes_title_or_preview": true,
+        "exposes_hidden_counts": true,
+        "recheck_required": true,
+        "error_code_if_denied": null,
+        "note": "Own profile sessions after IpcPeerIdentity and active profile check."
+      },
+      "read_message": {
+        "decision": "allow",
+        "exposes_existence": true,
+        "exposes_title_or_preview": true,
+        "exposes_hidden_counts": true,
+        "recheck_required": true,
+        "error_code_if_denied": null,
+        "note": "Allowed within owner profile and current policy."
+      },
+      "observe_action": {
+        "decision": "allow",
+        "exposes_existence": true,
+        "exposes_title_or_preview": true,
+        "exposes_hidden_counts": true,
+        "recheck_required": true,
+        "error_code_if_denied": null,
+        "note": "Shows status and sanitized metadata; raw secrets remain redacted."
+      },
+      "read_tool_args": {
+        "decision": "allow_sanitized",
+        "exposes_existence": true,
+        "exposes_title_or_preview": true,
+        "exposes_hidden_counts": true,
+        "recheck_required": true,
+        "error_code_if_denied": null,
+        "note": "Vault refs opaque only; raw secrets and BANK_CARD_DENY never returned."
+      },
+      "read_tool_result": {
+        "decision": "allow_sanitized",
+        "exposes_existence": true,
+        "exposes_title_or_preview": true,
+        "exposes_hidden_counts": true,
+        "recheck_required": true,
+        "error_code_if_denied": null,
+        "note": "DLP-checked; separated from automatic prompt injection."
+      },
+      "inject_result_to_llm": {
+        "decision": "allow_policy_checked",
+        "exposes_existence": true,
+        "exposes_title_or_preview": true,
+        "exposes_hidden_counts": true,
+        "recheck_required": true,
+        "error_code_if_denied": null,
+        "note": "Checked separately for taint, DLP, egress_zone, and BANK_CARD_DENY."
+      },
+      "open_artifact": {
+        "decision": "allow_policy_checked",
+        "exposes_existence": true,
+        "exposes_title_or_preview": true,
+        "exposes_hidden_counts": true,
+        "recheck_required": true,
+        "error_code_if_denied": null,
+        "note": "Separate artifact and provenance check before opening."
+      },
+      "write_message": {
+        "decision": "allow",
+        "exposes_existence": true,
+        "exposes_title_or_preview": true,
+        "exposes_hidden_counts": true,
+        "recheck_required": true,
+        "error_code_if_denied": null,
+        "note": "Allowed in own session unless Governor paused."
+      },
+      "resume_task": {
+        "decision": "allow",
+        "exposes_existence": true,
+        "exposes_title_or_preview": true,
+        "exposes_hidden_counts": true,
+        "recheck_required": true,
+        "error_code_if_denied": null,
+        "note": "Creates a new run_id while keeping task_id and journal."
+      },
+      "forward_share": {
+        "decision": "allow_with_preview",
+        "exposes_existence": true,
+        "exposes_title_or_preview": true,
+        "exposes_hidden_counts": true,
+        "recheck_required": true,
+        "error_code_if_denied": null,
+        "note": "Requires audience preview and recheck before commit (#90/#99)."
+      }
+    },
+    "project_member_default": {
+      "list_and_metadata": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Membership alone never reveals personal session existence, title, preview, or count."
+      },
+      "read_message": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Personal messages remain hidden after moving session into project."
+      },
+      "observe_action": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "No observation grant issued."
+      },
+      "read_tool_args": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Tool arguments are never exposed by project membership."
+      },
+      "read_tool_result": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "No share grant issued for result."
+      },
+      "inject_result_to_llm": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Cannot inject unseen result into member LLM context."
+      },
+      "open_artifact": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Artifact stays invisible without explicit share."
+      },
+      "write_message": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Separate write grant required."
+      },
+      "resume_task": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Separate resume grant required."
+      },
+      "forward_share": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Separate forward grant required."
+      }
+    },
+    "project_member_result_only_before_revoke": {
+      "list_and_metadata": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Session title, hidden message count, and preview stay hidden; only share card metadata may appear."
+      },
+      "read_message": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Other session messages are outside share-bob-result-01."
+      },
+      "observe_action": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Live step observation not granted."
+      },
+      "read_tool_args": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Tool arguments contain private local path/vault selector and are denied."
+      },
+      "read_tool_result": {
+        "decision": "allow_scoped_fields",
+        "exposes_existence": true,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": null,
+        "allowed_fields": ["result_id", "outcome", "summary", "checks_passed", "checks_failed", "data_version"],
+        "note": "Only sanitized check summary fields from share-bob-result-01; no stderr_raw or tool_args."
+      },
+      "inject_result_to_llm": {
+        "decision": "deny_separate_grant_required",
+        "exposes_existence": true,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32001,
+        "note": "Reading result and injecting it into an LLM prompt are strictly separated."
+      },
+      "open_artifact": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Artifact opening requires its own explicit share."
+      },
+      "write_message": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Session is hidden from Bob; returns -32006 to avoid existence oracle."
+      },
+      "resume_task": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Task is hidden from Bob; returns -32006 to avoid existence oracle."
+      },
+      "forward_share": {
+        "decision": "deny_separate_grant_required",
+        "exposes_existence": true,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32001,
+        "note": "Bound to visible share card share-bob-result-01 (allow_forward=false); never reveals hidden session/task."
+      }
+    },
+    "project_member_result_only_after_revoke": {
+      "list_and_metadata": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Revoked at share permission_revision=2 (source_session_permission_revision stays 2; other shares unaffected)."
+      },
+      "read_message": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Revoked; remains hidden."
+      },
+      "observe_action": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Revoked; remains hidden."
+      },
+      "read_tool_args": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Revoked; remains hidden."
+      },
+      "read_tool_result": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Direct result_ref lookup blocked after revoke; existence hidden."
+      },
+      "inject_result_to_llm": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Blocked after revoke even from cached ref."
+      },
+      "open_artifact": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Blocked after revoke."
+      },
+      "write_message": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Blocked after revoke."
+      },
+      "resume_task": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Blocked after revoke."
+      },
+      "forward_share": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Blocked after revoke."
+      }
+    },
+    "child_agent": {
+      "list_and_metadata": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Only sees delegated task package, not full session list or counts."
+      },
+      "read_message": {
+        "decision": "allow_delegated_only",
+        "exposes_existence": true,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": null,
+        "note": "Only excerpts explicitly placed inside task-A-sub delegation packet."
+      },
+      "observe_action": {
+        "decision": "allow_delegated_only",
+        "exposes_existence": true,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": null,
+        "note": "Own delegated calls only."
+      },
+      "read_tool_args": {
+        "decision": "allow_delegated_only",
+        "exposes_existence": true,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": null,
+        "note": "Only own delegated call args; no Vault secrets."
+      },
+      "read_tool_result": {
+        "decision": "allow_delegated_only",
+        "exposes_existence": true,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": null,
+        "note": "Only allowed fields of delegated tool results."
+      },
+      "inject_result_to_llm": {
+        "decision": "allow_delegated_only",
+        "exposes_existence": true,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": null,
+        "note": "Checked separately under subgrant taint/DLP/egress limits."
+      },
+      "open_artifact": {
+        "decision": "allow_delegated_only",
+        "exposes_existence": true,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": null,
+        "note": "Only artifact refs explicitly attached to task-A-sub."
+      },
+      "write_message": {
+        "decision": "allow_reply_to_parent_only",
+        "exposes_existence": true,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": null,
+        "note": "Default output routes solely to parent task; direct peer reply needs #95/#96 grant."
+      },
+      "resume_task": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Parent and sibling tasks are hidden (-32006); child cannot resume tasks outside its delegated packet."
+      },
+      "forward_share": {
+        "decision": "deny_separate_grant_required",
+        "exposes_existence": true,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32001,
+        "note": "Bound to visible delegated packet task-A-sub; forwarding beyond parent requires separate grant."
+      }
+    },
+    "external_recipient_before_share": {
+      "list_and_metadata": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Sees nothing, including counters."
+      },
+      "read_message": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Sees nothing."
+      },
+      "observe_action": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Sees nothing."
+      },
+      "read_tool_args": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Sees nothing."
+      },
+      "read_tool_result": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Sees nothing."
+      },
+      "inject_result_to_llm": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Sees nothing."
+      },
+      "open_artifact": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Sees nothing."
+      },
+      "write_message": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Cannot write."
+      },
+      "resume_task": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Cannot resume."
+      },
+      "forward_share": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Cannot forward."
+      }
+    },
+    "external_recipient_with_snapshot": {
+      "list_and_metadata": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "No session listing or counts; snapshot is standalone."
+      },
+      "read_message": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Messages not in snapshot."
+      },
+      "observe_action": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "No live action visibility."
+      },
+      "read_tool_args": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Tool args excluded from snapshot."
+      },
+      "read_tool_result": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "share-dave-snapshot-02 covers only art-alpha-report-v1 fields, not raw res-03."
+      },
+      "inject_result_to_llm": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Raw res-03 is hidden from Dave (-32006). Injecting visible snapshot art-alpha-report-v1 is checked separately in snapshot_inject_checks (-32001)."
+      },
+      "open_artifact": {
+        "decision": "allow_scoped_fields",
+        "exposes_existence": true,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": null,
+        "allowed_fields": ["artifact_id", "summary", "sha256", "data_version"],
+        "note": "Static sanitized snapshot fields only, until expiry or revoke."
+      },
+      "write_message": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Source session is hidden from Dave; returns -32006 to avoid existence oracle."
+      },
+      "resume_task": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Source task is hidden from Dave; returns -32006 to avoid existence oracle."
+      },
+      "forward_share": {
+        "decision": "deny_separate_grant_required",
+        "exposes_existence": true,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32001,
+        "note": "Bound to visible share card share-dave-snapshot-02 (allow_forward=false); never reveals hidden session/task."
+      }
+    },
+    "external_recipient_after_revoke": {
+      "list_and_metadata": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Service access revoked."
+      },
+      "read_message": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Service access revoked."
+      },
+      "observe_action": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Service access revoked."
+      },
+      "read_tool_args": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Service access revoked."
+      },
+      "read_tool_result": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Service access revoked."
+      },
+      "inject_result_to_llm": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Service access revoked."
+      },
+      "open_artifact": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Further reads via service blocked; previously exported copies cannot be guaranteed revoked."
+      },
+      "write_message": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Service access revoked."
+      },
+      "resume_task": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Service access revoked."
+      },
+      "forward_share": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Service access revoked."
+      }
+    },
+    "other_project_member_carol": {
+      "list_and_metadata": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Member of proj-beta-client only; zero visibility into proj-alpha-team."
+      },
+      "read_message": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Cross-project isolation."
+      },
+      "observe_action": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Cross-project isolation."
+      },
+      "read_tool_args": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Cross-project isolation."
+      },
+      "read_tool_result": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Cross-project isolation."
+      },
+      "inject_result_to_llm": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Cross-project isolation."
+      },
+      "open_artifact": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Cross-project isolation."
+      },
+      "write_message": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Cross-project isolation."
+      },
+      "resume_task": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Cross-project isolation."
+      },
+      "forward_share": {
+        "decision": "deny_hidden",
+        "exposes_existence": false,
+        "exposes_title_or_preview": false,
+        "exposes_hidden_counts": false,
+        "recheck_required": true,
+        "error_code_if_denied": -32006,
+        "note": "Cross-project isolation."
+      }
+    }
+  },
+  "direct_result_ref_checks": {
+    "check_kind": "previously_obtained_direct_link_only",
+    "exposed_in_share_card": false,
+    "result_ref": "result://usr-alice-001/prof-alice-work/task-alpha-check/run-03/call-03/res-03",
+    "withheld_hidden_ids": ["prof-alice-work", "proj-alpha-team", "sess-shared-alpha", "task-alpha-check", "run-03", "call-03"],
+    "before_revoke": {
+      "subject_id": "usr-bob-002",
+      "source_session_permission_revision": 2,
+      "permission_revision": 1,
+      "decision": "allow_scoped_fields",
+      "returned_fields": ["result_id", "outcome", "summary", "checks_passed", "checks_failed", "data_version"],
+      "withheld_fields": [
+        "tool_args",
+        "other_messages",
+        "personal_files",
+        "hidden_counts",
+        "stderr_raw",
+        "result_ref",
+        "source_session_permission_revision",
+        "permission_revision",
+        "owner_user_id",
+        "owner_profile_id",
+        "source_visibility",
+        "source_ref"
+      ],
+      "llm_inject_allowed": false
+    },
+    "after_revoke": {
+      "subject_id": "usr-bob-002",
+      "source_session_permission_revision": 2,
+      "permission_revision": 2,
+      "decision": "deny_hidden",
+      "rpc_error_code": -32006,
+      "exposes_existence": false,
+      "returned_fields": [],
+      "llm_inject_allowed": false,
+      "previously_exported_copies_caveat": true
+    }
+  },
+  "snapshot_inject_checks": {
+    "inject_hidden_res_03": {
+      "check_kind": "previously_obtained_direct_link_only",
+      "exposed_in_share_card": false,
+      "subject_id": "usr-dave-004",
+      "target_ref": "result://usr-alice-001/prof-alice-work/task-alpha-check/run-03/call-03/res-03",
+      "decision": "deny_hidden",
+      "rpc_error_code": -32006,
+      "exposes_existence": false
+    },
+    "inject_visible_snapshot_art_alpha_report_v1": {
+      "subject_id": "usr-dave-004",
+      "share_id": "share-dave-snapshot-02",
+      "artifact_id": "art-alpha-report-v1",
+      "decision": "deny_separate_grant_required",
+      "rpc_error_code": -32001,
+      "exposes_existence": true,
+      "allow_llm_inject": false
+    }
+  },
+  "recheck_points": [
+    "list_and_search_before_count_and_preview",
+    "direct_id_or_result_ref_before_payload_read",
+    "open_artifact_before_byte_read",
+    "llm_prompt_assembly_separate_from_ui_read",
+    "event_stream_and_cursor_poll_before_delivery",
+    "idempotency_replay_cache_before_returning_stored_result"
+  ]
+}

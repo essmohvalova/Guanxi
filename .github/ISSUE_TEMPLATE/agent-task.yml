@@ -43,7 +43,7 @@ body:
     id: agent-prompt
     attributes:
       label: Подробное описание / промпт для агента (опционально)
-      description: Заполняйте для сложных задач или задач с лейблом `agent:ready` (по правилам Anti-Framing из `docs/process/task-decomposition.md`).
+      description: Заполняйте для сложных задач или задач с опциональным процессным лейблом `agent:ready` (по правилам Anti-Framing из `docs/process/task-decomposition.md`).
       placeholder: |
         ### Чистый вход (что прочитать перед стартом)
         - `PROJECT_CONTEXT.md`

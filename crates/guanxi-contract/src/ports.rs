@@ -17,11 +17,12 @@ use crate::task_handoff::{HandoffEnvelope, TaskId, TaskJournalEntry, TaskSpec};
 use crate::vault_ipc::{VaultResolveRequest, VaultResolveResult};
 use crate::REDACTED_DEBUG;
 
-/// Unified error returned by all synchronous port traits and converted into [`RpcErrorObject`].
+/// Unified error returned by all synchronous port traits and converted into `RpcErrorObject`.
 ///
 /// Callers must never place raw secrets or PAN/CVV inputs in `data`; only structured diagnostic
-/// metadata (such as `{"current_epoch": 3}`) belongs there. The custom [`fmt::Debug`]
-/// implementation redacts `data` consistently with [`RpcErrorObject`].
+/// metadata (such as `{"current_epoch": 3}`) belongs there. The custom `Debug` and `Display`
+/// implementations redact both `message` and `data` while preserving `pub message: String` for
+/// lossless wire conversion.
 #[derive(Clone, PartialEq)]
 pub struct PortError {
     pub code: RpcErrorCode,
@@ -33,7 +34,7 @@ impl fmt::Debug for PortError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PortError")
             .field("code", &self.code)
-            .field("message", &self.message)
+            .field("message", &REDACTED_DEBUG)
             .field("data", &self.data.as_ref().map(|_| REDACTED_DEBUG))
             .finish()
     }
@@ -65,7 +66,7 @@ impl PortError {
 
 impl fmt::Display for PortError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "[{}] {}", self.code, self.message)
+        write!(f, "[{}] {}", self.code, REDACTED_DEBUG)
     }
 }
 
@@ -164,11 +165,16 @@ mod tests {
 
         let with_data = PortError::with_data(
             RpcErrorCode::FENCING_CONFLICT,
-            "stale epoch",
+            "PORT_MSG_CANARY",
             serde_json::json!({"detail": "PORT_DATA_CANARY"}),
         );
         assert!(!format!("{with_data:?}").contains("PORT_DATA_CANARY"));
         assert!(!format!("{with_data:#?}").contains("PORT_DATA_CANARY"));
+        assert!(!format!("{with_data:?}").contains("PORT_MSG_CANARY"));
+        assert!(!format!("{with_data}").contains("PORT_MSG_CANARY"));
+        assert!(format!("{with_data}").contains("-32003"));
+        assert!(format!("{with_data}").contains("<redacted>"));
         assert!(format!("{with_data:?}").contains("<redacted>"));
+        assert_eq!(RpcErrorObject::from(with_data).message, "PORT_MSG_CANARY");
     }
 }
