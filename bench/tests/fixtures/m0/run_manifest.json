@@ -1,0 +1,96 @@
+{
+  "schema_version": "guanxi.bench.run/2.0",
+  "attempt_schema_version": "guanxi.bench.attempt/2.0",
+  "plan_digest": "8dd4a8bbd35cef203cc24f3727ab77a7c1ac417829d7bf35b125ad6291a4a4fb",
+  "plan": {
+    "plan_id": "demo-01",
+    "profiles": {
+      "M0": "c636047f8a0d8a617531d7f48ed3bf6d326b4c17a3c27a25cf65c680be9674c3",
+      "M1": "3a95351f759cc29f574ea18e32e7ddf4e151cd723af4d1b695d3778da26485b9"
+    },
+    "tasks": [
+      {
+        "task_id": "tb",
+        "suite": "TB",
+        "revision": "demo/1",
+        "task_digest": "7aa5ae9ecf82f6fc5208ecd0940fd71d50cd4ac596fccac2ede05af806a87b6e",
+        "weight": "1/2",
+        "k": 2,
+        "purpose": "development"
+      },
+      {
+        "task_id": "live",
+        "suite": "LIVE",
+        "revision": "demo/1",
+        "task_digest": "247610f4dedd4ab7247d07dbda19c81ca9817f85820742cad49d407ffae9e4ed",
+        "weight": "1/2",
+        "k": 1,
+        "purpose": "development"
+      }
+    ],
+    "slots": [
+      {
+        "slot_id": "M0-tb1",
+        "profile": "M0",
+        "task_id": "tb",
+        "epoch": 1,
+        "role": "main"
+      },
+      {
+        "slot_id": "M0-tb2",
+        "profile": "M0",
+        "task_id": "tb",
+        "epoch": 2,
+        "role": "main"
+      },
+      {
+        "slot_id": "M0-live1",
+        "profile": "M0",
+        "task_id": "live",
+        "epoch": 1,
+        "role": "main"
+      },
+      {
+        "slot_id": "M0-live2",
+        "profile": "M0",
+        "task_id": "live",
+        "epoch": 2,
+        "role": "extra"
+      },
+      {
+        "slot_id": "M1-tb1",
+        "profile": "M1",
+        "task_id": "tb",
+        "epoch": 1,
+        "role": "main"
+      },
+      {
+        "slot_id": "M1-tb2",
+        "profile": "M1",
+        "task_id": "tb",
+        "epoch": 2,
+        "role": "main"
+      },
+      {
+        "slot_id": "M1-live1",
+        "profile": "M1",
+        "task_id": "live",
+        "epoch": 1,
+        "role": "main"
+      },
+      {
+        "slot_id": "M1-live2",
+        "profile": "M1",
+        "task_id": "live",
+        "epoch": 2,
+        "role": "extra"
+      }
+    ],
+    "retry_limit": 1,
+    "retry_reasons": [
+      "setup"
+    ],
+    "evaluator": "binary/1",
+    "evaluator_digest": "5c0b89bd2839927a25d9d1343bfbcf3588455417e0c5e23750b060cf23ed40a4"
+  }
+}

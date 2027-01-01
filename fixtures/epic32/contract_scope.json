@@ -1,0 +1,508 @@
+{
+  "schema_version": "epic32.contract_scope.v1",
+  "agreement": {
+    "date": "2026-12-26",
+    "confirmed_by": "@MattoYuzuru",
+    "agreed_with": "@essmohvalova",
+    "confirmation_source": "direct_user_confirmation_2026_12_26",
+    "github_review_attributed": false,
+    "v1_frozen": false,
+    "issue_35_closed": false,
+    "epic_32_requires_closing_35": false,
+    "scope_label": "S1_no_real_ui_integration_stages_33_to_53_separate",
+    "default_rule": "defer",
+    "policy_note": "Everything outside issue_97_allowlist is deferred by default to #35 (needs:joint-review, 0 drift) or the listed integration stage (#33-#53). No Contract v1.0 freeze and no GitHub review are claimed."
+  },
+  "baseline_v0_9": {
+    "contract_version": "0.9.0",
+    "modules_count": 9,
+    "registered_rpc_method_count": 21,
+    "source_files": [
+      "crates/guanxi-contract/src/lib.rs",
+      "crates/guanxi-contract/src/rpc/methods.rs",
+      "crates/guanxi-contract/src/rpc/mod.rs",
+      "crates/guanxi-contract/src/rpc/dtos.rs",
+      "crates/guanxi-contract/src/rpc/replay.rs"
+    ],
+    "implemented_internal_runtime": [
+      {
+        "path": "crates/guanxid/src/storage/atomic.rs",
+        "symbol": "atomic_receipts",
+        "note": "Internal SQLCipher tables (atomic_receipts, atomic_outbox, etc.); not full production daemon routing."
+      },
+      {
+        "path": "crates/guanxid/src/local_profile/atomic_rpc.rs",
+        "symbol": "FLAG_ATOMIC_ENABLE",
+        "note": "Opt-in --local-test-profile v2 wiring for task.* and operation.get_receipt."
+      },
+      {
+        "path": "crates/guanxid/src/local_profile/protected_rpc.rs",
+        "symbol": "FLAG_PROTECTED_ENABLE",
+        "note": "Opt-in --local-test-profile v3 test contour on a single ProfileWriter with synthetic consent and receiver.jsonl."
+      }
+    ]
+  },
+  "issue_97_allowlist": [
+    {
+      "id": "cap_rpc_replay_v1",
+      "kind": "capability",
+      "name": "rpc_replay_v1",
+      "status": "included_now",
+      "source_ref": {
+        "path": "crates/guanxi-contract/src/rpc/replay.rs",
+        "symbol": "RPC_REPLAY_V1_CAPABILITY"
+      },
+      "reason": "Явный флаг переговоров возможностей для минимального повтора #97 (task.create, task.append_journal, operation.get_receipt).",
+      "old_client_protection": "Старый сервер v0.9.0 не объявляет флаг; клиент v1.0+ не включает автодедуп и не делает слепой повтор.",
+      "next_stage": "#35 (решение о per-method opt-in rpc_replay_v1:<method>)",
+      "owners": ["@MattoYuzuru", "@essmohvalova"]
+    },
+    {
+      "id": "dto_version_capabilities_response",
+      "kind": "dto",
+      "name": "VersionCapabilitiesResponse",
+      "status": "included_now",
+      "source_ref": {
+        "path": "crates/guanxi-contract/src/rpc/replay.rs",
+        "symbol": "pub struct VersionCapabilitiesResponse"
+      },
+      "reason": "Передаёт capabilities: Vec<String> с #[serde(default)] без изменения литерала VersionResponse в v0.9.0.",
+      "old_client_protection": "VersionResponse не изменён; отсутствие capabilities по умолчанию трактуется как пустой список (N-1).",
+      "next_stage": "#35 (решение о переносе capabilities в VersionResponse)",
+      "owners": ["@MattoYuzuru", "@essmohvalova"]
+    },
+    {
+      "id": "field_operation_key",
+      "kind": "request_field",
+      "name": "operation_key",
+      "status": "included_now",
+      "source_ref": {
+        "path": "crates/guanxi-contract/src/rpc/replay.rs",
+        "symbol": "pub struct OperationKey"
+      },
+      "reason": "Устойчивый ключ инициатора (22..=128 ASCII [A-Za-z0-9._-], Debug/Display скрыты) до первой записи в сокет.",
+      "old_client_protection": "Опционален на проводе; старые запросы без ключа сохраняют совместимость N-1; старому серверу не отправляется как гарантия дедупа без rpc_replay_v1.",
+      "next_stage": "#34 (журнал ключей оркестратора), #35 (общая заморозка v1.0)",
+      "owners": ["@MattoYuzuru", "@essmohvalova"]
+    },
+    {
+      "id": "field_params_schema_version",
+      "kind": "request_field",
+      "name": "params_schema_version",
+      "status": "included_now",
+      "source_ref": {
+        "path": "crates/guanxi-contract/src/rpc/replay.rs",
+        "symbol": "pub params_schema_version: Option<u32>"
+      },
+      "reason": "Целое u32 >= 1, связывающее канонизацию параметров с operation_key без неявного дефолта.",
+      "old_client_protection": "Допускается и обязателен строго в паре с operation_key; частичная пара отклоняется validate().",
+      "next_stage": "#35 (правила версионирования параметров вне v1)",
+      "owners": ["@MattoYuzuru", "@essmohvalova"]
+    },
+    {
+      "id": "dto_idempotent_rpc_request",
+      "kind": "dto",
+      "name": "IdempotentRpcRequest",
+      "status": "included_now",
+      "source_ref": {
+        "path": "crates/guanxi-contract/src/rpc/replay.rs",
+        "symbol": "pub struct IdempotentRpcRequest"
+      },
+      "reason": "Аддитивный конверт запроса с сохранением missing/null/value id и запретом мутирующих уведомлений.",
+      "old_client_protection": "Базовый RpcRequest не изменён; запросы v0.9.0 без ключа десериализуются чисто (N-1).",
+      "next_stage": "#34 (клиентская отправка), #35 (заморозка v1.0)",
+      "owners": ["@MattoYuzuru", "@essmohvalova"]
+    },
+    {
+      "id": "method_operation_get_receipt",
+      "kind": "method_constant",
+      "name": "operation.get_receipt",
+      "status": "included_now",
+      "source_ref": {
+        "path": "crates/guanxi-contract/src/rpc/replay.rs",
+        "symbol": "OPERATION_GET_RECEIPT_METHOD"
+      },
+      "reason": "Отдельное read-only чтение исхода по ключу без расширения 21-вариантного enum RpcMethod.",
+      "old_client_protection": "На сервере v0.9.0 возвращает -32601 (METHOD_NOT_FOUND), клиент трактует как unsupported_server без повтора.",
+      "next_stage": "#35 (решение о добавлении 22-го варианта в RpcMethod)",
+      "owners": ["@MattoYuzuru", "@essmohvalova"]
+    },
+    {
+      "id": "dto_get_operation_receipt_request",
+      "kind": "dto",
+      "name": "GetOperationReceiptRequest",
+      "status": "included_now",
+      "source_ref": {
+        "path": "crates/guanxi-contract/src/rpc/replay.rs",
+        "symbol": "pub struct GetOperationReceiptRequest"
+      },
+      "reason": "Запрос {method, operation_key}; владелец и профиль берутся строго из доверенного канала IPC.",
+      "old_client_protection": "Подставленные поля profile_id/user_id/peer_id и неизвестные будущие поля игнорируются при разборе.",
+      "next_stage": "#35 (общая заморозка v1.0)",
+      "owners": ["@MattoYuzuru", "@essmohvalova"]
+    },
+    {
+      "id": "dto_operation_receipt",
+      "kind": "dto",
+      "name": "OperationReceipt",
+      "status": "included_now",
+      "source_ref": {
+        "path": "crates/guanxi-contract/src/rpc/replay.rs",
+        "symbol": "pub struct OperationReceipt"
+      },
+      "reason": "Конверт исхода с межполевыми инвариантами и allows_safe_retry(); опциональные поля approval_id/approval_status/lease_still_current в DTO (runtime-проводка отложена).",
+      "old_client_protection": "Опциональные поля с #[serde(default)]; отсутствие replayed означает false; при неясности fail-closed.",
+      "next_stage": "#35 (TTL и расширенные поля квитанции), #38 (отображение в UI/журнале)",
+      "owners": ["@MattoYuzuru", "@essmohvalova"]
+    },
+    {
+      "id": "enums_receipt_and_delivery",
+      "kind": "enum_set",
+      "name": "OperationReceiptState / AbsentReceiptState / AbsentReceiptErrorData / DeliveryState",
+      "status": "included_now",
+      "source_ref": {
+        "path": "crates/guanxi-contract/src/rpc/replay.rs",
+        "symbol": "pub enum OperationReceiptState"
+      },
+      "reason": "Строгое разделение состояний result ^ error: absent допустим только в error.data при -32006, не в -32001.",
+      "old_client_protection": "Неизвестное значение состояния трактуется клиентом fail-closed как outcome_unknown без повтора.",
+      "next_stage": "#35 (финальное закрепление значений)",
+      "owners": ["@MattoYuzuru", "@essmohvalova"]
+    },
+    {
+      "id": "trait_operation_receipt_port",
+      "kind": "trait",
+      "name": "OperationReceiptPort",
+      "status": "included_now",
+      "source_ref": {
+        "path": "crates/guanxi-contract/src/rpc/replay.rs",
+        "symbol": "pub trait OperationReceiptPort"
+      },
+      "reason": "Выделенный синхронный порт чтения квитанции вне замороженных 8 трейтов crate::ports.",
+      "old_client_protection": "Не ломает существующие реализации 8 трейтов crate::ports.",
+      "next_stage": "#35 (решение о переносе в crate::ports)",
+      "owners": ["@MattoYuzuru", "@essmohvalova"]
+    },
+    {
+      "id": "error_idempotency_conflict",
+      "kind": "error_code",
+      "name": "IDEMPOTENCY_CONFLICT (-32008)",
+      "status": "included_now",
+      "source_ref": {
+        "path": "crates/guanxi-contract/src/rpc/mod.rs",
+        "symbol": "pub const IDEMPOTENCY_CONFLICT: Self = Self(-32008);"
+      },
+      "reason": "Явный конфликт при повторе operation_key с другими параметрами или params_schema_version.",
+      "old_client_protection": "Существующие 12 кодов RpcErrorCode сохранены; -32008 применяется только для opt-in rpc_replay_v1.",
+      "next_stage": "#35 (использование -32008 для невоспроизводимых повторов вне #97)",
+      "owners": ["@MattoYuzuru", "@essmohvalova"]
+    },
+    {
+      "id": "mutating_task_create",
+      "kind": "mutating_method_allowlist",
+      "name": "task.create",
+      "status": "included_now",
+      "source_ref": {
+        "path": "crates/guanxi-contract/src/rpc/replay.rs",
+        "symbol": "REPLAY_MINIMAL_MUTATING_METHODS"
+      },
+      "reason": "Минимальный мутирующий метод #97/#109 с каноническими дефолтами v1 для TaskSpec.",
+      "old_client_protection": "Unkeyed вызов старого клиента сохраняется без дедупа (allow_without_dedup_single_profile_only).",
+      "next_stage": "#33/#34/#41 (боевое подключение демона и клиента)",
+      "owners": ["@MattoYuzuru", "@essmohvalova"]
+    },
+    {
+      "id": "mutating_task_append_journal",
+      "kind": "mutating_method_allowlist",
+      "name": "task.append_journal",
+      "status": "included_now",
+      "source_ref": {
+        "path": "crates/guanxi-contract/src/rpc/replay.rs",
+        "symbol": "REPLAY_MINIMAL_MUTATING_METHODS"
+      },
+      "reason": "Минимальный мутирующий метод #97/#109 с каноническими дефолтами v1 для TaskJournalEntry и VerifierVerdict.",
+      "old_client_protection": "Unkeyed вызов старого клиента сохраняется без дедупа; уведомления без id запрещены.",
+      "next_stage": "#33/#34/#41 (боевое подключение демона и клиента)",
+      "owners": ["@MattoYuzuru", "@essmohvalova"]
+    },
+    {
+      "id": "helpers_canonical_and_validators",
+      "kind": "helper_set",
+      "name": "canonicalize_replay_request_payload / canonicalize_replay_params_json / validate_operation_get_receipt_params_shape / validate_operation_get_receipt_result_shape / validate_receipt_error_object / is_clean_rpc_method_name",
+      "status": "included_now",
+      "source_ref": {
+        "path": "crates/guanxi-contract/src/rpc/replay.rs",
+        "symbol": "pub fn canonicalize_replay_request_payload"
+      },
+      "reason": "Общая детерминированная канонизация v1 и строгие валидаторы проволочной формы квитанции.",
+      "old_client_protection": "Дефолты v1 подставляются только для task.create и task.append_journal; остальные методы остаются Raw без неявного расширения.",
+      "next_stage": "#35 (паритетный TS-канонизатор и дефолты остальных методов)",
+      "owners": ["@MattoYuzuru", "@essmohvalova"]
+    }
+  ],
+  "deferred_groups": [
+    {
+      "id": "domain_trust_binding_rpcs",
+      "title": "Три CRUD RPC привязок доменов и полная проверка IDNA/PSL/UTS #39",
+      "status": "deferred",
+      "reason": "В #35 остаётся решение по vault.list_domain_bindings, vault.grant_domain_binding и vault.revoke_domain_binding, а также по binding_version и полным таблицам RFC 5892/5893/PSL/UTS #39 (ADR-0011 вариант B в S1, без новых зависимостей в guanxi-contract).",
+      "old_client_protection": "21-методный RpcMethod и pure-std is_canonical_https_origin v0.9.0 не меняются; старый клиент получает -32601 на неизвестный RPC.",
+      "next_stage": "#35 (три RPC и решение по правилам origin), #33/#37 (проверка в guanxid и SecUI)",
+      "owners": ["@MattoYuzuru", "@essmohvalova"],
+      "references": [
+        {
+          "path": "fixtures/epic32/replay_catalog.json",
+          "json_pointer": "/planned_methods"
+        },
+        {
+          "path": "fixtures/epic32/resources.json",
+          "json_pointer": "/proposed_v1_35_rpc_methods_excluded_from_v09"
+        },
+        {
+          "path": "fixtures/epic32/origin_compat_corpus.json",
+          "json_pointer": "/known_rust_gaps"
+        }
+      ]
+    },
+    {
+      "id": "replay_extended_methods_and_fields",
+      "title": "Остальные 12 мутирующих RPC, per-method opt-in и расширенные поля #35/#91",
+      "status": "deferred",
+      "reason": "Флаг rpc_replay_v1 не покрывает 12 остальных мутаторов (план rpc_replay_v1:<method>), future-only дефолты и поля boot_id, governor_paused, pause_epoch, expected_pause_epoch, server_epoch, view_epoch, emergency_block, governor.emergency_stop, governor.clear_emergency_block; runtime-проводка approval_id/approval_status/lease_still_current в старых DTO отложена.",
+      "old_client_protection": "Сервер минимального среза отклоняет неподдерживаемые keyed RPC голым -32602 без fallback; validate_no_params_shape для governor.resume сохраняется до #35.",
+      "next_stage": "#35 (контракт), #33 (governor/emergency_block), #34 (клиентские повторы), #91 (входящие)",
+      "owners": ["@MattoYuzuru", "@essmohvalova"],
+      "references": [
+        {
+          "path": "fixtures/epic32/replay_catalog.json",
+          "json_pointer": "/proposed_additions/per_method_opt_in_plan"
+        },
+        {
+          "path": "fixtures/epic32/replay_catalog.json",
+          "json_pointer": "/proposed_additions/extended_fields"
+        },
+        {
+          "path": "fixtures/epic32/replay_canonical_vectors.json",
+          "json_pointer": "/future_only_default_vectors"
+        }
+      ]
+    },
+    {
+      "id": "legacy_n_minus_1_and_client_modes",
+      "title": "Переходный режим legacy N-1, отключение no-key и клиентский журнал повторов",
+      "status": "deferred",
+      "reason": "Конфиг вывода legacy без ключа, интеграция журнала намерений в guanxi-orchestrator и статусы UI/журнала выходят за минимальный контракт #97.",
+      "old_client_protection": "В режиме allow_without_dedup_single_profile_only старый клиент v0.9.0 работает без дедупа и квитанции; replay-aware клиент не понижается до no-key.",
+      "next_stage": "#34 (orchestrator), #35 (политика sunset), #38 (статусы UI/журнала)",
+      "owners": ["@MattoYuzuru", "@essmohvalova"],
+      "references": [
+        {
+          "path": "fixtures/epic32/replay_catalog.json",
+          "json_pointer": "/compatibility_matrix"
+        },
+        {
+          "path": "fixtures/epic32/replay_catalog.json",
+          "json_pointer": "/key_policy/legacy_no_key_mode"
+        }
+      ]
+    },
+    {
+      "id": "sessions_ownership_and_inbox",
+      "title": "Владение сессиями (#78), жизненный цикл (#90), входящие (#91) и пакетные правки (#99 P1)",
+      "status": "deferred",
+      "reason": "Сущности и операции project.*/profile.*/session.*/inbox.*/task.get_journal/task.pause/task.cancel, scoped_agui_v1, agui.poll_projection_events, sec_ui_receipt_id и P1 batch-организация не входят в минимум #97.",
+      "old_client_protection": "Поля v0.9.0 не ломаются; прямой memory.confirm_t2 и старый PollEventsRequest.since_seq защищены правилами fail-closed до согласования #35.",
+      "next_stage": "#35 (публичные DTO), #37 (SecUI), #39 (UI сессий и входящих), #99 (P1)",
+      "owners": ["@essmohvalova", "@MattoYuzuru"],
+      "references": [
+        {
+          "path": "fixtures/epic32/ownership_model.json",
+          "json_pointer": "/entities"
+        },
+        {
+          "path": "fixtures/epic32/ownership_rpc_and_lifecycle.json",
+          "json_pointer": "/rpc_scenarios"
+        },
+        {
+          "path": "fixtures/epic32/sessions_lifecycle.json",
+          "json_pointer": "/order_scope_contract"
+        },
+        {
+          "path": "fixtures/epic32/sessions_inbox.json",
+          "json_pointer": "/cards_5_types"
+        },
+        {
+          "path": "fixtures/epic32/sessions_batch.json",
+          "json_pointer": "/_meta"
+        }
+      ]
+    },
+    {
+      "id": "memory_and_wake_subscriptions",
+      "title": "Доступ к памяти (#89) и подписки/расписания/KV-телеметрия (#98 P1)",
+      "status": "deferred",
+      "reason": "Методы memory.get_source/update/share_fragment/delete_l4/restore_archive, FilteredProjectionRequest/Response, PeerTrustScope::guest_remote, T2_HYPOTHESIS, расширения TriggerSpec и OtelRecordV1 отложены вне #97.",
+      "old_client_protection": "MemoryPort v0.9.0 и замороженный agui.poll_events не меняются; неизвестные поля и отсутствующие ограничения закрываются fail-closed.",
+      "next_stage": "#35 (DTO), #36 (Dendrem 50K и Parquet), #38 (отбор/дедуп), #39/#44/#46, #98 (P1)",
+      "owners": ["@MattoYuzuru", "@essmohvalova"],
+      "references": [
+        {
+          "path": "fixtures/epic32/events_memory_access.json",
+          "json_pointer": "/contract_baseline/proposed_methods_for_35"
+        },
+        {
+          "path": "fixtures/epic32/events_memory_access.json",
+          "json_pointer": "/filtered_projection_contract_for_35"
+        },
+        {
+          "path": "fixtures/epic32/events_wake_subscriptions.json",
+          "json_pointer": "/wait_definitions"
+        }
+      ]
+    },
+    {
+      "id": "sharing_interagent_and_groups",
+      "title": "Обмен контекстом (#88), межагентские поручения (#95 P1) и группы/A2A (#96 P1)",
+      "status": "deferred",
+      "reason": "ShareObject, share.*, opaque_cursor/viewer_seq, прямые ответы direct_reply_grant и адаптер A2A v1.0.1 остаются проектными предложениями вне минимума #97.",
+      "old_client_protection": "Отдельный DTO для проекций предотвращает поломку N-1 PollEventsResponse; при отсутствии supports_mandatory_restrictions выдача закрыта.",
+      "next_stage": "#35 (локальный срез #88), #39 (UI), #42/#43 (mesh и квоты), #95/#96 (P1)",
+      "owners": ["@essmohvalova", "@MattoYuzuru"],
+      "references": [
+        {
+          "path": "fixtures/epic32/sharing_context.json",
+          "json_pointer": "/boundary_matrix"
+        },
+        {
+          "path": "fixtures/epic32/sharing_delegation.json",
+          "json_pointer": "/direct_reply_grant"
+        },
+        {
+          "path": "fixtures/epic32/sharing_groups.json",
+          "json_pointer": "/scoped_stream_contract"
+        }
+      ]
+    },
+    {
+      "id": "resources_secrets_recovery_autonomy",
+      "title": "Полномочия ресурсов (#86), метки секретов (#94), откат сборок (#87) и автономность 24 ч (#101)",
+      "status": "deferred",
+      "reason": "Расширения CapabilityManifest/CapabilityDiff/GrantToken, secret_subtype/custom_labels/record_policy_sha256, проекция DlpVerdict, ProfileBuildManifest/profile.switch_build, маркер чистого выхода и строгий L3 preflight требуют совместного ревью #35 и реализации в ОС-адаптерах.",
+      "old_client_protection": "Утрата обязательного ограничения или manifest_schema_min на N-1 блокирует запуск до эффекта; BANK_CARD_DENY и OwnerLocalOnly остаются безусловными.",
+      "next_stage": "#33 (изоляция/Mode C/остановка), #35 (аддитивные поля), #37 (SecUI), #39/#40/#53 (Win)",
+      "owners": ["@MattoYuzuru", "@essmohvalova"],
+      "references": [
+        {
+          "path": "fixtures/epic32/resources.json",
+          "json_pointer": "/manifest_pair"
+        },
+        {
+          "path": "fixtures/epic32/recovery_scenarios.json",
+          "json_pointer": "/stop_semantics"
+        },
+        {
+          "path": "fixtures/epic32/autonomy_plan_and_policy.json",
+          "json_pointer": "/daily_plan_example"
+        },
+        {
+          "path": "fixtures/epic32/autonomy_execution_and_ui.json",
+          "json_pointer": "/branch_scenario"
+        }
+      ]
+    },
+    {
+      "id": "local_test_profile_v3_and_internal_storage",
+      "title": "Внутреннее хранилище SQLCipher и контур --local-test-profile v2/v3",
+      "status": "deferred",
+      "reason": "Внутренние таблицы atomic_receipts/atomic_outbox и opt-in режимы v2/v3 уже реализованы в guanxid, но не являются публичным RPC-контрактом v1.0 или боевым демоном без тестовых флагов; expected_task_version остаётся внутренним.",
+      "old_client_protection": "Изолированы за opt-in флагами bootstrap v2/v3 и не меняют поведение --mock v0.9.0.",
+      "next_stage": "#33 (боевой путь), #35 (публичный контракт), #41 (сквозной запуск без --mock)",
+      "owners": ["@MattoYuzuru"],
+      "references": [
+        {
+          "path": "crates/guanxid/src/storage/atomic.rs",
+          "symbol": "atomic_receipts"
+        },
+        {
+          "path": "crates/guanxid/src/storage/atomic.rs",
+          "symbol": "expected_task_version"
+        },
+        {
+          "path": "crates/guanxid/src/local_profile/atomic_rpc.rs",
+          "symbol": "FLAG_ATOMIC_ENABLE"
+        },
+        {
+          "path": "crates/guanxid/src/local_profile/protected_rpc.rs",
+          "symbol": "FLAG_PROTECTED_ENABLE"
+        },
+        {
+          "path": "docs/research/local-acceptance-32.md",
+          "symbol": "--local-test-profile"
+        }
+      ]
+    },
+    {
+      "id": "integration_stages_33_to_53_and_post_mvp",
+      "title": "Этапы интеграции #33–#53 (включая реальный UI) и карантин v1.1/v2+",
+      "status": "deferred",
+      "reason": "S1 не включает реальный UI, живой Keychain/SecUI, песочницы ОС, оркестратор, Dendrem 50K, iroh Mesh, Chaos C1–C7, Windows #53 и отложенные функции v1.1/v2+.",
+      "old_client_protection": "Граница контракта v0.9.0 + минимум #97 остаётся неизменной до отдельной приёмки каждого этапа.",
+      "next_stage": "#33-#53 и поэтапный карантин v1.1/v2+ (ADR-0003)",
+      "owners": ["@MattoYuzuru", "@essmohvalova"],
+      "references": [
+        {
+          "path": "docs/research/local-acceptance-32.md",
+          "symbol": "#33"
+        },
+        {
+          "path": "docs/architecture/resource-access.md",
+          "symbol": "#53"
+        },
+        {
+          "path": "docs/adrs/ADR-0003-guanxi-v3.1-frozen-contract-and-scope.md",
+          "symbol": "v1.1"
+        },
+        {
+          "path": "docs/adrs/ADR-0011-idna-psl-and-canonical-https-origin.md",
+          "symbol": "ADR-0011"
+        }
+      ]
+    }
+  ],
+  "verification_boundary": {
+    "mutating_allowlist_exact": [
+      "task.create",
+      "task.append_journal"
+    ],
+    "excluded_from_97_but_in_21_methods": [
+      "system.shutdown",
+      "policy.evaluate",
+      "policy.mint_subgrant",
+      "vault.resolve_ref",
+      "task.acquire_lease",
+      "memory.put",
+      "memory.confirm_t2",
+      "governor.pause_all",
+      "governor.resume",
+      "capability.invoke",
+      "mesh.revoke_peer",
+      "agui.submit_panel_action"
+    ],
+    "read_only_methods_not_requiring_key": [
+      "system.health",
+      "system.version",
+      "task.get_handoff",
+      "memory.query_prompt",
+      "governor.snapshot",
+      "capability.list",
+      "agui.poll_events"
+    ],
+    "domain_binding_rpcs_remaining_in_35": [
+      "vault.list_domain_bindings",
+      "vault.grant_domain_binding",
+      "vault.revoke_domain_binding"
+    ],
+    "s1_excludes_real_ui": true,
+    "integration_stages_range": "#33-#53"
+  }
+}

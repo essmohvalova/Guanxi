@@ -1,6 +1,6 @@
-//! Manual CLI parser for `guanxid --mock` (no extra CLI crate dependency).
+//! Manual CLI parser for `guanxid --mock` and `--local-test-profile`.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -31,6 +31,8 @@ pub enum CliCommand {
     Help,
     Version,
     Run(CliConfig),
+    /// Isolated Unix-only test profile entrypoint (`--local-test-profile`).
+    RunLocalTestProfile,
 }
 
 /// CLI validation error mapped to process exit code `2`.
@@ -68,17 +70,20 @@ pub fn version_text() -> String {
 pub fn help_text() -> String {
     format!(
         "\
-guanxid {} — Guanxi Tier-0 TCB microkernel daemon (S0 mock mode)
+guanxid {} — Guanxi Tier-0 TCB microkernel daemon (Gate 1 / v0.9.0 mock mode)
 
 USAGE:
     guanxid --mock [--stdio | --socket <path> | --tcp <loopback:port>] [--ready-file <path>]
+    guanxid --local-test-profile
     guanxid --help | --version
 
 OPTIONS:
     --mock                  Run deterministic in-memory mock daemon for all 8 contract ports
-                            (required in S0; production SQLCipher + AWS Cedar TCB is #32)
+                            (required in Gate 1 / v0.9.0; production SQLCipher + AWS Cedar TCB is #32)
+    --local-test-profile    Unix-only isolated local test profile (no mock fallback, no listeners);
+                            must be the only argument and is not production identity
     --stdio                 Serve NDJSON JSON-RPC 2.0 over stdin/stdout (default transport)
-    --socket <path>         Serve over a 0600 Unix domain socket (Unix only, sun_path < 104/108 bytes)
+    --socket <path>         Serve over a 0600 Unix domain socket (Unix only, canonical sun_path < 104/108 bytes)
     --tcp <ip:port>         Serve over a strictly loopback TCP socket (e.g. 127.0.0.1:0, [::1]:0)
     --ready-file <path>     Atomically write readiness JSON to <path> after signal & listener setup
     -h, --help              Print this help message and exit 0
@@ -98,9 +103,28 @@ where
     I: IntoIterator<Item = S>,
     S: Into<OsString>,
 {
-    let mut iter = args.into_iter().map(Into::into);
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let local_flag = OsStr::new("--local-test-profile");
+    if args.len() > 1 && args.iter().skip(1).any(|arg| arg.as_os_str() == local_flag) {
+        if args.len() != 2 {
+            return Err(CliError::new(
+                "--local-test-profile must be used alone and is incompatible with any other flag or argument",
+            ));
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(CliError::new(
+                "--local-test-profile is only supported on Unix platforms",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            return Ok(CliCommand::RunLocalTestProfile);
+        }
+    }
+
     // Skip argv[0] (program name).
-    let _program = iter.next();
+    let mut iter = args.into_iter().skip(1);
 
     let mut show_help = false;
     let mut show_version = false;
@@ -109,9 +133,25 @@ where
     let mut ready_file: Option<PathBuf> = None;
 
     while let Some(arg_os) = iter.next() {
-        let arg = arg_os
-            .to_str()
-            .ok_or_else(|| CliError::new("non-UTF-8 command-line argument is not supported"))?;
+        let arg = match arg_os.to_str() {
+            Some(s) => s,
+            None => {
+                // Report per-flag UTF-8 errors consistently for `--flag=value` and `--flag value`.
+                let raw = arg_os.as_encoded_bytes();
+                for flag in ["--socket", "--tcp", "--ready-file"] {
+                    let prefix_bytes = flag.as_bytes();
+                    if raw.len() > prefix_bytes.len()
+                        && raw.starts_with(prefix_bytes)
+                        && raw[prefix_bytes.len()] == b'='
+                    {
+                        return Err(CliError::new(format!("{flag} value must be valid UTF-8")));
+                    }
+                }
+                return Err(CliError::new(
+                    "non-UTF-8 command-line argument is not supported",
+                ));
+            }
+        };
 
         if arg == "--help" || arg == "-h" {
             show_help = true;
@@ -122,6 +162,9 @@ where
             continue;
         }
         if arg == "--mock" {
+            if mock_mode {
+                return Err(CliError::new("duplicate flag: --mock"));
+            }
             mock_mode = true;
             continue;
         }
@@ -166,7 +209,7 @@ where
     }
     if !mock_mode {
         return Err(CliError::new(
-            "production Tier-0 TCB (SQLCipher + AWS Cedar) is not implemented in S0 (tracked in #32); pass --mock to run the in-memory mock daemon",
+            "production Tier-0 TCB (SQLCipher + AWS Cedar) is not implemented in Gate 1 / v0.9.0 (tracked in #32); pass --mock to run the in-memory mock daemon",
         ));
     }
 
@@ -176,11 +219,7 @@ where
     }))
 }
 
-fn split_flag_value<I>(
-    arg: &str,
-    flag: &str,
-    iter: &mut I,
-) -> Result<Option<OsString>, CliError>
+fn split_flag_value<I>(arg: &str, flag: &str, iter: &mut I) -> Result<Option<String>, CliError>
 where
     I: Iterator<Item = OsString>,
 {
@@ -188,20 +227,20 @@ where
         let next = iter
             .next()
             .ok_or_else(|| CliError::new(format!("{flag} requires a value")))?;
-        return Ok(Some(next));
+        let s = next
+            .into_string()
+            .map_err(|_| CliError::new(format!("{flag} value must be valid UTF-8")))?;
+        return Ok(Some(s));
     }
     if let Some(rest) = arg.strip_prefix(flag) {
         if let Some(eq_val) = rest.strip_prefix('=') {
-            return Ok(Some(OsString::from(eq_val)));
+            return Ok(Some(eq_val.to_owned()));
         }
     }
     Ok(None)
 }
 
-fn set_transport(
-    slot: &mut Option<TransportMode>,
-    next: TransportMode,
-) -> Result<(), CliError> {
+fn set_transport(slot: &mut Option<TransportMode>, next: TransportMode) -> Result<(), CliError> {
     if slot.is_some() {
         return Err(CliError::new(
             "conflicting transport flags: specify at most one of --stdio, --socket, or --tcp",
@@ -211,7 +250,7 @@ fn set_transport(
     Ok(())
 }
 
-fn parse_socket_value(val: OsString) -> Result<PathBuf, CliError> {
+fn parse_socket_value(val: String) -> Result<PathBuf, CliError> {
     #[cfg(not(unix))]
     {
         let _ = val;
@@ -221,26 +260,20 @@ fn parse_socket_value(val: OsString) -> Result<PathBuf, CliError> {
     }
     #[cfg(unix)]
     {
-        let s = val
-            .into_string()
-            .map_err(|_| CliError::new("--socket path must be valid UTF-8"))?;
-        if s.is_empty() {
+        if val.is_empty() {
             return Err(CliError::new("--socket requires a non-empty path"));
         }
-        Ok(PathBuf::from(s))
+        Ok(PathBuf::from(val))
     }
 }
 
-fn parse_loopback_tcp(val: OsString) -> Result<SocketAddr, CliError> {
-    let s = val
-        .into_string()
-        .map_err(|_| CliError::new("--tcp address must be valid UTF-8"))?;
-    if s.is_empty() {
+fn parse_loopback_tcp(val: String) -> Result<SocketAddr, CliError> {
+    if val.is_empty() {
         return Err(CliError::new("--tcp requires a non-empty loopback ip:port"));
     }
-    let addr: SocketAddr = s.parse().map_err(|e| {
+    let addr: SocketAddr = val.parse().map_err(|e| {
         CliError::new(format!(
-            "invalid --tcp address {s:?}: expected numeric ip:port ({e})"
+            "invalid --tcp address {val:?}: expected numeric ip:port ({e})"
         ))
     })?;
     if !addr.ip().is_loopback() {
@@ -278,10 +311,13 @@ mod tests {
     }
 
     #[test]
-    fn missing_mock_fails_with_clear_s0_message() {
+    fn missing_mock_fails_with_clear_gate1_message() {
         let err = parse(&["guanxid"]).unwrap_err();
         assert!(err.to_string().contains("--mock"));
         assert!(err.to_string().contains("#32"));
+        assert!(err.to_string().contains("Gate 1"));
+        assert!(!help_text().contains("S0"));
+        assert!(help_text().contains("Gate 1"));
 
         let err2 = parse(&["guanxid", "--stdio"]).unwrap_err();
         assert!(err2.to_string().contains("--mock"));
@@ -315,7 +351,14 @@ mod tests {
             })
         );
 
-        for bad in ["0.0.0.0:0", "0.0.0.0:9000", "[::]:9000", "192.168.1.10:9000", "localhost:9000", ""] {
+        for bad in [
+            "0.0.0.0:0",
+            "0.0.0.0:9000",
+            "[::]:9000",
+            "192.168.1.10:9000",
+            "localhost:9000",
+            "",
+        ] {
             assert!(
                 parse(&["guanxid", "--mock", "--tcp", bad]).is_err(),
                 "expected rejection for --tcp {bad:?}"
@@ -336,7 +379,42 @@ mod tests {
         assert!(parse(&["guanxid", "--mock", "--ready-file", ""]).is_err());
         assert!(parse(&["guanxid", "--mock", "--ready-file="]).is_err());
         assert!(parse(&["guanxid", "--mock", "--tcp"]).is_err());
-        assert!(parse(&["guanxid", "--mock", "--ready-file", "a", "--ready-file", "b"]).is_err());
+        assert!(parse(&[
+            "guanxid",
+            "--mock",
+            "--ready-file",
+            "a",
+            "--ready-file",
+            "b"
+        ])
+        .is_err());
+        assert!(parse(&["guanxid", "--mock", "--mock"]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_non_utf8_flag_values_consistently() {
+        use std::os::unix::ffi::OsStringExt;
+
+        for flag in ["--socket", "--tcp", "--ready-file"] {
+            let separate = vec![
+                OsString::from("guanxid"),
+                OsString::from("--mock"),
+                OsString::from(flag),
+                OsString::from_vec(vec![0xff, 0xfe]),
+            ];
+            let mut eq_bytes = format!("{flag}=").into_bytes();
+            eq_bytes.extend_from_slice(&[0xff, 0xfe]);
+            let inline = vec![
+                OsString::from("guanxid"),
+                OsString::from("--mock"),
+                OsString::from_vec(eq_bytes),
+            ];
+            let err_sep = parse_args(separate).unwrap_err().to_string();
+            let err_eq = parse_args(inline).unwrap_err().to_string();
+            assert_eq!(err_sep, err_eq, "mismatch for {flag}");
+            assert!(err_sep.contains("UTF-8"));
+        }
     }
 
     #[cfg(unix)]
@@ -357,7 +435,51 @@ mod tests {
                 ready_file: Some(PathBuf::from("/tmp/gx.ready")),
             })
         );
-        assert!(parse(&["guanxid", "--mock", "--socket", "/tmp/a.sock", "--tcp", "127.0.0.1:0"]).is_err());
+        assert!(parse(&[
+            "guanxid",
+            "--mock",
+            "--socket",
+            "/tmp/a.sock",
+            "--tcp",
+            "127.0.0.1:0"
+        ])
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_test_profile_flag_must_be_standalone() {
+        assert_eq!(
+            parse(&["guanxid", "--local-test-profile"]).unwrap(),
+            CliCommand::RunLocalTestProfile
+        );
+        assert!(help_text().contains("--local-test-profile"));
+        for bad in [
+            vec!["guanxid", "--local-test-profile", "--mock"],
+            vec!["guanxid", "--mock", "--local-test-profile"],
+            vec!["guanxid", "--local-test-profile", "--stdio"],
+            vec![
+                "guanxid",
+                "--local-test-profile",
+                "--socket",
+                "/tmp/gx.sock",
+            ],
+            vec![
+                "guanxid",
+                "--local-test-profile",
+                "--ready-file",
+                "/tmp/gx.ready",
+            ],
+            vec!["guanxid", "--local-test-profile", "--help"],
+            vec!["guanxid", "--local-test-profile", "--local-test-profile"],
+            vec!["guanxid", "--local-test-profile", "positional"],
+        ] {
+            let err = parse_args(bad).unwrap_err().to_string();
+            assert!(
+                err.contains("--local-test-profile"),
+                "unexpected error: {err}"
+            );
+        }
     }
 
     #[cfg(not(unix))]
@@ -365,5 +487,7 @@ mod tests {
     fn rejects_unix_socket_on_non_unix_platforms() {
         let err = parse(&["guanxid", "--mock", "--socket", "/tmp/gx.sock"]).unwrap_err();
         assert!(err.to_string().contains("--socket"));
+        let local_err = parse(&["guanxid", "--local-test-profile"]).unwrap_err();
+        assert!(local_err.to_string().contains("Unix"));
     }
 }

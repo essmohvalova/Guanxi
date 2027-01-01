@@ -1,0 +1,822 @@
+{
+  "schema_version": "1.0",
+  "issue": "#81",
+  "adr": "ADR-0011",
+  "description": "Unified compatibility corpus for canonical HTTPS origin, RFC 3492/5891/5892/5893, UTS #46 non-transitional, UTS #39 confusables, and PSL/subdomain isolation. Each item strictly carries { id, category, standard_ref, input, expected_verdict, expected_origin, reason, psl_note }.",
+  "known_rust_gaps": {
+    "ORG-030": "FORBIDDEN_SPECIAL_TLDS in origin.rs does not block RFC 6761 .test",
+    "ORG-031": "FORBIDDEN_SPECIAL_TLDS in origin.rs does not block RFC 6761 .invalid",
+    "ORG-054": "origin.rs lacks RFC 5892 Appendix A.3 CONTEXTO check for U+00B7 outside l·l",
+    "ORG-055": "origin.rs lacks RFC 5892 Appendix A.4 CONTEXTO check for Greek Keraia U+0375",
+    "ORG-056": "origin.rs lacks RFC 5892 Appendix A.7 CONTEXTO check for Katakana Middle Dot U+30FB",
+    "ORG-057": "origin.rs lacks RFC 5892 Appendix A.8/A.9 (CONTEXTO) and RFC 5893 §2 Rule 1 check for U+0660/U+06F0 label",
+    "ORG-059": "origin.rs lacks full CaseFolding/RFC 5892 DISALLOWED check for U+017F (long s)",
+    "ORG-060": "origin.rs lacks full CaseFolding/RFC 5892 DISALLOWED check for U+00B5 (micro sign)",
+    "ORG-061": "origin.rs lacks full CaseFolding/RFC 5892 DISALLOWED check for Cherokee small U+13F8",
+    "ORG-062": "origin.rs lacks full RFC 5892 PVALID table check for symbol U+2764",
+    "ORG-063": "origin.rs lacks RFC 5892 UNASSIGNED (Cn) check for U+0378",
+    "ORG-065": "origin.rs lacks RFC 5893 §2 Rules 5-6 check for LTR+RTL label a+U+05D0"
+  },
+  "cases": [
+    {
+      "id": "ORG-001",
+      "category": "canonical_port",
+      "standard_ref": "RFC 6454 §4",
+      "input": "https://api.example.com",
+      "expected_verdict": "accept",
+      "expected_origin": "https://api.example.com",
+      "reason": "Канонический lowercase HTTPS origin с портом по умолчанию (эффективный 443, без явного суффикса :443).",
+      "psl_note": "ICANN: суффикс com, регистрируемый домен example.com; доверие привязано точно к api.example.com (порт 443)."
+    },
+    {
+      "id": "ORG-002",
+      "category": "canonical_port",
+      "standard_ref": "RFC 6454 §4",
+      "input": "https://api.example.com:8443",
+      "expected_verdict": "accept",
+      "expected_origin": "https://api.example.com:8443",
+      "reason": "Канонический HTTPS origin с нестандартным портом 8443; отличный origin от https://api.example.com (ORG-001).",
+      "psl_note": "ICANN: registrable_domain=example.com, но эффективный порт 8443 требует отдельного L4 TOFU-допуска."
+    },
+    {
+      "id": "ORG-003",
+      "category": "canonical_port",
+      "standard_ref": "RFC 6454 §4 / origin.rs",
+      "input": "https://api.example.com:443",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Явный порт по умолчанию :443 запрещён в каноническом поле контракта (двусмысленное представление одного origin).",
+      "psl_note": "ICANN: registrable_domain=example.com; ввод может предлагать нормализацию в UI, но каноническое поле отвергает :443."
+    },
+    {
+      "id": "ORG-004",
+      "category": "canonical_port",
+      "standard_ref": "RFC 3986 §3.2.3 / origin.rs",
+      "input": "https://api.example.com:0443",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Ведущий ноль в порту нарушает канонический формат.",
+      "psl_note": "N/A: отклоняется до оценки PSL."
+    },
+    {
+      "id": "ORG-005",
+      "category": "canonical_port",
+      "standard_ref": "RFC 3986 §3.2.3 / origin.rs",
+      "input": "https://api.example.com:+8443",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Знак '+' в номере порта запрещён.",
+      "psl_note": "N/A: отклоняется до оценки PSL."
+    },
+    {
+      "id": "ORG-006",
+      "category": "canonical_port",
+      "standard_ref": "RFC 6454 §4 / origin.rs",
+      "input": "https://api.example.com:0",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Порт 0 недопустим для назначения HTTPS origin.",
+      "psl_note": "N/A: отклоняется до оценки PSL."
+    },
+    {
+      "id": "ORG-007",
+      "category": "canonical_port",
+      "standard_ref": "RFC 3986 §3.2.3 / u16",
+      "input": "https://api.example.com:65536",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Порт превышает 65535.",
+      "psl_note": "N/A: отклоняется до оценки PSL."
+    },
+    {
+      "id": "ORG-008",
+      "category": "scheme_authority",
+      "standard_ref": "ADR-0004 / ADR-0009",
+      "input": "http://api.example.com",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Незащищённая схема http:// запрещена для доверенных назначений Vault/TOFU.",
+      "psl_note": "N/A: не-HTTPS origin отклоняется до оценки PSL."
+    },
+    {
+      "id": "ORG-009",
+      "category": "scheme_authority",
+      "standard_ref": "RFC 6454 §4 / origin.rs",
+      "input": "HTTPS://api.example.com",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Верхний регистр схемы неканоничен и должен быть отклонён в поле контракта.",
+      "psl_note": "ICANN: example.com; допустимо понижать регистр только на границе ввода пользователя."
+    },
+    {
+      "id": "ORG-010",
+      "category": "scheme_authority",
+      "standard_ref": "RFC 6454 §4 / origin.rs",
+      "input": "https://API.example.com",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Верхний регистр хоста неканоничен для точного побайтового сравнения в контракте.",
+      "psl_note": "ICANN: example.com; нормализация в lowercase выполняется строго на границе ввода."
+    },
+    {
+      "id": "ORG-011",
+      "category": "scheme_authority",
+      "standard_ref": "RFC 3986 §3.2.1",
+      "input": "https://user@api.example.com",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Компонент userinfo запрещён в origin (риск путаницы authority).",
+      "psl_note": "N/A: отклоняется как небезопасный URL с учётными данными."
+    },
+    {
+      "id": "ORG-012",
+      "category": "scheme_authority",
+      "standard_ref": "RFC 3986 §3.2.1",
+      "input": "https://user:pass@api.example.com",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Учётные данные user:pass@ в URL строго запрещены.",
+      "psl_note": "N/A: отклоняется до оценки PSL (утечка/подмена полномочий)."
+    },
+    {
+      "id": "ORG-013",
+      "category": "scheme_authority",
+      "standard_ref": "RFC 3986 §3.2.1",
+      "input": "https://trusted.example.com@evil.example.org",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Атака authority confusion: доверенное имя замаскировано в userinfo перед реальным хостом evil.example.org.",
+      "psl_note": "ICANN: реальный хост evil.example.org отличается от trusted.example.com; безусловный отказ."
+    },
+    {
+      "id": "ORG-014",
+      "category": "scheme_authority",
+      "standard_ref": "RFC 6454 §4",
+      "input": "https://api.example.com/",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Хвостовой слеш превращает сериализованный origin в URL с путём '/'.",
+      "psl_note": "ICANN: example.com; пути хранятся отдельно в path_prefixes."
+    },
+    {
+      "id": "ORG-015",
+      "category": "scheme_authority",
+      "standard_ref": "RFC 6454 §4",
+      "input": "https://api.example.com/v1?q=1#frag",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Путь, query и fragment недопустимы в поле origin.",
+      "psl_note": "ICANN: example.com; разбор пути выполняется отдельно."
+    },
+    {
+      "id": "ORG-016",
+      "category": "scheme_authority",
+      "standard_ref": "WHATWG URL / origin.rs",
+      "input": "https://api.example.com\\evil.example.org",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Обратный слеш провоцирует расхождение парсеров RFC 3986 vs WHATWG URL.",
+      "psl_note": "N/A: безусловный отказ при наличии '\\'."
+    },
+    {
+      "id": "ORG-017",
+      "category": "scheme_authority",
+      "standard_ref": "origin.rs / FQDN ambiguity",
+      "input": "https://api.example.com.",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Завершающая точка FQDN создаёт неоднозначное представление относительно api.example.com.",
+      "psl_note": "ICANN: без нормализации хвостовой точки PSL и origin расходятся; в контракте отвергается."
+    },
+    {
+      "id": "ORG-018",
+      "category": "special_tld_local",
+      "standard_ref": "RFC 6761 §6.3",
+      "input": "https://localhost",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Однометочный loopback-адрес localhost запрещён как назначение TOFU/Vault.",
+      "psl_note": "Спец-имя RFC 6761, не публичный суффикс."
+    },
+    {
+      "id": "ORG-019",
+      "category": "special_tld_local",
+      "standard_ref": "RFC 6761 §6.3",
+      "input": "https://sub.localhost",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Поддомен специального TLD .localhost запрещён.",
+      "psl_note": "Спец-суффикс RFC 6761 (локальный loopback)."
+    },
+    {
+      "id": "ORG-020",
+      "category": "special_tld_local",
+      "standard_ref": "RFC 6762",
+      "input": "https://printer.local",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Multicast DNS суффикс .local запрещён (внутрисетевое назначение).",
+      "psl_note": "Спец-суффикс RFC 6762 (mDNS)."
+    },
+    {
+      "id": "ORG-021",
+      "category": "special_tld_local",
+      "standard_ref": "ICANN reserved / Anti-SSRF",
+      "input": "https://metadata.google.internal",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Внутренний суффикс .internal и облачные метаданные запрещены.",
+      "psl_note": "Зарезервированный TLD .internal (SSRF-поверхность)."
+    },
+    {
+      "id": "ORG-022",
+      "category": "special_tld_local",
+      "standard_ref": "RFC 8375",
+      "input": "https://nas.home.arpa",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Специальный домашний суффикс .home.arpa запрещён.",
+      "psl_note": "Спец-суффикс RFC 8375."
+    },
+    {
+      "id": "ORG-023",
+      "category": "special_tld_local",
+      "standard_ref": "RFC 6761 / IANA arpa",
+      "input": "https://1.0.0.127.in-addr.arpa",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Обратная зона IPv4 .in-addr.arpa запрещена.",
+      "psl_note": "Инфраструктурный суффикс arpa."
+    },
+    {
+      "id": "ORG-024",
+      "category": "special_tld_local",
+      "standard_ref": "RFC 3596 / IANA arpa",
+      "input": "https://1.0.0.0.ip6.arpa",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Обратная зона IPv6 .ip6.arpa запрещена.",
+      "psl_note": "Инфраструктурный суффикс arpa."
+    },
+    {
+      "id": "ORG-025",
+      "category": "special_tld_local",
+      "standard_ref": "origin.rs / Anti-SSRF",
+      "input": "https://box.localdomain",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Локальный суффикс .localdomain запрещён.",
+      "psl_note": "Локальный псевдо-TLD."
+    },
+    {
+      "id": "ORG-026",
+      "category": "special_tld_local",
+      "standard_ref": "RFC 7686",
+      "input": "https://hidden.onion",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Специальный Tor-суффикс .onion запрещён в политике канонического HTTPS origin.",
+      "psl_note": "Спец-суффикс RFC 7686."
+    },
+    {
+      "id": "ORG-027",
+      "category": "special_tld_local",
+      "standard_ref": "RFC 3696 / Anti-SSRF",
+      "input": "https://127.0.0.1",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "IPv4 loopback литерал запрещён (DNS-имя обязательно).",
+      "psl_note": "N/A: IP-литерал не имеет PSL registrable domain."
+    },
+    {
+      "id": "ORG-028",
+      "category": "special_tld_local",
+      "standard_ref": "WHATWG host parsing / Anti-SSRF",
+      "input": "https://0x7f.0x0.0x0.0x1",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Шестнадцатеричная обфускация loopback IPv4 запрещена.",
+      "psl_note": "N/A: IP-обфускация."
+    },
+    {
+      "id": "ORG-029",
+      "category": "special_tld_local",
+      "standard_ref": "RFC 3986 / Anti-SSRF",
+      "input": "https://[::1]:8443",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "IPv6 loopback литерал запрещён.",
+      "psl_note": "N/A: IPv6-литерал не имеет PSL registrable domain."
+    },
+    {
+      "id": "ORG-030",
+      "category": "special_tld_local",
+      "standard_ref": "RFC 6761 §6.2",
+      "input": "https://app.test",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Специальный TLD .test зарезервирован для тестов (RFC 6761) и не должен считаться публичным доверенным доменом.",
+      "psl_note": "GAP: текущий origin.rs не содержит 'test' в FORBIDDEN_SPECIAL_TLDS; подлежит решению в #35."
+    },
+    {
+      "id": "ORG-031",
+      "category": "special_tld_local",
+      "standard_ref": "RFC 6761 §6.4",
+      "input": "https://app.invalid",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Специальный TLD .invalid заведомо недействителен (RFC 6761).",
+      "psl_note": "GAP: текущий origin.rs не содержит 'invalid' в FORBIDDEN_SPECIAL_TLDS; подлежит решению в #35."
+    },
+    {
+      "id": "ORG-032",
+      "category": "special_tld_local",
+      "standard_ref": "Anti-SSRF (cloud metadata)",
+      "input": "https://169.254.169.254",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Link-local IPv4 адрес облачных метаданных запрещён.",
+      "psl_note": "N/A: IP-литерал; для доменных имён дополнительно нужны DNS-pinning и anti-SSRF в #33."
+    },
+    {
+      "id": "ORG-033",
+      "category": "special_tld_local",
+      "standard_ref": "WHATWG host parsing / Anti-SSRF",
+      "input": "https://0177.0.0.1",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Восьмеричная обфускация loopback IPv4 запрещена.",
+      "psl_note": "N/A: IP-обфускация."
+    },
+    {
+      "id": "ORG-034",
+      "category": "unicode_vs_punycode",
+      "standard_ref": "RFC 5891 / origin.rs",
+      "input": "https://сайт.рф",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Сырой Unicode запрещён в каноническом поле контракта; на вводе пользователя переводится в A-label (ORG-035).",
+      "psl_note": "ICANN: суффикс рф (xn--p1ai), регистрируемый домен сайт.рф (xn--80aswg.xn--p1ai)."
+    },
+    {
+      "id": "ORG-035",
+      "category": "unicode_vs_punycode",
+      "standard_ref": "RFC 3492 / RFC 5891",
+      "input": "https://xn--80aswg.xn--p1ai",
+      "expected_verdict": "accept",
+      "expected_origin": "https://xn--80aswg.xn--p1ai",
+      "reason": "Каноническое ASCII/Punycode представление кириллического IDN 'сайт.рф' (NFC, lowercase).",
+      "psl_note": "ICANN: суффикс xn--p1ai (рф), registrable_domain=xn--80aswg.xn--p1ai; UI (#37) показывает оба вида."
+    },
+    {
+      "id": "ORG-036",
+      "category": "unicode_vs_punycode",
+      "standard_ref": "RFC 5891 / origin.rs",
+      "input": "https://bücher.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Сырой Unicode запрещён в каноническом поле контракта; нормализуется на вводе в ORG-037.",
+      "psl_note": "Зарезервированный тестовый суффикс RFC 2606/6761 .example."
+    },
+    {
+      "id": "ORG-037",
+      "category": "unicode_vs_punycode",
+      "standard_ref": "RFC 3492 / RFC 5891",
+      "input": "https://xn--bcher-kva.example",
+      "expected_verdict": "accept",
+      "expected_origin": "https://xn--bcher-kva.example",
+      "reason": "Канонический A-label для bücher.example (NFC, lowercase).",
+      "psl_note": "RFC 2606/6761 .example (намеренно разрешён в origin.rs для фикстур)."
+    },
+    {
+      "id": "ORG-038",
+      "category": "unicode_vs_punycode",
+      "standard_ref": "RFC 5891 / UTS #46",
+      "input": "https://straße.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Сырой Unicode запрещён в каноническом поле; на вводе должен кодироваться non-transitional в xn--strae-oqa.example (не strasse.example).",
+      "psl_note": "RFC 2606/6761 .example; критичный тест против IDNA2003/transitional-сворачивания ß → ss."
+    },
+    {
+      "id": "ORG-039",
+      "category": "unicode_vs_punycode",
+      "standard_ref": "RFC 3492 / RFC 6454 §4",
+      "input": "https://xn--e1afmkfd.xn--p1ai:9443",
+      "expected_verdict": "accept",
+      "expected_origin": "https://xn--e1afmkfd.xn--p1ai:9443",
+      "reason": "Канонический кириллический IDN 'пример.рф' с явным нестандартным портом 9443.",
+      "psl_note": "ICANN: суффикс xn--p1ai (рф); UI (#37) обязан явно подсветить порт 9443 и A-label."
+    },
+    {
+      "id": "ORG-040",
+      "category": "rfc5891_structural",
+      "standard_ref": "RFC 5891 §4.2.3.2",
+      "input": "https://xn--a-wbb.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Ведущий combining mark Mn (U+0301 + 'a') запрещён RFC 5891 §4.2.3.2.",
+      "psl_note": "N/A: отклоняется на уровне синтаксиса метки."
+    },
+    {
+      "id": "ORG-041",
+      "category": "rfc5891_structural",
+      "standard_ref": "RFC 5891 §4.2.3.2",
+      "input": "https://xn--a-5wd.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Ведущий spacing combining mark Mc (U+093E + 'a') запрещён RFC 5891 §4.2.3.2.",
+      "psl_note": "N/A: отклоняется на уровне синтаксиса метки."
+    },
+    {
+      "id": "ORG-042",
+      "category": "rfc5891_structural",
+      "standard_ref": "RFC 5891 §4.2.3.2",
+      "input": "https://xn--a-psn.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Ведущий enclosing combining mark Me (U+20DD + 'a') запрещён RFC 5891 §4.2.3.2.",
+      "psl_note": "N/A: отклоняется на уровне синтаксиса метки."
+    },
+    {
+      "id": "ORG-043",
+      "category": "rfc5891_structural",
+      "standard_ref": "RFC 5891 §4.2.3.1 / UAX #15",
+      "input": "https://xn--e-xbb.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Не-NFC разложенная последовательность ('e' + U+0301 вместо U+00E9).",
+      "psl_note": "N/A: отклоняется на проверке NFC Unicode 16.0.0."
+    },
+    {
+      "id": "ORG-044",
+      "category": "rfc5891_structural",
+      "standard_ref": "RFC 5891 §4.2.3.1 / UAX #15",
+      "input": "https://xn--9ca45i.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Не-NFC пара 'é' + U+0323 (переставляется в ẹ + U+0301).",
+      "psl_note": "N/A: отклоняется на проверке NFC Unicode 16.0.0."
+    },
+    {
+      "id": "ORG-045",
+      "category": "rfc5891_structural",
+      "standard_ref": "RFC 5891 §4.2.3.1 / UAX #15",
+      "input": "https://xn--72g.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Каноническое исключение NFC singleton U+212B (ANGSTROM SIGN).",
+      "psl_note": "N/A: отклоняется на таблице NFC_EXCLUSION_RANGES."
+    },
+    {
+      "id": "ORG-046",
+      "category": "rfc5891_structural",
+      "standard_ref": "RFC 5891 §4.2.3.1 / UAX #15",
+      "input": "https://xn--ypd8q.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Не-NFC разложенные Hangul Jamo (U+1100 + U+1161 вместо U+AC00).",
+      "psl_note": "N/A: отклоняется алгоритмической проверкой Hangul NFC."
+    },
+    {
+      "id": "ORG-047",
+      "category": "rfc5891_structural",
+      "standard_ref": "RFC 5891 §4.2.3.1",
+      "input": "https://xn----eha.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Декодированный U-label начинается с дефиса ('-ü').",
+      "psl_note": "N/A: нарушение CheckHyphens."
+    },
+    {
+      "id": "ORG-048",
+      "category": "rfc5891_structural",
+      "standard_ref": "RFC 5891 §4.2.3.1",
+      "input": "https://xn--ab--c-ova.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Декодированный U-label содержит '--' на позициях 3..=4 ('ab--cü').",
+      "psl_note": "N/A: нарушение правила R-LDH."
+    },
+    {
+      "id": "ORG-049",
+      "category": "rfc5891_structural",
+      "standard_ref": "RFC 3492 §3.1",
+      "input": "https://xn---tda.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Неканонический пустой basic-префикс перед разделителем '-' в Punycode.",
+      "psl_note": "N/A: нарушение RFC 3492."
+    },
+    {
+      "id": "ORG-050",
+      "category": "rfc5891_structural",
+      "standard_ref": "RFC 3492 / RFC 5891",
+      "input": "https://xn---a-wka.example",
+      "expected_verdict": "accept",
+      "expected_origin": "https://xn---a-wka.example",
+      "reason": "Валидный A-label 'ü-a' (непустой basic '-a' даёт корректный U-label без краевого дефиса).",
+      "psl_note": "RFC 2606/6761 .example; регрессия против ошибочного запрета puny_body.starts_with('-')."
+    },
+    {
+      "id": "ORG-051",
+      "category": "rfc5892_contextj",
+      "standard_ref": "RFC 5892 Appendix A.2 (CONTEXTJ)",
+      "input": "https://xn--1ug.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Изолированный ZWJ (U+200D) вне контекста Virama; в origin.rs безусловно блокируется как Cf.",
+      "psl_note": "N/A: невидимый форматный символ Cf (безусловный запрет строже RFC 5892)."
+    },
+    {
+      "id": "ORG-052",
+      "category": "rfc5892_contextj",
+      "standard_ref": "RFC 5892 Appendix A.1 (CONTEXTJ)",
+      "input": "https://xn--0ug.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Изолированный ZWNJ (U+200C) вне допустимого контекста; в origin.rs безусловно блокируется как Cf.",
+      "psl_note": "N/A: невидимый форматный символ Cf (безусловный запрет строже RFC 5892)."
+    },
+    {
+      "id": "ORG-053",
+      "category": "rfc5892_contexto",
+      "standard_ref": "RFC 5892 Appendix A.3 (CONTEXTO)",
+      "input": "https://xn--ll-0ea.example",
+      "expected_verdict": "accept",
+      "expected_origin": "https://xn--ll-0ea.example",
+      "reason": "Валидный каталанский контекст CONTEXTO: middle dot U+00B7 строго между 'l' и 'l' (l·l).",
+      "psl_note": "RFC 2606/6761 .example; при показе человеку рекомендуется подсветка не-ASCII символа U+00B7."
+    },
+    {
+      "id": "ORG-054",
+      "category": "rfc5892_contexto",
+      "standard_ref": "RFC 5892 Appendix A.3 (CONTEXTO)",
+      "input": "https://xn--aa-0ea.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Middle dot U+00B7 между 'a' и 'a' нарушает контекстное правило RFC 5892 Appendix A.3.",
+      "psl_note": "GAP: текущий origin.rs принимает вход (отсутствует CONTEXTO)."
+    },
+    {
+      "id": "ORG-055",
+      "category": "rfc5892_contexto",
+      "standard_ref": "RFC 5892 Appendix A.4 (CONTEXTO)",
+      "input": "https://xn--wva.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Греческая керайя U+0375 без следующей греческой буквы нарушает RFC 5892 Appendix A.4.",
+      "psl_note": "GAP: текущий origin.rs принимает вход (отсутствует CONTEXTO)."
+    },
+    {
+      "id": "ORG-056",
+      "category": "rfc5892_contexto",
+      "standard_ref": "RFC 5892 Appendix A.7 (CONTEXTO)",
+      "input": "https://xn--vek.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Katakana Middle Dot U+30FB без символов Hiragana/Katakana/Han нарушает RFC 5892 Appendix A.7.",
+      "psl_note": "GAP: текущий origin.rs принимает вход (отсутствует CONTEXTO)."
+    },
+    {
+      "id": "ORG-057",
+      "category": "rfc5892_contexto",
+      "standard_ref": "RFC 5892 Appendix A.8/A.9 + RFC 5893 §2 Rule 1",
+      "input": "https://xn--8hb20a.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Первый символ U+0660 (AN) нарушает RFC 5893 §2 Rule 1; смешение Arabic-Indic цифры U+0660 и Extended Arabic-Indic цифры U+06F0 нарушает RFC 5892 App. A.8/A.9 (CONTEXTO).",
+      "psl_note": "GAP: текущий origin.rs принимает вход (нет CONTEXTO и RFC 5893 Rule 1)."
+    },
+    {
+      "id": "ORG-058",
+      "category": "rfc5892_disallowed_casefold",
+      "standard_ref": "RFC 5892 (DISALLOWED)",
+      "input": "https://xn--dca.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Заглавная буква U+00C9 ('É') запрещена в U-label; отлавливается ch.is_uppercase() в origin.rs.",
+      "psl_note": "N/A: отклоняется на этапе декодирования."
+    },
+    {
+      "id": "ORG-059",
+      "category": "rfc5892_disallowed_casefold",
+      "standard_ref": "RFC 5892 (DISALLOWED / CaseFolding)",
+      "input": "https://xn--kha.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Латинская длинная 'ſ' (U+017F): toCaseFold(U+017F) = 's' != self, но to_lowercase() неизменен.",
+      "psl_note": "GAP: текущий origin.rs принимает вход; UTS #46 перенаправляет в 's.example' (опасное расхождение)."
+    },
+    {
+      "id": "ORG-060",
+      "category": "rfc5892_disallowed_casefold",
+      "standard_ref": "RFC 5892 (DISALLOWED / CaseFolding)",
+      "input": "https://xn--sba.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Знак микро 'µ' (U+00B5): toCaseFold(U+00B5) = U+03BC ('μ') != self, но to_lowercase() неизменен.",
+      "psl_note": "GAP: текущий origin.rs принимает вход; UTS #46 переводит в xn--mxa.example."
+    },
+    {
+      "id": "ORG-061",
+      "category": "rfc5892_disallowed_casefold",
+      "standard_ref": "RFC 5892 (DISALLOWED / CaseFolding)",
+      "input": "https://xn--oce.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Строчная Cherokee U+13F8: toCaseFold(U+13F8) = U+13F0 != self, но is_uppercase()/to_lowercase() не ловят.",
+      "psl_note": "GAP: текущий origin.rs принимает вход (явно задокументированное ограничение Gate 1)."
+    },
+    {
+      "id": "ORG-062",
+      "category": "rfc5892_disallowed_casefold",
+      "standard_ref": "RFC 5892 (DISALLOWED / So)",
+      "input": "https://xn--qei.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Символ U+2764 ('❤', General Category So) имеет статус DISALLOWED в IDNA2008.",
+      "psl_note": "GAP: текущий origin.rs принимает вход (нет полной таблицы PVALID RFC 5892)."
+    },
+    {
+      "id": "ORG-063",
+      "category": "rfc5892_disallowed_casefold",
+      "standard_ref": "RFC 5892 (UNASSIGNED / Cn)",
+      "input": "https://xn--zva.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Неназначенная кодовая точка U+0378 (General Category Cn в Unicode 16.0.0) запрещена в строгом IDNA2008.",
+      "psl_note": "GAP: текущий origin.rs принимает вход (нет проверки Cn / UNASSIGNED)."
+    },
+    {
+      "id": "ORG-064",
+      "category": "rfc5893_bidi",
+      "standard_ref": "RFC 5893 §2",
+      "input": "https://xn--4db.example",
+      "expected_verdict": "accept",
+      "expected_origin": "https://xn--4db.example",
+      "reason": "Чисто правосторонняя (RTL) метка из одной буквы иврита א (U+05D0) удовлетворяет RFC 5893 §2.",
+      "psl_note": "RFC 2606/6761 .example; UI (#37) показывает Punycode рядом с RTL-подписью без смещения порта."
+    },
+    {
+      "id": "ORG-065",
+      "category": "rfc5893_bidi",
+      "standard_ref": "RFC 5893 §2 Rules 5-6",
+      "input": "https://xn--a-0hc.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Смешение LTR ('a', Bidi L) и RTL (иврит א U+05D0, Bidi R) в LTR-метке нарушает RFC 5893 §2 Rules 5-6 (риск визуальной подмены).",
+      "psl_note": "GAP: текущий origin.rs принимает вход (отсутствует RFC 5893 Bidi)."
+    },
+    {
+      "id": "ORG-066",
+      "category": "uts46_non_transitional",
+      "standard_ref": "Unicode UTS #46 (non-transitional)",
+      "input": "https://xn--strae-oqa.example",
+      "expected_verdict": "accept",
+      "expected_origin": "https://xn--strae-oqa.example",
+      "reason": "IDNA2008 / UTS #46 non-transitional сохраняет 'ß' (U+00DF); origin не схлопывается с strasse.example.",
+      "psl_note": "RFC 2606/6761 .example; отдельная сущность от ORG-067 (отдельный L4 TOFU-допуск)."
+    },
+    {
+      "id": "ORG-067",
+      "category": "uts46_non_transitional",
+      "standard_ref": "Unicode UTS #46 (non-transitional)",
+      "input": "https://strasse.example",
+      "expected_verdict": "accept",
+      "expected_origin": "https://strasse.example",
+      "reason": "ASCII домен strasse.example должен оставаться отличным от xn--strae-oqa.example (ORG-066).",
+      "psl_note": "RFC 2606/6761 .example; transitional-режим и IDNA2003 ошибочно отождествляют ORG-066 и ORG-067."
+    },
+    {
+      "id": "ORG-068",
+      "category": "uts39_confusable",
+      "standard_ref": "Unicode UTS #39 / origin.rs",
+      "input": "https://\u0430pple.com",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Сырой кириллический омоглиф 'а' (U+0430) + латиница 'pple' запрещён в каноническом поле.",
+      "psl_note": "ICANN: com; сырой Unicode отвергается до PSL."
+    },
+    {
+      "id": "ORG-069",
+      "category": "uts39_confusable",
+      "standard_ref": "Unicode UTS #39 / RFC 5892",
+      "input": "https://xn--pple-fr20c.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Математическая заглавная буква U+1D400 ('𝐀') + 'pple' отвергается проверкой ch.is_uppercase().",
+      "psl_note": "N/A: отклоняется как неканонический заглавный символ."
+    },
+    {
+      "id": "ORG-070",
+      "category": "uts39_confusable",
+      "standard_ref": "Unicode UTS #39 (mixed-script)",
+      "input": "https://xn--pple-43d.example",
+      "expected_verdict": "accept_with_risk_warning",
+      "expected_origin": "https://xn--pple-43d.example",
+      "reason": "Punycode для mixed-script 'аpple' (кириллическая 'а' U+0430 + латинский 'pple'): синтаксически допустим в IDNA2008/UTS #46, обязан вызывать предупреждение UTS #39 в #37.",
+      "psl_note": "RFC 2606/6761 .example; UI (#37) не скрывает A-label xn--pple-43d.example и помечает mixed-script риск."
+    },
+    {
+      "id": "ORG-071",
+      "category": "uts39_confusable",
+      "standard_ref": "Unicode UTS #39 (whole-script)",
+      "input": "https://xn--80a.example",
+      "expected_verdict": "accept_with_risk_warning",
+      "expected_origin": "https://xn--80a.example",
+      "reason": "Одноалфавитная кириллическая 'а' (U+0430): синтаксически валидный IDNA, но скелетный двойник латинского a.example.",
+      "psl_note": "RFC 2606/6761 .example; требует UTS #39 skeleton-проверки и явного показа A-label."
+    },
+    {
+      "id": "ORG-072",
+      "category": "psl_and_subdomain_isolation",
+      "standard_ref": "RFC 6454 §4 / PSL",
+      "input": "https://admin.example.com",
+      "expected_verdict": "accept",
+      "expected_origin": "https://admin.example.com",
+      "reason": "Соседний поддомен к api.example.com (ORG-001): валидный отдельный origin; доверие ORG-001 не распространяется на ORG-072.",
+      "psl_note": "ICANN: один и тот же registrable_domain=example.com, но строгая изоляция по точному origin."
+    },
+    {
+      "id": "ORG-073",
+      "category": "psl_and_subdomain_isolation",
+      "standard_ref": "PSL (PRIVATE section)",
+      "input": "https://tenant-a.github.io",
+      "expected_verdict": "accept_with_risk_warning",
+      "expected_origin": "https://tenant-a.github.io",
+      "reason": "Валидный HTTPS origin на разделяемом PRIVATE-суффиксе PSL; требует индикации секции PRIVATE в #37.",
+      "psl_note": "PSL PRIVATE: суффикс github.io, registrable_domain=tenant-a.github.io (а не github.io)."
+    },
+    {
+      "id": "ORG-074",
+      "category": "psl_and_subdomain_isolation",
+      "standard_ref": "PSL (PRIVATE section)",
+      "input": "https://tenant-b.github.io",
+      "expected_verdict": "accept_with_risk_warning",
+      "expected_origin": "https://tenant-b.github.io",
+      "reason": "Другой арендатор на github.io; полностью изолирован от ORG-073.",
+      "psl_note": "PSL PRIVATE: суффикс github.io, registrable_domain=tenant-b.github.io; доверие tenant-a не переносится."
+    },
+    {
+      "id": "ORG-075",
+      "category": "psl_and_subdomain_isolation",
+      "standard_ref": "PSL (ICANN multi-label)",
+      "input": "https://app.example.co.uk",
+      "expected_verdict": "accept",
+      "expected_origin": "https://app.example.co.uk",
+      "reason": "Валидный HTTPS origin под многометочным ICANN-суффиксом co.uk.",
+      "psl_note": "PSL ICANN: суффикс co.uk, registrable_domain=example.co.uk (не co.uk)."
+    },
+    {
+      "id": "ORG-076",
+      "category": "psl_and_subdomain_isolation",
+      "standard_ref": "RFC 6454 §4 / PSL (ICANN multi-label)",
+      "input": "https://evil.example.co.uk",
+      "expected_verdict": "accept",
+      "expected_origin": "https://evil.example.co.uk",
+      "reason": "Соседний поддомен того же example.co.uk (что и ORG-075); доверие не наследуется.",
+      "psl_note": "PSL ICANN: registrable_domain=example.co.uk, но точное сравнение origin запрещает повторное использование привязки app.example.co.uk."
+    },
+    {
+      "id": "ORG-077",
+      "category": "psl_and_subdomain_isolation",
+      "standard_ref": "PSL (PRIVATE section)",
+      "input": "https://a.s3.amazonaws.com",
+      "expected_verdict": "accept_with_risk_warning",
+      "expected_origin": "https://a.s3.amazonaws.com",
+      "reason": "Бакет/арендатор на PRIVATE-суффиксе s3.amazonaws.com; в #37 выделяется как отдельный регистрируемый домен с предупреждением о разделяемом хостинге.",
+      "psl_note": "PSL PRIVATE: суффикс s3.amazonaws.com, registrable_domain=a.s3.amazonaws.com (изолирован от b.s3.amazonaws.com)."
+    },
+    {
+      "id": "ORG-078",
+      "category": "psl_and_subdomain_isolation",
+      "standard_ref": "PSL (bare public suffix)",
+      "input": "https://co.uk",
+      "expected_verdict": "accept_with_risk_warning",
+      "expected_origin": "https://co.uk",
+      "reason": "Синтаксически допустимый DNS origin, но совпадает с голым публичным суффиксом PSL без регистрируемой метки.",
+      "psl_note": "PSL ICANN: голый публичный суффикс co.uk (registrable_domain отсутствует); повышенное предупреждение риска в #37."
+    },
+    {
+      "id": "ORG-079",
+      "category": "rfc5891_structural",
+      "standard_ref": "UTS #46 / RFC 5891",
+      "input": "https://xn--ab-r13a.example",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Идеографическая точка U+3002 внутри Punycode-метки (контрабанда разделителя меток).",
+      "psl_note": "N/A: отклоняется списком разделителей меток в origin.rs."
+    },
+    {
+      "id": "ORG-080",
+      "category": "rfc5892_disallowed_casefold",
+      "standard_ref": "RFC 5892 (DISALLOWED / PUA)",
+      "input": "https://xn--a-so7g.com",
+      "expected_verdict": "reject",
+      "expected_origin": null,
+      "reason": "Символ области частного использования Private Use Area (U+E000) запрещён в IDNA2008.",
+      "psl_note": "N/A: отклоняется проверкой диапазонов PUA в origin.rs."
+    }
+  ]
+}

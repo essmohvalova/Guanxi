@@ -190,6 +190,109 @@
       }
     },
     {
+      "name": "agui_event_agent_action_logged",
+      "def": "AgUiEvent",
+      "payload": {
+        "event_type": "agent_action_logged",
+        "task_id": "task-demo-001",
+        "entry": {
+          "entry_id": "journal-agui-001",
+          "task_id": "task-demo-001",
+          "step_index": 1,
+          "fencing_epoch": 3,
+          "actor_role": "executor",
+          "summary": "Prepared deterministic schema update",
+          "artifacts": [
+            "fixtures/schema/guanxi-contract-v0.9.schema.json"
+          ],
+          "verdict": null,
+          "timestamp_ms": 1734437209100
+        }
+      }
+    },
+    {
+      "name": "agui_event_approval_requested",
+      "def": "AgUiEvent",
+      "payload": {
+        "event_type": "approval_requested",
+        "approval_id": "appr-demo-001",
+        "task_id": "task-demo-001",
+        "action_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "localized_reason": "Confirm L4 operation",
+        "trust_level": "L4"
+      }
+    },
+    {
+      "name": "agui_event_peer_quota_updated",
+      "def": "AgUiEvent",
+      "payload": {
+        "event_type": "peer_quota_updated",
+        "entry": {
+          "entry_id": "quota-agui-001",
+          "peer_endpoint_id": "iroh-peer-demo-a",
+          "task_id": "task-demo-001",
+          "state": "settled",
+          "tokens_reserved": 4000,
+          "tokens_settled": 3450,
+          "usd_micros": 1200,
+          "updated_at_ms": 1734437209200
+        }
+      }
+    },
+    {
+      "name": "agui_event_resource_snapshot_updated",
+      "def": "AgUiEvent",
+      "payload": {
+        "event_type": "resource_snapshot_updated",
+        "snapshot": {
+          "cpu_percent": 24.5,
+          "ram_used_mb": 6144,
+          "ram_total_mb": 16384,
+          "vram_used_mb": 2048,
+          "vram_limit_mb": 10922,
+          "active_workers": 1,
+          "governor_paused": false,
+          "captured_at_ms": 1734437209300
+        }
+      }
+    },
+    {
+      "name": "agui_event_t2_proposal_queued",
+      "def": "AgUiEvent",
+      "payload": {
+        "event_type": "t2_proposal_queued",
+        "entry": {
+          "memory_id": "mem-agui-001",
+          "tier": "T2_PROPOSED",
+          "decay_class": "semantic",
+          "content": "Prefer offline deterministic checks",
+          "source_task_id": "task-demo-001",
+          "confidence": 0.9,
+          "created_at_ms": 1734437209400,
+          "confirmed_by": null
+        }
+      }
+    },
+    {
+      "name": "agui_event_verifier_verdict_emitted",
+      "def": "AgUiEvent",
+      "payload": {
+        "event_type": "verifier_verdict_emitted",
+        "task_id": "task-demo-001",
+        "verdict": {
+          "outcome": "pass",
+          "reason": "All golden checks succeeded",
+          "checks_passed": [
+            "generate_contract_check"
+          ],
+          "checks_failed": [],
+          "evidence_refs": [
+            "artifact://demo/run-001/unit.log"
+          ]
+        }
+      }
+    },
+    {
       "name": "agui_envelope_seq_1",
       "def": "AgUiEnvelope",
       "payload": {

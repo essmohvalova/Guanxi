@@ -1,0 +1,69 @@
+diff --git a/crates/guanxid/src/authorization/authorizer.rs b/crates/guanxid/src/authorization/authorizer.rs
+index 28d750d..2dfac3f 100644
+--- a/crates/guanxid/src/authorization/authorizer.rs
++++ b/crates/guanxid/src/authorization/authorizer.rs
+@@ -624,15 +624,16 @@ impl CedarAuthorizer {
+         };
+
+         let ctx_json = build_cedar_context_json(req);
+-        let context = match Context::from_json_value(ctx_json.clone(), Some((&gen.schema, &action)))
+-        {
++        let context = match Context::from_json_value(ctx_json, Some((&gen.schema, &action))) {
+             Ok(c) => c,
+             Err(_) => {
++                // Rebuild deterministically from immutable `req` only on the diagnostic path.
++                let diag_ctx_json = build_cedar_context_json(req);
+                 let err_class = classify_context_json_error(
+                     &gen.context_schemas,
+                     &req.action_type,
+                     &req.action_id,
+-                    &ctx_json,
++                    &diag_ctx_json,
+                 );
+                 return pre_fault(self.emit_fault(
+                     started,
+@@ -682,11 +683,13 @@ impl CedarAuthorizer {
+             match Request::new(principal, action, resource, context, Some(&gen.schema)) {
+                 Ok(r) => r,
+                 Err(_) => {
++                    // Rebuild deterministically from immutable `req` only on the diagnostic path.
++                    let diag_ctx_json = build_cedar_context_json(req);
+                     let err_class = classify_context_json_error(
+                         &gen.context_schemas,
+                         &req.action_type,
+                         &req.action_id,
+-                        &ctx_json,
++                        &diag_ctx_json,
+                     );
+                     return pre_fault(self.emit_fault(
+                         started,
+diff --git a/crates/guanxid/tests/policy_authorization.rs b/crates/guanxid/tests/policy_authorization.rs
+index 3c764d4..f4eb391 100644
+--- a/crates/guanxid/tests/policy_authorization.rs
++++ b/crates/guanxid/tests/policy_authorization.rs
+@@ -1729,6 +1729,25 @@ fn full_access_reconciliation_deadline_repeat_grouping_and_canary_redaction() {
+     assert_eq!(bt_out.code, PolicyOutcomeCode::EvaluationFault);
+     assert_eq!(bt_out.error_class, Some(PolicyErrorClass::TypeError));
+
++    assert!(!bt_out.allow_execution);
++    assert_eq!(
++        bt_out.audit_event.as_ref().unwrap().error_class,
++        PolicyErrorClass::TypeError
++    );
++
++    // A valid context can still fail Request::new: file.read requires a Resource.
++    let mut wrong_resource = eval_request("files", "file.read", 0, 0);
++    wrong_resource.resource_type = "Guanxi::Agent".to_owned();
++    wrong_resource.resource_id = "agent-1".to_owned();
++    let invalid = auth.evaluate(&wrong_resource, NOW_MS);
++    assert!(!invalid.allow_execution);
++    assert_eq!(invalid.code, PolicyOutcomeCode::EvaluationFault);
++    assert_eq!(invalid.error_class, Some(PolicyErrorClass::InvalidRequest));
++    assert_eq!(
++        invalid.audit_event.as_ref().unwrap().error_class,
++        PolicyErrorClass::InvalidRequest
++    );
++
+     let mut missing_amount = eval_request("files", "file.read", 0, 0);
+     missing_amount.extra_context.remove("amount");
+     let mamt_out = auth.evaluate(&missing_amount, NOW_MS);

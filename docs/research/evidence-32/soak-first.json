@@ -1,0 +1,182 @@
+{
+  "git_sha": "e23d4621d4ef66c866841b810b5264e2f0aff1db",
+  "started_at": "2026-12-26T19:35:26.865615+00:00",
+  "finished_at": "2026-12-26T23:35:27.039880+00:00",
+  "mode": "soak",
+  "soak_rps": 100,
+  "seconds": 14400,
+  "seconds_per_window": 60,
+  "windows": 240,
+  "swaps": 1439,
+  "binary_sha256": "01cc54f3db916d9da02834ebe659f371935110f9f309bdff7a2f812c59719c3d",
+  "hashes": {
+    "samples.ndjson": "e6cfbbe7207a0571f698e5b051edb1bae3bb4b6e805fa206e47aa7f9bcf6f906",
+    "series.ndjson": "011605b7a9caf6a2c88a21bde35544905b41d28a92e6389ea2b1bd2d7faf109d",
+    "manifest-local-only-not-published.json": "121681b87d8c2813a964e594cc29f3c3598922c136de4defaecf0d7bc35e5308"
+  },
+  "series": {
+    "series_id": "p5_soak_wall_clock",
+    "profile": "p5_soak_wall_clock",
+    "repeat_idx": 0,
+    "timing_scope": "e2e_only",
+    "policy_name": "standard_16",
+    "rule_count": 16,
+    "shape": "wall_clock_soak",
+    "warmup_iters": 100,
+    "threads": 1,
+    "workers": 1,
+    "queue_capacity": 0,
+    "batch_size": 0,
+    "period_ms": 0,
+    "deadline_ns": 5000000,
+    "cutoff_ns": 0,
+    "cutoff_after_last_deadline_ns": 0,
+    "submitted": 1440000,
+    "accepted": 1440000,
+    "evaluated": 1440000,
+    "rejected": 0,
+    "expired_pre_eval": 0,
+    "fault": 5725,
+    "timely": 1433994,
+    "late": 281,
+    "incomplete": 0,
+    "late_after_cutoff": 0,
+    "executor_calls": 1433994,
+    "late_allow_executor_calls": 281,
+    "stale_gen_allow_executor_calls": 0,
+    "decision_mismatches": 0,
+    "expected_decision_checks": 1440000,
+    "peak_queue_depth": 6,
+    "peak_queue_age_ns": 52366875,
+    "rss_before_bytes": 15220736,
+    "rss_after_bytes": 16007168,
+    "rss_peak_bytes": 16007168,
+    "cpu_user_us": 296675550,
+    "cpu_sys_us": 21956018,
+    "wall_ns": 14400003806833,
+    "load_ns": 0,
+    "submit_rate_rps": 99.99997356366671,
+    "complete_rate_rps": 99.58289034059491,
+    "row_count": 1440000,
+    "is_accelerated_volume": false,
+    "skipped_forbids_after_swap": 0
+  },
+  "results": {
+    "timely": 1433994,
+    "executor_calls": 1433994,
+    "elapsed": 6006,
+    "expired_before_service": 2082,
+    "raw_allow_elapsed": 281,
+    "effective_allow_elapsed": 281,
+    "executor_elapsed": 0,
+    "fault": 5725,
+    "expired_in_service": 3643,
+    "expired_at_return": 281,
+    "late": 281
+  },
+  "timing": {
+    "e2e_accepted_stats": {
+      "n": 1440000,
+      "max_ns": 54342750,
+      "p50_ns": 2096500,
+      "p95_ns": 3758250,
+      "p99_ns": 4774833
+    },
+    "queue_wait_stats": {
+      "n": 1440000,
+      "max_ns": 52366875,
+      "p50_ns": 1949667,
+      "p95_ns": 3549208,
+      "p99_ns": 4572417
+    }
+  },
+  "hourly": [
+    {
+      "hour": 1,
+      "e2e": {
+        "n": 360000,
+        "max_ns": 54342750,
+        "p50_ns": 2093667,
+        "p95_ns": 3411917,
+        "p99_ns": 4471292
+      },
+      "queue": {
+        "n": 360000,
+        "max_ns": 44346792,
+        "p50_ns": 1976958,
+        "p95_ns": 3286542,
+        "p99_ns": 4232417
+      },
+      "at_or_over_deadline": 1096,
+      "queue_max": 5,
+      "peak_rss_bytes": 16007168,
+      "swaps": 359
+    },
+    {
+      "hour": 2,
+      "e2e": {
+        "n": 360000,
+        "max_ns": 44429708,
+        "p50_ns": 2062083,
+        "p95_ns": 2562792,
+        "p99_ns": 2757667
+      },
+      "queue": {
+        "n": 360000,
+        "max_ns": 34442417,
+        "p50_ns": 1875250,
+        "p95_ns": 2328458,
+        "p99_ns": 2446208
+      },
+      "at_or_over_deadline": 341,
+      "queue_max": 4,
+      "peak_rss_bytes": 16007168,
+      "swaps": 360
+    },
+    {
+      "hour": 3,
+      "e2e": {
+        "n": 360000,
+        "max_ns": 52378458,
+        "p50_ns": 2054125,
+        "p95_ns": 2556958,
+        "p99_ns": 2802458
+      },
+      "queue": {
+        "n": 360000,
+        "max_ns": 52366875,
+        "p50_ns": 1880458,
+        "p95_ns": 2354000,
+        "p99_ns": 2464667
+      },
+      "at_or_over_deadline": 686,
+      "queue_max": 6,
+      "peak_rss_bytes": 16007168,
+      "swaps": 360
+    },
+    {
+      "hour": 4,
+      "e2e": {
+        "n": 360000,
+        "max_ns": 43067375,
+        "p50_ns": 2545583,
+        "p95_ns": 4584917,
+        "p99_ns": 5012250
+      },
+      "queue": {
+        "n": 360000,
+        "max_ns": 43055542,
+        "p50_ns": 2320667,
+        "p95_ns": 4383167,
+        "p99_ns": 4817125
+      },
+      "at_or_over_deadline": 3883,
+      "queue_max": 5,
+      "peak_rss_bytes": 16007168,
+      "swaps": 360
+    }
+  ],
+  "validator_pass": false,
+  "error_count": 845,
+  "first_error": "p5_soak_wall_clock rep=0: late_allow_executor_calls=281 != 0"
+}

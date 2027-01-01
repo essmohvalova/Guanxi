@@ -1,0 +1,36 @@
+{
+  "base": "21bc75f81c80150d4c2e13c55facd68b0bae33cb",
+  "foreground_sha256": "c635bac5be4970ee5e637a1952bc63ee6ba677bf9f78d1066ca8538ae7836f46",
+  "background_sha256": "8e76a1049e8df32d02b1c378e74a9a36a1c58cf3e67fc35d712c75b3d87a9058",
+  "events_utc_ns": {
+    "a1_start": 1798345880496247000,
+    "a1_end": 1798345886169223000,
+    "background_start": 1798345886169411000,
+    "b_start": 1798345888181517000,
+    "b_end": 1798345893545833000,
+    "background_end": 1798345902253256000,
+    "a2_start": 1798345902253925000,
+    "a2_end": 1798345907560791000
+  },
+  "background_alive_at_b_end": true,
+  "background_manifest": {
+    "started_at_unix_ms": 1798345886180,
+    "finished_at_unix_ms": 1798345902194,
+    "soak_seconds": 16,
+    "soak_rps": 100
+  },
+  "background_series": {
+    "policy_name": "standard_16",
+    "submitted": 1600,
+    "timely": 1590,
+    "fault": 10,
+    "row_count": 1600,
+    "submit_rate_rps": 99.99336659005047,
+    "wall_ns": 16001061416
+  },
+  "csv_sha256": {
+    "a1.csv": "76203a6c0d237d4acb85b97f7c2a3668ce3111a66462df1be9f3e841da13637d",
+    "b.csv": "769db890148a0034a540e4d3b3a0c19ff9dccacd1c57d000979ed2a362dfa399",
+    "a2.csv": "f80744a69f5450700a0b69042f397f465cd58b96df8a228cc0b6a93fa06df203"
+  }
+}

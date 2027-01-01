@@ -1,432 +1,39 @@
 //! End-to-end black-box smoke tests: `guanxi-orchestrator` (`GuanxidRpcClient`) -> `guanxid --mock`.
 //!
-//! - Zero Cargo dependency on `guanxid` (strictly black-box process invocation).
-//! - Resolves `guanxid` fail-closed via `GUANXID_BIN` (must be absolute and exist), or builds a
-//!   fresh binary once via `OnceLock` + `cargo build -p guanxid --bin guanxid`.
-//! - Keeps Unix socket paths `< 100` bytes (safe for macOS `SUN_LEN <= 104`).
-//! - Redirects daemon `stdout`/`stderr` to `<tmp>/guanxid.log` (prevents pipe deadlocks) and
-//!   cleans up child processes + temp dirs via RAII `Drop`.
+//! Split into focused per-port smoke tests sharing `tests/common/mod.rs`, covering all 21/21
+//! `RpcMethod` variants, TCP loopback smoke, `memory.query_prompt` and `task.get_handoff`
+//! oversize recovery, and non-blocking `T2_PROPOSED` oversize rejection.
+
+mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, DirBuilder, File};
-use std::io::{self, Read, Seek, SeekFrom};
-use std::net::SocketAddr;
-#[cfg(unix)]
-use std::os::unix::fs::DirBuilderExt;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
-use std::thread;
-use std::time::{Duration, Instant};
 
 use guanxi_contract::agui::{AgUiEvent, PanelActionCallback};
 use guanxi_contract::capability::CapabilityInvocation;
 use guanxi_contract::governor::{GovernorPhase, PauseCommand};
 use guanxi_contract::memory_otel::{MemoryDecayClass, MemoryEntry, MemoryTier};
 use guanxi_contract::mesh_ops::{FencingEpoch, LeaseScope, PeerRevokeCommand, TaskLocality};
-use guanxi_contract::policy::{
-    ActionClass, ActionEnvelope, BudgetEnvelope, EgressZone, PolicyEffect, PolicyRequestContext,
-    SubgrantRequest, TaintLevel, TrustLevel,
-};
+use guanxi_contract::policy::{ActionClass, EgressZone, PolicyEffect, SubgrantRequest, TrustLevel};
 use guanxi_contract::rpc::{
     AcquireLeaseRequest, ConfirmT2Request, MemoryQueryRequest, MintSubgrantParams,
-    PollEventsRequest, RpcErrorCode, RpcMethod, ShutdownRequest,
+    PollEventsRequest, RpcErrorCode, RpcMethod, MAX_FRAME_BYTES,
 };
 use guanxi_contract::task_handoff::{
     ActorRole, TaskId, TaskJournalEntry, TaskSpec, TaskState, VerifierOutcome, VerifierVerdict,
 };
 use guanxi_contract::vault_ipc::{DataSensitivityClass, VaultMode, VaultRef, VaultResolveRequest};
 use guanxi_contract::{BANK_CARD_DENY, CONTRACT_PORTS, CONTRACT_VERSION, SCHEMA_NAMESPACE};
-use guanxi_orchestrator::{ClientError, GuanxidRpcClient};
+use guanxi_orchestrator::ClientError;
 
-const SMOKE_TIMEOUT: Duration = Duration::from_secs(5);
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-static BUILT_GUANXID_BIN: OnceLock<PathBuf> = OnceLock::new();
-
-fn resolve_guanxid_bin() -> PathBuf {
-    if let Some(raw) = std::env::var_os("GUANXID_BIN") {
-        assert!(
-            !raw.is_empty(),
-            "GUANXID_BIN is set but empty; provide an absolute path to the guanxid binary"
-        );
-        let path = PathBuf::from(&raw);
-        assert!(
-            path.is_absolute(),
-            "GUANXID_BIN must be an absolute path (test cwd is crate dir), got: {}",
-            path.display()
-        );
-        assert!(
-            path.is_file(),
-            "GUANXID_BIN does not point to an existing file: {}",
-            path.display()
-        );
-        return path;
-    }
-
-    BUILT_GUANXID_BIN
-        .get_or_init(|| {
-            let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-
-            let mut cmd = Command::new(&cargo);
-            cmd.current_dir(&workspace_root).args([
-                "build",
-                "-p",
-                "guanxid",
-                "--bin",
-                "guanxid",
-                "--message-format=json-render-diagnostics",
-            ]);
-            if cfg!(not(debug_assertions)) {
-                cmd.arg("--release");
-            }
-
-            let output = cmd.output().expect("failed to invoke cargo build for guanxid");
-            if !output.status.success() {
-                panic!(
-                    "cargo build -p guanxid --bin guanxid failed ({}):\n{}",
-                    output.status,
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let mut resolved: Option<PathBuf> = None;
-            for line in stdout.lines() {
-                let trimmed = line.trim();
-                if !trimmed.starts_with('{') {
-                    continue;
-                }
-                let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-                    continue;
-                };
-                if val.get("reason").and_then(|v| v.as_str()) != Some("compiler-artifact") {
-                    continue;
-                }
-                let target = val.get("target");
-                let is_guanxid = target
-                    .and_then(|t| t.get("name"))
-                    .and_then(|n| n.as_str())
-                    == Some("guanxid");
-                let is_bin = target
-                    .and_then(|t| t.get("kind"))
-                    .and_then(|k| k.as_array())
-                    .is_some_and(|kinds| kinds.iter().any(|k| k.as_str() == Some("bin")));
-                if is_guanxid && is_bin {
-                    if let Some(exe) = val.get("executable").and_then(|e| e.as_str()) {
-                        resolved = Some(PathBuf::from(exe));
-                    }
-                }
-            }
-
-            let exe = resolved.unwrap_or_else(|| {
-                panic!(
-                    "failed to locate guanxid executable in cargo build JSON output:\nstderr:\n{}",
-                    String::from_utf8_lossy(&output.stderr)
-                )
-            });
-            assert!(
-                exe.is_absolute() && exe.is_file(),
-                "resolved guanxid executable is invalid: {}",
-                exe.display()
-            );
-            exe
-        })
-        .clone()
-}
-
-struct ShortTempDir {
-    path: PathBuf,
-}
-
-impl ShortTempDir {
-    fn new() -> Self {
-        let pid = std::process::id();
-        #[cfg(unix)]
-        let base = PathBuf::from("/tmp");
-        #[cfg(not(unix))]
-        let base = std::env::temp_dir();
-
-        for _ in 0..64 {
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = base.join(format!("gx-{pid}-{seq}"));
-            #[cfg_attr(not(unix), allow(unused_mut))]
-            let mut builder = DirBuilder::new();
-            #[cfg(unix)]
-            builder.mode(0o700);
-            match builder.create(&dir) {
-                Ok(()) => return Self { path: dir },
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(err) => panic!("failed to create short smoke temp dir {}: {err}", dir.display()),
-            }
-        }
-        panic!("exhausted unique /tmp directory attempts for guanxid smoke test");
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-}
-
-impl Drop for ShortTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-/// RAII child-process harness for `guanxid --mock`.
-///
-/// Field declaration order is intentional: `child` drops before `_tmp_dir` so the daemon is
-/// always terminated and reaped before the temporary directory is deleted.
-struct SpawnedDaemon {
-    child: Option<Child>,
-    log_path: PathBuf,
-    ready: serde_json::Value,
-    _tmp_dir: ShortTempDir,
-}
-
-impl SpawnedDaemon {
-    fn spawn(tmp_dir: ShortTempDir, extra_args: &[String]) -> Self {
-        let bin = resolve_guanxid_bin();
-        let ready_path = tmp_dir.join("ready.json");
-        let log_path = tmp_dir.join("guanxid.log");
-
-        let log_stdout = File::create(&log_path).expect("create guanxid.log");
-        let log_stderr = log_stdout.try_clone().expect("clone guanxid.log handle");
-
-        let mut cmd = Command::new(&bin);
-        cmd.arg("--mock")
-            .args(extra_args)
-            .arg("--ready-file")
-            .arg(&ready_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log_stdout))
-            .stderr(Stdio::from(log_stderr));
-
-        let child = cmd.spawn().unwrap_or_else(|e| {
-            panic!("failed to spawn {}: {e}", bin.display());
-        });
-
-        // Attach child to RAII Drop guard immediately so any panic during ready.json polling
-        // still kills & reaps the daemon before deleting `_tmp_dir`.
-        let mut daemon = Self {
-            child: Some(child),
-            log_path,
-            ready: serde_json::Value::Null,
-            _tmp_dir: tmp_dir,
-        };
-
-        let deadline = Instant::now() + SMOKE_TIMEOUT;
-        let ready = loop {
-            if let Some(status) = daemon
-                .child
-                .as_mut()
-                .expect("child present during startup")
-                .try_wait()
-                .expect("poll child status")
-            {
-                daemon.child = None;
-                let log = read_log(&daemon.log_path);
-                panic!(
-                    "guanxid exited early with {status} before writing ready.json\n--- guanxid.log ---\n{log}"
-                );
-            }
-
-            if ready_path.exists() {
-                if let Ok(bytes) = fs::read(&ready_path) {
-                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                        if val.get("status").and_then(|s| s.as_str()) == Some("ready") {
-                            break val;
-                        }
-                    }
-                }
-            }
-
-            if Instant::now() >= deadline {
-                let log = read_log(&daemon.log_path);
-                panic!(
-                    "timed out waiting for {} within {:?}\n--- guanxid.log ---\n{log}",
-                    ready_path.display(),
-                    SMOKE_TIMEOUT
-                );
-            }
-
-            thread::sleep(POLL_INTERVAL);
-        };
-
-        daemon.ready = ready;
-        daemon
-    }
-
-    fn wait_for_exit(&mut self, timeout: Duration) -> ExitStatus {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let status_opt = self
-                .child
-                .as_mut()
-                .expect("daemon child already awaited")
-                .try_wait()
-                .expect("try_wait on guanxid");
-            if let Some(status) = status_opt {
-                self.child = None;
-                return status;
-            }
-            if Instant::now() >= deadline {
-                let log = read_log(&self.log_path);
-                panic!(
-                    "guanxid did not exit within {timeout:?} after system.shutdown\n--- guanxid.log ---\n{log}"
-                );
-            }
-            thread::sleep(POLL_INTERVAL);
-        }
-    }
-
-    fn log_contents(&self) -> String {
-        read_log(&self.log_path)
-    }
-}
-
-impl Drop for SpawnedDaemon {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            if matches!(child.try_wait(), Ok(None) | Err(_)) {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
-        if std::thread::panicking() {
-            let excerpt = read_log(&self.log_path);
-            eprintln!(
-                "--- guanxid.log (panic diagnostics: {}) ---\n{excerpt}\n--- end guanxid.log ---",
-                self.log_path.display()
-            );
-        }
-    }
-}
-
-const MAX_LOG_TAIL_BYTES: u64 = 4096;
-
-fn read_log(path: &Path) -> String {
-    let mut file = match File::open(path) {
-        Ok(f) => f,
-        Err(e) => return format!("<failed to read log: {e}>"),
-    };
-    let len = match file.seek(SeekFrom::End(0)) {
-        Ok(n) => n,
-        Err(e) => return format!("<failed to seek log: {e}>"),
-    };
-    let truncated = len > MAX_LOG_TAIL_BYTES;
-    let start = len.saturating_sub(MAX_LOG_TAIL_BYTES);
-    if let Err(e) = file.seek(SeekFrom::Start(start)) {
-        return format!("<failed to seek log: {e}>");
-    }
-    let mut buf = Vec::with_capacity(MAX_LOG_TAIL_BYTES as usize);
-    if let Err(e) = file.take(MAX_LOG_TAIL_BYTES).read_to_end(&mut buf) {
-        return format!("<failed to read log: {e}>");
-    }
-    let tail = String::from_utf8_lossy(&buf);
-    if truncated {
-        format!("...<truncated to last {MAX_LOG_TAIL_BYTES} bytes>\n{tail}")
-    } else {
-        tail.into_owned()
-    }
-}
-
-fn sample_budget(usd: u64, tokens: u64, wall_ms: u64, steps: u32) -> BudgetEnvelope {
-    BudgetEnvelope {
-        max_usd_micros: usd,
-        max_tokens: tokens,
-        max_wall_time_ms: wall_ms,
-        max_steps: steps,
-    }
-}
-
-fn sample_policy_ctx() -> PolicyRequestContext {
-    PolicyRequestContext {
-        grant_id: None,
-        web_tainted: false,
-        taint_level: TaintLevel::CleanUserIntent,
-        egress_zone: EgressZone::ZeroEgress,
-        worktree_path: None,
-        canonical_target_path: None,
-        peer_id: None,
-        target_origin: None,
-        sensitivity_class: None,
-        input_field_hint: None,
-        input_text_preview: None,
-    }
-}
-
-fn make_action(
-    action_id: &str,
-    task_id: &TaskId,
-    action_class: ActionClass,
-    required_trust: TrustLevel,
-    target_resource: &str,
-    context: PolicyRequestContext,
-) -> ActionEnvelope {
-    ActionEnvelope {
-        action_id: action_id.to_owned(),
-        task_id: task_id.clone(),
-        action_class,
-        required_trust,
-        target_resource: target_resource.to_owned(),
-        vault_refs: vec![],
-        context,
-        action_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned(),
-    }
-}
+use common::{make_action, sample_budget, sample_policy_ctx, SpawnedDaemon};
 
 #[test]
-fn orchestrator_to_mock_daemon_full_smoke() {
-    let tmp_dir = ShortTempDir::new();
-
-    #[cfg(unix)]
-    let sock_path = tmp_dir.join("s.sock");
-    #[cfg(unix)]
-    {
-        let sock_len = sock_path.as_os_str().as_encoded_bytes().len();
-        assert!(
-            sock_len < 100,
-            "Unix socket path must be < 100 bytes for macOS SUN_LEN <= 104, got {sock_len}: {}",
-            sock_path.display()
-        );
-    }
-
-    #[cfg(unix)]
-    let args = vec![
-        "--socket".to_owned(),
-        sock_path.to_str().expect("UTF-8 socket path").to_owned(),
-    ];
-    #[cfg(not(unix))]
-    let args = vec!["--tcp".to_owned(), "127.0.0.1:0".to_owned()];
-
-    let mut daemon = SpawnedDaemon::spawn(tmp_dir, &args);
-
-    #[cfg(unix)]
-    let mut client = {
-        assert_eq!(daemon.ready["transport"], "unix");
-        GuanxidRpcClient::connect_unix(&sock_path, SMOKE_TIMEOUT).expect("connect_unix")
-    };
-    #[cfg(not(unix))]
-    let mut client = {
-        assert_eq!(daemon.ready["transport"], "tcp");
-        let addr: SocketAddr = daemon.ready["endpoint"]
-            .as_str()
-            .expect("ready endpoint")
-            .parse()
-            .expect("parse TCP SocketAddr");
-        GuanxidRpcClient::connect_tcp(addr, SMOKE_TIMEOUT).expect("connect_tcp")
-    };
-
-    let mut called: BTreeSet<&'static str> = BTreeSet::new();
-    let task_id = TaskId::new("task-smoke-1").expect("valid task id");
+fn smoke_system_and_policy_ports() {
+    let (mut daemon, mut client, sock_path) = SpawnedDaemon::spawn_default();
+    let task_id = TaskId::new("task-smoke-policy").expect("valid task id");
 
     // 1. system.health
     let health = client.health().expect("system.health");
-    called.insert(RpcMethod::SystemHealth.as_str());
     assert!(health.ok);
     assert!(health.mock_mode);
     assert_eq!(health.contract_version, CONTRACT_VERSION);
@@ -435,7 +42,6 @@ fn orchestrator_to_mock_daemon_full_smoke() {
 
     // 2. system.version
     let version = client.version().expect("system.version");
-    called.insert(RpcMethod::SystemVersion.as_str());
     assert_eq!(version.contract_version, CONTRACT_VERSION);
     assert_eq!(version.schema_namespace, SCHEMA_NAMESPACE);
     assert_eq!(version.ports.len(), CONTRACT_PORTS.len());
@@ -453,7 +59,6 @@ fn orchestrator_to_mock_daemon_full_smoke() {
             },
         })
         .expect("mint valid L2 subgrant");
-    called.insert(RpcMethod::PolicyMintSubgrant.as_str());
     assert_eq!(grant_l2.parent_grant_id.as_deref(), Some("root"));
     assert_eq!(grant_l2.max_trust, TrustLevel::L2);
 
@@ -489,7 +94,7 @@ fn orchestrator_to_mock_daemon_full_smoke() {
     );
     assert!(client.is_open());
 
-    // 4. policy.evaluate (grant_id + web_tainted L2 allow / L3 deny, BANK_CARD_DENY, L4 SecUI)
+    // 4. policy.evaluate (grant_id + web_tainted L2 allow / unknown / outside / L3 deny / BANK_CARD_DENY / L4 SecUI)
     let mut ctx_l2 = sample_policy_ctx();
     ctx_l2.grant_id = Some("grant-smoke-l2".to_owned());
     ctx_l2.web_tainted = true;
@@ -505,11 +110,8 @@ fn orchestrator_to_mock_daemon_full_smoke() {
             ctx_l2,
         ))
         .expect("policy.evaluate tainted L2");
-    called.insert(RpcMethod::PolicyEvaluate.as_str());
     assert_eq!(dec_l2.effect, PolicyEffect::Allow);
 
-    // Verify grant_id propagation is actually enforced by guanxid (not silently dropped):
-    // (a) unknown grant on an otherwise valid tainted L2 worktree action -> Deny(UNKNOWN_GRANT)
     let mut ctx_unknown_grant = sample_policy_ctx();
     ctx_unknown_grant.grant_id = Some("grant-unknown-smoke".to_owned());
     ctx_unknown_grant.web_tainted = true;
@@ -528,7 +130,6 @@ fn orchestrator_to_mock_daemon_full_smoke() {
     assert_eq!(dec_unknown_grant.effect, PolicyEffect::Deny);
     assert_eq!(dec_unknown_grant.reason_code, "UNKNOWN_GRANT");
 
-    // (b) valid grant_id with target outside grant allowed_paths -> Deny(PATH_OUTSIDE_GRANT)
     let mut ctx_outside_grant = sample_policy_ctx();
     ctx_outside_grant.grant_id = Some("grant-smoke-l2".to_owned());
     ctx_outside_grant.web_tainted = true;
@@ -590,7 +191,15 @@ fn orchestrator_to_mock_daemon_full_smoke() {
         .expect("policy.evaluate L4");
     assert_eq!(dec_l4.effect, PolicyEffect::RequireSecUiApproval);
 
-    // 5. vault.resolve_ref (valid vault://... with 0 raw secrets + invalid ref -> -32004 via call_raw)
+    daemon.shutdown_and_verify(client, "system/policy smoke complete", sock_path.as_deref());
+}
+
+#[test]
+fn smoke_vault_and_memory_ports() {
+    let (mut daemon, mut client, sock_path) = SpawnedDaemon::spawn_default();
+    let task_id = TaskId::new("task-smoke-mem").expect("valid task id");
+
+    // vault.resolve_ref (valid opaque handle with 0 raw secrets + invalid ref -> -32004 via call_raw)
     let vault_req = VaultResolveRequest {
         vault_ref: VaultRef::parse("vault://github/smoke_pat").expect("valid VaultRef"),
         requested_mode: VaultMode::ReverseProxyOAuth2,
@@ -601,7 +210,6 @@ fn orchestrator_to_mock_daemon_full_smoke() {
     let vault_res = client
         .resolve_vault_ref(&vault_req)
         .expect("vault.resolve_ref");
-    called.insert(RpcMethod::VaultResolveRef.as_str());
     assert!(vault_res.handle_id.starts_with("mock_handle_"));
     assert_eq!(vault_res.vault_ref.as_str(), "vault://github/smoke_pat");
     assert_eq!(vault_res.mode, VaultMode::ReverseProxyOAuth2);
@@ -614,7 +222,6 @@ fn orchestrator_to_mock_daemon_full_smoke() {
     );
     assert_eq!(vault_res.redacted_hint, "vault-mock:***");
 
-    // Verify raw wire response contains strictly the 5 opaque handle fields (0 raw secret keys).
     let raw_vault_res = client
         .call_raw(
             RpcMethod::VaultResolveRef.as_str(),
@@ -653,20 +260,19 @@ fn orchestrator_to_mock_daemon_full_smoke() {
     );
     assert!(client.is_open());
 
-    // 6. memory.put(T2_PROPOSED) -> 0 leaks in memory.query_prompt -> memory.confirm_t2 -> visible
+    // memory.put(T2_PROPOSED) -> 0 leaks in memory.query_prompt -> memory.confirm_t2 -> visible
     let put_ack = client
         .put_memory(&MemoryEntry {
             memory_id: "mem-smoke-t2".to_owned(),
             tier: MemoryTier::T2Proposed,
             decay_class: MemoryDecayClass::Semantic,
             content: "smoke-quarantine-needle".to_owned(),
-            source_task_id: Some(task_id.clone()),
+            source_task_id: Some(task_id),
             confidence: 0.9,
             created_at_ms: 1_765_900_000_000,
             confirmed_by: None,
         })
         .expect("memory.put");
-    called.insert(RpcMethod::MemoryPut.as_str());
     assert!(put_ack.quarantined);
     assert_eq!(put_ack.tier, MemoryTier::T2Proposed);
 
@@ -676,7 +282,6 @@ fn orchestrator_to_mock_daemon_full_smoke() {
             limit: Some(10),
         })
         .expect("memory.query_prompt before confirm");
-    called.insert(RpcMethod::MemoryQueryPrompt.as_str());
     assert!(
         query_before.entries.is_empty(),
         "T2_PROPOSED must never leak into memory.query_prompt"
@@ -688,7 +293,7 @@ fn orchestrator_to_mock_daemon_full_smoke() {
             confirmed_by: "human-reviewer".to_owned(),
         })
         .expect("memory.confirm_t2");
-    called.insert(RpcMethod::MemoryConfirmT2.as_str());
+    assert_eq!(confirmed.memory_id, "mem-smoke-t2");
     assert_eq!(confirmed.tier, MemoryTier::T2Confirmed);
 
     let query_after = client
@@ -700,7 +305,14 @@ fn orchestrator_to_mock_daemon_full_smoke() {
     assert_eq!(query_after.entries.len(), 1);
     assert_eq!(query_after.entries[0].tier, MemoryTier::T2Confirmed);
 
-    // 7. task.create / acquire_lease (LocalSingleNode + FleetLinearizable CAS -32003) / append_journal / get_handoff
+    daemon.shutdown_and_verify(client, "vault/memory smoke complete", sock_path.as_deref());
+}
+
+#[test]
+fn smoke_task_and_handoff_ports() {
+    let (mut daemon, mut client, sock_path) = SpawnedDaemon::spawn_default();
+    let task_id = TaskId::new("task-smoke-1").expect("valid task id");
+
     let task_rec = client
         .create_task(&TaskSpec {
             task_id: task_id.clone(),
@@ -713,7 +325,6 @@ fn orchestrator_to_mock_daemon_full_smoke() {
             constraints: vec!["zero-secrets".to_owned()],
         })
         .expect("task.create");
-    called.insert(RpcMethod::TaskCreate.as_str());
     assert_eq!(task_rec.state, TaskState::Pending);
     assert_eq!(task_rec.fencing_epoch, FencingEpoch::new(1));
 
@@ -724,7 +335,6 @@ fn orchestrator_to_mock_daemon_full_smoke() {
             expected_epoch: None,
         })
         .expect("task.acquire_lease LocalSingleNode");
-    called.insert(RpcMethod::TaskAcquireLease.as_str());
     assert_eq!(local_lease.fencing_epoch, FencingEpoch::new(1));
 
     let fleet_lease = client
@@ -768,17 +378,26 @@ fn orchestrator_to_mock_daemon_full_smoke() {
             timestamp_ms: 1_765_900_001_000,
         })
         .expect("task.append_journal");
-    called.insert(RpcMethod::TaskAppendJournal.as_str());
     assert_eq!(journal_ack.step_index, 1);
     assert_eq!(journal_ack.fencing_epoch, FencingEpoch::new(2));
 
     let handoff = client.get_handoff(&task_id).expect("task.get_handoff");
-    called.insert(RpcMethod::TaskGetHandoff.as_str());
-    assert_eq!(handoff.confirmed_progress, vec!["Completed step 1 smoke check"]);
+    assert_eq!(
+        handoff.confirmed_progress,
+        vec!["Completed step 1 smoke check"]
+    );
     assert_eq!(handoff.open_requirements, vec!["step-2-remaining"]);
     assert_eq!(handoff.fencing_epoch, FencingEpoch::new(2));
 
-    // 8. governor.pause_all -> -32002 -> governor.snapshot -> governor.resume -> Allow again
+    daemon.shutdown_and_verify(client, "task/handoff smoke complete", sock_path.as_deref());
+}
+
+#[test]
+fn smoke_governor_capability_mesh_and_agui_ports() {
+    let (mut daemon, mut client, sock_path) = SpawnedDaemon::spawn_default();
+    let task_id = TaskId::new("task-smoke-gov").expect("valid task id");
+
+    // governor.pause_all -> -32002 -> governor.snapshot -> governor.resume -> Allow again
     let pause_ack = client
         .pause_all(&PauseCommand {
             reason: "smoke pause test".to_owned(),
@@ -787,7 +406,6 @@ fn orchestrator_to_mock_daemon_full_smoke() {
             issued_at_ms: 1_765_900_002_000,
         })
         .expect("governor.pause_all");
-    called.insert(RpcMethod::GovernorPauseAll.as_str());
     assert!(pause_ack.paused);
     assert_eq!(pause_ack.phase_reached, GovernorPhase::DrainAndUnload);
 
@@ -808,12 +426,10 @@ fn orchestrator_to_mock_daemon_full_smoke() {
     assert!(client.is_open());
 
     let snap = client.resource_snapshot().expect("governor.snapshot");
-    called.insert(RpcMethod::GovernorSnapshot.as_str());
     assert!(snap.governor_paused);
     assert_eq!(snap.vram_used_mb, 0);
 
     let resume_ack = client.resume().expect("governor.resume");
-    called.insert(RpcMethod::GovernorResume.as_str());
     assert!(!resume_ack.paused);
 
     let post_resume_dec = client
@@ -828,9 +444,8 @@ fn orchestrator_to_mock_daemon_full_smoke() {
         .expect("policy.evaluate after resume");
     assert_eq!(post_resume_dec.effect, PolicyEffect::Allow);
 
-    // 9. capability.list / capability.invoke (mock.echo + mock.browser.input -> -32005)
+    // capability.list / capability.invoke (mock.echo + mock.browser.input -> -32005)
     let caps = client.list_capabilities().expect("capability.list");
-    called.insert(RpcMethod::CapabilityList.as_str());
     let cap_ids: BTreeSet<&str> = caps
         .capabilities
         .iter()
@@ -845,7 +460,6 @@ fn orchestrator_to_mock_daemon_full_smoke() {
             payload: serde_json::json!({"hello": "guanxi"}),
         })
         .expect("capability.invoke mock.echo");
-    called.insert(RpcMethod::CapabilityInvoke.as_str());
     assert!(echo_res.ok);
     assert_eq!(echo_res.output["echo"]["hello"], "guanxi");
 
@@ -861,7 +475,7 @@ fn orchestrator_to_mock_daemon_full_smoke() {
     );
     assert!(client.is_open());
 
-    // 10. mesh.revoke_peer
+    // mesh.revoke_peer
     let revoke_ack = client
         .revoke_peer(&PeerRevokeCommand {
             peer_endpoint_id: "peer-smoke-1".to_owned(),
@@ -870,7 +484,6 @@ fn orchestrator_to_mock_daemon_full_smoke() {
             sla_ms: 500,
         })
         .expect("mesh.revoke_peer");
-    called.insert(RpcMethod::MeshRevokePeer.as_str());
     assert!(revoke_ack.revoked);
     assert!(revoke_ack.elapsed_ms < 500);
 
@@ -888,14 +501,13 @@ fn orchestrator_to_mock_daemon_full_smoke() {
         .expect("policy.evaluate revoked peer");
     assert_eq!(dec_revoked.effect, PolicyEffect::Deny);
 
-    // 11. agui.poll_events / agui.submit_panel_action
+    // agui.poll_events / agui.submit_panel_action
     let polled = client
         .poll_agui_events(&PollEventsRequest {
             since_seq: 0,
             limit: Some(50),
         })
         .expect("agui.poll_events");
-    called.insert(RpcMethod::AgUiPollEvents.as_str());
     assert!(!polled.events.is_empty());
     assert!(polled.next_seq >= 1);
     assert!(matches!(
@@ -911,104 +523,30 @@ fn orchestrator_to_mock_daemon_full_smoke() {
             submitted_at_ms: 1_765_900_004_000,
         })
         .expect("agui.submit_panel_action");
-    called.insert(RpcMethod::AgUiSubmitPanelAction.as_str());
     assert!(panel_ack.accepted);
 
-    // 12. system.shutdown -> explicit drop(client) -> bounded try_wait -> status.success() -> !sock_path.exists()
-    let shutdown_ack = client
-        .shutdown(&ShutdownRequest {
-            reason: Some("smoke test complete".to_owned()),
-        })
-        .expect("system.shutdown");
-    called.insert(RpcMethod::SystemShutdown.as_str());
-    assert!(shutdown_ack.shutting_down);
-    assert!(!client.is_open());
-    assert!(matches!(
-        client.health(),
-        Err(ClientError::Closed(_))
-    ));
-
-    // Confirm all 21/21 RpcMethod variants were exercised end-to-end.
-    assert_eq!(
-        called.len(),
-        RpcMethod::ALL.len(),
-        "expected all 21 RpcMethod variants to be exercised, got {}",
-        called.len()
-    );
-
-    drop(client);
-
-    let status = daemon.wait_for_exit(SMOKE_TIMEOUT);
-    assert!(
-        status.success(),
-        "guanxid exited with non-zero status {status}\n--- guanxid.log ---\n{}",
-        daemon.log_contents()
-    );
-
-    #[cfg(unix)]
-    assert!(
-        !sock_path.exists(),
-        "Unix socket {} should be removed by guanxid after clean shutdown",
-        sock_path.display()
+    daemon.shutdown_and_verify(
+        client,
+        "governor/capability/mesh/agui smoke complete",
+        sock_path.as_deref(),
     );
 }
 
 #[test]
-fn orchestrator_to_mock_daemon_tcp_smoke() {
-    let tmp_dir = ShortTempDir::new();
-    let args = vec!["--tcp".to_owned(), "127.0.0.1:0".to_owned()];
-    let mut daemon = SpawnedDaemon::spawn(tmp_dir, &args);
-
-    assert_eq!(daemon.ready["transport"], "tcp");
-    let endpoint = daemon.ready["endpoint"]
-        .as_str()
-        .expect("ready.json must contain string endpoint");
-    let addr: SocketAddr = endpoint
-        .parse()
-        .unwrap_or_else(|e| panic!("invalid TCP endpoint {endpoint:?}: {e}"));
-    assert!(addr.ip().is_loopback());
-
-    let mut client = GuanxidRpcClient::connect_tcp(addr, SMOKE_TIMEOUT).expect("connect_tcp");
+fn smoke_tcp_loopback() {
+    let (mut daemon, mut client) = SpawnedDaemon::spawn_tcp();
     let health = client.health().expect("TCP system.health");
     assert!(health.ok);
     assert!(health.mock_mode);
     assert_eq!(health.contract_version, CONTRACT_VERSION);
-
-    let ack = client
-        .shutdown(&ShutdownRequest {
-            reason: Some("tcp smoke complete".to_owned()),
-        })
-        .expect("TCP system.shutdown");
-    assert!(ack.shutting_down);
-    assert!(!client.is_open());
-
-    drop(client);
-
-    let status = daemon.wait_for_exit(SMOKE_TIMEOUT);
-    assert!(
-        status.success(),
-        "guanxid TCP daemon exited with non-zero status {status}\n--- guanxid.log ---\n{}",
-        daemon.log_contents()
-    );
+    daemon.shutdown_and_verify(client, "tcp smoke complete", None);
 }
 
 #[test]
-fn orchestrator_to_mock_daemon_oversized_response_recovery_and_agui_byte_pagination() {
-    let tmp_dir = ShortTempDir::new();
-    let args = vec!["--tcp".to_owned(), "127.0.0.1:0".to_owned()];
-    let mut daemon = SpawnedDaemon::spawn(tmp_dir, &args);
-
-    let endpoint = daemon.ready["endpoint"]
-        .as_str()
-        .expect("ready.json must contain string endpoint");
-    let addr: SocketAddr = endpoint
-        .parse()
-        .unwrap_or_else(|e| panic!("invalid TCP endpoint {endpoint:?}: {e}"));
-
-    let mut client = GuanxidRpcClient::connect_tcp(addr, SMOKE_TIMEOUT).expect("connect_tcp");
+fn smoke_memory_oversize_recovery_and_agui_byte_pagination() {
+    let (mut daemon, mut client) = SpawnedDaemon::spawn_tcp();
     let big_content = "a".repeat(550_000);
 
-    // 1. Two 550 KB T1 entries each fit under MAX_FRAME_BYTES individually.
     for (idx, mem_id) in ["big-t1-a", "big-t1-b"].into_iter().enumerate() {
         let ack = client
             .put_memory(&MemoryEntry {
@@ -1025,25 +563,18 @@ fn orchestrator_to_mock_daemon_oversized_response_recovery_and_agui_byte_paginat
         assert_eq!(ack.memory_id, mem_id);
     }
 
-    // 2. Aggregated memory.query_prompt(limit: 2) exceeds 1 MiB -> controlled RPC error, NOT disconnect.
     let err = client
         .query_prompt_memory(&MemoryQueryRequest {
             query: String::new(),
             limit: Some(2),
         })
         .expect_err("2 x 550 KB memory.query_prompt must return controlled RPC error");
-    match err {
-        ClientError::Rpc(rpc_err) => {
-            assert_eq!(rpc_err.code, RpcErrorCode::CAPACITY_LIMIT_EXCEEDED);
-        }
-        other => panic!("expected controlled ClientError::Rpc(CAPACITY_LIMIT_EXCEEDED), got {other:?}"),
-    }
     assert!(
-        client.is_open(),
-        "connection must remain open after controlled oversized-response RPC error"
+        matches!(err, ClientError::Rpc(ref e) if e.code == RpcErrorCode::CAPACITY_LIMIT_EXCEEDED),
+        "expected CAPACITY_LIMIT_EXCEEDED, got {err:?}"
     );
+    assert!(client.is_open());
 
-    // 3. system.health and memory.query_prompt(limit: 1) succeed on the SAME connection.
     let health = client
         .health()
         .expect("system.health must succeed on same connection after controlled error");
@@ -1058,7 +589,6 @@ fn orchestrator_to_mock_daemon_oversized_response_recovery_and_agui_byte_paginat
     assert_eq!(single.entries.len(), 1);
     assert_eq!(single.entries[0].content.len(), 550_000);
 
-    // 4. Two 550 KB T2_PROPOSED entries enqueue two AG-UI events -> agui.poll_events paginates by bytes.
     let baseline = client
         .poll_agui_events(&PollEventsRequest {
             since_seq: 0,
@@ -1108,36 +638,79 @@ fn orchestrator_to_mock_daemon_oversized_response_recovery_and_agui_byte_paginat
     assert!(page3.events.is_empty());
     assert_eq!(page3.next_seq, page2.next_seq);
 
-    let ack = client
-        .shutdown(&ShutdownRequest {
-            reason: Some("oversize recovery smoke complete".to_owned()),
-        })
-        .expect("system.shutdown");
-    assert!(ack.shutting_down);
-    drop(client);
-
-    let status = daemon.wait_for_exit(SMOKE_TIMEOUT);
-    assert!(
-        status.success(),
-        "guanxid TCP daemon exited with non-zero status {status}\n--- guanxid.log ---\n{}",
-        daemon.log_contents()
-    );
+    daemon.shutdown_and_verify(client, "oversize recovery smoke complete", None);
 }
 
 #[test]
-fn orchestrator_to_mock_daemon_rejects_oversized_t2_proposal_without_blocking_agui_queue() {
-    let tmp_dir = ShortTempDir::new();
-    let args = vec!["--tcp".to_owned(), "127.0.0.1:0".to_owned()];
-    let mut daemon = SpawnedDaemon::spawn(tmp_dir, &args);
+fn smoke_task_get_handoff_oversize_recovery() {
+    let (mut daemon, mut client) = SpawnedDaemon::spawn_tcp();
+    let big_task = TaskId::new("task-ho-big").expect("task id");
+    let small_task = TaskId::new("task-ho-small").expect("task id");
 
-    let endpoint = daemon.ready["endpoint"]
-        .as_str()
-        .expect("ready.json must contain string endpoint");
-    let addr: SocketAddr = endpoint
-        .parse()
-        .unwrap_or_else(|e| panic!("invalid TCP endpoint {endpoint:?}: {e}"));
+    for tid in [&big_task, &small_task] {
+        client
+            .create_task(&TaskSpec {
+                task_id: tid.clone(),
+                parent_task_id: None,
+                goal: "Verify task.get_handoff oversize recovery".to_owned(),
+                acceptance_criteria: vec!["done".to_owned()],
+                budget: sample_budget(500_000, 50_000, 30_000, 10),
+                locality: TaskLocality::LocalBound,
+                lease_scope: LeaseScope::LocalSingleNode,
+                constraints: vec![],
+            })
+            .expect("task.create");
+    }
 
-    let mut client = GuanxidRpcClient::connect_tcp(addr, SMOKE_TIMEOUT).expect("connect_tcp");
+    let big_summary = "s".repeat(550_000);
+    for (idx, entry_id) in ["ho-big-1", "ho-big-2"].into_iter().enumerate() {
+        client
+            .append_journal(&TaskJournalEntry {
+                entry_id: entry_id.to_owned(),
+                task_id: big_task.clone(),
+                step_index: (idx as u64) + 1,
+                fencing_epoch: FencingEpoch::new(1),
+                actor_role: ActorRole::Verifier,
+                summary: big_summary.clone(),
+                artifacts: vec![],
+                verdict: Some(VerifierVerdict {
+                    outcome: VerifierOutcome::Pass,
+                    reason: "ok".to_owned(),
+                    checks_passed: vec![],
+                    checks_failed: vec![],
+                    evidence_refs: vec![],
+                }),
+                timestamp_ms: 1_765_900_010_000 + idx as u64,
+            })
+            .expect("task.append_journal 550 KB Pass entry");
+    }
+
+    let err = client
+        .get_handoff(&big_task)
+        .expect_err("2 x 550 KB confirmed_progress handoff must return controlled RPC error");
+    assert!(
+        matches!(err, ClientError::Rpc(ref e) if e.code == RpcErrorCode::CAPACITY_LIMIT_EXCEEDED),
+        "expected CAPACITY_LIMIT_EXCEEDED, got {err:?}"
+    );
+    assert!(client.is_open());
+
+    let health = client
+        .health()
+        .expect("system.health must succeed after task.get_handoff oversize error");
+    assert!(health.ok);
+
+    let small_handoff = client
+        .get_handoff(&small_task)
+        .expect("small task.get_handoff must succeed on the same connection");
+    assert_eq!(small_handoff.task_id, small_task);
+    assert_eq!(small_handoff.open_requirements, vec!["done"]);
+
+    daemon.shutdown_and_verify(client, "task.get_handoff oversize recovery complete", None);
+}
+
+#[test]
+fn smoke_oversized_t2_proposal_rejected_without_blocking_agui_queue() {
+    let (mut daemon, mut client) = SpawnedDaemon::spawn_tcp();
     let baseline = client
         .poll_agui_events(&PollEventsRequest {
             since_seq: 0,
@@ -1145,13 +718,11 @@ fn orchestrator_to_mock_daemon_rejects_oversized_t2_proposal_without_blocking_ag
         })
         .expect("baseline agui.poll_events");
 
-    // Payload fits in incoming memory.put (< 1 MiB) but exceeds MAX_FRAME_BYTES when wrapped
-    // in a single-event AG-UI poll response -> rejected at put-time without mutating state.
     let oversized_entry = MemoryEntry {
         memory_id: "t2-oversize-retry".to_owned(),
         tier: MemoryTier::T2Proposed,
         decay_class: MemoryDecayClass::Episodic,
-        content: "x".repeat(guanxi_contract::rpc::MAX_FRAME_BYTES - 250),
+        content: "x".repeat(MAX_FRAME_BYTES - 250),
         source_task_id: None,
         confidence: 0.9,
         created_at_ms: 1_734_437_400_000,
@@ -1160,15 +731,12 @@ fn orchestrator_to_mock_daemon_rejects_oversized_t2_proposal_without_blocking_ag
     let err = client
         .put_memory(&oversized_entry)
         .expect_err("oversized T2_PROPOSED must be rejected before AG-UI enqueue");
-    match err {
-        ClientError::Rpc(rpc_err) => {
-            assert_eq!(rpc_err.code, RpcErrorCode::CAPACITY_LIMIT_EXCEEDED);
-        }
-        other => panic!("expected ClientError::Rpc(CAPACITY_LIMIT_EXCEEDED), got {other:?}"),
-    }
-    assert!(client.is_open(), "connection must stay open after put rejection");
+    assert!(
+        matches!(err, ClientError::Rpc(ref e) if e.code == RpcErrorCode::CAPACITY_LIMIT_EXCEEDED),
+        "expected CAPACITY_LIMIT_EXCEEDED, got {err:?}"
+    );
+    assert!(client.is_open());
 
-    // Subsequent valid T2_PROPOSED entry succeeds and does not suffer any cursor gap.
     client
         .put_memory(&MemoryEntry {
             memory_id: "t2-small-second".to_owned(),
@@ -1182,7 +750,6 @@ fn orchestrator_to_mock_daemon_rejects_oversized_t2_proposal_without_blocking_ag
         })
         .expect("small valid T2_PROPOSED must succeed");
 
-    // Retry with the SAME memory_id and smaller content succeeds (proving rejected put did not insert).
     client
         .put_memory(&MemoryEntry {
             memory_id: "t2-oversize-retry".to_owned(),
@@ -1196,7 +763,6 @@ fn orchestrator_to_mock_daemon_rejects_oversized_t2_proposal_without_blocking_ag
         })
         .expect("retry with same memory_id and smaller content must succeed");
 
-    // Poll from original baseline cursor with limit=1 on same connection: zero skips, zero dupes.
     let p1 = client
         .poll_agui_events(&PollEventsRequest {
             since_seq: baseline.next_seq,
@@ -1235,18 +801,5 @@ fn orchestrator_to_mock_daemon_rejects_oversized_t2_proposal_without_blocking_ag
     assert!(p3.events.is_empty());
     assert_eq!(p3.next_seq, p2.next_seq);
 
-    let ack = client
-        .shutdown(&ShutdownRequest {
-            reason: Some("t2 oversize non-blocking smoke complete".to_owned()),
-        })
-        .expect("system.shutdown");
-    assert!(ack.shutting_down);
-    drop(client);
-
-    let status = daemon.wait_for_exit(SMOKE_TIMEOUT);
-    assert!(
-        status.success(),
-        "guanxid TCP daemon exited with non-zero status {status}\n--- guanxid.log ---\n{}",
-        daemon.log_contents()
-    );
+    daemon.shutdown_and_verify(client, "t2 oversize non-blocking smoke complete", None);
 }

@@ -44,8 +44,157 @@ pub const BANK_CARD_DENY: &str = "BANK_CARD_DENY";
 /// Maximum safe integer representable losslessly in JavaScript/TypeScript (`2^53 - 1`).
 pub const MAX_SAFE_JS_INT: u64 = 9_007_199_254_740_991;
 
-/// Unified redaction marker used by custom `Debug` implementations on raw payload carriers.
+/// Unified redaction marker used by custom `Debug`/`Display` implementations on raw payload carriers.
 pub(crate) const REDACTED_DEBUG: &str = "<redacted>";
+
+/// Canonical repository-relative paths for generated contract artifacts.
+#[doc(hidden)]
+pub mod artifact_paths {
+    pub const SCHEMA_DIR_REL: &str = "fixtures/schema";
+    pub const SCHEMA_FILE_NAME: &str = "guanxi-contract-v0.9.schema.json";
+    pub const SCHEMA_REL: &str = "fixtures/schema/guanxi-contract-v0.9.schema.json";
+    pub const TS_REL: &str = "packages/contract-ts/src/index.ts";
+}
+
+/// Returns `true` if `s` is non-empty, within `max_len` UTF-8 bytes, trimmed, and free of
+/// Unicode control characters.
+pub fn is_clean_identifier(s: &str, max_len: usize) -> bool {
+    !s.is_empty() && s.len() <= max_len && s.trim() == s && !s.chars().any(char::is_control)
+}
+
+/// Returns `true` if `s` is an exact 64-character lowercase ASCII hexadecimal SHA-256 digest.
+pub fn is_lower_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Returns `true` if `v` fits losslessly in JavaScript/TypeScript `number` (`<= 2^53 - 1`).
+pub const fn is_js_safe_u64(v: u64) -> bool {
+    v <= MAX_SAFE_JS_INT
+}
+
+/// Strips control characters from an untrusted string and truncates it safely on a UTF-8 char
+/// boundary so the returned string never exceeds `max_bytes` bytes.
+pub fn format_bounded_untrusted(s: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut truncated = false;
+    for ch in s.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        let ch_len = ch.len_utf8();
+        if out.len().saturating_add(ch_len) > max_bytes {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+    }
+    if truncated && max_bytes >= 3 {
+        while out.len().saturating_add(3) > max_bytes {
+            if out.pop().is_none() {
+                break;
+            }
+        }
+        out.push_str("...");
+    }
+    out
+}
+
+/// `serde_json::Value` wrapper whose `Deserialize` implementation rejects duplicate object keys
+/// at any nesting depth while preserving `serde_json`'s recursion depth limit (`128`).
+pub(crate) struct UniqueJsonValue(pub(crate) serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for UniqueJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct UniqueVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for UniqueVisitor {
+            type Value = UniqueJsonValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::Bool(value)))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::Number(value.into())))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::Number(value.into())))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                serde_json::Number::from_f64(value)
+                    .map(|n| UniqueJsonValue(serde_json::Value::Number(n)))
+                    .ok_or_else(|| serde::de::Error::custom("invalid JSON number"))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::String(value.to_owned())))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::String(value)))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::Null))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJsonValue(serde_json::Value::Null))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut values = Vec::new();
+                while let Some(elem) = seq.next_element::<UniqueJsonValue>()? {
+                    values.push(elem.0);
+                }
+                Ok(UniqueJsonValue(serde_json::Value::Array(values)))
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut map = serde_json::Map::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    if map.contains_key(&key) {
+                        return Err(serde::de::Error::custom("duplicate JSON object key"));
+                    }
+                    let value = access.next_value::<UniqueJsonValue>()?;
+                    map.insert(key, value.0);
+                }
+                Ok(UniqueJsonValue(serde_json::Value::Object(map)))
+            }
+        }
+
+        deserializer.deserialize_any(UniqueVisitor)
+    }
+}
+
+/// Parses a JSON string into [`serde_json::Value`], rejecting duplicate object keys at any
+/// nesting depth while preserving `serde_json`'s recursion depth limit (`128`).
+pub fn parse_json_unique(input: &str) -> Result<serde_json::Value, serde_json::Error> {
+    serde_json::from_str::<UniqueJsonValue>(input).map(|v| v.0)
+}
 
 /// Umbrella schema root referenced by `schemars::schema_for!(ContractSchemaRoot)` to emit the
 /// complete `$defs` graph for all 9 domain modules and JSON-RPC 2.0 wire types (`#56`).
@@ -170,6 +319,17 @@ pub struct ContractSchemaRoot {
     pub capability_list_response: rpc::CapabilityListResponse,
     pub poll_events_request: rpc::PollEventsRequest,
     pub poll_events_response: rpc::PollEventsResponse,
+
+    // 10b. rpc replay minimal additive slice (#97, proposed until #35 joint review)
+    pub operation_key: rpc::OperationKey,
+    pub version_capabilities_response: rpc::VersionCapabilitiesResponse,
+    pub idempotent_rpc_request: rpc::IdempotentRpcRequest,
+    pub get_operation_receipt_request: rpc::GetOperationReceiptRequest,
+    pub operation_receipt_state: rpc::OperationReceiptState,
+    pub absent_receipt_state: rpc::AbsentReceiptState,
+    pub absent_receipt_error_data: rpc::AbsentReceiptErrorData,
+    pub delivery_state: rpc::DeliveryState,
+    pub operation_receipt: rpc::OperationReceipt,
 }
 
 #[cfg(test)]
@@ -234,6 +394,9 @@ mod tests {
             "enum",
             "minimum",
             "maximum",
+            "minLength",
+            "maxLength",
+            "pattern",
             "allOf",
             "anyOf",
             "oneOf",
@@ -314,6 +477,26 @@ mod tests {
             }
         }
 
+        if let Some(min_len) = obj.get("minLength").and_then(|v| v.as_u64()) {
+            if let Some(s) = instance.as_str() {
+                if (s.chars().count() as u64) < min_len {
+                    return false;
+                }
+            }
+        }
+
+        if let Some(max_len) = obj.get("maxLength").and_then(|v| v.as_u64()) {
+            if let Some(s) = instance.as_str() {
+                if (s.chars().count() as u64) > max_len {
+                    return false;
+                }
+            }
+        }
+
+        if obj.contains_key("pattern") {
+            panic!("test subset validator does not evaluate `pattern` keywords: {schema}");
+        }
+
         if let Some(all_of) = obj.get("allOf").and_then(|v| v.as_array()) {
             if !all_of
                 .iter()
@@ -374,6 +557,36 @@ mod tests {
     }
 
     #[test]
+    fn shared_helpers_and_parse_json_unique_enforce_invariants() {
+        assert!(is_clean_identifier("id-1", 16));
+        assert!(!is_clean_identifier("", 16));
+        assert!(!is_clean_identifier(" padded", 16));
+        assert!(!is_clean_identifier("bad\nid", 16));
+        assert!(!is_clean_identifier("toolong", 4));
+
+        assert!(is_lower_sha256_hex(&"a".repeat(64)));
+        assert!(!is_lower_sha256_hex(&"A".repeat(64)));
+        assert!(!is_lower_sha256_hex("deadbeef"));
+
+        assert!(is_js_safe_u64(MAX_SAFE_JS_INT));
+        assert!(!is_js_safe_u64(MAX_SAFE_JS_INT + 1));
+
+        assert_eq!(format_bounded_untrusted("ab\ncd\x00ef", 16), "abcdef");
+        assert_eq!(format_bounded_untrusted("abcdefghij", 7), "abcd...");
+        assert_eq!(format_bounded_untrusted("éééé", 6), "é...");
+        assert_eq!(format_bounded_untrusted("abc", 2), "ab");
+        assert_eq!(format_bounded_untrusted("abc", 0), "");
+
+        assert!(parse_json_unique(r#"{"a":1,"b":{"c":[1,{"d":2}]}}"#).is_ok());
+        assert!(parse_json_unique(r#"{"a":1,"a":2}"#).is_err());
+        assert!(parse_json_unique(r#"{"a":{"b":1,"b":2}}"#).is_err());
+        assert!(parse_json_unique(r#"[{"x":1,"x":2}]"#).is_err());
+        // Preserve serde_json recursion limit (128)
+        let deep = format!("{}{}", "[".repeat(130), "]".repeat(130));
+        assert!(parse_json_unique(&deep).is_err());
+    }
+
+    #[test]
     fn trust_delegation_is_monotonic() {
         assert!(TrustLevel::L3.can_delegate_to(TrustLevel::L2));
         assert!(TrustLevel::L2.can_delegate_to(TrustLevel::L2));
@@ -392,8 +605,8 @@ mod tests {
     #[test]
     fn v0_1_golden_fixture_remains_n_minus_1_compatible() {
         let raw = include_str!("../../../fixtures/golden/contract_v0_1_smoke.json");
-        let parsed: V01SmokeFixture =
-            serde_json::from_str(raw).expect("v0.1 golden fixture must deserialize into v0.9 types");
+        let parsed: V01SmokeFixture = serde_json::from_str(raw)
+            .expect("v0.1 golden fixture must deserialize into v0.9 types");
         assert_eq!(parsed.contract_version, "0.1.0-alpha");
         assert_eq!(parsed.schema_namespace, SCHEMA_NAMESPACE);
         let expected_ports: Vec<String> = CONTRACT_PORTS.iter().map(|s| (*s).to_owned()).collect();
@@ -462,6 +675,15 @@ mod tests {
             "StructuredPanelNode",
             "AgUiEvent",
             "OtelRecordV1",
+            "OperationKey",
+            "VersionCapabilitiesResponse",
+            "IdempotentRpcRequest",
+            "GetOperationReceiptRequest",
+            "OperationReceiptState",
+            "AbsentReceiptState",
+            "AbsentReceiptErrorData",
+            "DeliveryState",
+            "OperationReceipt",
         ] {
             assert!(defs.contains_key(name), "missing required $defs/{name}");
         }
@@ -471,6 +693,16 @@ mod tests {
         assert_eq!(defs["VaultRef"]["type"], "string");
         assert_eq!(defs["FencingEpoch"]["type"], "integer");
         assert_eq!(defs["RpcErrorCode"]["type"], "integer");
+        assert_eq!(defs["OperationKey"]["type"], "string");
+        assert_eq!(
+            defs["OperationKey"]["minLength"],
+            rpc::MIN_OPERATION_KEY_LEN
+        );
+        assert_eq!(
+            defs["OperationKey"]["maxLength"],
+            rpc::MAX_OPERATION_KEY_LEN
+        );
+        assert_eq!(defs["OperationKey"]["pattern"], "^[A-Za-z0-9._-]+$");
 
         // RpcRequest must allow missing "id" (Notification), "id": null, or RpcId, without default: null
         let rpc_req = &defs["RpcRequest"];
@@ -627,11 +859,7 @@ mod tests {
                 serde_json::json!({"jsonrpc": "2.0", "id": 1.5, "result": true}),
                 false,
             ),
-            (
-                "non-object array MUST fail",
-                serde_json::json!([]),
-                false,
-            ),
+            ("non-object array MUST fail", serde_json::json!([]), false),
         ];
 
         for (label, payload, expected) in response_cases {
@@ -689,7 +917,81 @@ mod tests {
             let rust_ok = serde_json::from_value::<rpc::RpcRequest>(payload.clone()).is_ok();
             let schema_ok = validates_against_schema(&root, rpc_req, payload);
             assert_eq!(rust_ok, *expected, "Rust RpcRequest mismatch on `{label}`");
-            assert_eq!(schema_ok, *expected, "Schema RpcRequest mismatch on `{label}`");
+            assert_eq!(
+                schema_ok, *expected,
+                "Schema RpcRequest mismatch on `{label}`"
+            );
+        }
+
+        // Verify IdempotentRpcRequest preserves Missing vs Null vs Value(id) without default: null
+        let idem_req = &defs["IdempotentRpcRequest"];
+        assert!(
+            idem_req["properties"]["id"].get("default").is_none(),
+            "IdempotentRpcRequest.id must not emit default: null (Missing != Null)"
+        );
+        assert_eq!(idem_req["properties"]["jsonrpc"]["const"], "2.0");
+        assert_eq!(
+            defs["GetOperationReceiptRequest"]["properties"].get("profile_id"),
+            None,
+            "GetOperationReceiptRequest must not accept profile_id from DTO"
+        );
+        assert_eq!(
+            defs["AbsentReceiptState"]["enum"],
+            serde_json::json!(["absent"])
+        );
+        assert!(
+            !defs["OperationReceiptState"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "absent"),
+            "OperationReceiptState must exclude `absent` (belongs only in -32006 error.data)"
+        );
+
+        let idem_cases: &[(&str, serde_json::Value, bool)] = &[
+            (
+                "notification without id",
+                serde_json::json!({"jsonrpc": "2.0", "method": "task.create"}),
+                true,
+            ),
+            (
+                "explicit null id",
+                serde_json::json!({"jsonrpc": "2.0", "id": null, "method": "task.create"}),
+                true,
+            ),
+            (
+                "numeric id with params_schema_version",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "task.create",
+                    "params_schema_version": 1
+                }),
+                true,
+            ),
+            (
+                "params_schema_version 0 MUST fail",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "task.create",
+                    "params_schema_version": 0
+                }),
+                false,
+            ),
+        ];
+        for (label, payload, expected) in idem_cases {
+            let rust_ok =
+                serde_json::from_value::<rpc::IdempotentRpcRequest>(payload.clone()).is_ok();
+            let schema_ok = validates_against_schema(&root, idem_req, payload);
+            assert_eq!(
+                rust_ok, *expected,
+                "Rust IdempotentRpcRequest mismatch on `{label}`"
+            );
+            assert_eq!(
+                schema_ok, *expected,
+                "Schema IdempotentRpcRequest mismatch on `{label}`"
+            );
         }
 
         // No unsupported structural keywords anywhere in the root schema (#56 fail-closed emitter)

@@ -28,4 +28,4 @@
 bash .github/scripts/unit.sh
 ```
 
-Скрипт запускает архитектурный фитнес-тест (`scripts/arch_fitness.py`), unit-тесты политик и границ (`scripts/tests/`), smoke-тесты `bench/` и `packages/contract-ts`, а также `cargo test --workspace`.
+Скрипт проверяет минимальные версии Python `>= 3.11` и Node `>= 22.18.0`, запускает архитектурный фитнес-тест (`scripts/arch_fitness.py` поверх `scripts/fitness_lib/`), unit-тесты политик и генераторов (`scripts/tests/`), dry-run `new_adr.py`/`new_rfc.py`, тесты `bench/tests/` и `packages/contract-ts/test/*.mjs`, собирает `guanxid`, прогоняет `cargo test --workspace` (включая UDS/TCP smoke-тесты) и гейт `0 drift` (`generate_contract --check`).

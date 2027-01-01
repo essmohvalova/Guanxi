@@ -2,6 +2,9 @@
   "name": "@guanxi/contract-ts",
   "version": "0.9.0",
   "private": true,
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "type": "module",
   "main": "src/index.ts",
   "types": "src/index.ts",

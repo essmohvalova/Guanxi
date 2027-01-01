@@ -29,13 +29,13 @@
    - строгая защита от антипаттерна «раздели всё на 20 субагентов» (0 субагентов на связный модуль; 1–3 только на независимые крейты/потоки);
    - **обязательный независимый субагент-критик со свежим контекстом** перед открытием PR.
 4. **Внешние зависимости:** любая новая библиотека/CLI фиксируется через `guanxi-external-docs-ci` в `docs/external/` до мёржа.
-5. **PR и слияние:** `guanxi-verify-ship` → Draft PR → зелёный CI (`Repository checks`, `PR policy`, `Unit tests`) → Ready for review.
+5. **PR и слияние:** `guanxi-verify-ship` → Draft PR → зелёный CI (`Repository checks`, `PR policy`, `Unit tests`, `Cross-OS check`) → Ready for review.
 
 ## 3. Защита ветки `main` и правило больших PR
 
 ### Автоматическая политика в `.github/workflows/pr-policy.yml`
 - Новый PR всегда открывается в **Draft** (`--draft`) и требует `assignee`, `type:*`, `area:*`.
-- **Порог большого PR (`> 400` чистых строк):** если сумма `additions + deletions` (без учёта `Cargo.lock`, `pnpm-lock.yaml`, `uv.lock`, автогенерируемых `packages/contract-ts/`, `fixtures/golden/` и `fixtures/schema/`) превышает **`400` строк**, ЛИБО PR затрагивает критичные пути (`crates/guanxi-contract/`, `policy/`, `vault/`, `.github/`, `docs/adrs/`), бот автоматически:
+- **Порог большого PR (`> 400` чистых строк):** если сумма `additions + deletions` (без учёта `Cargo.lock`, `pnpm-lock.yaml`, `uv.lock`, `package-lock.json`, автогенерируемых `packages/contract-ts/`, `fixtures/golden/` и `fixtures/schema/`) превышает **`400` строк**, ЛИБО PR затрагивает критичные пути (`crates/guanxi-contract/`, `policy/` и вложенные `/policy/`, `vault/` и вложенные `/vault/`, `.github/`, `docs/adrs/`, `scripts/arch_fitness.py`, `scripts/fitness_lib/`, `Cargo.toml`, `.cargo/` и вложенные `/.cargo/`), бот автоматически:
   1. добавляет лейбл `needs:joint-review`;
   2. запрашивает ревью второго участника (`@MattoYuzuru` ↔ `@essmohvalova`).
 

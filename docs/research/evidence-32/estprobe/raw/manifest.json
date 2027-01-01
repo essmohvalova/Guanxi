@@ -1,0 +1,426 @@
+{
+  "git_sha": "a97dc96a481af8bc53cbe2e4b9d67599705f9e01",
+  "example_sha256": "33538104acd09b69c83ba48e98fb2092ed1170aebcf7ab3e99e248073c8a8b94",
+  "binary_sha256": "108305f3c22f1491b991fff0805daa6e4f6bc7d63e3a2809a92a5c34390428c7",
+  "lock_sha256": "98570a5bcd03251663d7fc4872b368c60df89b204ed66096718bb8bb3446fbdf",
+  "runner_sha256": "f6c66e37072e21383fc41f11d372859db6ce4f94b67a5fabee95ac6692b0bf6a",
+  "generator_sha256": "e42c479ddda3a4515c432c44536626038482e8505cbba779cf06a6a4c2a51b45",
+  "plan_sha256": "083a3a42e7727bc473a5375d4f68736a2ad3ea6cf824a6c06a3b29f3d2651e10",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: aarch64-apple-darwin\nrelease: 1.100.1\nLLVM version: 23.1.5",
+  "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+  "python": "3.14.7",
+  "cedar": "4.16.0",
+  "os": "27.2.1",
+  "arch": "arm64",
+  "cpu": "Apple M5 Pro",
+  "logical_cpu": 15,
+  "memory_bytes": 25769803776,
+  "profile": "release",
+  "threads": 1,
+  "seed": 20261227,
+  "repeats": 12,
+  "synthetic": true,
+  "paid_models": false,
+  "network": false,
+  "queue": false,
+  "schedule": [
+    [
+      1,
+      "dense_1024",
+      "AB"
+    ],
+    [
+      1,
+      "dense_512",
+      "AB"
+    ],
+    [
+      1,
+      "standard_16",
+      "AB"
+    ],
+    [
+      2,
+      "standard_16",
+      "BA"
+    ],
+    [
+      2,
+      "dense_512",
+      "BA"
+    ],
+    [
+      2,
+      "dense_1024",
+      "BA"
+    ],
+    [
+      3,
+      "standard_16",
+      "AB"
+    ],
+    [
+      3,
+      "dense_512",
+      "AB"
+    ],
+    [
+      3,
+      "dense_1024",
+      "AB"
+    ],
+    [
+      4,
+      "standard_16",
+      "BA"
+    ],
+    [
+      4,
+      "dense_1024",
+      "BA"
+    ],
+    [
+      4,
+      "dense_512",
+      "BA"
+    ],
+    [
+      5,
+      "dense_1024",
+      "AB"
+    ],
+    [
+      5,
+      "standard_16",
+      "AB"
+    ],
+    [
+      5,
+      "dense_512",
+      "AB"
+    ],
+    [
+      6,
+      "dense_512",
+      "BA"
+    ],
+    [
+      6,
+      "standard_16",
+      "BA"
+    ],
+    [
+      6,
+      "dense_1024",
+      "BA"
+    ],
+    [
+      7,
+      "dense_512",
+      "AB"
+    ],
+    [
+      7,
+      "standard_16",
+      "AB"
+    ],
+    [
+      7,
+      "dense_1024",
+      "AB"
+    ],
+    [
+      8,
+      "dense_1024",
+      "BA"
+    ],
+    [
+      8,
+      "standard_16",
+      "BA"
+    ],
+    [
+      8,
+      "dense_512",
+      "BA"
+    ],
+    [
+      9,
+      "standard_16",
+      "AB"
+    ],
+    [
+      9,
+      "dense_1024",
+      "AB"
+    ],
+    [
+      9,
+      "dense_512",
+      "AB"
+    ],
+    [
+      10,
+      "dense_512",
+      "BA"
+    ],
+    [
+      10,
+      "dense_1024",
+      "BA"
+    ],
+    [
+      10,
+      "standard_16",
+      "BA"
+    ],
+    [
+      11,
+      "dense_512",
+      "AB"
+    ],
+    [
+      11,
+      "dense_1024",
+      "AB"
+    ],
+    [
+      11,
+      "standard_16",
+      "AB"
+    ],
+    [
+      12,
+      "dense_1024",
+      "BA"
+    ],
+    [
+      12,
+      "dense_512",
+      "BA"
+    ],
+    [
+      12,
+      "standard_16",
+      "BA"
+    ]
+  ],
+  "files": [
+    {
+      "name": "01-dense_1024-AB.json",
+      "start_unix_ns": 1798329126327272000,
+      "end_unix_ns": 1798329127915129000,
+      "sha256": "a09a41da02a54b40fed16027752f634aace289430ab54fe374236465da456ab8"
+    },
+    {
+      "name": "01-dense_512-AB.json",
+      "start_unix_ns": 1798329127915744000,
+      "end_unix_ns": 1798329128581351000,
+      "sha256": "adcc3e44b3026f9e6f4e6fdb229dcb873cce5bd97753143cf711256f0724a4df"
+    },
+    {
+      "name": "01-standard_16-AB.json",
+      "start_unix_ns": 1798329128581844000,
+      "end_unix_ns": 1798329128611283000,
+      "sha256": "ca8af60c9e5dc083bd8d8f8bc9ee76b6a02fde975ef38f69b086a8bd4492d0fb"
+    },
+    {
+      "name": "02-standard_16-BA.json",
+      "start_unix_ns": 1798329128611725000,
+      "end_unix_ns": 1798329128641277000,
+      "sha256": "0e10eed52ba61cbd8b1146e3ad9cae4ce4f802e547534484b021dceb1888b98e"
+    },
+    {
+      "name": "02-dense_512-BA.json",
+      "start_unix_ns": 1798329128641657000,
+      "end_unix_ns": 1798329129300806000,
+      "sha256": "19ae071b544185222ceda9756bb6606ce43f73fad4baf41b872552f37926765a"
+    },
+    {
+      "name": "02-dense_1024-BA.json",
+      "start_unix_ns": 1798329129301223000,
+      "end_unix_ns": 1798329130638198000,
+      "sha256": "2413319646493bbe9e1685265028becfc3f9ad97d9e9ad0887db68eca46881b8"
+    },
+    {
+      "name": "03-standard_16-AB.json",
+      "start_unix_ns": 1798329130638672000,
+      "end_unix_ns": 1798329130667800000,
+      "sha256": "2f6709f9f36d5fa610cd3821e9a6c8f24389ecea966cc64108b053fc93e1ed7e"
+    },
+    {
+      "name": "03-dense_512-AB.json",
+      "start_unix_ns": 1798329130668303000,
+      "end_unix_ns": 1798329131308536000,
+      "sha256": "745dfdb916cc7819ae21e36d768cb09c1028eca744879268c04e5b279e132c3b"
+    },
+    {
+      "name": "03-dense_1024-AB.json",
+      "start_unix_ns": 1798329131309231000,
+      "end_unix_ns": 1798329132594788000,
+      "sha256": "985535ef753adb518c4390a069473621bb19bf39ec0ff1fced5b35f5c4c7839a"
+    },
+    {
+      "name": "04-standard_16-BA.json",
+      "start_unix_ns": 1798329132595232000,
+      "end_unix_ns": 1798329132623850000,
+      "sha256": "e9e0dcaf3350496b270b7f24509321314205c7302f8ec54040ef6261d103a6a6"
+    },
+    {
+      "name": "04-dense_1024-BA.json",
+      "start_unix_ns": 1798329132624269000,
+      "end_unix_ns": 1798329133978787000,
+      "sha256": "e660fe3d3eabdebac9e17658059220e267dd7209e1a5c49a3def361110b0248d"
+    },
+    {
+      "name": "04-dense_512-BA.json",
+      "start_unix_ns": 1798329133979378000,
+      "end_unix_ns": 1798329134687788000,
+      "sha256": "4a6880871df47d2a227e61a83e1ac96ab272140290376ca6f402cf7820c42856"
+    },
+    {
+      "name": "05-dense_1024-AB.json",
+      "start_unix_ns": 1798329134688382000,
+      "end_unix_ns": 1798329136045058000,
+      "sha256": "4d897faffeb7037951f78fcf68c0c50479a00d32792f15a0b8e500e44f541f6b"
+    },
+    {
+      "name": "05-standard_16-AB.json",
+      "start_unix_ns": 1798329136045685000,
+      "end_unix_ns": 1798329136076107000,
+      "sha256": "8d0712d3113ab23025333a0dd3217ab2f348d0993dd67f92c2c9f1293942bea2"
+    },
+    {
+      "name": "05-dense_512-AB.json",
+      "start_unix_ns": 1798329136076512000,
+      "end_unix_ns": 1798329136731807000,
+      "sha256": "568eda5635efbef7e6a2675a815f1ee9a524fd18560677539599abbbce623d37"
+    },
+    {
+      "name": "06-dense_512-BA.json",
+      "start_unix_ns": 1798329136732296000,
+      "end_unix_ns": 1798329137413255000,
+      "sha256": "5207b7bbff4baee4f22d13e1af1581543ed88efe45e4e638d982fe7fdecb4438"
+    },
+    {
+      "name": "06-standard_16-BA.json",
+      "start_unix_ns": 1798329137413697000,
+      "end_unix_ns": 1798329137444502000,
+      "sha256": "bb6d7a14d5fbbcd7789057028f3f78f00b28d29209cec2923cfa5ca16ba40d49"
+    },
+    {
+      "name": "06-dense_1024-BA.json",
+      "start_unix_ns": 1798329137444965000,
+      "end_unix_ns": 1798329138773089000,
+      "sha256": "1dbd9feb6864dad7d78ab8580b8a6ce9fd5155e3a5529ba6079f533d961452dd"
+    },
+    {
+      "name": "07-dense_512-AB.json",
+      "start_unix_ns": 1798329138773609000,
+      "end_unix_ns": 1798329139446938000,
+      "sha256": "f3bb25d1e24819c7dcee76f9ac96a1a80dd5bd25e023c3580261d9b3a572df3f"
+    },
+    {
+      "name": "07-standard_16-AB.json",
+      "start_unix_ns": 1798329139447337000,
+      "end_unix_ns": 1798329139475408000,
+      "sha256": "366549488bf63b5bf69b1ea48ce29834c276453fefaf02cf745d50249e95781d"
+    },
+    {
+      "name": "07-dense_1024-AB.json",
+      "start_unix_ns": 1798329139475798000,
+      "end_unix_ns": 1798329140767451000,
+      "sha256": "57541790d1c81c2ae1c4b60f235baa10758866c68197e78fb3071bd397b84fbf"
+    },
+    {
+      "name": "08-dense_1024-BA.json",
+      "start_unix_ns": 1798329140768052000,
+      "end_unix_ns": 1798329142072754000,
+      "sha256": "f649828b9ec6b97a832d30c0dc6c029c31183f122d22f7e197ba57ec1513705a"
+    },
+    {
+      "name": "08-standard_16-BA.json",
+      "start_unix_ns": 1798329142073374000,
+      "end_unix_ns": 1798329142101446000,
+      "sha256": "2664518de3e73f8cdd881eb3492cc20582f74741fba0c57b67301be8fc70cf32"
+    },
+    {
+      "name": "08-dense_512-BA.json",
+      "start_unix_ns": 1798329142101922000,
+      "end_unix_ns": 1798329142743312000,
+      "sha256": "6283a3e51f7a9defd487c0c534a85bf399644c53a2358db2726c5fd7be62a37e"
+    },
+    {
+      "name": "09-standard_16-AB.json",
+      "start_unix_ns": 1798329142743737000,
+      "end_unix_ns": 1798329142774768000,
+      "sha256": "afa9e3c786689b5f3b2ee6c604710055e54aba6d03df876d9fab0d2fdc2154a1"
+    },
+    {
+      "name": "09-dense_1024-AB.json",
+      "start_unix_ns": 1798329142775230000,
+      "end_unix_ns": 1798329144133549000,
+      "sha256": "d131720a33137938d88f2e30b87e8fee5f938832ce2729b9937b7567bc10279e"
+    },
+    {
+      "name": "09-dense_512-AB.json",
+      "start_unix_ns": 1798329144133950000,
+      "end_unix_ns": 1798329144772974000,
+      "sha256": "9dfd42679bbba23cc8867f6d7e281ccc02dbc6e1dc8725f79d49c998c18734aa"
+    },
+    {
+      "name": "10-dense_512-BA.json",
+      "start_unix_ns": 1798329144773361000,
+      "end_unix_ns": 1798329145415172000,
+      "sha256": "9accdb3e2193dacba6f5550f46cd51e26a5534146cc563eca45c2cd90295e2cf"
+    },
+    {
+      "name": "10-dense_1024-BA.json",
+      "start_unix_ns": 1798329145415831000,
+      "end_unix_ns": 1798329146696429000,
+      "sha256": "7869004a3af803c0b936ed98773eb718932f8dfc9aca29ff7cea348febb21b05"
+    },
+    {
+      "name": "10-standard_16-BA.json",
+      "start_unix_ns": 1798329146697093000,
+      "end_unix_ns": 1798329146725786000,
+      "sha256": "c1e4c23daa1db3e916c3b9d848b2f0ec6edab3b6e04ee8941f6ab251600ff250"
+    },
+    {
+      "name": "11-dense_512-AB.json",
+      "start_unix_ns": 1798329146726162000,
+      "end_unix_ns": 1798329147367277000,
+      "sha256": "6756fd4e43ca987948f7b980904d9922557cd52c337aaa4a902662553f0b381f"
+    },
+    {
+      "name": "11-dense_1024-AB.json",
+      "start_unix_ns": 1798329147368300000,
+      "end_unix_ns": 1798329148648994000,
+      "sha256": "59235cccd762a194b64a7d2c449b7f22c83c70c95cfeb549878ecb3d015a87d1"
+    },
+    {
+      "name": "11-standard_16-AB.json",
+      "start_unix_ns": 1798329148649590000,
+      "end_unix_ns": 1798329148677968000,
+      "sha256": "11f402916867d8e730704b3afb75a1ba40ff980611347c3a5b0a5092461049ef"
+    },
+    {
+      "name": "12-dense_1024-BA.json",
+      "start_unix_ns": 1798329148678437000,
+      "end_unix_ns": 1798329150049054000,
+      "sha256": "93bddfc8809b9ceb3f879e83563928c05da820ca5facac06a30d3fd0596fde28"
+    },
+    {
+      "name": "12-dense_512-BA.json",
+      "start_unix_ns": 1798329150049697000,
+      "end_unix_ns": 1798329150689168000,
+      "sha256": "96c06aa701b75be05b91d14d017698dfc02db40e49127bf8f7507eb0e8a15b04"
+    },
+    {
+      "name": "12-standard_16-BA.json",
+      "start_unix_ns": 1798329150689718000,
+      "end_unix_ns": 1798329150717691000,
+      "sha256": "924b5787db530d764944b46c25356cf7189b81621c9c88c1420c649e3630a5fc"
+    }
+  ]
+}

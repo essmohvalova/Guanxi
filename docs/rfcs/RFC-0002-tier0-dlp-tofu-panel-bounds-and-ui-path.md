@@ -1,5 +1,7 @@
 # RFC-0002: Обобщённый Tier-0 DLP + TOFU Allowlist, усиленный StructuredPanel и путь миграции UI (Tauri 2 → Zed GPUI)
 
+> Исторический расчёт трека 7A ниже заменён решением [ADR-0010](../adrs/ADR-0010-runtime-measurement-and-c7.md). Действуют 201 + 201 и сравнение без округления.
+
 - **ID:** `RFC-0002`
 - **Date:** `2026-12-17`
 - **Status:** `Accepted`
