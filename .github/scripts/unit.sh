@@ -34,6 +34,13 @@ python3 scripts/new_adr.py smoke-check "Smoke Check" --dry-run
 python3 scripts/new_rfc.py smoke-check "Smoke Check" --dry-run
 
 echo "=== 4. Bench Python unit & golden fixture tests ==="
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+  # Отдельный Python для A2. Базовые тесты работают без установки пакетов.
+  A2_ENV="$(mktemp -d "${RUNNER_TEMP:?}/a2.XXXXXXXX")"
+  python3 -m venv "$A2_ENV"
+  "$A2_ENV/bin/python" -m pip install --only-binary=:all: --require-hashes -r bench/requirements-a2.lock
+  GUANXI_REQUIRE_A2=1 "$A2_ENV/bin/python" -m unittest discover -s bench/tests -p test_registry.py -v
+fi
 python3 -m unittest discover -s bench/tests -v
 python3 -m unittest bench/cedar_verify_test.py -v
 
