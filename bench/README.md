@@ -10,7 +10,10 @@
 
 Кандидат до решения #157. Для Ubuntu x86_64 или WSL 2 нужны Bash, системный Python с pip,
 Git, Docker Engine с Compose и сеть для PyPI и загрузки CPython. Проверка не меняет системный Python.
-Из чистого checkout выполните из корня:
+Скрипт принимает только локальный Unix-сокет. Он отклоняет SSH и TCP в активном контексте
+или DOCKER_HOST до обращения к серверу. Выбранный сокет закрепляется на время проверки.
+Прокси и Docker Desktop могут направлять локальный сокет в другую VM. Сверяйте ресурсы
+Linux и сервера Docker отдельно. Из чистого checkout выполните из корня:
 
 ```bash
 bash bench/env/harbor/check.sh
@@ -42,21 +45,16 @@ Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, OSArchit
 Get-CimInstance Win32_ComputerSystem | Select-Object NumberOfLogicalProcessors, TotalPhysicalMemory
 Get-Volume | Select-Object DriveLetter, Size, SizeRemaining
 docker context show
-docker version
-docker compose version
+docker context inspect --format '{{.Endpoints.docker.Host}}'
 ```
 
 ## Docker и память
 
-```bash
-docker context show
-docker context inspect "$(docker context show)" --format '{{.Endpoints.docker.Host}}'
-docker version
-docker compose version
-docker info --format '{{.OperatingSystem}} {{.MemTotal}}'
-free -b
-docker context show
-```
+Ручной вывод контекста предназначен только для локальной диагностики. До обращения к серверу
+из PowerShell проверьте DOCKER_HOST, DOCKER_CONTEXT и локальный endpoint Docker Desktop
+(npipe). Если они указывают на удалённый сервер или их происхождение неизвестно, остановитесь.
+Только после проверки сравните `docker version`, `docker compose version` и `docker info`
+с выводом check.sh в Linux.
 
 ### Архив Inspect · до перехода на Native Harbor
 
