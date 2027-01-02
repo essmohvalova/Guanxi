@@ -1,0 +1,247 @@
+{
+  "schema_version": "guanxi.bench.corpus/1.0",
+  "dataset": {
+    "name": "terminal-bench/terminal-bench",
+    "release": "4.1.0",
+    "hub_revision": 5,
+    "dataset_digest": "5881c1b1c74a96f07baef00a7c869e09802704bc0dc912c870e7acccc11440da",
+    "task_count": 66,
+    "task_index_sha256": "bff58e205734852181bdc94bf97e95688e6c6e55d2600e283981d9eb84390a18",
+    "upstream_tag": "v4.1.0",
+    "upstream_sha": "4070d6cef56a7d20cb5dc98d5e10ada88a6b9440",
+    "harbor_version": "0.32.0"
+  },
+  "tasks": [
+    {
+      "task_id": "terminal-bench/sound-change-cascade",
+      "suite": "TB",
+      "revision": "5",
+      "task_digest": "65d43e3fe13768e8983f31bf7b9d265d1a15c4d6a721e5cff469c39cbebf2367",
+      "hub_version": "3.0.0",
+      "task_config_version": "2.0.8",
+      "task_config_schema": "1.0",
+      "family": "historical-phonology-rule-induction",
+      "purpose": "development",
+      "verifier_mode": "separate",
+      "artifacts": [
+        "/app/rules.json",
+        "/app/ordering.txt"
+      ],
+      "agent": {
+        "docker_image": "harborframework/terminal-bench:sound-change-cascade-environment-a15c89a3496c7168@sha256:95bd365954dfecf3cc661853b0576473a85cf8bdf44eb01af64995e7de6cecc0",
+        "cpus": 2,
+        "memory_mb": 4096,
+        "storage_mb": 10240,
+        "gpus": 0,
+        "build_timeout_sec": 600.0,
+        "timeout_sec": 28800.0,
+        "baseline_network": "public",
+        "phase_network": null
+      },
+      "verifier": {
+        "docker_image": "harborframework/terminal-bench:sound-change-cascade-verifier-198013e541645bef@sha256:8980723c9498d52e56a1f6d934924bb9e294f657961f4b5e5c81ddb6921aacf0",
+        "cpus": 2,
+        "memory_mb": 4096,
+        "storage_mb": 10240,
+        "gpus": 0,
+        "build_timeout_sec": 600.0,
+        "timeout_sec": 300.0,
+        "baseline_network": "public",
+        "phase_network": null
+      },
+      "task_toml_sha256": "67b29d62d92abf060fe697a44e638a9120a2dc53b46221a37ea6c8390cde5eda",
+      "upstream_file_sha256": {
+        "environment/Dockerfile": "63f26116a620bf7657dfddf1056253863a006fe50637aa7c7f33276f0d91c0a2",
+        "tests/Dockerfile": "eb0cc33950dc4610568578a929f41bb44254e60541813007fa3cf06f364aab37",
+        "tests/test.sh": "4eeddc532e1864d5b9cb5ed03fff85401f4662070d987fd15017a5509851c146",
+        "solution/solve.sh": "7601c5e18f50b4e77cf534a1efed4a2bdf4e60635e27757551196185722ba496"
+      }
+    },
+    {
+      "task_id": "terminal-bench/session-window-debug",
+      "suite": "TB",
+      "revision": "5",
+      "task_digest": "2f1a6389c24ab58d0ca4765031fe7c8799ba31284f0af9c7fcd203ad652bfa45",
+      "hub_version": "3.0.0",
+      "task_config_version": "2.3.0",
+      "task_config_schema": "2.0",
+      "family": "event-time-session-windowing",
+      "purpose": "development",
+      "verifier_mode": "separate",
+      "artifacts": [
+        "/app/app/"
+      ],
+      "agent": {
+        "docker_image": "harborframework/terminal-bench:session-window-debug-environment-1979e39a2d0785d9@sha256:62d159cb3a81205766c5560037802d4b951c15626d86e7a8aaf0e9912cc78b2a",
+        "cpus": 2,
+        "memory_mb": 4096,
+        "storage_mb": 10240,
+        "gpus": null,
+        "build_timeout_sec": 600.0,
+        "timeout_sec": 28800.0,
+        "baseline_network": "public",
+        "phase_network": null
+      },
+      "verifier": {
+        "docker_image": "harborframework/terminal-bench:session-window-debug-verifier-b15c5820597dd33d@sha256:ae6248a5d486bbdf600f0133c8440910b437f1dc9b734e7b8240fe26e3f603d1",
+        "cpus": 2,
+        "memory_mb": 4096,
+        "storage_mb": 10240,
+        "gpus": null,
+        "build_timeout_sec": 600.0,
+        "timeout_sec": 300.0,
+        "baseline_network": "public",
+        "phase_network": null
+      },
+      "task_toml_sha256": "3e43f0e412c6da7f7370fed1a5b914bcff98a0d14fc92b95e98d9c57d1fec19c",
+      "upstream_file_sha256": {
+        "environment/Dockerfile": "bf8126fe0a4136fa1975386ec70fe9e649de64724648d5b342ebc307ff4c098c",
+        "tests/Dockerfile": "976b84f2377193245547d714fe8cdd0f307f301d59628bdc95bf1d2169a4bcf0",
+        "tests/test.sh": "129048965dbd97ed492be1d551a8e1ab9a639f620800bb153f5336474fa2b780",
+        "solution/solve.sh": "65bd595888facb9b283e795d028869e5f63adabb413310dbc61764e16f407f60"
+      }
+    },
+    {
+      "task_id": "terminal-bench/react-lead-form",
+      "suite": "TB",
+      "revision": "5",
+      "task_digest": "1127f3bf27b4b15441623eb07a28e4f4007f8115f8764e4289d10f1bcd894779",
+      "hub_version": "2.1.0",
+      "task_config_version": "2.3.0",
+      "task_config_schema": "2.0",
+      "family": "crm-lead-intake",
+      "purpose": "development",
+      "verifier_mode": "separate",
+      "artifacts": [
+        "/app/package.json",
+        "/app/package-lock.json",
+        "/app/index.html",
+        "/app/tsconfig.json",
+        "/app/vite.config.ts",
+        "/app/src"
+      ],
+      "agent": {
+        "docker_image": "harborframework/terminal-bench:react-lead-form-environment-0c310f9153d5acfe@sha256:df7f7d6faa482b2988767cfaa82a101ffbd7602ae33ee7a2ce505d46bb5362e0",
+        "cpus": 2,
+        "memory_mb": 4096,
+        "storage_mb": 10240,
+        "gpus": 0,
+        "build_timeout_sec": 600.0,
+        "timeout_sec": 28800.0,
+        "baseline_network": "public",
+        "phase_network": null
+      },
+      "verifier": {
+        "docker_image": "harborframework/terminal-bench:react-lead-form-verifier-4a2d2837e46d5e4d@sha256:22e73330a28cedde1da0a308b1003b0e922f1a51fa62ab27fb1d2d492cd894d1",
+        "cpus": 2,
+        "memory_mb": 4096,
+        "storage_mb": 10240,
+        "gpus": 0,
+        "build_timeout_sec": 600.0,
+        "timeout_sec": 900.0,
+        "baseline_network": "public",
+        "phase_network": null
+      },
+      "task_toml_sha256": "b03650198d1ceab2afcd8cd6a21d66a51811add25b16a9196d797fb3add2de08",
+      "upstream_file_sha256": {
+        "environment/Dockerfile": "ada33c34cdb31decda68072fdacc9a5818c6c8b0cef3619250e65347f2770f1b",
+        "tests/Dockerfile": "99a73f368bdfadaefccb08d7877d6ad15eeae5e9de4d3ef7fac51bd6b70b4345",
+        "tests/test.sh": "3847adaea483a7310537d0f2289e727fc535cdfec7cd49e9c75905fc2611ccd8",
+        "solution/solve.sh": "3047ca9fefafa6ba128aea45ea7b75b1eba024ce0f7d9030ee3214da4d3870d9"
+      }
+    },
+    {
+      "task_id": "terminal-bench/risk-scorer-replay",
+      "suite": "TB",
+      "revision": "5",
+      "task_digest": "8817c0b4a542b3f6802a8e4fa72d450a5ae5fb22b15f4cdc9d95b7128af9a955",
+      "hub_version": "3.0.0",
+      "task_config_version": "2.2.1",
+      "task_config_schema": "1.0",
+      "family": "legacy-model-scorer-parity",
+      "purpose": "reserve",
+      "verifier_mode": "separate",
+      "artifacts": [
+        "/app/"
+      ],
+      "agent": {
+        "docker_image": "harborframework/terminal-bench:risk-scorer-replay-environment-cd0dcbe5bf9ff3b3@sha256:ea5d86271c4200460e6edd02b53f5c53fd50077c1c2664c9b12b2553e002b7b2",
+        "cpus": 2,
+        "memory_mb": 4096,
+        "storage_mb": 10240,
+        "gpus": 0,
+        "build_timeout_sec": 600.0,
+        "timeout_sec": 28800.0,
+        "baseline_network": "public",
+        "phase_network": null
+      },
+      "verifier": {
+        "docker_image": "harborframework/terminal-bench:risk-scorer-replay-verifier-f18aeea17bbcd6eb@sha256:3bd349d01bca272a09dad77fdc7d746d900cfa59beef42689736bc2ee2d3c308",
+        "cpus": 2,
+        "memory_mb": 4096,
+        "storage_mb": 10240,
+        "gpus": 0,
+        "build_timeout_sec": 600.0,
+        "timeout_sec": 300.0,
+        "baseline_network": "public",
+        "phase_network": null
+      },
+      "task_toml_sha256": "64947894bec67d9c0a9d78672def4fb89fe59f3e3e9ca69f6c5820a5a16da1ad",
+      "upstream_file_sha256": {
+        "environment/Dockerfile": "7a48bed4a3bdea69b1cc6a5e26194e2a70bcb4a806b9f7820d9faef5041d0c72",
+        "tests/Dockerfile": "57d7be3703142d9813509d8dc6d76f272ab6f507b2a90676ec5306789d602ae4",
+        "tests/test.sh": "c8a4afa42e6bad7d78bfd2da91547790ad25b24b23ea36d3f3d6f20b7b669e37",
+        "solution/solve.sh": "8b21e3566458ab423e4295e1382894823d33838a0099970992d42f391dfd86db"
+      }
+    },
+    {
+      "task_id": "terminal-bench/fin-saccr-rwa",
+      "suite": "TB",
+      "revision": "5",
+      "task_digest": "38095e449bc3eccc2bdc0b61c0899f0d6dad547d3705951c054d9d65ba732e74",
+      "hub_version": "2.1.0",
+      "task_config_version": "3.0.6",
+      "task_config_schema": "1.4",
+      "family": "counterparty-credit-risk-capital",
+      "purpose": "reserve",
+      "verifier_mode": "separate",
+      "artifacts": [
+        "/app/output/sa_ccr_results.csv",
+        "/app/output/sa_ccr_workings.xlsx",
+        "/app/inputs/portfolio.csv"
+      ],
+      "agent": {
+        "docker_image": "harborframework/terminal-bench:fin-saccr-rwa-environment-2b3426a115c87bef@sha256:99da0ead996b32412b132ecc59fee12d065d61c7d54738e1613cbd0b63f7e066",
+        "cpus": 2,
+        "memory_mb": 4096,
+        "storage_mb": 10240,
+        "gpus": 0,
+        "build_timeout_sec": 600.0,
+        "timeout_sec": 28800.0,
+        "baseline_network": "public",
+        "phase_network": null
+      },
+      "verifier": {
+        "docker_image": "harborframework/terminal-bench:fin-saccr-rwa-verifier-a716a60312503fbd@sha256:57ef298bc312a6b0e2f8aaf31b27fee1b73912c3c04f9eaaa856088ffd0b75ec",
+        "cpus": 2,
+        "memory_mb": 4096,
+        "storage_mb": 10240,
+        "gpus": 0,
+        "build_timeout_sec": 600.0,
+        "timeout_sec": 600.0,
+        "baseline_network": "public",
+        "phase_network": null
+      },
+      "task_toml_sha256": "24d8325785549f4666ad4f33b71848dac369e4ed4c71293553e830d3f04ce367",
+      "upstream_file_sha256": {
+        "environment/Dockerfile": "4fa70984e79748bcdc2f1f05073274747d7205622e5251cf43fbbf6e0a1f1dc4",
+        "tests/Dockerfile": "3ec68ba904c2907b0576c6262b818d4e6fbd41507bb67cd59feabf69e360c1da",
+        "tests/test.sh": "289e19a7908a304937a5af335515cf1ee0d16b1d2ca1f185a5d4ec34f1a281f3",
+        "solution/solve.sh": "2509310c0aa897ad955001e2c17d6848ac9ec32904f7d24d2481292ab467a0c0"
+      }
+    }
+  ],
+  "replacement_log": [],
+  "additional_development": [],
+  "disclosures": []
+}
