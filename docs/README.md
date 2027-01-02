@@ -43,6 +43,7 @@
 ### 4. Эксперименты и предпроектные исследования
 - [Локальная приёмка защищённого ядра #32](research/acceptance-32-2026-12-26.md) — решение по #110, критерии, [измерения](research/evidence-32/README.md) и передача на следующие этапы.
 - [Методология evals, статистика и честный бюджет](experiments/evals-methodology-and-budget.md) — Вариант A (`$155–220`) vs B (`$450–650`), `N=80`, `T3-TTC`, `LongMemEval`, `Chaos C1–C7`, DuckDB Replication Package.
+- [Корпус M0 для Native Harbor (#67)](research/m0-native-harbor-corpus.md) — актуальный путь #31 после допуска #70, закреплённые версии и образы CPU-задач, порядок пилота, журнал замен и проверка D5.
 - [Лог 3-раундового ревью v2 → v3 → v3.1](research/v3.1-architecture-review-log.md) — сводка 9 исправленных расчётов, 7 разблокированных швов и 6 закрытых P0/P1 багов.
 - [Лог глубокого аудита и харденинга Gate 1 (PR #65)](research/gate1-deep-audit-review-log.md) — реестр 65 находок (`F-01..F-65`), 4 декомпозиций монолитов, 16 раундов критика и совместного ревью.
 - [Валидация пользовательских болей](research/user-pains-validation.md) · [Тренды 2024–2026](research/industry-trends-2024-2026.md) · [Кандидаты микроядра](research/microkernel-candidates.md) · [Анализ харнессов](research/coding-agent-harnesses/README.md).
